@@ -13,13 +13,13 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 
-NAVY = "17365D"
-PURPLE = "6C31D9"
-BLUE = "1F9AD6"
-PALE_BLUE = "EAF4FA"
-PALE_GRAY = "F5F7FA"
-GREEN = "2E9B4F"
-RED = "C0392B"
+NAVY = "4F4F4F"
+PURPLE = "5B6065"
+BLUE = "5B6065"
+PALE_BLUE = "F2F2F2"
+PALE_GRAY = "F2F2F2"
+GREEN = "4F4F4F"
+RED = "4F4F4F"
 WHITE = "FFFFFF"
 GRID = Side(style="thin", color="D9E2EA")
 
@@ -1382,7 +1382,7 @@ def build_daily_finance_pdf(
     return path
 
 
-def build_compensation_workbook(
+def _build_legacy_compensation_workbook(
     rows: list[dict[str, Any]],
     output: str | Path | None = None,
     *,
@@ -1497,6 +1497,463 @@ def build_compensation_workbook(
     wb.calculation.forceFullCalc = True
     wb.save(path)
     wb.close()
+    return path
+
+
+def build_compensation_workbook(
+    rows: list[dict[str, Any]],
+    output: str | Path | None = None,
+    *,
+    kind: str,
+    lang: str = "ru",
+) -> Path:
+    """Create the plain loss/defect register used as a claim attachment."""
+
+    normalized_kind = str(kind).lower()
+    if normalized_kind not in {"loss", "damage"}:
+        raise ValueError("kind must be 'loss' or 'damage'")
+    path = _resolve_output(output, f"sellerpro_{normalized_kind}_", ".xlsx")
+    uz = str(lang).lower() == "uz"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (
+        "Yo‘qolgan tovarlar"
+        if uz and normalized_kind == "loss"
+        else "Brak hisoboti"
+        if uz
+        else "Потерянные товары"
+        if normalized_kind == "loss"
+        else "Отчет браков"
+    )
+    if normalized_kind == "loss":
+        headers = (
+            ["Tovar nomi", "Shtrix-kod", "Qoplama miqdori", "Soni", "Jami"]
+            if uz
+            else [
+                "Название товара",
+                "Штрих-код",
+                "Размер возмещения",
+                "Количество",
+                "Итого",
+            ]
+        )
+        widths = [82, 22, 22, 14, 22]
+    else:
+        headers = (
+            ["Tovar ID", "Tovar nomi", "SKU", "Shtrix-kod", "Qoplama miqdori", "Soni", "Jami"]
+            if uz
+            else [
+                "ИД товара",
+                "Название товара",
+                "SKU",
+                "ШК",
+                "Размер возмещения",
+                "Кол-во",
+                "Итого",
+            ]
+        )
+        widths = [16, 65, 24, 22, 22, 12, 22]
+
+    header_fill = PatternFill("solid", fgColor="5B6065")
+    total_fill = PatternFill("solid", fgColor="E7E7E7")
+    edge = Side(style="thin", color="808080")
+    border = Border(left=edge, right=edge, top=edge, bottom=edge)
+    for column, header in enumerate(headers, start=1):
+        cell = ws.cell(1, column, header)
+        cell.font = Font(name="Arial", size=10, bold=True, color=WHITE)
+        cell.fill = header_fill
+        cell.alignment = Alignment(
+            horizontal="center",
+            vertical="center",
+            wrap_text=True,
+        )
+        cell.border = border
+    ws.row_dimensions[1].height = 28
+
+    for item in rows:
+        compensation = _num(item.get("compensation"))
+        if normalized_kind == "loss":
+            values = [
+                item.get("title"),
+                _identifier(item.get("barcode")),
+                compensation,
+                _qty(item.get("quantity")),
+                _num(item.get("total")),
+            ]
+        else:
+            values = [
+                _identifier(item.get("product_id")),
+                item.get("title"),
+                item.get("sku") or _identifier(item.get("sku_id")),
+                _identifier(item.get("barcode")),
+                compensation,
+                _qty(item.get("quantity")),
+                _num(item.get("total")),
+            ]
+        ws.append(values)
+        row_number = ws.max_row
+        for cell in ws[row_number]:
+            cell.font = Font(name="Arial", size=9)
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+        ws.row_dimensions[row_number].height = 32
+    if not rows:
+        empty_values = ["Ma’lumot yo‘q" if uz else "Нет данных"] + [
+            None
+            for _ in range(len(headers) - 1)
+        ]
+        ws.append(empty_values)
+        for cell in ws[2]:
+            cell.font = Font(name="Arial", size=9)
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+
+    total_row = ws.max_row + 1
+    total_col = len(headers)
+    qty_col = total_col - 1
+    ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
+    ws.cell(
+        total_row,
+        qty_col,
+        f"=SUM({get_column_letter(qty_col)}2:{get_column_letter(qty_col)}{total_row - 1})",
+    )
+    ws.cell(
+        total_row,
+        total_col,
+        f"=SUM({get_column_letter(total_col)}2:{get_column_letter(total_col)}{total_row - 1})",
+    )
+    for cell in ws[total_row]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = total_fill
+        cell.border = border
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+    for column in (total_col - 2, total_col):
+        for cell in ws[get_column_letter(column)][1:]:
+            cell.number_format = '#,##0;[Red]-#,##0;–'
+    identifier_columns = (2,) if normalized_kind == "loss" else (1, 3, 4)
+    for column in identifier_columns:
+        for cell in ws[get_column_letter(column)][1:total_row - 1]:
+            identifier = str(cell.value or "")
+            cell.number_format = (
+                "0" * len(identifier)
+                if identifier.isdigit()
+                else "@"
+            )
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(total_col)}{max(1, total_row - 1)}"
+    ws.sheet_view.showGridLines = False
+    for index, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_title_rows = "1:1"
+    ws.oddFooter.center.text = (
+        "Seller.pro.uz · Uzum API ma’lumotlari"
+        if uz
+        else "Seller.pro.uz · данные Uzum API"
+    )
+    ws.oddFooter.right.text = "Стр. &P / &N"
+    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.forceFullCalc = True
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def build_claim_pdf(
+    rows: list[dict[str, Any]],
+    output: str | Path | None = None,
+    *,
+    kind: str,
+    shop_id: int | str | None = None,
+    seller_details: dict[str, Any] | None = None,
+    lang: str = "ru",
+) -> Path:
+    """Create a ready-to-send formal claim with prefilled seller details."""
+
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (
+        KeepTogether,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    normalized_kind = str(kind).lower()
+    if normalized_kind not in {"loss", "damage"}:
+        raise ValueError("kind must be 'loss' or 'damage'")
+    path = _resolve_output(output, f"sellerpro_claim_{normalized_kind}_", ".pdf")
+    uz = str(lang).lower() == "uz"
+    details = dict(seller_details or {})
+    details["shop_id"] = details.get("shop_id") or shop_id or ""
+    required = ("full_name", "company", "tax_id", "bank_account", "mfo")
+    missing_fields = [field for field in required if not _clean(details.get(field))]
+    if missing_fields:
+        raise ValueError(
+            "seller_details are incomplete: " + ", ".join(missing_fields)
+        )
+
+    regular, bold = _pdf_fonts()
+    doc = SimpleDocTemplate(
+        str(path),
+        pagesize=A4,
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=12 * mm,
+        bottomMargin=14 * mm,
+        title="Pretenziya" if uz else "Претензия",
+        author="Seller.pro.uz",
+    )
+    body = ParagraphStyle(
+        "ClaimBody",
+        fontName=regular,
+        fontSize=8.4,
+        leading=11,
+        textColor=colors.black,
+        alignment=TA_LEFT,
+    )
+    small = ParagraphStyle(
+        "ClaimSmall",
+        parent=body,
+        fontSize=7,
+        leading=8.5,
+    )
+    small_center = ParagraphStyle(
+        "ClaimSmallCenter",
+        parent=small,
+        alignment=TA_CENTER,
+    )
+    small_header = ParagraphStyle(
+        "ClaimSmallHeader",
+        parent=small_center,
+        textColor=colors.white,
+    )
+    heading = ParagraphStyle(
+        "ClaimHeading",
+        parent=body,
+        fontName=bold,
+        fontSize=13,
+        leading=16,
+        alignment=TA_CENTER,
+        spaceAfter=4 * mm,
+    )
+    right = ParagraphStyle(
+        "ClaimRight",
+        parent=body,
+        alignment=TA_RIGHT,
+        fontSize=8,
+        leading=10,
+    )
+
+    recipient = (
+        "«UZUM MARKET» XK<br/>STIR 309376127<br/>"
+        "O‘zbekiston Respublikasi, Toshkent shahri,<br/>"
+        "Yakkasaroy tumani, Kichik Beshyog‘och ko‘chasi, 132A<br/>"
+        "Ro‘yxatdan o‘tish raqami 2040163"
+        if uz
+        else "ИП ООО «UZUM MARKET»<br/>ИНН 309376127<br/>"
+        "Республика Узбекистан, г. Ташкент,<br/>"
+        "Яккасарайский район, ул. Кичик Бешагач, 132А<br/>"
+        "Регистрационный № 2040163"
+    )
+    seller_lines = (
+        [
+            f"<b>Sotuvchi:</b> {xml_escape(_clean(details['full_name']))}",
+            f"<b>YaTT / tashkilot:</b> {xml_escape(_clean(details['company']))}",
+            f"<b>JShShIR / STIR:</b> {xml_escape(_clean(details['tax_id']))}",
+            f"<b>Hisob raqami:</b> {xml_escape(_clean(details['bank_account']))}",
+            f"<b>MFO:</b> {xml_escape(_clean(details['mfo']))}",
+            f"<b>Do‘kon ID:</b> {xml_escape(_identifier(details['shop_id']))}",
+        ]
+        if uz
+        else [
+            f"<b>От:</b> {xml_escape(_clean(details['full_name']))}",
+            f"<b>ИП / организация:</b> {xml_escape(_clean(details['company']))}",
+            f"<b>ПИНФЛ / ИНН:</b> {xml_escape(_clean(details['tax_id']))}",
+            f"<b>Расчётный счёт:</b> {xml_escape(_clean(details['bank_account']))}",
+            f"<b>МФО:</b> {xml_escape(_clean(details['mfo']))}",
+            f"<b>ID магазина:</b> {xml_escape(_identifier(details['shop_id']))}",
+        ]
+    )
+    story: list[Any] = [
+        Table(
+            [
+                [
+                    Paragraph("<b>Seller.pro.uz</b>", body),
+                    Paragraph(recipient, right),
+                ]
+            ],
+            colWidths=[70 * mm, 116 * mm],
+            style=TableStyle(
+                [
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                    ("TOPPADDING", (0, 0), (-1, -1), 0),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+                ]
+            ),
+        ),
+        Spacer(1, 5 * mm),
+        Paragraph("<br/>".join(seller_lines), body),
+        Spacer(1, 5 * mm),
+        Paragraph("PRETENZIYA" if uz else "ПРЕТЕНЗИЯ", heading),
+        Paragraph(
+            (
+                "Quyida ko‘rsatilgan yo‘qolgan tovarlar uchun kompensatsiya "
+                "to‘lashni so‘rayman:"
+                if uz and normalized_kind == "loss"
+                else "Quyida ko‘rsatilgan shikastlangan tovarlar uchun "
+                "kompensatsiya to‘lashni so‘rayman:"
+                if uz
+                else "Прошу выплатить компенсацию за перечисленные ниже "
+                "потерянные товары:"
+                if normalized_kind == "loss"
+                else "Прошу выплатить компенсацию за перечисленные ниже "
+                "повреждённые товары:"
+            ),
+            body,
+        ),
+        Spacer(1, 3 * mm),
+    ]
+
+    reason = (
+        "Yo‘qotish"
+        if uz and normalized_kind == "loss"
+        else "Shikastlanish"
+        if uz
+        else "Утеря"
+        if normalized_kind == "loss"
+        else "Повреждение"
+    )
+    headers = (
+        ["Tovar nomi", "Shtrix-kod", "Sabab", "Qoplama", "Soni", "Jami"]
+        if uz
+        else [
+            "Название товара",
+            "Штрих-код",
+            "Причина",
+            "Возмещение",
+            "Кол-во",
+            "Итого",
+        ]
+    )
+    table_data: list[list[Any]] = [
+        [Paragraph(xml_escape(value), small_header) for value in headers]
+    ]
+    known_total = 0.0
+    total_qty = 0
+    incomplete = 0
+    for item in rows:
+        compensation = _num(item.get("compensation"))
+        total = _num(item.get("total"))
+        quantity = _qty(item.get("quantity"))
+        total_qty += quantity
+        if compensation is None or total is None:
+            incomplete += 1
+        else:
+            known_total += total
+        table_data.append(
+            [
+                Paragraph(xml_escape(_clean(item.get("title")) or "—"), small),
+                Paragraph(xml_escape(_identifier(item.get("barcode")) or "—"), small_center),
+                Paragraph(reason, small_center),
+                Paragraph(_money(compensation), small_center),
+                Paragraph(str(quantity), small_center),
+                Paragraph(_money(total), small_center),
+            ]
+        )
+    table_data.append(
+        [
+            Paragraph("<b>Umumiy</b>" if uz else "<b>Итого</b>", small),
+            "",
+            "",
+            "",
+            Paragraph(f"<b>{total_qty}</b>", small_center),
+            Paragraph(f"<b>{_money(known_total)}</b>", small_center),
+        ]
+    )
+    table = Table(
+        table_data,
+        colWidths=[65 * mm, 30 * mm, 27 * mm, 27 * mm, 17 * mm, 20 * mm],
+        repeatRows=1,
+    )
+    table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#5B6065")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E7E7E7")),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#808080")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("SPAN", (0, -1), (3, -1)),
+            ]
+        )
+    )
+    story.append(table)
+    note = (
+        "Qoplama miqdori Uzumdagi joriy narxdan aniq SKU komissiyasi "
+        "ayrilgan holda hisoblangan."
+        if uz
+        else "Размер возмещения рассчитан по текущей цене Uzum за вычетом "
+        "точной комиссии SKU."
+    )
+    if incomplete:
+        note += (
+            f" {incomplete} qator bo‘yicha narx yoki aniq komissiya yo‘q; "
+            "summa taxmin qilinmadi."
+            if uz
+            else f" По {incomplete} строкам нет цены или точной комиссии; "
+            "сумма не подставлялась приблизительно."
+        )
+    story.extend(
+        [
+            Spacer(1, 3 * mm),
+            Paragraph(note, small),
+            Spacer(1, 6 * mm),
+            KeepTogether(
+                [
+                    Paragraph(
+                        "Sana: ____________________     Imzo: ____________________"
+                        if uz
+                        else "Дата: ____________________     Подпись: ____________________",
+                        body,
+                    )
+                ]
+            ),
+        ]
+    )
+
+    def footer(canvas: Any, document: Any) -> None:
+        canvas.saveState()
+        canvas.setFont(regular, 7)
+        canvas.setFillColor(colors.HexColor("#4F4F4F"))
+        canvas.drawString(
+            12 * mm,
+            7 * mm,
+            "Seller.pro.uz · Uzum API ma’lumotlari"
+            if uz
+            else "Seller.pro.uz · данные Uzum API",
+        )
+        canvas.drawRightString(
+            198 * mm,
+            7 * mm,
+            (f"Sahifa {document.page}" if uz else f"Страница {document.page}"),
+        )
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return path
 
 
@@ -1769,4 +2226,522 @@ def build_claim_docx(
     footer_run.font.color.rgb = RGBColor(128, 139, 150)
 
     document.save(path)
+    return path
+
+
+def _group_daily_products(products: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate finance variants under the canonical Uzum product title."""
+    grouped: dict[str, dict[str, Any]] = {}
+    for item in products:
+        title = _clean(item.get("title")) or "—"
+        key = title.casefold()
+        row = grouped.setdefault(
+            key,
+            {
+                "title": title,
+                "qty": 0.0,
+                "revenue": 0.0,
+                "payout": 0.0,
+                "cost_total": 0.0,
+                "tax_expense": 0.0,
+                "net_profit": 0.0,
+                "profit_known": False,
+            },
+        )
+        row["qty"] += float(_num(item.get("qty")) or 0)
+        row["revenue"] += float(_num(item.get("revenue")) or 0)
+        row["payout"] += float(_num(item.get("payout")) or 0)
+        cost = _num(item.get("cost_total"))
+        if cost is not None:
+            row["cost_total"] += cost
+        row["tax_expense"] += float(_num(item.get("tax_expense")) or 0)
+        profit = _num(item.get("net_profit"))
+        if profit is not None:
+            row["net_profit"] += profit
+            row["profit_known"] = True
+    return sorted(
+        grouped.values(),
+        key=lambda item: float(item.get("revenue") or 0),
+        reverse=True,
+    )
+
+
+def build_daily_finance_workbook(
+    payload: dict[str, Any],
+    output: str | Path | None = None,
+    *,
+    lang: str = "uz",
+) -> Path:
+    """Create a two-sheet daily workbook with plain labels and no charts."""
+
+    path = _resolve_output(output, "sellerpro_daily_", ".xlsx")
+    uz = str(lang).lower() == "uz"
+    accepted = dict(payload.get("accepted") or {})
+    issued = dict(payload.get("issued") or {})
+    business = dict(payload.get("business") or {})
+    products = _group_daily_products(payload.get("products") or [])
+    report_date = _date_label(payload.get("date"))
+    shop_label = _clean(payload.get("shop_label") or payload.get("shop_id") or "—")
+    complete = bool(payload.get("complete"))
+
+    header_fill = PatternFill("solid", fgColor="5B6065")
+    total_fill = PatternFill("solid", fgColor="E7E7E7")
+    side = Side(style="thin", color="808080")
+    border = Border(left=side, right=side, top=side, bottom=side)
+
+    def style_header(ws: Any, row: int) -> None:
+        for cell in ws[row]:
+            cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
+            cell.fill = header_fill
+            cell.alignment = Alignment(
+                horizontal="center",
+                vertical="center",
+                wrap_text=True,
+            )
+            cell.border = border
+        ws.row_dimensions[row].height = 27
+
+    def style_rows(ws: Any, start: int, end: int) -> None:
+        for row in ws.iter_rows(min_row=start, max_row=end):
+            for cell in row:
+                cell.font = Font(name="Arial", size=9)
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Xulosa" if uz else "Сводка"
+    ws.merge_cells("A1:C1")
+    ws["A1"] = (
+        f"Seller.pro.uz · Kunlik hisobot · {report_date}"
+        if uz
+        else f"Seller.pro.uz · Дневной отчёт · {report_date}"
+    )
+    ws["A1"].font = Font(name="Arial", size=15, bold=True)
+    ws["A2"] = "Do‘kon" if uz else "Магазин"
+    ws["B2"] = shop_label
+    ws.append(
+        ["Ko‘rsatkich", "Qiymat", "Nimani anglatadi"]
+        if uz
+        else ["Показатель", "Значение", "Что означает"]
+    )
+    style_header(ws, 3)
+    summary_rows = [
+        (
+            "Qabul qilingan buyurtmalar" if uz else "Принято заказов",
+            int(accepted.get("orders") or 0),
+            "Foyda hisobiga kiradi" if uz else "Входит в расчёт прибыли",
+        ),
+        (
+            "Sotilgan birliklar" if uz else "Продано, шт.",
+            float(accepted.get("units") or 0),
+            "Bekor va qaytarishsiz" if uz else "Без отмен и возвратов",
+        ),
+        (
+            "Tushum" if uz else "Выручка",
+            float(business.get("calculation_revenue") or 0),
+            "Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов",
+        ),
+        (
+            "To‘lovga" if uz else "К выплате",
+            float(business.get("calculation_payout") or 0),
+            "Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum",
+        ),
+        (
+            "Tannarx" if uz else "Себестоимость",
+            float(business.get("cost_total") or 0),
+            "Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice",
+        ),
+        (
+            "Soliq" if uz else "Налог",
+            float(business.get("tax_expense") or 0),
+            f"{float(business.get('tax_percent') or 0):.2f}%"
+        ),
+        (
+            "Uzum xarajatlari" if uz else "Расходы Uzum",
+            float(business.get("uzum_expense_deductions") or 0)
+            - float(business.get("uzum_expense_refunds") or 0),
+            "Xarajat qaytarishlari hisobga olingan"
+            if uz
+            else "С учётом возвратов расходов",
+        ),
+        (
+            "Tashqi xarajatlar" if uz else "Внешние расходы",
+            float(business.get("external_expense_total") or 0),
+            "Sozlamalardan" if uz else "Из настроек",
+        ),
+        (
+            "Berilgan buyurtmalar" if uz else "Выдано заказов",
+            int(issued.get("orders") or 0),
+            "Ma’lumot uchun, foydaga ikkinchi marta kirmaydi"
+            if uz
+            else "Справочно, повторно в прибыль не входит",
+        ),
+        (
+            "Bekor buyurtmalar" if uz else "Отменено заказов",
+            int(payload.get("cancellations") or 0),
+            "Alohida tekshirish kerak" if uz else "Нужно проверить отдельно",
+        ),
+    ]
+    for row in summary_rows:
+        ws.append(row)
+    result_row = ws.max_row + 1
+    ws.cell(
+        result_row,
+        1,
+        "Sof foyda" if uz and complete else
+        "Ma’lum ma’lumotlar bo‘yicha natija" if uz else
+        "Чистая прибыль" if complete else
+        "Результат по известным данным",
+    )
+    ws.cell(result_row, 2, "=B7-B8-B9-B10-B11")
+    ws.cell(
+        result_row,
+        3,
+        "Barcha ma’lumotlar to‘liq" if uz and complete else
+        "Ayrim tannarx yoki xarajatlar yetishmaydi" if uz else
+        "Все данные получены" if complete else
+        "Не хватает части себестоимости или расходов",
+    )
+    style_rows(ws, 4, result_row)
+    for row_number in range(4, result_row + 1):
+        ws.cell(row_number, 2).number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[result_row]:
+        cell.fill = total_fill
+        cell.font = Font(name="Arial", size=9, bold=True)
+    ws.freeze_panes = "A4"
+    ws.sheet_view.showGridLines = False
+    ws.column_dimensions["A"].width = 32
+    ws.column_dimensions["B"].width = 22
+    ws.column_dimensions["C"].width = 52
+    ws.page_setup.orientation = "portrait"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
+    ws.print_title_rows = "3:3"
+
+    ws = wb.create_sheet("Tovarlar" if uz else "Товары")
+    headers = (
+        ["Tovar nomi", "Soni", "Tushum", "To‘lov", "Tannarx", "Soliq", "Foyda"]
+        if uz
+        else [
+            "Название товара",
+            "Кол-во",
+            "Выручка",
+            "К выплате",
+            "Себестоимость",
+            "Налог",
+            "Прибыль товара",
+        ]
+    )
+    ws.append(headers)
+    style_header(ws, 1)
+    for item in products:
+        ws.append(
+            [
+                item.get("title"),
+                float(item.get("qty") or 0),
+                float(item.get("revenue") or 0),
+                float(item.get("payout") or 0),
+                float(item.get("cost_total") or 0)
+                if item.get("profit_known")
+                else None,
+                float(item.get("tax_expense") or 0),
+                float(item.get("net_profit") or 0)
+                if item.get("profit_known")
+                else None,
+            ]
+        )
+    if not products:
+        ws.append([
+            "Savdo yo‘q" if uz else "Нет продаж",
+            0,
+            0,
+            0,
+            None,
+            0,
+            None,
+        ])
+    total_row = ws.max_row + 1
+    ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
+    for column in range(2, 8):
+        letter = get_column_letter(column)
+        ws.cell(total_row, column, f"=SUM({letter}2:{letter}{total_row - 1})")
+    style_rows(ws, 2, total_row)
+    for row_number in range(2, total_row + 1):
+        for column in range(3, 8):
+            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[total_row]:
+        cell.fill = total_fill
+        cell.font = Font(name="Arial", size=9, bold=True)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:G{max(1, total_row - 1)}"
+    ws.sheet_view.showGridLines = False
+    for index, width in enumerate([61, 12, 18, 18, 18, 18, 25], start=1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_title_rows = "1:1"
+
+    for sheet in wb.worksheets:
+        sheet.oddFooter.center.text = (
+            "Seller.pro.uz · Uzum API ma’lumotlari"
+            if uz
+            else "Seller.pro.uz · данные Uzum API"
+        )
+        sheet.oddFooter.right.text = "Стр. &P / &N"
+    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.forceFullCalc = True
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def build_daily_finance_pdf(
+    payload: dict[str, Any],
+    output: str | Path | None = None,
+    *,
+    lang: str = "uz",
+) -> Path:
+    """Create a plain daily PDF with one summary and one product table."""
+
+    from reportlab.lib import colors
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    path = _resolve_output(output, "sellerpro_daily_", ".pdf")
+    uz = str(lang).lower() == "uz"
+    regular, bold = _pdf_fonts()
+    accepted = dict(payload.get("accepted") or {})
+    business = dict(payload.get("business") or {})
+    products = _group_daily_products(payload.get("products") or [])
+    report_date = _date_label(payload.get("date"))
+    shop_label = _clean(payload.get("shop_label") or payload.get("shop_id") or "—")
+    complete = bool(payload.get("complete"))
+    doc = SimpleDocTemplate(
+        str(path),
+        pagesize=landscape(A4),
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=12 * mm,
+        bottomMargin=14 * mm,
+        title="Kunlik hisobot" if uz else "Дневной отчёт",
+        author="Seller.pro.uz",
+    )
+    body = ParagraphStyle(
+        "DailyPlain",
+        fontName=regular,
+        fontSize=8,
+        leading=10,
+        alignment=TA_LEFT,
+    )
+    center = ParagraphStyle("DailyCenter", parent=body, alignment=TA_CENTER)
+    right = ParagraphStyle("DailyRight", parent=body, alignment=TA_RIGHT)
+    title_style = ParagraphStyle(
+        "DailyTitle",
+        parent=body,
+        fontName=bold,
+        fontSize=15,
+        leading=19,
+        spaceAfter=3 * mm,
+    )
+    section = ParagraphStyle(
+        "DailySection",
+        parent=body,
+        fontName=bold,
+        fontSize=11,
+        leading=14,
+        spaceBefore=3 * mm,
+        spaceAfter=2 * mm,
+    )
+
+    def paragraph(value: Any, style: ParagraphStyle = body, *, bold_value: bool = False) -> Paragraph:
+        text = xml_escape(_clean(value) or "—")
+        return Paragraph(f"<b>{text}</b>" if bold_value else text, style)
+
+    def table(rows: list[list[Any]], widths: list[float], *, total: bool = False) -> Table:
+        for column_index, cell in enumerate(rows[0]):
+            if isinstance(cell, Paragraph):
+                header_style = ParagraphStyle(
+                    f"DailyHeader{column_index}",
+                    parent=cell.style,
+                    textColor=colors.white,
+                )
+                rows[0][column_index] = Paragraph(cell.text, header_style)
+        result = Table(rows, colWidths=widths, repeatRows=1)
+        commands: list[tuple[Any, ...]] = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#5B6065")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), bold),
+            ("GRID", (0, 0), (-1, -1), 0.45, colors.HexColor("#808080")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]
+        if total:
+            commands.extend(
+                [
+                    ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E7E7E7")),
+                    ("FONTNAME", (0, -1), (-1, -1), bold),
+                ]
+            )
+        result.setStyle(TableStyle(commands))
+        return result
+
+    result_label = (
+        "Sof foyda" if uz and complete else
+        "Ma’lum ma’lumotlar bo‘yicha natija" if uz else
+        "Чистая прибыль" if complete else
+        "Результат по известным данным"
+    )
+    story: list[Any] = [
+        Paragraph(
+            f"Seller.pro.uz · {'Kunlik hisobot' if uz else 'Дневной отчёт'}",
+            title_style,
+        ),
+        Paragraph(
+            (
+                f"Sana: {report_date} · Do‘kon: {xml_escape(shop_label)}"
+                if uz
+                else f"Дата: {report_date} · Магазин: {xml_escape(shop_label)}"
+            ),
+            body,
+        ),
+        Paragraph("Asosiy" if uz else "Главное", section),
+    ]
+    summary = [
+        [
+            paragraph("Ko‘rsatkich" if uz else "Показатель", center, bold_value=True),
+            paragraph("Qiymat" if uz else "Значение", center, bold_value=True),
+            paragraph("Nimani anglatadi" if uz else "Что означает", center, bold_value=True),
+        ],
+        [
+            paragraph("Buyurtmalar" if uz else "Заказы"),
+            paragraph(int(accepted.get("orders") or 0), right),
+            paragraph("Qabul qilingan" if uz else "Приняты за день"),
+        ],
+        [
+            paragraph("Sotildi" if uz else "Продано"),
+            paragraph(_qty(accepted.get("units")), right),
+            paragraph("Bekor va qaytarishsiz" if uz else "Без отмен и возвратов"),
+        ],
+        [
+            paragraph("Tushum" if uz else "Выручка"),
+            paragraph(_money(business.get("calculation_revenue")), right),
+            paragraph("Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов"),
+        ],
+        [
+            paragraph("To‘lovga" if uz else "К выплате"),
+            paragraph(_money(business.get("calculation_payout")), right),
+            paragraph("Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum"),
+        ],
+        [
+            paragraph("Tannarx" if uz else "Себестоимость"),
+            paragraph(_money(business.get("cost_total")), right),
+            paragraph("Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice"),
+        ],
+        [
+            paragraph(result_label, bold_value=True),
+            paragraph(_money(business.get("net_profit")), right, bold_value=True),
+            paragraph(
+                "Barcha ma’lumotlar to‘liq" if uz and complete else
+                "Ma’lumot yetishmaydi" if uz else
+                "Все данные получены" if complete else
+                "Не хватает части данных"
+            ),
+        ],
+    ]
+    story.extend(
+        [
+            table(summary, [55 * mm, 50 * mm, 156 * mm], total=True),
+            Spacer(1, 3 * mm),
+            Paragraph(
+                (
+                    "<b>Savdo</b> aylanmani, <b>foyda</b> esa barcha ma’lum "
+                    "xarajatlardan keyingi qoldiqni ko‘rsatadi."
+                    if uz
+                    else "<b>Продажи</b> показывают оборот, а <b>прибыль</b> — "
+                    "остаток после всех известных расходов."
+                ),
+                body,
+            ),
+            Paragraph("Tovarlar" if uz else "Товары", section),
+        ]
+    )
+    product_rows: list[list[Any]] = [
+        [
+            paragraph("Tovar nomi" if uz else "Название товара", center, bold_value=True),
+            paragraph("Soni" if uz else "Кол-во", center, bold_value=True),
+            paragraph("Tushum" if uz else "Выручка", center, bold_value=True),
+            paragraph("To‘lov" if uz else "К выплате", center, bold_value=True),
+            paragraph("Tannarx" if uz else "Себестоимость", center, bold_value=True),
+            paragraph("Tovar foydasi" if uz else "Прибыль товара", center, bold_value=True),
+        ]
+    ]
+    for item in products:
+        product_rows.append(
+            [
+                paragraph(item.get("title")),
+                paragraph(_qty(item.get("qty")), right),
+                paragraph(_money(item.get("revenue")), right),
+                paragraph(_money(item.get("payout")), right),
+                paragraph(_money(item.get("cost_total")) if item.get("profit_known") else "—", right),
+                paragraph(_money(item.get("net_profit")) if item.get("profit_known") else "—", right),
+            ]
+        )
+    if len(product_rows) == 1:
+        product_rows.append(
+            [
+                paragraph("Savdo yo‘q" if uz else "Продаж нет"),
+                *[paragraph("—", center) for _ in range(5)],
+            ]
+        )
+    story.append(
+        table(
+            product_rows,
+            [116 * mm, 25 * mm, 33 * mm, 33 * mm, 28 * mm, 32 * mm],
+        )
+    )
+    story.extend(
+        [
+            Spacer(1, 2 * mm),
+            Paragraph(
+                (
+                    "Tovar foydasi soliqdan keyin, lekin umumiy Uzum va tashqi "
+                    "xarajatlarni tovarlarga taqsimlamasdan ko‘rsatiladi."
+                    if uz
+                    else "Прибыль товара показана после налога, но без "
+                    "распределения общих расходов Uzum и внешних расходов."
+                ),
+                body,
+            ),
+        ]
+    )
+
+    page_width, _ = landscape(A4)
+
+    def footer(canvas: Any, document: Any) -> None:
+        canvas.saveState()
+        canvas.setFont(regular, 7)
+        canvas.setFillColor(colors.HexColor("#4F4F4F"))
+        canvas.drawString(
+            12 * mm,
+            7 * mm,
+            "Seller.pro.uz · Uzum API ma’lumotlari"
+            if uz
+            else "Seller.pro.uz · данные Uzum API",
+        )
+        canvas.drawRightString(
+            page_width - 12 * mm,
+            7 * mm,
+            f"Sahifa {document.page}" if uz else f"Страница {document.page}",
+        )
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     return path

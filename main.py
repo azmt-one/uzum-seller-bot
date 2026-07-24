@@ -39,7 +39,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_pdf_report
 from seller_reports import (
-    build_claim_docx,
+    build_claim_pdf,
     build_compensation_workbook,
     build_daily_finance_pdf,
     build_daily_finance_workbook,
@@ -240,7 +240,7 @@ def _priority_label(priority: str, lang: str) -> str:
     return _t(lang, ru, uz)
 
 
-def build_premium_workbook(
+def _build_legacy_premium_workbook(
     payload: dict[str, Any],
     output_path: str | Path,
     *,
@@ -702,6 +702,421 @@ def build_premium_workbook(
     _finalize(ws, freeze="A3", max_width=50)
 
     wb.save(output)
+    return output
+
+
+def build_premium_workbook(
+    payload: dict[str, Any],
+    output_path: str | Path,
+    *,
+    lang: str = "ru",
+) -> Path:
+    """Build a plain management workbook without decorative charts or cards."""
+
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    uz = normalize_lang(lang) == "uz"
+    periods = list(payload.get("periods") or [])
+    sales = list(payload.get("sales") or [])
+    products = list(payload.get("products") or [])
+    stock = list(payload.get("stock") or [])
+    actions = list(payload.get("actions") or [])
+    lost = list(payload.get("lost") or [])
+    business = dict(payload.get("business_profit") or {})
+    generated_at = payload.get("generated_at")
+    shop_id = payload.get("shop_id") or "—"
+
+    header_fill = PatternFill("solid", fgColor="5B6065")
+    total_fill = PatternFill("solid", fgColor="E7E7E7")
+    border_side = Side(style="thin", color="A6A6A6")
+    thin_border = Border(
+        left=border_side,
+        right=border_side,
+        top=border_side,
+        bottom=border_side,
+    )
+
+    def plain_title(ws: Any, title: str, end_col: int) -> None:
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=end_col)
+        cell = ws.cell(1, 1, title)
+        cell.font = Font(name="Arial", size=15, bold=True, color="000000")
+        cell.alignment = Alignment(vertical="center")
+        ws.row_dimensions[1].height = 25
+        ws.cell(2, 1, "Do‘kon ID" if uz else "ID магазина")
+        ws.cell(2, 2, str(shop_id))
+        ws.cell(2, 3, "Tuzilgan" if uz else "Сформирован")
+        ws.cell(
+            2,
+            4,
+            generated_at.strftime("%d.%m.%Y %H:%M")
+            if isinstance(generated_at, datetime)
+            else str(generated_at or "—"),
+        )
+        for cell_item in ws[2]:
+            cell_item.font = Font(name="Arial", size=9)
+
+    def plain_header(ws: Any, row_number: int, headers: list[str]) -> None:
+        for column, value in enumerate(headers, start=1):
+            cell = ws.cell(row_number, column, value)
+            cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
+            cell.fill = header_fill
+            cell.alignment = Alignment(
+                horizontal="center",
+                vertical="center",
+                wrap_text=True,
+            )
+            cell.border = thin_border
+        ws.row_dimensions[row_number].height = 28
+
+    def plain_rows(
+        ws: Any,
+        start_row: int,
+        end_row: int,
+        *,
+        center_columns: set[int] | None = None,
+    ) -> None:
+        centers = center_columns or set()
+        for row in ws.iter_rows(min_row=start_row, max_row=end_row):
+            for cell in row:
+                cell.font = Font(name="Arial", size=9)
+                cell.alignment = Alignment(
+                    horizontal="center" if cell.column in centers else "left",
+                    vertical="top",
+                    wrap_text=True,
+                )
+                cell.border = thin_border
+
+    def finish_sheet(
+        ws: Any,
+        widths: list[float],
+        *,
+        freeze: str = "A4",
+        landscape: bool = True,
+    ) -> None:
+        ws.freeze_panes = freeze
+        ws.sheet_view.showGridLines = False
+        ws.auto_filter.ref = (
+            f"A3:{get_column_letter(ws.max_column)}{ws.max_row}"
+            if ws.max_row >= 3
+            else None
+        )
+        for index, width in enumerate(widths, start=1):
+            ws.column_dimensions[get_column_letter(index)].width = width
+        ws.page_setup.orientation = "landscape" if landscape else "portrait"
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.print_title_rows = "3:3"
+        ws.oddFooter.center.text = (
+            "Seller.pro.uz · Uzum API ma’lumotlari"
+            if uz
+            else "Seller.pro.uz · данные Uzum API"
+        )
+        ws.oddFooter.right.text = "Стр. &P / &N"
+
+    wb = Workbook()
+
+    # 1. One-page summary.
+    ws = wb.active
+    ws.title = "Xulosa" if uz else "Сводка"
+    plain_title(
+        ws,
+        "Seller.pro.uz · 30 kunlik hisobot"
+        if uz
+        else "Seller.pro.uz · Отчёт за 30 дней",
+        4,
+    )
+    plain_header(
+        ws,
+        3,
+        ["Ko‘rsatkich", "Qiymat", "Nimani anglatadi", "Manba"]
+        if uz
+        else ["Показатель", "Значение", "Что означает", "Источник"],
+    )
+    period_30 = next(
+        (item for item in periods if str(item.get("key")) == "30d"),
+        {},
+    )
+    summary_rows = [
+        (
+            "Buyurtmalar" if uz else "Заказы",
+            int(period_30.get("orders") or 0),
+            "Davrdagi buyurtmalar soni" if uz else "Количество заказов за период",
+            "Finance API",
+        ),
+        (
+            "Sotilgan birliklar" if uz else "Продано, шт.",
+            float(period_30.get("units") or 0),
+            "Bekor va qaytarishsiz" if uz else "Без отмен и возвратов",
+            "Finance API",
+        ),
+        (
+            "Tushum" if uz else "Выручка",
+            float(period_30.get("revenue") or 0),
+            "Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов",
+            "Finance API",
+        ),
+        (
+            "To‘lovga" if uz else "К выплате",
+            float(period_30.get("payout_total") or 0),
+            "Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum",
+            "Finance API",
+        ),
+        (
+            "Tannarx" if uz else "Себестоимость",
+            float(business.get("cost_total") or 0),
+            "Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice",
+            "Products API",
+        ),
+        (
+            "Soliq" if uz else "Налог",
+            float(business.get("tax_expense") or 0),
+            f"{float(business.get('tax_percent') or 0):.2f}% tushumdan"
+            if uz
+            else f"{float(business.get('tax_percent') or 0):.2f}% от выручки",
+            "Sozlamalar" if uz else "Настройки",
+        ),
+        (
+            "Uzum xarajatlari" if uz else "Доп. расходы Uzum",
+            float(business.get("uzum_expense_total") or 0),
+            "Qaytarishlar hisobga olingan" if uz else "С учётом возвратов расходов",
+            "Expenses API",
+        ),
+        (
+            "Tashqi xarajatlar" if uz else "Внешние расходы",
+            float(business.get("external_expense_total") or 0),
+            "Reklama va boshqa xarajatlar" if uz else "Реклама и прочие расходы",
+            "Sozlamalar" if uz else "Настройки",
+        ),
+    ]
+    for row in summary_rows:
+        ws.append(row)
+    result_row = ws.max_row + 1
+    ws.cell(result_row, 1, "Natija" if uz else "Результат")
+    ws.cell(
+        result_row,
+        2,
+        "=B7-B8-B9-B10-B11",
+    )
+    ws.cell(
+        result_row,
+        3,
+        "Ma’lumot to‘liq bo‘lsa sof foyda"
+        if uz
+        else "Чистая прибыль при полных данных",
+    )
+    ws.cell(result_row, 4, "Hisob" if uz else "Расчёт")
+    plain_rows(ws, 4, result_row, center_columns={2})
+    for row_number in range(4, result_row + 1):
+        ws.cell(row_number, 2).number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[result_row]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = total_fill
+    finish_sheet(ws, [26, 20, 48, 20], freeze="A4", landscape=False)
+
+    # 2. Sales ledger. Variant is shown only when it differs from product title.
+    ws = wb.create_sheet("Savdo" if uz else "Продажи")
+    plain_title(ws, "30 kunlik savdo" if uz else "Продажи за 30 дней", 10)
+    plain_header(
+        ws,
+        3,
+        [
+            "Sana", "Holat", "Buyurtma", "Tovar nomi", "Variant",
+            "Soni", "Tushum", "Komissiya", "Logistika", "To‘lov",
+        ]
+        if uz
+        else [
+            "Дата", "Статус", "Заказ", "Название товара", "Вариант",
+            "Кол-во", "Выручка", "Комиссия", "Логистика", "К выплате",
+        ],
+    )
+    for item in sales:
+        title = str(item.get("title") or "—").strip()
+        variant = str(item.get("sku") or "").strip()
+        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
+            variant = ""
+        ws.append([
+            item.get("date").strftime("%d.%m.%Y %H:%M")
+            if isinstance(item.get("date"), datetime)
+            else str(item.get("date") or ""),
+            _kind_label(str(item.get("kind") or ""), lang),
+            str(item.get("order_id") or ""),
+            title,
+            variant,
+            float(item.get("qty") or 0),
+            float(item.get("revenue") or 0),
+            float(item.get("commission") or 0),
+            float(item.get("logistics") or 0),
+            float(item.get("payout") or 0),
+        ])
+    if not sales:
+        ws.append([
+            "—",
+            "Savdo yo‘q" if uz else "Нет продаж",
+            "",
+            "—",
+            "",
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+    sales_total = ws.max_row + 1
+    ws.cell(sales_total, 1, "Umumiy" if uz else "Итого")
+    for column in (6, 7, 8, 9, 10):
+        letter = get_column_letter(column)
+        ws.cell(sales_total, column, f"=SUM({letter}4:{letter}{sales_total - 1})")
+    plain_rows(ws, 4, sales_total, center_columns={1, 2, 3, 6})
+    for row_number in range(4, sales_total + 1):
+        if isinstance(ws.cell(row_number, 1).value, datetime):
+            ws.cell(row_number, 1).number_format = "dd.mm.yyyy hh:mm"
+        for column in (7, 8, 9, 10):
+            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[sales_total]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = total_fill
+    finish_sheet(ws, [18, 16, 20, 52, 26, 10, 16, 16, 16, 16])
+
+    # 3. Product profitability.
+    ws = wb.create_sheet("Tovarlar" if uz else "Товары")
+    plain_title(ws, "Tovarlar bo‘yicha natija" if uz else "Результат по товарам", 8)
+    plain_header(
+        ws,
+        3,
+        [
+            "Tovar nomi", "Variant", "Soni", "Tushum", "To‘lov",
+            "Tannarx", "Soliq", "Foyda",
+        ]
+        if uz
+        else [
+            "Название товара", "Вариант", "Кол-во", "Выручка", "К выплате",
+            "Себестоимость", "Налог", "Прибыль товара",
+        ],
+    )
+    for item in products:
+        title = str(item.get("title") or "—").strip()
+        variant = str(item.get("sku") or "").strip()
+        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
+            variant = ""
+        ws.append([
+            title,
+            variant,
+            float(item.get("qty") or 0),
+            float(item.get("revenue") or 0),
+            float(item.get("payout") or 0),
+            item.get("cost_total"),
+            float(item.get("tax_expense") or 0),
+            item.get("net_profit"),
+        ])
+    if not products:
+        ws.append(["Savdo yo‘q" if uz else "Нет продаж", "", 0, 0, 0, None, 0, None])
+    product_total = ws.max_row + 1
+    ws.cell(product_total, 1, "Umumiy" if uz else "Итого")
+    for column in range(3, 9):
+        letter = get_column_letter(column)
+        ws.cell(product_total, column, f"=SUM({letter}4:{letter}{product_total - 1})")
+    plain_rows(ws, 4, product_total, center_columns={3})
+    for row_number in range(4, product_total + 1):
+        for column in range(4, 9):
+            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[product_total]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = total_fill
+    finish_sheet(ws, [58, 28, 10, 17, 17, 17, 17, 17])
+
+    # 4. Stock, one clear row per Uzum product/variant.
+    ws = wb.create_sheet("Ombor" if uz else "Склад")
+    plain_title(ws, "Joriy qoldiq" if uz else "Текущие остатки", 8)
+    plain_header(
+        ws,
+        3,
+        [
+            "Tovar nomi", "Variant", "Uzum ombori", "Sizning ombor",
+            "Jami", "7 kunda sotildi", "Kun qoldi", "Nima qilish",
+        ]
+        if uz
+        else [
+            "Название товара", "Вариант", "Склад Uzum", "Ваш склад",
+            "Итого", "Продано за 7 дней", "Хватит на дней", "Что сделать",
+        ],
+    )
+    for item in stock:
+        title = str(item.get("title") or "—").strip()
+        variant = str(item.get("sku") or "").strip()
+        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
+            variant = ""
+        ws.append([
+            title,
+            variant,
+            float(item.get("fbo") or 0),
+            float(item.get("fbs") or 0),
+            float(item.get("total") or 0),
+            float(item.get("sold_7") or 0),
+            item.get("days_left"),
+            item.get("action_uz") if uz else item.get("action_ru"),
+        ])
+    if not stock:
+        ws.append([
+            "Ma’lumot yuklanmadi" if uz else "Данные не загрузились",
+            "",
+            0,
+            0,
+            0,
+            0,
+            None,
+            "Keyinroq qayta tekshiring" if uz else "Повторите проверку позже",
+        ])
+    stock_total = ws.max_row + 1
+    ws.cell(stock_total, 1, "Umumiy" if uz else "Итого")
+    for column in (3, 4, 5, 6):
+        letter = get_column_letter(column)
+        ws.cell(stock_total, column, f"=SUM({letter}4:{letter}{stock_total - 1})")
+    plain_rows(ws, 4, stock_total, center_columns={3, 4, 5, 6, 7})
+    for cell in ws[stock_total]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = total_fill
+    finish_sheet(ws, [58, 28, 15, 15, 12, 16, 14, 44])
+
+    # 5. Problems are kept separate so unlike sums are never added together.
+    ws = wb.create_sheet("Muammolar" if uz else "Проблемы")
+    plain_title(
+        ws,
+        "Tekshirish kerak" if uz else "Что требует проверки",
+        6,
+    )
+    plain_header(
+        ws,
+        3,
+        ["Muhimlik", "Bo‘lim", "Tovar nomi", "Muammo", "Nima qilish", "Manba"]
+        if uz
+        else ["Важность", "Раздел", "Название товара", "Проблема", "Что сделать", "Источник"],
+    )
+    for item in actions:
+        ws.append([
+            _priority_label(str(item.get("priority") or ""), lang),
+            item.get("category_uz") if uz else item.get("category_ru"),
+            item.get("title"),
+            item.get("problem_uz") if uz else item.get("problem_ru"),
+            item.get("recommendation_uz") if uz else item.get("recommendation_ru"),
+            item.get("source"),
+        ])
+    if not actions:
+        ws.append([
+            "—",
+            "—",
+            "—",
+            "Faol muammo topilmadi" if uz else "Активных проблем не найдено",
+            "—",
+            "Uzum API",
+        ])
+    plain_rows(ws, 4, ws.max_row, center_columns={1})
+    finish_sheet(ws, [15, 22, 48, 48, 52, 22])
+
+    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.forceFullCalc = True
+    wb.save(output)
+    wb.close()
     return output
 
 load_dotenv()
@@ -3616,6 +4031,89 @@ def mark_fbo_acceptance_notified(
         conn.commit()
 
 
+CLAIM_PROFILE_FIELDS = (
+    "full_name",
+    "company",
+    "tax_id",
+    "bank_account",
+    "mfo",
+)
+
+
+def init_claim_profile_tables() -> None:
+    """Create encrypted seller-details storage without exposing fields in SQLite."""
+    with db.connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS claim_profiles (
+                telegram_id INTEGER PRIMARY KEY,
+                data_encrypted TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+def get_claim_profile(telegram_id: int) -> dict[str, str]:
+    init_claim_profile_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT data_encrypted
+            FROM claim_profiles
+            WHERE telegram_id = ?
+            """,
+            (int(telegram_id),),
+        ).fetchone()
+    if not row:
+        return {}
+    try:
+        encrypted = row["data_encrypted"] if hasattr(row, "keys") else row[0]
+        decoded = json.loads(cipher.decrypt(str(encrypted)))
+    except Exception:
+        logging.warning(
+            "Claim profile could not be decrypted user=%s; profile must be entered again",
+            telegram_id,
+        )
+        return {}
+    if not isinstance(decoded, dict):
+        return {}
+    return {
+        field: str(decoded.get(field) or "").strip()
+        for field in CLAIM_PROFILE_FIELDS
+    }
+
+
+def claim_profile_complete(profile: dict[str, Any] | None) -> bool:
+    values = dict(profile or {})
+    return all(str(values.get(field) or "").strip() for field in CLAIM_PROFILE_FIELDS)
+
+
+def save_claim_profile(telegram_id: int, profile: dict[str, Any]) -> None:
+    normalized = {
+        field: str(profile.get(field) or "").strip()
+        for field in CLAIM_PROFILE_FIELDS
+    }
+    if not claim_profile_complete(normalized):
+        raise ValueError("claim profile is incomplete")
+    encrypted = cipher.encrypt(json.dumps(normalized, ensure_ascii=False))
+    now_text = _dt_to_db(_utc_now()) or ""
+    init_claim_profile_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO claim_profiles (telegram_id, data_encrypted, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                data_encrypted = excluded.data_encrypted,
+                updated_at = excluded.updated_at
+            """,
+            (int(telegram_id), encrypted, now_text),
+        )
+        conn.commit()
+
+
 init_subscription_tables()
 init_business_tables()
 init_subscription_automation_tables()
@@ -3623,6 +4121,7 @@ init_payment_request_tables()
 init_unit_economy_tables()
 init_staff_connect_tables()
 init_product_value_tables()
+init_claim_profile_tables()
 
 # --- Языки интерфейса ---
 # Основной код отчётов остаётся совместимым с русскими командами, но клиент может выбрать язык меню и основных экранов.
@@ -4286,25 +4785,23 @@ TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
 SALES_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📆 Вчера")],
-        [KeyboardButton(text="🗓 7 дней"), KeyboardButton(text="📅 30 дней")],
-        [KeyboardButton(text="💰 Прибыль"), KeyboardButton(text="🏆 Топ товаров")],
-        [KeyboardButton(text="✨ Ещё по продажам")],
+        [KeyboardButton(text="🗓 Продажи 7 дней"), KeyboardButton(text="📅 Продажи 30 дней")],
+        [KeyboardButton(text="💰 Прибыль 30 дней"), KeyboardButton(text="🏆 Топ товаров")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Продажи",
+    input_field_placeholder="Выберите период продаж",
 )
 
 SALES_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Bugun"), KeyboardButton(text="📆 Kecha")],
-        [KeyboardButton(text="🗓 7 kun"), KeyboardButton(text="📅 30 kun")],
-        [KeyboardButton(text="💰 Foyda"), KeyboardButton(text="🏆 Top tovarlar")],
-        [KeyboardButton(text="✨ Yana savdo tahlili")],
+        [KeyboardButton(text="🗓 7 kunlik savdo"), KeyboardButton(text="📅 30 kunlik savdo")],
+        [KeyboardButton(text="💰 30 kunlik foyda"), KeyboardButton(text="🏆 Top tovarlar")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Savdo",
+    input_field_placeholder="Savdo davrini tanlang",
 )
 
 SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
@@ -4332,27 +4829,25 @@ SALES_MORE_MENU_UZ = ReplyKeyboardMarkup(
 STOCK_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Все остатки"), KeyboardButton(text="🚚 Что заказать")],
-        [KeyboardButton(text="🧭 Потери и брак"), KeyboardButton(text="🏷 Этикетки SKU")],
-        [KeyboardButton(text="📑 Документы по потерям")],
-        [KeyboardButton(text="🧾 ИКПУ / МХИК")],
-        [KeyboardButton(text="⚙️ Срок поставки")],
+        [KeyboardButton(text="🧭 Потерянные"), KeyboardButton(text="🧪 Брак")],
+        [KeyboardButton(text="📑 Претензии")],
+        [KeyboardButton(text="🏷 Этикетки"), KeyboardButton(text="🧾 ИКПУ / МХИК")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Склад",
+    input_field_placeholder="Выберите нужный отчёт",
 )
 
 STOCK_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Barcha qoldiq"), KeyboardButton(text="🚚 Nima buyurtma qilish")],
-        [KeyboardButton(text="🧭 Yo‘qotish va brak"), KeyboardButton(text="🏷 SKU etiketkalari")],
-        [KeyboardButton(text="📑 Yo‘qotish hujjatlari")],
-        [KeyboardButton(text="🧾 IKPU / MXIK")],
-        [KeyboardButton(text="⚙️ Yetkazish muddati")],
+        [KeyboardButton(text="🧭 Yo‘qolganlar"), KeyboardButton(text="🧪 Brak")],
+        [KeyboardButton(text="📑 Pretenziyalar")],
+        [KeyboardButton(text="🏷 Etiketkalar"), KeyboardButton(text="🧾 IKPU / MXIK")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Ombor",
+    input_field_placeholder="Kerakli hisobotni tanlang",
 )
 
 NOTIFY_MENU_RU = ReplyKeyboardMarkup(
@@ -4376,7 +4871,7 @@ NOTIFY_MENU_UZ = ReplyKeyboardMarkup(
 REPORT_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📅 Отчёт за день")],
-        [KeyboardButton(text="📄 Полный PDF"), KeyboardButton(text="📊 Полный Excel")],
+        [KeyboardButton(text="📄 PDF-отчёт"), KeyboardButton(text="📊 Excel за 30 дней")],
         [KeyboardButton(text="🌙 Сводка за вчера"), KeyboardButton(text="📅 Автоотчёты")],
         [KeyboardButton(text="🏠 Главное")],
     ],
@@ -4387,7 +4882,7 @@ REPORT_MENU_RU = ReplyKeyboardMarkup(
 REPORT_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📅 Kunlik hisobot")],
-        [KeyboardButton(text="📄 To‘liq PDF"), KeyboardButton(text="📊 To‘liq Excel")],
+        [KeyboardButton(text="📄 PDF hisobot"), KeyboardButton(text="📊 30 kunlik Excel")],
         [KeyboardButton(text="🌙 Kechagi xulosa"), KeyboardButton(text="📅 Avtohisobotlar")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
@@ -4400,6 +4895,7 @@ SETTINGS_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="🔔 Уведомления")],
         [KeyboardButton(text="🏪 Магазины"), KeyboardButton(text="🌐 Язык")],
         [KeyboardButton(text="💰 Налог и расходы"), KeyboardButton(text="🚚 Настройки поставки")],
+        [KeyboardButton(text="🧾 Данные для претензий")],
         [KeyboardButton(text="🔐 API и подключение"), KeyboardButton(text="🌐 Веб-кабинет")],
         [KeyboardButton(text="ℹ️ Помощь"), KeyboardButton(text="💎 Подписка")],
         [KeyboardButton(text="🏠 Главное")],
@@ -4413,6 +4909,7 @@ SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="🔔 Xabarnomalar")],
         [KeyboardButton(text="🏪 Do‘konlar"), KeyboardButton(text="🌐 Til")],
         [KeyboardButton(text="💰 Soliq va xarajatlar"), KeyboardButton(text="🚚 Yetkazish sozlamalari")],
+        [KeyboardButton(text="🧾 Pretenziya ma’lumotlari")],
         [KeyboardButton(text="🔐 API va ulanish"), KeyboardButton(text="🌐 Veb-kabinet")],
         [KeyboardButton(text="ℹ️ Yordam"), KeyboardButton(text="💎 Obuna")],
         [KeyboardButton(text="🏠 Asosiy")],
@@ -4475,28 +4972,38 @@ CONNECT_INPUT_MENU_UZ = ReplyKeyboardMarkup(
     input_field_placeholder="API-kalitni shu yerga kiriting",
 )
 
+CLAIM_PROFILE_INPUT_MENU_RU = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="❌ Отмена")]],
+    resize_keyboard=True,
+    input_field_placeholder="Введите значение",
+)
+
+CLAIM_PROFILE_INPUT_MENU_UZ = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="❌ Bekor qilish")]],
+    resize_keyboard=True,
+    input_field_placeholder="Qiymatni kiriting",
+)
+
 ATTENTION_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🔍 Проверить магазин")],
-        [KeyboardButton(text="⚠️ Остатки"), KeyboardButton(text="🐢 Без продаж")],
-        [KeyboardButton(text="🧾 Нет себестоимости"), KeyboardButton(text="📉 Низкая прибыль")],
-        [KeyboardButton(text="❌ Отмены")],
+        [KeyboardButton(text="🔍 Проверить всё")],
+        [KeyboardButton(text="⚠️ Остатки"), KeyboardButton(text="🧭 Потери и брак")],
+        [KeyboardButton(text="❌ Отмены и возвраты"), KeyboardButton(text="📉 Проверить прибыль")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Что проверить",
+    input_field_placeholder="Выберите понятную проверку",
 )
 
 ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🔍 Do‘konni tekshirish")],
-        [KeyboardButton(text="⚠️ Qoldiqlar"), KeyboardButton(text="🐢 Sotuv yo‘q")],
-        [KeyboardButton(text="🧾 Tannarx yo‘q"), KeyboardButton(text="📉 Past foyda")],
-        [KeyboardButton(text="❌ Bekor qilishlar")],
+        [KeyboardButton(text="🔍 Hammasini tekshirish")],
+        [KeyboardButton(text="⚠️ Qoldiqlar"), KeyboardButton(text="🧭 Yo‘qotish va brak")],
+        [KeyboardButton(text="❌ Bekor va qaytarish"), KeyboardButton(text="📉 Foydani tekshirish")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Nimani tekshiramiz",
+    input_field_placeholder="Tushunarli tekshiruvni tanlang",
 )
 
 ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
@@ -4758,8 +5265,8 @@ def _reports_section_text(lang: str) -> str:
         return (
             "📊 <b>Hisobotlar</b>\n\n"
             "📅 <b>Kunlik hisobot</b> — tanlangan kun uchun savdo, xarajat va foyda; chat, PDF va Excel.\n"
-            "📄 <b>To‘liq PDF</b> — bugun, 7 yoki 30 kunlik biznes xulosa.\n"
-            "📊 <b>To‘liq Excel</b> — 30 kunlik savdo, qoldiq, yo‘qotish va tavsiyalar.\n"
+            "📄 <b>PDF hisobot</b> — oddiy xulosa; keyin bugun, 7 yoki 30 kunni tanlaysiz.\n"
+            "📊 <b>30 kunlik Excel</b> — savdo, tovarlar, qoldiq va muammolar alohida varaqlarda.\n"
             "🌙 <b>Kechagi xulosa</b> — chatdagi qisqa natija.\n"
             "📅 <b>Avtohisobotlar</b> — yuborish jadvali.\n\n"
             "Kerakli tugmani tanlang 👇"
@@ -4767,8 +5274,8 @@ def _reports_section_text(lang: str) -> str:
     return (
         "📊 <b>Отчёты</b>\n\n"
         "📅 <b>Отчёт за день</b> — продажи, расходы и прибыль за выбранную дату; в чате, PDF и Excel.\n"
-        "📄 <b>Полный PDF</b> — бизнес-сводка за сегодня, 7 или 30 дней.\n"
-        "📊 <b>Полный Excel</b> — продажи, остатки, потери и рекомендации за 30 дней.\n"
+        "📄 <b>PDF-отчёт</b> — простая сводка; после нажатия выберите сегодня, 7 или 30 дней.\n"
+        "📊 <b>Excel за 30 дней</b> — продажи, товары, склад и проблемы на отдельных листах.\n"
         "🌙 <b>Сводка за вчера</b> — короткий результат прямо в чате.\n"
         "📅 <b>Автоотчёты</b> — расписание отправки.\n\n"
         "Выберите нужную кнопку 👇"
@@ -5141,6 +5648,197 @@ class ProductSettingsStates(StatesGroup):
 
 class DailyReportStates(StatesGroup):
     waiting_for_date = State()
+
+
+class ClaimProfileStates(StatesGroup):
+    waiting_for_value = State()
+
+
+CLAIM_PROFILE_PROMPTS = {
+    "full_name": (
+        "Введите Ф.И.О. продавца или руководителя.",
+        "Sotuvchi yoki rahbar F.I.Sh. ni kiriting.",
+    ),
+    "company": (
+        "Введите название ИП или организации.",
+        "YaTT yoki tashkilot nomini kiriting.",
+    ),
+    "tax_id": (
+        "Введите ПИНФЛ (14 цифр) или ИНН (9 цифр).",
+        "JShShIR (14 raqam) yoki STIR (9 raqam) kiriting.",
+    ),
+    "bank_account": (
+        "Введите расчётный счёт (обычно 20 цифр).",
+        "Hisob raqamini kiriting (odatda 20 raqam).",
+    ),
+    "mfo": (
+        "Введите МФО банка — 5 цифр.",
+        "Bank MFO kodini kiriting — 5 raqam.",
+    ),
+}
+
+
+def _claim_profile_input_menu(lang: str) -> ReplyKeyboardMarkup:
+    return CLAIM_PROFILE_INPUT_MENU_UZ if normalize_lang(lang) == "uz" else CLAIM_PROFILE_INPUT_MENU_RU
+
+
+def _claim_profile_prompt(field: str, lang: str, current: str = "") -> str:
+    prompt_ru, prompt_uz = CLAIM_PROFILE_PROMPTS[field]
+    prompt = prompt_uz if normalize_lang(lang) == "uz" else prompt_ru
+    if current:
+        current_text = current
+        if field == "bank_account" and len(current_text) > 8:
+            current_text = current_text[:4] + "…" + current_text[-4:]
+        prompt += (
+            f"\nHozirgi qiymat: <code>{escape(current_text)}</code>\n"
+            "O‘zgartirmaslik uchun bitta nuqta yuboring: <code>.</code>"
+            if normalize_lang(lang) == "uz"
+            else f"\nСейчас: <code>{escape(current_text)}</code>\n"
+            "Чтобы оставить без изменений, отправьте одну точку: <code>.</code>"
+        )
+    return prompt
+
+
+def _validate_claim_profile_value(
+    field: str,
+    value: str,
+    *,
+    lang: str,
+) -> tuple[str | None, str | None]:
+    text = " ".join(str(value or "").split()).strip()
+    uz = normalize_lang(lang) == "uz"
+    if field in {"full_name", "company"}:
+        minimum = 3 if field == "full_name" else 2
+        if len(text) < minimum or len(text) > 160:
+            return None, (
+                "Qiymat juda qisqa yoki juda uzun. Iltimos, to‘liq yozing."
+                if uz
+                else "Значение слишком короткое или длинное. Напишите полностью."
+            )
+        return text, None
+    digits = "".join(character for character in text if character.isdigit())
+    if any(not (character.isdigit() or character in " -") for character in text):
+        return None, (
+            "Bu maydonda faqat raqamlar bo‘lishi kerak."
+            if uz
+            else "В этом поле должны быть только цифры."
+        )
+    if field == "tax_id" and len(digits) not in {9, 14}:
+        return None, (
+            "STIR 9 raqam, JShShIR 14 raqam bo‘lishi kerak."
+            if uz
+            else "ИНН должен содержать 9 цифр, ПИНФЛ — 14 цифр."
+        )
+    if field == "bank_account" and not 16 <= len(digits) <= 24:
+        return None, (
+            "Hisob raqamida 16 dan 24 gacha raqam bo‘lishi kerak."
+            if uz
+            else "В расчётном счёте должно быть от 16 до 24 цифр."
+        )
+    if field == "mfo" and len(digits) != 5:
+        return None, (
+            "MFO 5 raqamdan iborat bo‘lishi kerak."
+            if uz
+            else "МФО должен содержать ровно 5 цифр."
+        )
+    return digits, None
+
+
+async def start_claim_profile_flow(
+    message: Message,
+    state: FSMContext,
+    *,
+    return_to_claims: bool = False,
+) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    profile = get_claim_profile(telegram_id)
+    await state.set_state(ClaimProfileStates.waiting_for_value)
+    await state.set_data(
+        {
+            "claim_profile_index": 0,
+            "claim_profile": profile,
+            "claim_return_to_claims": bool(return_to_claims),
+        }
+    )
+    status = (
+        "✅ Ma’lumotlar saqlangan. Ularni yangilashingiz mumkin."
+        if lang == "uz" and claim_profile_complete(profile)
+        else "🧾 Ma’lumotlarni bir marta kiriting. Keyingi pretenziyalar avtomatik to‘ldiriladi."
+        if lang == "uz"
+        else "✅ Реквизиты уже сохранены. Сейчас их можно обновить."
+        if claim_profile_complete(profile)
+        else "🧾 Заполните реквизиты один раз. Следующие претензии будут заполняться автоматически."
+    )
+    first_field = CLAIM_PROFILE_FIELDS[0]
+    await message.answer(
+        status + "\n\n1/5. " + _claim_profile_prompt(first_field, lang, profile.get(first_field, "")),
+        reply_markup=_claim_profile_input_menu(lang),
+    )
+
+
+@dp.message(Command("claim_profile", "claim_details"))
+@dp.message(F.text.in_({"🧾 Данные для претензий", "🧾 Pretenziya ma’lumotlari"}))
+async def claim_profile_start(message: Message, state: FSMContext) -> None:
+    await start_claim_profile_flow(message, state)
+
+
+@dp.message(ClaimProfileStates.waiting_for_value)
+async def claim_profile_value(message: Message, state: FSMContext) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    text = str(message.text or "").strip()
+    if text in {"❌ Отмена", "❌ Bekor qilish", "/cancel"}:
+        await state.clear()
+        await message.answer(
+            "Bekor qilindi." if lang == "uz" else "Заполнение отменено.",
+            reply_markup=settings_menu_for_message(message),
+        )
+        return
+
+    data = await state.get_data()
+    index = int(data.get("claim_profile_index") or 0)
+    profile = dict(data.get("claim_profile") or {})
+    field = CLAIM_PROFILE_FIELDS[index]
+    if text == "." and str(profile.get(field) or "").strip():
+        normalized = str(profile[field]).strip()
+        error = None
+    else:
+        normalized, error = _validate_claim_profile_value(field, text, lang=lang)
+    if error:
+        await message.answer(
+            "⚠️ " + error + "\n\n" + _claim_profile_prompt(field, lang, profile.get(field, "")),
+            reply_markup=_claim_profile_input_menu(lang),
+        )
+        return
+    profile[field] = normalized or ""
+    index += 1
+    if index < len(CLAIM_PROFILE_FIELDS):
+        await state.update_data(
+            claim_profile_index=index,
+            claim_profile=profile,
+        )
+        next_field = CLAIM_PROFILE_FIELDS[index]
+        await message.answer(
+            f"{index + 1}/5. "
+            + _claim_profile_prompt(next_field, lang, profile.get(next_field, "")),
+            reply_markup=_claim_profile_input_menu(lang),
+        )
+        return
+
+    return_to_claims = bool(data.get("claim_return_to_claims"))
+    save_claim_profile(telegram_id, profile)
+    await state.clear()
+    await message.answer(
+        (
+            "✅ Ma’lumotlar shifrlangan holda saqlandi. Endi pretenziyalar avtomatik to‘ldiriladi."
+            if lang == "uz"
+            else "✅ Реквизиты сохранены в зашифрованном виде. Теперь претензии заполняются автоматически."
+        ),
+        reply_markup=stock_menu_for_message(message) if return_to_claims else settings_menu_for_message(message),
+    )
+    if return_to_claims:
+        await loss_claim_documents(message, state)
 
 
 TRIAL_ALLOWED_COMMANDS = frozenset(
@@ -8117,8 +8815,6 @@ def _format_premium_period_report(
     stats: dict[str, Any],
     rows: list[dict[str, Any]],
     previous_stats: dict[str, Any],
-    profit_summary: dict[str, Any],
-    business_profit: dict[str, Any] | None = None,
     *,
     lang: str = "ru",
 ) -> str:
@@ -8131,9 +8827,6 @@ def _format_premium_period_report(
         _percent_change(float(stats.get("payout_total") or 0), float(previous_stats.get("payout_total") or 0)),
         lang=lang,
     )
-    coverage = float(profit_summary.get("coverage") or 0)
-    known_revenue = float(profit_summary.get("known_revenue") or 0)
-    profit = float(profit_summary.get("profit") or 0)
     top_products = list(stats.get("top_products") or [])[:3]
 
     if lang == "uz":
@@ -8152,17 +8845,10 @@ def _format_premium_period_report(
             f"🛍 O‘rtacha chek: <b>{_format_money(float(stats.get('average_order') or 0))}</b>",
             "",
             f"🔄 Oldingi shu davrga nisbatan: tushum {revenue_change}, to‘lov {payout_change}",
+            "",
+            "ℹ️ <b>Bu savdo hisoboti.</b> Tannarx, soliq va qo‘shimcha xarajatlar ayrilmaydi.",
+            "Sof natijani ko‘rish uchun <b>💰 30 kunlik foyda</b> tugmasini bosing.",
         ]
-        if known_revenue > 0:
-            if business_profit:
-                lines.extend(["", *_format_profit_bridge_lines(business_profit, lang=lang)])
-            else:
-                lines.extend(["", f"💰 Hisobiy foyda: <b>{_format_money(profit)}</b>"])
-            lines.append(f"📌 Tannarx bilan qamrov: <b>{coverage * 100:.1f}%</b>")
-            if coverage < 0.999:
-                lines.append("<i>Foyda faqat Uzum purchasePrice bergan savdolar bo‘yicha hisoblangan.</i>")
-        else:
-            lines.extend(["", "🧾 Uzum bu savdolar uchun purchasePrice bermadi. Bot tannarxni taxmin qilmaydi."])
         if top_products:
             lines.extend(["", "🏆 <b>Tushum bo‘yicha top-3:</b>"])
             for index, product in enumerate(top_products, start=1):
@@ -8186,17 +8872,10 @@ def _format_premium_period_report(
             f"🛍 Средний чек: <b>{_format_money(float(stats.get('average_order') or 0))}</b>",
             "",
             f"🔄 К предыдущему такому же периоду: выручка {revenue_change}, выплата {payout_change}",
+            "",
+            "ℹ️ <b>Это отчёт о продажах.</b> Себестоимость, налог и дополнительные расходы здесь не вычитаются.",
+            "Чтобы увидеть чистый результат, нажмите <b>💰 Прибыль 30 дней</b>.",
         ]
-        if known_revenue > 0:
-            if business_profit:
-                lines.extend(["", *_format_profit_bridge_lines(business_profit, lang=lang)])
-            else:
-                lines.extend(["", f"💰 Расчётная прибыль: <b>{_format_money(profit)}</b>"])
-            lines.append(f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>")
-            if coverage < 0.999:
-                lines.append("<i>Прибыль рассчитана только по продажам, для которых Uzum передал purchasePrice.</i>")
-        else:
-            lines.extend(["", "🧾 Uzum не передал purchasePrice для этих продаж. Бот не подставляет себестоимость приблизительно."])
         if top_products:
             lines.extend(["", "🏆 <b>Топ-3 по выручке:</b>"])
             for index, product in enumerate(top_products, start=1):
@@ -8260,28 +8939,6 @@ async def _send_premium_period_report(
             date_to - shift_ms,
         )
         previous_stats = _build_noorza_today_stats(previous_rows)
-        await sync_uzum_sku_financials(client, telegram_id, shop_id)
-        finance_settings = ensure_finance_settings(telegram_id, shop_id)
-        costs = get_unit_cost_map(telegram_id, shop_id)
-        unit_rows = _build_unit_rows_from_finance(
-            rows,
-            costs,
-            tax_percent=float(finance_settings.get("tax_percent") or 0),
-        )
-        profit_summary = _profit_summary_from_unit_rows(unit_rows, stats)
-        expense_summary = await load_uzum_expense_summary(
-            client,
-            shop_id,
-            date_from,
-            date_to,
-        )
-        business_profit = calculate_business_profit(
-            profit_summary,
-            stats,
-            finance_settings,
-            days=max(1, int(comparison_shift_days)),
-            uzum_expenses=expense_summary,
-        )
         text = _format_premium_period_report(
             title_ru,
             title_uz,
@@ -8289,8 +8946,6 @@ async def _send_premium_period_report(
             stats,
             rows,
             previous_stats,
-            profit_summary,
-            business_profit,
             lang=lang,
         )
         if "Достигнут защитный лимит" in source_info:
@@ -8365,13 +9020,13 @@ async def balance(message: Message) -> None:
     date_from, date_to = _days_range_ms(30)
     await _send_premium_period_report(
         message,
-        title_ru="Управленческий отчёт за 30 дней",
-        title_uz="30 kunlik boshqaruv hisoboti",
+        title_ru="Продажи за 30 дней",
+        title_uz="30 kunlik savdo",
         date_from=date_from,
         date_to=date_to,
         comparison_shift_days=30,
-        wait_ru="⌛ Готовлю управленческий отчёт за 30 дней...",
-        wait_uz="⌛ 30 kunlik boshqaruv hisoboti tayyorlanmoqda...",
+        wait_ru="⌛ Загружаю продажи за 30 дней...",
+        wait_uz="⌛ 30 kunlik savdo yuklanmoqda...",
     )
 
 
@@ -8548,9 +9203,7 @@ def _format_lost_sku_line(row: dict[str, Any], idx: int, lang: str) -> str:
     return line
 
 
-@dp.message(Command("lost"))
-@dp.message(Command("missing"))
-async def lost_goods(message: Message) -> None:
+async def _lost_goods_legacy(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
@@ -8626,9 +9279,7 @@ async def lost_goods(message: Message) -> None:
         await send_api_error(message, e)
 
 
-@dp.message(Command("loss_documents", "claim_documents", "compensation_documents"))
-@dp.message(F.text.in_({"📑 Документы по потерям", "📑 Yo‘qotish hujjatlari"}))
-async def loss_claim_documents(message: Message) -> None:
+async def _send_compensation_register(message: Message, *, kind: str) -> None:
     req = await require_connection(message)
     if req is None:
         return
@@ -8636,10 +9287,131 @@ async def loss_claim_documents(message: Message) -> None:
     if not await require_premium_subscription(message, telegram_id):
         return
     lang = get_user_language(telegram_id)
+    uz = lang == "uz"
+    label = (
+        "yo‘qolgan tovarlar"
+        if uz and kind == "loss"
+        else "brak"
+        if uz
+        else "потерянные товары"
+        if kind == "loss"
+        else "брак"
+    )
     await message.answer(
-        "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda pretenziyalar tayyorlanmoqda..."
+        f"⌛ {label.capitalize()} hisoboti tayyorlanmoqda..."
+        if uz
+        else f"⌛ Готовлю простой Excel-отчёт: {label}...",
+        reply_markup=stock_menu_for_message(message),
+    )
+    output: Path | None = None
+    try:
+        stock_rows, unavailable_filters = await _load_all_time_loss_rows(
+            client,
+            shop_id,
+            force_refresh=True,
+        )
+        rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
+        if not rows:
+            text = (
+                f"Uzum API {label} bo‘yicha pozitsiyalarni qaytarmadi."
+                if uz
+                else f"Uzum API не вернул позиции в разделе «{label}»."
+            )
+            if unavailable_filters:
+                text += (
+                    " Ayrim filtrlar vaqtincha ishlamadi; natijani keyinroq qayta tekshiring."
+                    if uz
+                    else " Часть фильтров временно недоступна; повторите проверку позже."
+                )
+            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            return
+        stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
+        prefix = "Poteriannye_tovary" if kind == "loss" else "Otchet_braki"
+        output = Path(tempfile.gettempdir()) / f"{prefix}_{shop_id}_{stamp}.xlsx"
+        await asyncio.to_thread(
+            build_compensation_workbook,
+            rows,
+            output,
+            kind=kind,
+            lang=lang,
+        )
+        caption = (
+            f"✅ {label.capitalize()}: {summary['quantity']} dona. "
+            "Birinchi qatorda ustun nomlari, oxirida jami."
+            if uz
+            else f"✅ {label.capitalize()}: {summary['quantity']} шт. "
+            "В первой строке названия столбцов, внизу итог."
+        )
+        if unavailable_filters:
+            caption += (
+                "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
+                if uz
+                else "\n⚠️ Часть фильтров Uzum временно недоступна; отчёт может быть неполным."
+            )
+        missing_values = int(summary.get("missing_compensation") or 0)
+        if missing_values:
+            caption += (
+                f"\n⚠️ {missing_values} qator bo‘yicha aniq narx yoki komissiya yo‘q; summa bo‘sh."
+                if uz
+                else f"\n⚠️ В {missing_values} строках нет точной цены или комиссии; сумма оставлена пустой."
+            )
+        await message.answer_document(
+            FSInputFile(str(output), filename=output.name),
+            caption=caption,
+            reply_markup=stock_menu_for_message(message),
+        )
+    except Exception as error:
+        await send_api_error(message, error)
+    finally:
+        if output is not None:
+            output.unlink(missing_ok=True)
+
+
+@dp.message(Command("lost", "missing"))
+@dp.message(F.text.in_({"🧭 Потерянные", "🧭 Yo‘qolganlar", "🧭 Потерянные товары", "🧭 Yo‘qolgan tovarlar"}))
+async def lost_goods(message: Message) -> None:
+    await _send_compensation_register(message, kind="loss")
+
+
+@dp.message(Command("defects", "damage", "defect_report"))
+@dp.message(F.text.in_({"🧪 Брак", "🧪 Brak"}))
+async def defect_goods(message: Message) -> None:
+    await _send_compensation_register(message, kind="damage")
+
+
+@dp.message(Command("loss_documents", "claim_documents", "compensation_documents"))
+@dp.message(F.text.in_({
+    "📑 Претензии",
+    "📑 Pretenziyalar",
+    "📑 Документы по потерям",
+    "📑 Yo‘qotish hujjatlari",
+}))
+async def loss_claim_documents(message: Message, state: FSMContext) -> None:
+    req = await require_connection(message)
+    if req is None:
+        return
+    telegram_id, client, shop_id = req
+    if not await require_premium_subscription(message, telegram_id):
+        return
+    lang = get_user_language(telegram_id)
+    seller_details = get_claim_profile(telegram_id)
+    if not claim_profile_complete(seller_details):
+        await message.answer(
+            (
+                "🧾 Pretenziya uchun sotuvchi rekvizitlari hali to‘ldirilmagan. "
+                "Ularni bir marta kiriting — hujjatlar avtomatik tayyorlanadi."
+                if lang == "uz"
+                else "🧾 Для претензии ещё не заполнены реквизиты продавца. "
+                "Введите их один раз — дальше документы будут заполняться автоматически."
+            ),
+            reply_markup=settings_menu_for_message(message),
+        )
+        await start_claim_profile_flow(message, state, return_to_claims=True)
+        return
+    await message.answer(
+        "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda tayyor PDF pretenziyalar yaratilmoqda..."
         if lang == "uz"
-        else "⌛ Готовлю Excel-реестры и претензии по потерям и браку...",
+        else "⌛ Готовлю простые Excel-реестры и готовые PDF-претензии по потерям и браку...",
         reply_markup=stock_menu_for_message(message),
     )
     paths: list[Path] = []
@@ -8649,6 +9421,18 @@ async def loss_claim_documents(message: Message) -> None:
             shop_id,
             force_refresh=True,
         )
+        if unavailable_filters:
+            await message.answer(
+                (
+                    "⚠️ Uzum barcha kerakli filtrlarni qaytarmadi. Noto‘liq pretenziya "
+                    "yaratilmadi. Keyinroq qayta urinib ko‘ring."
+                    if lang == "uz"
+                    else "⚠️ Uzum не вернул все необходимые фильтры. Чтобы не создать "
+                    "неполную претензию, документы не сформированы. Повторите позже."
+                ),
+                reply_markup=stock_menu_for_message(message),
+            )
+            return
         loss_rows, loss_summary = prepare_compensation_rows(stock_rows, kind="loss")
         damage_rows, damage_summary = prepare_compensation_rows(stock_rows, kind="damage")
         if not loss_rows and not damage_rows:
@@ -8672,19 +9456,27 @@ async def loss_claim_documents(message: Message) -> None:
             jobs.extend(
                 [
                     ("loss", "xlsx", loss_rows, build_compensation_workbook),
-                    ("loss", "docx", loss_rows, build_claim_docx),
+                    ("loss", "pdf", loss_rows, build_claim_pdf),
                 ]
             )
         if damage_rows:
             jobs.extend(
                 [
                     ("damage", "xlsx", damage_rows, build_compensation_workbook),
-                    ("damage", "docx", damage_rows, build_claim_docx),
+                    ("damage", "pdf", damage_rows, build_claim_pdf),
                 ]
             )
 
         for kind, extension, rows, builder in jobs:
-            output = Path(tempfile.gettempdir()) / f"sellerpro_{kind}_{shop_id}_{stamp}.{extension}"
+            if kind == "loss" and extension == "xlsx":
+                filename = f"Poteriannye_tovary_{shop_id}_{stamp}.xlsx"
+            elif kind == "loss":
+                filename = f"Pretenziya_poteri_{shop_id}_{stamp}.pdf"
+            elif extension == "xlsx":
+                filename = f"Otchet_braki_{shop_id}_{stamp}.xlsx"
+            else:
+                filename = f"Pretenziya_brak_{shop_id}_{stamp}.pdf"
+            output = Path(tempfile.gettempdir()) / filename
             if extension == "xlsx":
                 path = await asyncio.to_thread(
                     builder,
@@ -8700,6 +9492,7 @@ async def loss_claim_documents(message: Message) -> None:
                     output,
                     kind=kind,
                     shop_id=shop_id,
+                    seller_details=seller_details,
                     lang=lang,
                 )
             paths.append(Path(path))
@@ -11703,15 +12496,21 @@ def _build_premium_actions(
     cancellations = int(sales_stats.get("cancelled") or 0)
     if cancellations:
         add(
-            "warning", "Отмены", "Bekor qilish", "Все товары", "",
+            "warning", "Отмены и возвраты", "Bekor va qaytarish", "Все товары", "",
             f"За 30 дней отменено позиций: {cancellations}.", f"30 kunda bekor qilingan pozitsiyalar: {cancellations}.",
-            "Открыть лист «Отмены и возвраты» и проверить причины.", "«Bekor va qaytarish» varag‘ini ochib sabablarni tekshiring.",
+            "Нажать «❌ Отмены и возвраты» и проверить причины. Кнопка только открывает отчёт.",
+            "«❌ Bekor va qaytarish» tugmasini bosib sabablarni tekshiring. Tugma faqat hisobotni ochadi.",
             float(sales_stats.get("cancelled_value") or 0), "Finance API",
         )
     priority_order = {"critical": 0, "warning": 1, "info": 2}
     for action in actions:
         action["action_key"] = _business_action_key(action)
-    actions.sort(key=lambda value: (-float(value.get("amount") or 0), priority_order.get(str(value.get("priority")), 9)))
+    actions.sort(
+        key=lambda value: (
+            priority_order.get(str(value.get("priority")), 9),
+            -float(value.get("amount") or 0),
+        )
+    )
     return actions
 
 
@@ -13507,7 +14306,15 @@ async def button_admin_blocked(message: Message) -> None:
 async def button_sales_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    text = "💰 <b>Savdo bo‘limi</b>\nKerakli davr yoki hisobotni tanlang 👇" if lang == "uz" else "💰 <b>Продажи</b>\nВыберите, что посмотреть 👇"
+    text = (
+        "💰 <b>Savdo</b>\n\n"
+        "Savdo — qancha sotildi va qancha to‘lov bo‘ladi.\n"
+        "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi."
+        if lang == "uz"
+        else "💰 <b>Продажи</b>\n\n"
+        "Продажи — сколько продано и сколько будет выплачено.\n"
+        "Прибыль — сколько осталось после себестоимости, налога и расходов."
+    )
     await message.answer(text, reply_markup=sales_menu_for_message(message))
 
 
@@ -13532,7 +14339,15 @@ async def button_back_to_sales(message: Message) -> None:
 async def button_stock_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    text = "📦 <b>Ombor</b>\nQoldiq, prognoz yoki yo‘qotishlarni tanlang 👇" if lang == "uz" else "📦 <b>Склад</b>\nОстатки, прогноз и потерянные товары 👇"
+    text = (
+        "📦 <b>Ombor</b>\n\n"
+        "«Yo‘qolganlar» va «Brak» alohida oddiy Excel hisobotlarini beradi.\n"
+        "«Pretenziyalar» rekvizitlar bilan tayyor PDF hujjatlarini yaratadi."
+        if lang == "uz"
+        else "📦 <b>Склад</b>\n\n"
+        "«Потерянные» и «Брак» дают отдельные простые Excel-отчёты.\n"
+        "«Претензии» создают готовые PDF с вашими реквизитами."
+    )
     await message.answer(text, reply_markup=stock_menu_for_message(message))
 
 
@@ -13604,19 +14419,15 @@ async def button_attention_section(message: Message) -> None:
     lang = get_user_language(telegram_id)
     if lang == "uz":
         text = (
-            "🧠 <b>Nimani tekshirish kerak</b>\n\n"
-            "Bot do‘koningizdagi muhim joylarni tekshiradi:\n"
-            "⚠️ tez tugayotgan qoldiqlar, 🐢 sotilmayotgan tovarlar, "
-            "🧾 tannarxi kiritilmagan SKU va 📉 past marja.\n\n"
-            "Boshlash uchun <b>🔍 Hozir tekshirish</b> tugmasini bosing 👇"
+            "🚨 <b>Hozir muhim</b>\n\n"
+            "«Hammasini tekshirish» muammolarni muhimlik bo‘yicha tartiblaydi.\n"
+            "«Bekor va qaytarish» hech narsani bekor qilmaydi — u faqat hisobotni ochadi."
         )
     else:
         text = (
-            "🧠 <b>Что проверить</b>\n\n"
-            "Бот быстро покажет, где есть проблемы:\n"
-            "⚠️ заканчивающиеся остатки, 🐢 товары без продаж, "
-            "🧾 SKU без себестоимости и 📉 низкую маржу.\n\n"
-            "Чтобы начать, нажмите <b>🔍 Проверить сейчас</b> 👇"
+            "🚨 <b>Важно сейчас</b>\n\n"
+            "«Проверить всё» сортирует проблемы по важности и пишет, что делать.\n"
+            "«Отмены и возвраты» ничего не отменяет — кнопка только открывает отчёт."
         )
     await message.answer(text, reply_markup=attention_menu_for_message(message))
 
@@ -13625,8 +14436,10 @@ async def button_attention_section(message: Message) -> None:
 @dp.message(F.text == "🔍 Проверить сейчас")
 @dp.message(F.text == "🔍 Do‘konni tekshirish")
 @dp.message(F.text == "🔍 Проверить магазин")
+@dp.message(F.text == "🔍 Hammasini tekshirish")
+@dp.message(F.text == "🔍 Проверить всё")
 async def button_attention_now(message: Message) -> None:
-    await attention_report(message)
+    await business_control_center(message)
 
 
 @dp.message(F.text == "⚠️ Qoldiqlar")
@@ -13649,6 +14462,8 @@ async def button_attention_missing_cost(message: Message) -> None:
 
 @dp.message(F.text == "📉 Past foyda")
 @dp.message(F.text == "📉 Низкая прибыль")
+@dp.message(F.text == "📉 Foydani tekshirish")
+@dp.message(F.text == "📉 Проверить прибыль")
 async def button_attention_low_margin(message: Message) -> None:
     await profit_report(message)
 
@@ -13732,6 +14547,8 @@ async def ikpu_catalog_report(message: Message) -> None:
 
 @dp.message(F.text == "❌ Bekor qilishlar")
 @dp.message(F.text == "❌ Отмены")
+@dp.message(F.text == "❌ Bekor va qaytarish")
+@dp.message(F.text == "❌ Отмены и возвраты")
 async def button_attention_cancel(message: Message) -> None:
     await cancellations_report(message)
 
@@ -14145,6 +14962,8 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
 
 @dp.message(F.text == "🏷 Этикетки SKU")
 @dp.message(F.text == "🏷 SKU etiketkalari")
+@dp.message(F.text == "🏷 Этикетки")
+@dp.message(F.text == "🏷 Etiketkalar")
 async def button_sku_labels(message: Message, state: FSMContext) -> None:
     await sku_labels_start(message, state)
 
@@ -14171,12 +14990,16 @@ async def button_yesterday(message: Message) -> None:
 
 @dp.message(F.text == "🗓 7 kun")
 @dp.message(F.text == "🗓 7 дней")
+@dp.message(F.text == "🗓 7 kunlik savdo")
+@dp.message(F.text == "🗓 Продажи 7 дней")
 async def button_week(message: Message) -> None:
     await week_sales(message)
 
 
 @dp.message(F.text == "📅 30 kun")
 @dp.message(F.text == "📅 30 дней")
+@dp.message(F.text == "📅 30 kunlik savdo")
+@dp.message(F.text == "📅 Продажи 30 дней")
 async def button_30_days(message: Message) -> None:
     await balance(message)
 
@@ -14202,6 +15025,10 @@ async def button_lowstock_short(message: Message) -> None:
 @dp.message(F.text == "🧭 Потерянные товары")
 @dp.message(F.text == "🧭 Потери и брак")
 async def button_lost(message: Message) -> None:
+    if str(message.text or "") in {"🧭 Потери и брак", "🧭 Yo‘qotish va brak"}:
+        await _send_compensation_register(message, kind="loss")
+        await _send_compensation_register(message, kind="damage")
+        return
     await lost_goods(message)
 
 
@@ -14382,6 +15209,8 @@ async def button_orders(message: Message) -> None:
 @dp.message(F.text == "📄 Excel-отчёт")
 @dp.message(F.text == "📊 To‘liq Excel")
 @dp.message(F.text == "📊 Полный Excel")
+@dp.message(F.text == "📊 30 kunlik Excel")
+@dp.message(F.text == "📊 Excel за 30 дней")
 async def button_excel_report(message: Message) -> None:
     await report_excel(message)
 
@@ -14390,6 +15219,8 @@ async def button_excel_report(message: Message) -> None:
 @dp.message(F.text == "📄 PDF hisobot")
 @dp.message(F.text == "📄 To‘liq PDF")
 @dp.message(F.text == "📄 Полный PDF")
+@dp.message(F.text == "📄 30 kunlik PDF")
+@dp.message(F.text == "📄 PDF за 30 дней")
 async def button_pdf_report(message: Message) -> None:
     await seller_pdf_report_menu(message)
 
@@ -17414,8 +18245,20 @@ async def profit_report(message: Message) -> None:
             if lang == "uz"
             else "⚙️ Изменить налоги и расходы: <code>/finance_settings</code>"
         )
+        profitable = [item for item in known if float(item.get("net_profit") or 0) >= 0][:5]
+        loss_making = sorted(
+            [item for item in known if float(item.get("net_profit") or 0) < 0],
+            key=lambda item: float(item.get("net_profit") or 0),
+        )[:5]
+        display_rows = profitable + loss_making
+        if display_rows:
+            summary.append(
+                "Quyida eng foydali 5 ta va zarar keltiruvchi 5 tagacha tovar."
+                if lang == "uz"
+                else "Ниже — до 5 самых прибыльных и до 5 убыточных товаров."
+            )
         items: list[str] = []
-        for idx, r in enumerate(known, start=1):
+        for idx, r in enumerate(display_rows, start=1):
             title_raw = str(r.get("title") or "—")
             title_item = escape(_short_text(title_raw, 70))
             sku = escape(_short_text(_distinct_sku_for_display(title_raw, r.get("sku")), 55))
@@ -17452,6 +18295,8 @@ async def profit_report(message: Message) -> None:
 
 @dp.message(F.text == "💰 Foyda")
 @dp.message(F.text == "💰 Прибыль")
+@dp.message(F.text == "💰 30 kunlik foyda")
+@dp.message(F.text == "💰 Прибыль 30 дней")
 async def button_profit_report_near_unit(message: Message) -> None:
     await profit_report(message)
 
@@ -19716,7 +20561,6 @@ def _business_center_text(
 ) -> str:
     lang = get_user_language(telegram_id)
     actions = list(data.get("actions") or [])
-    total_effect = sum(max(0.0, float(item.get("amount") or 0)) for item in actions)
     critical = sum(1 for item in actions if item.get("priority") == "critical")
     warnings = sum(1 for item in actions if item.get("priority") == "warning")
     generated = data.get("generated_at")
@@ -19727,24 +20571,22 @@ def _business_center_text(
             f"🏪 Do‘kon: <code>{shop_id}</code>",
             f"🕒 Yangilandi: {generated_text}",
             "",
-            f"💰 Potensial xavf summasi: <b>{_format_money(total_effect)}</b>",
             f"🔴 Jiddiy: <b>{critical}</b> | 🟡 Diqqat: <b>{warnings}</b>",
+            "Quyida muammolar va nima qilish kerakligi oddiy tartibda ko‘rsatilgan.",
         ]
         if not actions:
             lines.extend(["", "✅ Hozir faol muammo topilmadi yoki ular vaqtincha yashirilgan."])
         else:
             lines.extend(["", "<b>Avval nima qilish kerak:</b>"])
-            for index, action in enumerate(actions[:8], start=1):
-                amount = float(action.get("amount") or 0)
-                amount_text = _format_money(amount) if amount > 0 else "baholanmagan"
+            for index, action in enumerate(actions[:5], start=1):
                 lines.extend([
                     "",
-                    f"{index}. <b>{escape(str(action.get('category_uz') or 'Vazifa'))}</b> — <b>{amount_text}</b>",
+                    f"{index}. <b>{escape(str(action.get('category_uz') or 'Vazifa'))}</b>",
                     f"📦 {escape(_short_text(str(action.get('title') or '—'), 75))}",
                     f"⚠️ {escape(str(action.get('problem_uz') or ''))}",
                     f"➡️ {escape(str(action.get('recommendation_uz') or ''))}",
                 ])
-        lines.extend(["", "ℹ️ Summa — kafolatlangan tejash emas, mavjud ma’lumotlar bo‘yicha potensial ta’sir."])
+        lines.extend(["", "🔄 Ma’lumotlarni qayta tekshirish uchun pastdagi tugmani bosing."])
         return "\n".join(lines)
 
     lines = [
@@ -19752,24 +20594,22 @@ def _business_center_text(
         f"🏪 Магазин: <code>{shop_id}</code>",
         f"🕒 Обновлено: {generated_text}",
         "",
-        f"💰 Потенциально под риском: <b>{_format_money(total_effect)}</b>",
         f"🔴 Критично: <b>{critical}</b> | 🟡 Внимание: <b>{warnings}</b>",
+        "Ниже — проблемы и конкретные действия без смешивания разных сумм.",
     ]
     if not actions:
         lines.extend(["", "✅ Активных проблем сейчас не найдено либо они временно отложены."])
     else:
         lines.extend(["", "<b>Что сделать в первую очередь:</b>"])
-        for index, action in enumerate(actions[:8], start=1):
-            amount = float(action.get("amount") or 0)
-            amount_text = _format_money(amount) if amount > 0 else "эффект не оценён"
+        for index, action in enumerate(actions[:5], start=1):
             lines.extend([
                 "",
-                f"{index}. <b>{escape(str(action.get('category_ru') or 'Задача'))}</b> — <b>{amount_text}</b>",
+                f"{index}. <b>{escape(str(action.get('category_ru') or 'Задача'))}</b>",
                 f"📦 {escape(_short_text(str(action.get('title') or '—'), 75))}",
                 f"⚠️ {escape(str(action.get('problem_ru') or ''))}",
                 f"➡️ {escape(str(action.get('recommendation_ru') or ''))}",
             ])
-    lines.extend(["", "ℹ️ Сумма — потенциальный эффект по доступным данным, а не гарантированная экономия."])
+    lines.extend(["", "🔄 Нажмите кнопку ниже, чтобы заново проверить данные Uzum."])
     return "\n".join(lines)
 
 
@@ -19780,23 +20620,12 @@ def _business_center_markup(
 ) -> InlineKeyboardMarkup:
     lang = get_user_language(telegram_id)
     uz = lang == "uz"
-    rows: list[list[InlineKeyboardButton]] = []
-    for index, action in enumerate(actions[:3], start=1):
-        key = str(action.get("action_key") or "")
-        rows.append([
-            InlineKeyboardButton(
-                text=f"✅ {index} {'bajarildi' if uz else 'решено'}",
-                callback_data=f"biz:resolved:{shop_id}:{key}",
-            ),
-            InlineKeyboardButton(
-                text=f"⏰ {index} {'3 kun' if uz else 'на 3 дня'}",
-                callback_data=f"biz:snoozed:{shop_id}:{key}",
-            ),
-        ])
-    rows.append([
-        InlineKeyboardButton(text=("🔄 Yangilash" if uz else "🔄 Обновить"), callback_data=f"biz:refresh:{shop_id}"),
-        InlineKeyboardButton(text=("📈 Bot foydasi" if uz else "📈 Польза бота"), callback_data=f"biz:value:{shop_id}"),
-    ])
+    rows = [[
+        InlineKeyboardButton(
+            text=("🔄 Qayta tekshirish" if uz else "🔄 Проверить снова"),
+            callback_data=f"biz:refresh:{shop_id}",
+        ),
+    ]]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -25359,7 +26188,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.22-premium-r21-product-title-stability"
+PREMIUM_RELEASE_VERSION = "2026.07.24-premium-r22-release-ready-claims-ui"
 
 WATCHER_ACCESS_BACKOFF_SECONDS = max(
     300,
@@ -25661,6 +26490,9 @@ async def main() -> None:
     logging.info("REPORTS_UI_R19_LOADED: guided dates + summary-first PDF/Excel + neutral branding")
     logging.info("PRODUCT_TITLE_R21_LOADED: Uzum productTitle canonical + distinct variant/SKU")
     logging.info("DELIVERY_GUARD_R21_LOADED: blocked users paused + API failures never shown as zero")
+    logging.info("RELEASE_UI_R22_LOADED: sales/profit split + clear action center + compact menus")
+    logging.info("CLAIMS_R22_LOADED: encrypted seller profile + automatic loss/defect PDF claims")
+    logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
     logging.info("LOGISTICS_REMINDERS_LOADED: FBO slots + return paid-storage deadlines")
