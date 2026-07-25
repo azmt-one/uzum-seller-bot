@@ -37,7 +37,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from db import Database, TokenCipher
-from seller_pdf_report import build_seller_pdf_report
+from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
 from seller_reports import (
     build_claim_pdf,
     build_compensation_workbook,
@@ -1240,6 +1240,16 @@ FBO_ACCEPTANCE_FAST_PAGES = max(
 FBO_ACCEPTANCE_FULL_SCAN_INTERVAL_SECONDS = max(
     1800,
     int(os.getenv("FBO_ACCEPTANCE_FULL_SCAN_INTERVAL_SECONDS", "3600") or "3600"),
+)
+FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS = max(
+    900,
+    int(
+        os.getenv(
+            "FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS",
+            "3600",
+        )
+        or "3600"
+    ),
 )
 
 # Uzum периодически отвечает 429, если несколько фоновых задач одновременно
@@ -3766,14 +3776,41 @@ def init_product_value_tables() -> None:
                 first_seen TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 notified_at TEXT,
+                pending_notified_at TEXT,
+                next_totals_check_at TEXT,
                 PRIMARY KEY (telegram_id, shop_id, invoice_key)
             )
             """
         )
+        existing_fbo_acceptance_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(fbo_acceptance_watch)"
+            ).fetchall()
+        }
+        if "pending_notified_at" not in existing_fbo_acceptance_columns:
+            conn.execute(
+                "ALTER TABLE fbo_acceptance_watch "
+                "ADD COLUMN pending_notified_at TEXT"
+            )
+        if "next_totals_check_at" not in existing_fbo_acceptance_columns:
+            conn.execute(
+                "ALTER TABLE fbo_acceptance_watch "
+                "ADD COLUMN next_totals_check_at TEXT"
+            )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_fbo_acceptance_pending
             ON fbo_acceptance_watch (telegram_id, shop_id, terminal, notified_at)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_fbo_acceptance_totals_recheck
+            ON fbo_acceptance_watch (
+                telegram_id, shop_id, terminal, notified_at,
+                next_totals_check_at
+            )
             """
         )
         conn.execute(
@@ -4510,7 +4547,7 @@ def mark_fbo_acceptance_notified(
         conn.execute(
             """
             UPDATE fbo_acceptance_watch
-            SET notified_at = ?, updated_at = ?
+            SET notified_at = ?, next_totals_check_at = NULL, updated_at = ?
             WHERE telegram_id = ? AND shop_id = ? AND invoice_key = ?
             """,
             (
@@ -4522,6 +4559,108 @@ def mark_fbo_acceptance_notified(
             ),
         )
         conn.commit()
+
+
+def fbo_acceptance_totals_recheck_due(
+    state: dict[str, Any] | None,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    if not state or not state.get("pending_notified_at"):
+        return True
+    next_check = _dt_from_db(state.get("next_totals_check_at"))
+    return next_check is None or next_check <= (now or _utc_now())
+
+
+def schedule_fbo_acceptance_totals_recheck(
+    telegram_id: int,
+    shop_id: int,
+    invoice_key: str,
+    *,
+    notice_delivered: bool,
+    now: datetime | None = None,
+) -> str:
+    init_product_value_tables()
+    checked_at = now or _utc_now()
+    checked_at_text = _dt_to_db(checked_at) or ""
+    next_check_text = _dt_to_db(
+        checked_at
+        + timedelta(seconds=FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS)
+    ) or ""
+    with db.connect() as conn:
+        if notice_delivered:
+            conn.execute(
+                """
+                UPDATE fbo_acceptance_watch
+                SET pending_notified_at = COALESCE(pending_notified_at, ?),
+                    next_totals_check_at = ?,
+                    updated_at = ?
+                WHERE telegram_id = ? AND shop_id = ? AND invoice_key = ?
+                  AND notified_at IS NULL
+                """,
+                (
+                    checked_at_text,
+                    next_check_text,
+                    checked_at_text,
+                    int(telegram_id),
+                    int(shop_id),
+                    str(invoice_key),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE fbo_acceptance_watch
+                SET next_totals_check_at = ?, updated_at = ?
+                WHERE telegram_id = ? AND shop_id = ? AND invoice_key = ?
+                  AND notified_at IS NULL
+                  AND pending_notified_at IS NOT NULL
+                """,
+                (
+                    next_check_text,
+                    checked_at_text,
+                    int(telegram_id),
+                    int(shop_id),
+                    str(invoice_key),
+                ),
+            )
+        conn.commit()
+    return next_check_text
+
+
+def list_due_fbo_acceptance_totals(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    now: datetime | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    init_product_value_tables()
+    now_text = _dt_to_db(now or _utc_now()) or ""
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM fbo_acceptance_watch
+            WHERE telegram_id = ? AND shop_id = ?
+              AND terminal = 1
+              AND notified_at IS NULL
+              AND pending_notified_at IS NOT NULL
+              AND (
+                    next_totals_check_at IS NULL
+                    OR next_totals_check_at <= ?
+                  )
+            ORDER BY COALESCE(next_totals_check_at, first_seen), first_seen
+            LIMIT ?
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                now_text,
+                max(1, min(500, int(limit))),
+            ),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 CLAIM_PROFILE_FIELDS = (
@@ -11002,6 +11141,61 @@ async def cancellations_report(message: Message) -> None:
             f"❌ Bekor qilish: <b>{cancelled}</b> | ↩️ Qaytarish: <b>{returned}</b>" if lang == "uz" else f"❌ Отмен: <b>{cancelled}</b> | ↩️ Возвратов: <b>{returned}</b>",
             f"💵 Pozitsiyalar summasi: <b>{_format_money(amount)}</b>" if lang == "uz" else f"💵 Сумма проблемных позиций: <b>{_format_money(amount)}</b>",
         ]
+        if not problem_rows:
+            empty_text = (
+                "✅ Oxirgi 30 kunda bekor qilish va qaytarish topilmadi."
+                if lang == "uz"
+                else "✅ За последние 30 дней отмен и возвратов не найдено."
+            )
+            await message.answer(
+                title + "\n\n" + "\n".join(summary) + "\n\n" + empty_text,
+                reply_markup=attention_menu_for_message(message),
+            )
+            return
+        qty = sum(float(item.get("qty") or 0) for item in problem_rows)
+        caption = (
+            f"{title}\n"
+            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+            f"❌ Bekor qilish: <b>{cancelled}</b> | ↩️ Qaytarish: <b>{returned}</b>\n"
+            f"💵 Pozitsiyalar summasi: <b>{_format_money(amount)}</b>\n"
+            "📎 Batafsil ro‘yxat, status va sabablar PDF faylda."
+            if lang == "uz"
+            else f"{title}\n"
+            f"🏪 Магазин: <code>{shop_id}</code>\n"
+            f"❌ Отмен: <b>{cancelled}</b> | ↩️ Возвратов: <b>{returned}</b>\n"
+            f"💵 Сумма проблемных позиций: <b>{_format_money(amount)}</b>\n"
+            "📎 Подробный список, статусы и причины находятся в PDF."
+        )
+        sent = await _send_detail_pdf_document(
+            message,
+            kind="cancellations",
+            payload={
+                "shop_id": shop_id,
+                "generated_at": datetime.now(UZT).replace(tzinfo=None),
+                "period_label": _pdf_report_period_label(date_from, date_to),
+                "summary": {
+                    "cancelled": cancelled,
+                    "returned": returned,
+                    "row_count": len(problem_rows),
+                    "qty": qty,
+                    "amount": amount,
+                },
+                "rows": problem_rows,
+            },
+            lang=lang,
+            caption=caption,
+            reply_markup=attention_menu_for_message(message),
+        )
+        if sent:
+            return
+        await message.answer(
+            (
+                "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
+                if lang == "uz"
+                else "⚠️ Не удалось сформировать PDF. Показываю данные в чате."
+            ),
+            reply_markup=attention_menu_for_message(message),
+        )
         items: list[str] = []
         for index, item in enumerate(problem_rows, start=1):
             status = str(item.get("status") or "-")
@@ -11010,20 +11204,21 @@ async def cancellations_report(message: Message) -> None:
             if lang != "uz":
                 kind = "Возврат" if is_return else "Отмена"
             reason = item.get("reason")
-            reason_line = f"\n💬 Sabab: {escape(_short_text(str(reason), 100))}" if reason and lang == "uz" else f"\n💬 Причина: {escape(_short_text(str(reason), 100))}" if reason else ""
+            reason_line = (
+                f"\n💬 Sabab: {escape(_short_text(str(reason), 100))}"
+                if reason and lang == "uz"
+                else f"\n💬 Причина: {escape(_short_text(str(reason), 100))}"
+                if reason
+                else ""
+            )
             items.append(
-                f"{index}. <b>{kind}</b> — {escape(_short_text(str(item.get('title') or 'Товар'), 70))}\n"
+                f"{index}. <b>{kind}</b> — "
+                f"{escape(_short_text(str(item.get('title') or 'Товар'), 70))}\n"
                 f"🔖 SKU: <code>{escape(_short_text(str(item.get('sku') or '-'), 55))}</code>\n"
                 f"🆔 <code>{escape(str(item.get('order_id') or '-'))}</code> | "
                 f"{_format_money(float(item.get('revenue') or 0))}\n"
                 f"📌 {escape(status)}{reason_line}"
             )
-        if not items:
-            items = [
-                "✅ Oxirgi 30 kunda bekor qilish va qaytarish topilmadi."
-                if lang == "uz"
-                else "✅ За последние 30 дней отмен и возвратов не найдено."
-            ]
         await send_paginated_list(
             message,
             kind="cancellations",
@@ -14163,6 +14358,72 @@ async def _build_seller_pdf_for_user(
     return filename, payload
 
 
+async def _send_detail_pdf_document(
+    message: Message,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    lang: str,
+    caption: str,
+    reply_markup: ReplyKeyboardMarkup,
+) -> bool:
+    """Build one button report and send it as a single PDF document."""
+
+    normalized_kind = str(kind or "").strip().lower()
+    public_labels = {
+        "expenses": "expenses",
+        "cancellations": "cancellations_returns",
+        "unit": "unit_economy",
+    }
+    if normalized_kind not in public_labels:
+        raise ValueError("Unsupported detailed PDF report kind")
+    shop_id = int(payload.get("shop_id") or 0)
+    telegram_id = int(message.from_user.id) if message.from_user else 0
+    filename = (
+        Path(tempfile.gettempdir())
+        / (
+            f"sellerpro_{public_labels[normalized_kind]}_{telegram_id}_"
+            f"{shop_id}_{time.time_ns()}.pdf"
+        )
+    )
+    try:
+        regular_font, bold_font = _fbo_pdf_font_paths()
+        await asyncio.to_thread(
+            build_seller_detail_pdf,
+            payload,
+            filename,
+            kind=normalized_kind,
+            lang=lang,
+            regular_font_path=regular_font,
+            bold_font_path=bold_font,
+        )
+        with filename.open("rb") as stream:
+            if stream.read(5) != b"%PDF-":
+                raise RuntimeError("Detailed report builder did not create a PDF")
+        public_name = (
+            f"SellerPro_{public_labels[normalized_kind]}_{shop_id}_30d.pdf"
+        )
+        await message.answer_document(
+            FSInputFile(str(filename), filename=public_name),
+            caption=caption,
+            reply_markup=reply_markup,
+        )
+        return True
+    except Exception:
+        logging.exception(
+            "Detailed PDF report failed user=%s shop=%s kind=%s",
+            telegram_id,
+            shop_id,
+            normalized_kind,
+        )
+        return False
+    finally:
+        try:
+            filename.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 @dp.message(Command("pdf_report"))
 @dp.message(Command("management_pdf"))
 async def seller_pdf_report_menu(message: Message) -> None:
@@ -15430,11 +15691,13 @@ async def button_sales_section_simple(message: Message) -> None:
         text = (
             "💰 <b>Savdo</b>\n\n"
             "Savdo — qancha sotildi va qancha to‘lov bo‘ladi.\n"
-            "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi."
+            "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi.\n"
+            "Unit iqtisodiyot qisqa xulosa va batafsil PDF faylini yuboradi."
             if lang == "uz"
             else "💰 <b>Продажи</b>\n\n"
             "Продажи — сколько продано и сколько будет выплачено.\n"
-            "Прибыль — сколько осталось после себестоимости, налога и расходов."
+            "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
+            "Юнит-экономика отправляет короткую сводку и подробный PDF."
         )
     await message.answer(text, reply_markup=sales_menu_for_message(message))
 
@@ -15507,9 +15770,11 @@ async def button_important_now(message: Message) -> None:
 async def button_finance_section(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     text = (
-        "🧮 <b>Moliya</b>\nSoliq stavkasi, Uzum xarajatlari va haqiqiy foyda shu yerda."
+        "🧮 <b>Moliya</b>\nSoliq stavkasi, Uzum xarajatlari va haqiqiy foyda shu yerda.\n"
+        "Uzum xarajatlari chatda qisqa xulosa va batafsil PDF ko‘rinishida keladi."
         if get_user_language(telegram_id) == "uz"
-        else "🧮 <b>Финансы</b>\nЗдесь выбирается налоговая ставка, показываются расходы Uzum и реальная прибыль."
+        else "🧮 <b>Финансы</b>\nЗдесь выбирается налоговая ставка, показываются расходы Uzum и реальная прибыль.\n"
+        "Расходы Uzum приходят как короткая сводка в чате и подробный PDF."
     )
     await message.answer(text, reply_markup=finance_menu_for_message(message))
 
@@ -15542,13 +15807,15 @@ async def button_attention_section(message: Message) -> None:
         text = (
             "🚨 <b>Hozir muhim</b>\n\n"
             "«Hammasini tekshirish» muammolarni muhimlik bo‘yicha tartiblaydi.\n"
-            "«Bekor va qaytarish» hech narsani bekor qilmaydi — u faqat hisobotni ochadi."
+            "«Bekor va qaytarish» hech narsani bekor qilmaydi — u qisqa xulosa "
+            "va batafsil PDF hisobotini yuboradi."
         )
     else:
         text = (
             "🚨 <b>Важно сейчас</b>\n\n"
             "«Проверить всё» сортирует проблемы по важности и пишет, что делать.\n"
-            "«Отмены и возвраты» ничего не отменяет — кнопка только открывает отчёт."
+            "«Отмены и возвраты» ничего не отменяет — кнопка отправляет короткую "
+            "сводку и подробный PDF."
         )
     await message.answer(text, reply_markup=attention_menu_for_message(message))
 
@@ -18644,20 +18911,92 @@ async def unit_economy(message: Message) -> None:
             text = f"🧾 <b>Unit iqtisodiyot</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nSavdolar topilmadi." if lang == "uz" else f"🧾 <b>Юнит-экономика</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nПродаж не найдено."
             await message.answer(text, reply_markup=sales_menu_for_message(message))
             return
-        total_known_profit = sum(float(x.get("profit") or 0) for x in rows if x.get("profit") is not None)
-        known_items = sum(1 for x in rows if x.get("profit") is not None)
+        unit_summary = _profit_summary_from_unit_rows(rows, stats)
+        total_known_profit = float(unit_summary.get("net_profit_after_tax") or 0)
+        known_items = int(unit_summary.get("known_count") or 0)
+        coverage = float(unit_summary.get("coverage") or 0)
         title = "🧾 <b>Unit iqtisodiyot — 30 kun</b>" if lang == "uz" else "🧾 <b>Юнит-экономика за 30 дней</b>"
         summary = [
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             f"📦 Sotilgan: <b>{float(stats.get('units') or 0):.0f} dona</b> | 💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>" if lang == "uz" else f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b> | 💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
             f"🔄 Uzum tannarxlari: <b>{saved_costs}</b>" if lang == "uz" else f"🔄 Себестоимостей из Uzum: <b>{saved_costs}</b>",
+            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>" if lang == "uz" else f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>",
         ]
         if known_items:
-            summary.append(f"💰 Taxminiy sof foyda: <b>{_format_money(total_known_profit)}</b>" if lang == "uz" else f"💰 Примерная чистая прибыль: <b>{_format_money(total_known_profit)}</b>")
+            summary.append(
+                f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(total_known_profit)}</b>"
+                if lang == "uz"
+                else f"💰 Прибыль товаров после налога: <b>{_format_money(total_known_profit)}</b>"
+            )
+        date_from, date_to = _days_range_ms(30)
+        profit_caption = (
+            f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(total_known_profit)}</b>"
+            if lang == "uz" and known_items
+            else "⚠️ Uzum tannarx bermagan, foydani hisoblab bo‘lmaydi."
+            if lang == "uz"
+            else f"💰 Прибыль товаров после налога: <b>{_format_money(total_known_profit)}</b>"
+            if known_items
+            else "⚠️ Uzum не передал себестоимость, прибыль рассчитать нельзя."
+        )
+        caption = (
+            f"{title}\n"
+            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+            f"📦 Sotilgan: <b>{float(stats.get('units') or 0):.0f} dona</b> | "
+            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>\n"
+            f"{profit_caption}\n"
+            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>\n"
+            "📎 Barcha tovarlar bo‘yicha hisob PDF faylda."
+            if lang == "uz"
+            else f"{title}\n"
+            f"🏪 Магазин: <code>{shop_id}</code>\n"
+            f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b> | "
+            f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>\n"
+            f"{profit_caption}\n"
+            f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>\n"
+            "📎 Расчёт по всем товарам находится в PDF."
+        )
+        sent = await _send_detail_pdf_document(
+            message,
+            kind="unit",
+            payload={
+                "shop_id": shop_id,
+                "generated_at": datetime.now(UZT).replace(tzinfo=None),
+                "period_label": _pdf_report_period_label(date_from, date_to),
+                "summary": {
+                    "units": float(stats.get("units") or 0),
+                    "revenue": float(stats.get("revenue") or 0),
+                    "payout": float(stats.get("payout_total") or 0),
+                    "net_profit": total_known_profit,
+                    "coverage": coverage,
+                    "missing_count": int(unit_summary.get("missing_count") or 0),
+                    "known_count": known_items,
+                    "known_revenue": float(unit_summary.get("known_revenue") or 0),
+                },
+                "rows": rows,
+            },
+            lang=lang,
+            caption=caption,
+            reply_markup=sales_menu_for_message(message),
+        )
+        if sent:
+            return
+        await message.answer(
+            (
+                "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
+                if lang == "uz"
+                else "⚠️ Не удалось сформировать PDF. Показываю данные в чате."
+            ),
+            reply_markup=sales_menu_for_message(message),
+        )
         items: list[str] = []
         for idx, item in enumerate(rows, start=1):
             title_raw = str(item.get("title") or "—")
-            sku = escape(_short_text(_distinct_sku_for_display(title_raw, item.get("sku")), 55))
+            sku = escape(
+                _short_text(
+                    _distinct_sku_for_display(title_raw, item.get("sku")),
+                    55,
+                )
+            )
             title_item = escape(_short_text(title_raw, 70))
             sku_line = (
                 f"\n🔖 Variant / SKU: <code>{sku}</code>"
@@ -18668,15 +19007,41 @@ async def unit_economy(message: Message) -> None:
             )
             cost = item.get("cost_per_unit")
             if cost is None:
-                hint = "\n⚠️ Uzum bu SKU uchun tannarx bermagan" if lang == "uz" else "\n⚠️ Uzum не передал себестоимость для этого SKU"
+                hint = (
+                    "\n⚠️ Uzum bu SKU uchun tannarx bermagan"
+                    if lang == "uz"
+                    else "\n⚠️ Uzum не передал себестоимость для этого SKU"
+                )
             else:
-                profit = float(item.get("profit") or 0)
-                margin = float(item.get("margin") or 0)
-                hint = f"\n🧾 Tannarx: <b>{_format_money(float(cost))}</b> | 💰 Foyda: <b>{_format_money(profit)}</b> | 📈 Marja: <b>{margin:.1f}%</b>" if lang == "uz" else f"\n🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | 💰 Прибыль: <b>{_format_money(profit)}</b> | 📈 Маржа: <b>{margin:.1f}%</b>"
+                profit = float(item.get("net_profit") or 0)
+                margin = float(item.get("net_margin") or 0)
+                roi = item.get("roi")
+                roi_text = "—" if roi is None else f"{float(roi):.1f}%"
+                hint = (
+                    f"\n🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
+                    f"💰 Soliqdan keyingi foyda: <b>{_format_money(profit)}</b> | "
+                    f"📈 Marja: <b>{margin:.1f}%</b> | ROI: <b>{roi_text}</b>"
+                    if lang == "uz"
+                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
+                    f"💰 Прибыль после налога: <b>{_format_money(profit)}</b> | "
+                    f"📈 Маржа: <b>{margin:.1f}%</b> | ROI: <b>{roi_text}</b>"
+                )
             if lang == "uz":
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | 💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | ✅ To‘lovga: <b>{_format_money(float(item.get('payout') or 0))}</b>{hint}")
+                items.append(
+                    f"{idx}. <b>{title_item}</b>{sku_line}\n"
+                    f"🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
+                    f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
+                    f"✅ To‘lovga: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"{hint}"
+                )
             else:
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n🔢 Кол-во: <b>{float(item.get('qty') or 0):.0f} шт.</b> | 💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | ✅ К выплате: <b>{_format_money(float(item.get('payout') or 0))}</b>{hint}")
+                items.append(
+                    f"{idx}. <b>{title_item}</b>{sku_line}\n"
+                    f"🔢 Кол-во: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
+                    f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
+                    f"✅ К выплате: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"{hint}"
+                )
         await send_paginated_list(message, kind="unit", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
@@ -21712,11 +22077,72 @@ async def uzum_expenses_report(message: Message) -> None:
             if lang == "uz"
             else f"ℹ️ Комиссия/логистика: <b>{_format_money(float(summary['order_charge']))}</b> — уже учтены в выплате"
         )
+    pdf_rows: list[dict[str, Any]] = []
+    for row in list(summary.get("rows") or []):
+        display_name = expense_display_name(row, lang)
+        display_source = expense_display_source(row, lang)
+        pdf_rows.append(
+            {
+                **row,
+                "display_name": display_name,
+                "display_source": display_source,
+            }
+        )
+    if not pdf_rows:
+        empty_text = (
+            "Tanlangan davrda tasdiqlangan Uzum xarajatlari topilmadi."
+            if lang == "uz"
+            else "За выбранный период подтверждённых расходов Uzum не найдено."
+        )
+        await message.answer(
+            title + "\n\n" + "\n".join(header) + "\n\n" + empty_text,
+            reply_markup=finance_menu_for_message(message),
+        )
+        return
+    caption = (
+        f"{title}\n"
+        f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+        f"💳 Qo‘shimcha xarajatlar: <b>{_format_money(total)}</b>\n"
+        f"🏬 Saqlash: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
+        f"📣 Reklama: <b>{_format_money(float(summary.get('advertising') or 0))}</b>\n"
+        f"📎 {len(pdf_rows)} ta operatsiya tafsiloti PDF faylda."
+        if lang == "uz"
+        else f"{title}\n"
+        f"🏪 Магазин: <code>{shop_id}</code>\n"
+        f"💳 Дополнительные расходы: <b>{_format_money(total)}</b>\n"
+        f"🏬 Хранение: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
+        f"📣 Продвижение: <b>{_format_money(float(summary.get('advertising') or 0))}</b>\n"
+        f"📎 Расшифровка {len(pdf_rows)} операций находится в PDF."
+    )
+    sent = await _send_detail_pdf_document(
+        message,
+        kind="expenses",
+        payload={
+            "shop_id": shop_id,
+            "generated_at": datetime.now(UZT).replace(tzinfo=None),
+            "period_label": _pdf_report_period_label(date_from, date_to),
+            "summary": summary,
+            "rows": pdf_rows,
+        },
+        lang=lang,
+        caption=caption,
+        reply_markup=finance_menu_for_message(message),
+    )
+    if sent:
+        return
+    await message.answer(
+        (
+            "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
+            if lang == "uz"
+            else "⚠️ Не удалось сформировать PDF. Показываю данные в чате."
+        ),
+        reply_markup=finance_menu_for_message(message),
+    )
     items: list[str] = []
-    for index, row in enumerate(list(summary.get("rows") or []), start=1):
+    for index, row in enumerate(pdf_rows, start=1):
         date_text = _fmt_dt(row.get("date"))
-        name = escape(_short_text(expense_display_name(row, lang), 85))
-        source = escape(_short_text(expense_display_source(row, lang), 45))
+        name = escape(_short_text(str(row.get("display_name") or ""), 85))
+        source = escape(_short_text(str(row.get("display_source") or ""), 45))
         amount = float(row.get("signed_amount") or 0)
         included = bool(row.get("included_in_profit", True))
         accounting_note = (
@@ -21728,19 +22154,15 @@ async def uzum_expenses_report(message: Message) -> None:
         )
         items.append(
             (
-                f"{index}. <b>{name}</b>\n🕒 {date_text} | Manba: <code>{source}</code>\n"
+                f"{index}. <b>{name}</b>\n🕒 {date_text} | "
+                f"Manba: <code>{source}</code>\n"
                 f"💳 <b>{_format_money(amount)}</b>{accounting_note}"
                 if lang == "uz"
-                else f"{index}. <b>{name}</b>\n🕒 {date_text} | Источник: <code>{source}</code>\n"
+                else f"{index}. <b>{name}</b>\n🕒 {date_text} | "
+                f"Источник: <code>{source}</code>\n"
                 f"💳 <b>{_format_money(amount)}</b>{accounting_note}"
             )
         )
-    if not items:
-        items = [
-            "Tanlangan davrda tasdiqlangan Uzum xarajatlari topilmadi."
-            if lang == "uz"
-            else "За выбранный период подтверждённых расходов Uzum не найдено."
-        ]
     await send_paginated_list(
         message,
         kind="uzum_expenses",
@@ -23995,6 +24417,30 @@ def _fbo_invoice_watch_key(invoice: dict[str, Any]) -> str:
     return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def _fbo_invoice_from_watch_state(
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    invoice_id = str(state.get("invoice_id") or "").strip()
+    if not invoice_id:
+        return None
+    invoice: dict[str, Any] = {
+        "id": invoice_id,
+        "invoiceNumber": str(
+            state.get("invoice_number") or invoice_id
+        ),
+        "status": str(state.get("status") or "ACCEPTED"),
+    }
+    planned = max(0.0, float(state.get("planned_qty") or 0))
+    accepted = max(0.0, float(state.get("accepted_qty") or 0))
+    if planned > 0:
+        invoice["totalToStock"] = planned
+    # A stored zero may be the stale value that caused the pending state.
+    # Only restore a positive accepted total as known evidence.
+    if accepted > 0:
+        invoice["totalAccepted"] = accepted
+    return invoice
+
+
 def _fbo_invoice_quantities(invoice: dict[str, Any]) -> tuple[float, float, bool]:
     planned_value, _ = _fbo_first_value(
         invoice,
@@ -24263,6 +24709,7 @@ def summarize_fbo_acceptance(
 def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "ru") -> str:
     uz = normalize_lang(lang) == "uz"
     outcome = str(summary.get("outcome") or "unknown")
+    reconciled_after_pending = bool(summary.get("reconciled_after_pending"))
     shop_id = int(summary.get("shop_id") or 0)
     number = escape(str(summary.get("invoice_number") or summary.get("invoice_id") or "—"))
     planned = _fmt_qty(summary.get("planned_qty"))
@@ -24281,6 +24728,16 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
         if positions > 0
         else "📦 Состав: <b>Uzum API не передал детализацию</b>\n"
     )
+    followup_uz = (
+        "\n\n🔄 Bu Uzum ma’lumotlari yangilangandan keyingi aniq natija."
+        if reconciled_after_pending
+        else ""
+    )
+    followup_ru = (
+        "\n\n🔄 Это точный итог после обновления данных Uzum."
+        if reconciled_after_pending
+        else ""
+    )
 
     if uz and outcome == "success":
         return (
@@ -24293,6 +24750,7 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
             f"📊 Qabul darajasi: <b>{rate:.1f}%</b>\n"
             f"🕒 Yakunlandi: {accepted_date}\n\n"
             "Barcha tovarlar farq va yaroqsiz holatsiz qabul qilindi."
+            + followup_uz
         )
     if uz and outcome == "discrepancy":
         details = "" if summary.get("details_complete") else "\n⚠️ Uzum SKU bo‘yicha to‘liq tafsilotni bermadi."
@@ -24306,14 +24764,17 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
             f"📊 Qabul darajasi: <b>{rate:.1f}%</b>\n\n"
             "📎 Muammoli tovarlar PDF faylda ko‘rsatilgan."
             + details
+            + followup_uz
         )
     if uz:
         return (
-            "ℹ️ <b>FBO qabuli yakunlandi</b>\n\n"
+            "ℹ️ <b>FBO qabuli yakunlandi, natija aniqlashtirilmoqda</b>\n\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
             f"📄 Yuk xati: <b>№{number}</b>\n"
             f"📌 Status: <b>{escape(str(summary.get('status') or '—'))}</b>\n\n"
-            "Uzum API yakuniy miqdorlarni bermadi; tafsilotlar keyingi tekshiruvda yangilanadi."
+            "Uzum hozircha yakuniy miqdorlarni bermadi. Bot ma’lumotlarni "
+            "har soatda avtomatik tekshiradi va aniq natijani alohida yuboradi.\n\n"
+            "Hech narsa qilish shart emas."
         )
 
     if outcome == "success":
@@ -24327,6 +24788,7 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
             f"📊 Приёмка: <b>{rate:.1f}%</b>\n"
             f"🕒 Завершено: {accepted_date}\n\n"
             "Все товары приняты без расхождений и брака."
+            + followup_ru
         )
     if outcome == "discrepancy":
         details = "" if summary.get("details_complete") else "\n⚠️ Uzum не передал полную разбивку расхождения по SKU."
@@ -24340,13 +24802,16 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
             f"📊 Приёмка: <b>{rate:.1f}%</b>\n\n"
             "📎 Список проблемных товаров приложен в PDF."
             + details
+            + followup_ru
         )
     return (
-        "ℹ️ <b>Приёмка FBO завершена</b>\n\n"
+        "ℹ️ <b>Приёмка FBO завершена, итог уточняется</b>\n\n"
         f"🏪 Магазин: <code>{shop_id}</code>\n"
         f"📄 Накладная: <b>№{number}</b>\n"
         f"📌 Статус: <b>{escape(str(summary.get('status') or '—'))}</b>\n\n"
-        "Uzum API не передал итоговые количества; данные обновятся при следующей проверке."
+        "Uzum пока не передал итоговые количества. Бот будет автоматически "
+        "проверять данные раз в час и отдельно пришлёт точный результат.\n\n"
+        "Ничего делать не нужно."
     )
 
 
@@ -24721,10 +25186,40 @@ async def check_fbo_acceptance_once() -> None:
             await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
+        known_invoice_keys = {
+            _fbo_invoice_watch_key(invoice)
+            for invoice in invoices
+        }
+        restored_pending_invoices = 0
+        for telegram_id in telegram_ids:
+            for pending_state in list_due_fbo_acceptance_totals(
+                telegram_id,
+                shop_id,
+            ):
+                invoice_key = str(pending_state.get("invoice_key") or "")
+                if not invoice_key or invoice_key in known_invoice_keys:
+                    continue
+                restored_invoice = _fbo_invoice_from_watch_state(pending_state)
+                if restored_invoice is None:
+                    continue
+                invoices.append(restored_invoice)
+                known_invoice_keys.add(invoice_key)
+                restored_pending_invoices += 1
+        if restored_pending_invoices:
+            logging.info(
+                "FBO acceptance pending invoices restored for targeted recheck "
+                "shop=%s invoices=%s",
+                shop_id,
+                restored_pending_invoices,
+            )
+
         products_cache: dict[str, list[dict[str, Any]]] = {}
         products_error: set[str] = set()
         products_retry_later: set[str] = set()
         group_access_failed = False
+        pending_totals_invoice_keys: set[str] = set()
+        rechecked_totals_invoice_keys: set[str] = set()
+        pending_totals_notices = 0
         for telegram_id in telegram_ids:
             initialized = operational_watcher_initialized(
                 telegram_id,
@@ -24791,6 +25286,26 @@ async def check_fbo_acceptance_once() -> None:
                 if previous and previous.get("notified_at"):
                     continue
 
+                list_summary = summarize_fbo_acceptance(
+                    invoice,
+                    [],
+                    shop_id=shop_id,
+                )
+                totals_recheck_due = fbo_acceptance_totals_recheck_due(state)
+                if (
+                    state.get("pending_notified_at")
+                    and not totals_recheck_due
+                    and list_summary.get("outcome") == "unknown"
+                ):
+                    # The client already knows that Uzum has not published the
+                    # totals yet.  Keep the fast watcher quiet and avoid
+                    # reloading the same invoice products until the durable
+                    # hourly recheck is due.  If the invoice-list endpoint
+                    # becomes conclusive earlier, process it immediately.
+                    continue
+                if state.get("pending_notified_at") and totals_recheck_due:
+                    rechecked_totals_invoice_keys.add(invoice_key)
+
                 if invoice_key not in products_cache and invoice_key not in products_error:
                     invoice_id = _invoice_id(invoice)
                     try:
@@ -24830,6 +25345,7 @@ async def check_fbo_acceptance_once() -> None:
                             # Не помечаем накладную обработанной: детали будут
                             # повторно загружены на следующем цикле.
                             continue
+                        products_retry_later.add(invoice_key)
                         logging.exception(
                             "FBO acceptance watcher: products failed shop=%s invoice=%s",
                             shop_id,
@@ -24845,13 +25361,50 @@ async def check_fbo_acceptance_once() -> None:
                     shop_id=shop_id,
                 )
                 if summary.get("outcome") == "unknown":
-                    logging.warning(
-                        "FBO acceptance watcher: terminal invoice without totals shop=%s invoice=%s",
-                        shop_id,
-                        _invoice_id(invoice),
-                    )
+                    pending_totals_invoice_keys.add(invoice_key)
+                    if state.get("pending_notified_at"):
+                        schedule_fbo_acceptance_totals_recheck(
+                            telegram_id,
+                            shop_id,
+                            invoice_key,
+                            notice_delivered=False,
+                        )
+                        continue
+
+                    lang = get_user_language(telegram_id)
+                    try:
+                        await bot.send_message(
+                            telegram_id,
+                            build_fbo_acceptance_notification(summary, lang=lang),
+                            reply_markup=main_menu_for_user(telegram_id),
+                        )
+                        schedule_fbo_acceptance_totals_recheck(
+                            telegram_id,
+                            shop_id,
+                            invoice_key,
+                            notice_delivered=True,
+                        )
+                        pending_totals_notices += 1
+                        await asyncio.sleep(0.2)
+                    except TelegramForbiddenError:
+                        logging.info(
+                            "FBO acceptance delivery paused user=%s shop=%s invoice=%s reason=bot_blocked",
+                            telegram_id,
+                            shop_id,
+                            _invoice_id(invoice),
+                        )
+                    except Exception:
+                        logging.exception(
+                            "FBO acceptance pending-totals delivery failed user=%s shop=%s invoice=%s",
+                            telegram_id,
+                            shop_id,
+                            _invoice_id(invoice),
+                        )
                     continue
 
+                summary["reconciled_after_pending"] = bool(
+                    state.get("pending_notified_at")
+                )
                 lang = get_user_language(telegram_id)
                 text = build_fbo_acceptance_notification(summary, lang=lang)
                 pdf_path: Path | None = None
@@ -24934,6 +25487,16 @@ async def check_fbo_acceptance_once() -> None:
                 break
         if group_access_failed:
             continue
+        if pending_totals_invoice_keys:
+            logging.info(
+                "FBO acceptance totals pending shop=%s invoices=%s "
+                "new_notices=%s rechecked=%s next_recheck_in=%ss",
+                shop_id,
+                len(pending_totals_invoice_keys),
+                pending_totals_notices,
+                len(rechecked_totals_invoice_keys),
+                FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS,
+            )
         await asyncio.sleep(0.5)
 
 
@@ -27721,7 +28284,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r24-access-circuit-breaker"
+PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r26-detail-pdf"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -28571,6 +29134,13 @@ async def main() -> None:
     logging.info(
         "ACCESS_CIRCUIT_R24_LOADED: token-wide/shop-specific pause + one notice + %sh recheck",
         UZUM_ACCESS_RECHECK_INTERVAL_SECONDS // 3600,
+    )
+    logging.info(
+        "FBO_PENDING_TOTALS_R25_LOADED: one notice + %smin recheck + exact follow-up",
+        FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS // 60,
+    )
+    logging.info(
+        "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from html import escape
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable
 
 from reportlab.lib import colors
@@ -28,6 +29,7 @@ DARK_GRAY = colors.HexColor("#5B6065")
 LIGHT_GRAY = colors.HexColor("#E7E7E7")
 MID_GRAY = colors.HexColor("#808080")
 TEXT_GRAY = colors.HexColor("#4F4F4F")
+_FONT_REGISTRATION_LOCK = Lock()
 
 
 def _t(lang: str, ru: str, uz: str) -> str:
@@ -60,10 +62,11 @@ def _clean(value: Any) -> str:
 
 
 def _register_fonts(regular_path: str | Path, bold_path: str | Path) -> None:
-    if FONT_REGULAR not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont(FONT_REGULAR, str(regular_path)))
-    if FONT_BOLD not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont(FONT_BOLD, str(bold_path)))
+    with _FONT_REGISTRATION_LOCK:
+        if FONT_REGULAR not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(FONT_REGULAR, str(regular_path)))
+        if FONT_BOLD not in pdfmetrics.getRegisteredFontNames():
+            pdfmetrics.registerFont(TTFont(FONT_BOLD, str(bold_path)))
 
 
 def _paragraph(
@@ -737,6 +740,768 @@ def build_seller_pdf_report(
         canvas.drawRightString(
             page_width - 12 * mm,
             7 * mm,
+            _t(
+                normalized_lang,
+                f"Страница {document.page}",
+                f"Sahifa {document.page}",
+            ),
+        )
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return output_path
+
+
+def _detail_date(value: Any, *, with_time: bool = True) -> str:
+    if isinstance(value, datetime):
+        return value.strftime("%d.%m.%Y %H:%M" if with_time else "%d.%m.%Y")
+    return _detail_clean(value)
+
+
+def _detail_clean(value: Any) -> str:
+    return " ".join(str(value or "").split()) or "-"
+
+
+def _detail_trim(value: Any, limit: int) -> str:
+    text = _detail_clean(value)
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 3)].rstrip() + "..."
+
+
+def _detail_signed_expense(value: Any, lang: str) -> str:
+    amount = _num(value)
+    sign = "+" if amount < 0 else "-"
+    return f"{sign} {_money(abs(amount), lang)}"
+
+
+def _detail_product_cell(
+    item: dict[str, Any],
+    style: ParagraphStyle,
+    *,
+    lang: str,
+) -> Paragraph:
+    title = escape(_detail_trim(item.get("title"), 220))
+    sku = _detail_trim(item.get("sku"), 100)
+    variant_count = max(1, int(_num(item.get("variant_count")) or 1))
+    if sku != "-":
+        detail = _t(lang, f"Вариант: {sku}", f"Variant: {sku}")
+    elif variant_count > 1:
+        detail = _t(
+            lang,
+            f"Вариантов: {variant_count}",
+            f"Variantlar: {variant_count}",
+        )
+    else:
+        detail = ""
+    detail_html = (
+        f"<br/><font color='#666666' size='6'>{escape(detail)}</font>"
+        if detail
+        else ""
+    )
+    return Paragraph(f"<b>{title}</b>{detail_html}", style)
+
+
+def _detail_metric_table(
+    metrics: list[tuple[str, str]],
+    *,
+    label_style: ParagraphStyle,
+    value_style: ParagraphStyle,
+) -> Table:
+    rows: list[list[Any]] = []
+    for index in range(0, len(metrics), 2):
+        left_label, left_value = metrics[index]
+        row: list[Any] = [
+            _paragraph(left_label, label_style),
+            _paragraph(left_value, value_style, bold=True),
+        ]
+        if index + 1 < len(metrics):
+            right_label, right_value = metrics[index + 1]
+            row.extend(
+                [
+                    _paragraph(right_label, label_style),
+                    _paragraph(right_value, value_style, bold=True),
+                ]
+            )
+        else:
+            row.extend(["", ""])
+        rows.append(row)
+    table = Table(rows, colWidths=[58 * mm, 78 * mm, 58 * mm, 78 * mm])
+    table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F4F5F6")),
+                ("GRID", (0, 0), (-1, -1), 0.35, LIGHT_GRAY),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    return table
+
+
+def build_seller_detail_pdf(
+    payload: dict[str, Any],
+    output: str | Path,
+    *,
+    kind: str,
+    lang: str = "ru",
+    regular_font_path: str | Path,
+    bold_font_path: str | Path,
+) -> Path:
+    """Render one detailed button report without flooding the Telegram chat."""
+
+    normalized_kind = str(kind or "").strip().lower()
+    if normalized_kind not in {"expenses", "cancellations", "unit"}:
+        raise ValueError("kind must be expenses, cancellations or unit")
+
+    _register_fonts(regular_font_path, bold_font_path)
+    output_path = Path(output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    normalized_lang = "uz" if str(lang).lower().startswith("uz") else "ru"
+    page_width, _ = landscape(A4)
+    titles = {
+        "expenses": _t(
+            normalized_lang,
+            "Расходы Uzum",
+            "Uzum xarajatlari",
+        ),
+        "cancellations": _t(
+            normalized_lang,
+            "Отмены и возвраты",
+            "Bekor qilish va qaytarishlar",
+        ),
+        "unit": _t(
+            normalized_lang,
+            "Юнит-экономика",
+            "Unit iqtisodiyot",
+        ),
+    }
+    doc = SimpleDocTemplate(
+        str(output_path),
+        pagesize=landscape(A4),
+        leftMargin=10 * mm,
+        rightMargin=10 * mm,
+        topMargin=10 * mm,
+        bottomMargin=13 * mm,
+        title=f"Seller.pro.uz - {titles[normalized_kind]}",
+        author="Seller.pro.uz",
+    )
+    body = ParagraphStyle(
+        f"DetailBody_{normalized_kind}",
+        fontName=FONT_REGULAR,
+        fontSize=7.2,
+        leading=9,
+        textColor=colors.black,
+        alignment=TA_LEFT,
+    )
+    small = ParagraphStyle(
+        f"DetailSmall_{normalized_kind}",
+        parent=body,
+        fontSize=6.3,
+        leading=7.8,
+    )
+    small_center = ParagraphStyle(
+        f"DetailSmallCenter_{normalized_kind}",
+        parent=small,
+        alignment=TA_CENTER,
+    )
+    small_right = ParagraphStyle(
+        f"DetailSmallRight_{normalized_kind}",
+        parent=small,
+        alignment=TA_RIGHT,
+    )
+    title_style = ParagraphStyle(
+        f"DetailTitle_{normalized_kind}",
+        parent=body,
+        fontName=FONT_BOLD,
+        fontSize=16,
+        leading=20,
+        spaceAfter=2 * mm,
+    )
+    section_style = ParagraphStyle(
+        f"DetailSection_{normalized_kind}",
+        parent=body,
+        fontName=FONT_BOLD,
+        fontSize=10,
+        leading=13,
+        spaceBefore=3 * mm,
+        spaceAfter=2 * mm,
+    )
+    note_style = ParagraphStyle(
+        f"DetailNote_{normalized_kind}",
+        parent=body,
+        fontSize=7,
+        leading=9,
+        textColor=TEXT_GRAY,
+    )
+    metric_label = ParagraphStyle(
+        f"DetailMetricLabel_{normalized_kind}",
+        parent=body,
+        fontSize=7,
+        leading=9,
+        textColor=TEXT_GRAY,
+    )
+    metric_value = ParagraphStyle(
+        f"DetailMetricValue_{normalized_kind}",
+        parent=body,
+        fontSize=8,
+        leading=10,
+        alignment=TA_RIGHT,
+    )
+
+    summary = dict(payload.get("summary") or {})
+    rows = list(payload.get("rows") or [])
+    period_label = _detail_clean(payload.get("period_label"))
+    shop_id = payload.get("shop_id") or "-"
+    generated_at = payload.get("generated_at")
+    meta = _t(
+        normalized_lang,
+        f"Магазин: {shop_id} · Период: {period_label}",
+        f"Do‘kon: {shop_id} · Davr: {period_label}",
+    )
+    if isinstance(generated_at, datetime):
+        meta += _t(
+            normalized_lang,
+            f" · Сформирован: {generated_at:%d.%m.%Y %H:%M}",
+            f" · Tuzilgan: {generated_at:%d.%m.%Y %H:%M}",
+        )
+    story: list[Any] = [
+        Paragraph(f"Seller.pro.uz · {escape(titles[normalized_kind])}", title_style),
+        Paragraph(escape(meta), note_style),
+        Spacer(1, 4 * mm),
+        Paragraph(
+            _t(normalized_lang, "Краткая сводка", "Qisqa xulosa"),
+            section_style,
+        ),
+    ]
+
+    if normalized_kind == "expenses":
+        metrics = [
+            (
+                _t(normalized_lang, "Доп. расходы для прибыли", "Foyda uchun qo‘shimcha xarajat"),
+                _money(summary.get("total"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Подтверждено операций", "Tasdiqlangan operatsiyalar"),
+                str(int(_num(summary.get("booked_count")))),
+            ),
+            (
+                _t(normalized_lang, "Списания", "Yechimlar"),
+                _money(summary.get("deductions"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Возвраты от Uzum", "Uzum qaytargan mablag‘"),
+                _money(summary.get("refunds"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Хранение", "Saqlash"),
+                _money(summary.get("storage"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Продвижение", "Reklama"),
+                _money(summary.get("advertising"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Штрафы", "Jarimalar"),
+                _money(summary.get("penalty"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Прочее", "Boshqa"),
+                _money(summary.get("other"), normalized_lang),
+            ),
+        ]
+        story.append(
+            _detail_metric_table(
+                metrics,
+                label_style=metric_label,
+                value_style=metric_value,
+            )
+        )
+        story.extend(
+            [
+                Paragraph(
+                    _t(
+                        normalized_lang,
+                        "Расшифровка операций",
+                        "Operatsiyalar tafsiloti",
+                    ),
+                    section_style,
+                )
+            ]
+        )
+        table_rows: list[list[Any]] = [
+            [
+                _paragraph("#", small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Дата", "Sana"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Операция", "Operatsiya"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Категория", "Toifa"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Сумма", "Summa"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Учёт в прибыли", "Foydada hisob"), small_center, bold=True),
+            ]
+        ]
+        for index, item in enumerate(rows, start=1):
+            amount = _num(item.get("signed_amount"))
+            included = bool(item.get("included_in_profit", True))
+            accounting = (
+                _t(normalized_lang, "Уже учтено в выплате", "To‘lovda hisobga olingan")
+                if not included
+                else _t(normalized_lang, "Возврат от Uzum", "Uzum qaytargan mablag‘")
+                if amount < 0
+                else _t(normalized_lang, "Вычитается из прибыли", "Foydadan ayriladi")
+            )
+            table_rows.append(
+                [
+                    _paragraph(index, small_center),
+                    _paragraph(_detail_date(item.get("date")), small_center),
+                    _paragraph(
+                        _detail_trim(
+                            item.get("display_name") or item.get("name"),
+                            220,
+                        ),
+                        small,
+                    ),
+                    _paragraph(
+                        _detail_trim(
+                            item.get("display_source") or item.get("source"),
+                            80,
+                        ),
+                        small_center,
+                    ),
+                    _paragraph(_detail_signed_expense(amount, normalized_lang), small_right),
+                    _paragraph(accounting, small),
+                ]
+            )
+        if not rows:
+            table_rows.append(
+                [
+                    _paragraph("-", small_center),
+                    _paragraph("-", small_center),
+                    _paragraph(
+                        _t(normalized_lang, "Операции не найдены", "Operatsiyalar topilmadi"),
+                        small,
+                    ),
+                    _paragraph("-", small_center),
+                    _paragraph(_money(0, normalized_lang), small_right),
+                    _paragraph("-", small),
+                ]
+            )
+        detail_table = _table(
+            table_rows,
+            [8 * mm, 27 * mm, 82 * mm, 35 * mm, 32 * mm, 86 * mm],
+        )
+        if len(table_rows) > 2:
+            detail_table.setStyle(
+                TableStyle(
+                    [
+                        (
+                            "ROWBACKGROUNDS",
+                            (0, 1),
+                            (-1, -1),
+                            [colors.white, colors.HexColor("#F7F7F7")],
+                        )
+                    ]
+                )
+            )
+        story.extend(
+            [
+                detail_table,
+                Spacer(1, 2 * mm),
+                Paragraph(
+                    _t(
+                        normalized_lang,
+                        "Комиссия и логистика по заказам уже находятся внутри суммы "
+                        "«к выплате» и не вычитаются второй раз.",
+                        "Buyurtma komissiyasi va logistikasi «to‘lovga» summasida "
+                        "allaqachon hisobga olingan va ikkinchi marta ayrilmaydi.",
+                    ),
+                    note_style,
+                ),
+            ]
+        )
+
+    elif normalized_kind == "cancellations":
+        metrics = [
+            (
+                _t(normalized_lang, "Отмены", "Bekor qilishlar"),
+                str(int(_num(summary.get("cancelled")))),
+            ),
+            (
+                _t(normalized_lang, "Возвраты", "Qaytarishlar"),
+                str(int(_num(summary.get("returned")))),
+            ),
+            (
+                _t(normalized_lang, "Проблемных позиций", "Muammoli pozitsiyalar"),
+                str(int(_num(summary.get("row_count")))),
+            ),
+            (
+                _t(normalized_lang, "Количество товаров", "Tovarlar soni"),
+                _qty(summary.get("qty")),
+            ),
+            (
+                _t(normalized_lang, "Сумма позиций", "Pozitsiyalar summasi"),
+                _money(summary.get("amount"), normalized_lang),
+            ),
+        ]
+        story.append(
+            _detail_metric_table(
+                metrics,
+                label_style=metric_label,
+                value_style=metric_value,
+            )
+        )
+        story.append(
+            Paragraph(
+                _t(
+                    normalized_lang,
+                    "Подробный список",
+                    "Batafsil ro‘yxat",
+                ),
+                section_style,
+            )
+        )
+        table_rows = [
+            [
+                _paragraph("#", small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Дата", "Sana"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Тип", "Turi"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Заказ", "Buyurtma"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Товар / вариант", "Tovar / variant"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Кол-во", "Soni"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Сумма", "Summa"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Статус / причина", "Status / sabab"), small_center, bold=True),
+            ]
+        ]
+        for index, item in enumerate(rows, start=1):
+            is_return = item.get("kind") == "return"
+            kind_label = _t(
+                normalized_lang,
+                "Возврат" if is_return else "Отмена",
+                "Qaytarish" if is_return else "Bekor qilish",
+            )
+            status = _detail_trim(item.get("status"), 80)
+            reason = _detail_trim(item.get("reason"), 280)
+            status_reason = status
+            if reason != "-" and reason.casefold() != status.casefold():
+                status_reason = f"{status} / {reason}" if status != "-" else reason
+            table_rows.append(
+                [
+                    _paragraph(index, small_center),
+                    _paragraph(_detail_date(item.get("date"), with_time=False), small_center),
+                    _paragraph(kind_label, small_center),
+                    _paragraph(item.get("order_id"), small_center),
+                    _detail_product_cell(item, small, lang=normalized_lang),
+                    _paragraph(_qty(item.get("qty")), small_center),
+                    _paragraph(_money(item.get("revenue"), normalized_lang), small_right),
+                    _paragraph(status_reason, small),
+                ]
+            )
+        if not rows:
+            table_rows.append(
+                [
+                    _paragraph("-", small_center),
+                    _paragraph("-", small_center),
+                    _paragraph("-", small_center),
+                    _paragraph("-", small_center),
+                    _paragraph(
+                        _t(normalized_lang, "Не найдено", "Topilmadi"),
+                        small,
+                    ),
+                    _paragraph("0", small_center),
+                    _paragraph(_money(0, normalized_lang), small_right),
+                    _paragraph("-", small),
+                ]
+            )
+        detail_table = _table(
+            table_rows,
+            [8 * mm, 25 * mm, 22 * mm, 30 * mm, 83 * mm, 14 * mm, 29 * mm, 59 * mm],
+        )
+        if len(table_rows) > 2:
+            detail_table.setStyle(
+                TableStyle(
+                    [
+                        (
+                            "ROWBACKGROUNDS",
+                            (0, 1),
+                            (-1, -1),
+                            [colors.white, colors.HexColor("#F7F7F7")],
+                        )
+                    ]
+                )
+            )
+        story.extend(
+            [
+                detail_table,
+                Spacer(1, 2 * mm),
+                Paragraph(
+                    _t(
+                        normalized_lang,
+                        "Отчёт ничего не отменяет и не меняет в Uzum - он только "
+                        "показывает данные, полученные через Finance API.",
+                        "Hisobot Uzumda hech narsani bekor qilmaydi yoki o‘zgartirmaydi - "
+                        "u faqat Finance API orqali olingan ma’lumotlarni ko‘rsatadi.",
+                    ),
+                    note_style,
+                ),
+            ]
+        )
+
+    else:
+        coverage = max(0.0, min(1.0, _num(summary.get("coverage"))))
+        has_known_profit = (
+            int(_num(summary.get("known_count"))) > 0
+            or _num(summary.get("known_revenue")) > 0
+        )
+        metrics = [
+            (
+                _t(normalized_lang, "Товаров в отчёте", "Hisobotdagi tovarlar"),
+                str(len(rows)),
+            ),
+            (
+                _t(normalized_lang, "Продано", "Sotilgan"),
+                _qty(summary.get("units")),
+            ),
+            (
+                _t(normalized_lang, "Выручка", "Tushum"),
+                _money(summary.get("revenue"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "К выплате", "To‘lovga"),
+                _money(summary.get("payout"), normalized_lang),
+            ),
+            (
+                _t(normalized_lang, "Прибыль товаров после налога", "Soliqdan keyingi tovar foydasi"),
+                _money(summary.get("net_profit"), normalized_lang)
+                if has_known_profit
+                else "-",
+            ),
+            (
+                _t(normalized_lang, "Покрытие себестоимостью", "Tannarx qamrovi"),
+                f"{coverage * 100:.1f}%",
+            ),
+            (
+                _t(normalized_lang, "SKU без себестоимости", "Tannarxsiz SKU"),
+                str(int(_num(summary.get("missing_count")))),
+            ),
+        ]
+        story.append(
+            _detail_metric_table(
+                metrics,
+                label_style=metric_label,
+                value_style=metric_value,
+            )
+        )
+        story.append(
+            Paragraph(
+                _t(
+                    normalized_lang,
+                    "Расчёт по товарам",
+                    "Tovarlar bo‘yicha hisob",
+                ),
+                section_style,
+            )
+        )
+        table_rows = [
+            [
+                _paragraph(_t(normalized_lang, "Товар / вариант", "Tovar / variant"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Кол-во", "Soni"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Выручка", "Tushum"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Комиссия", "Komissiya"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Логистика", "Logistika"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "К выплате", "To‘lovga"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Себестоимость", "Tannarx"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Налог", "Soliq"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Прибыль", "Foyda"), small_center, bold=True),
+                _paragraph(_t(normalized_lang, "Маржа / ROI", "Marja / ROI"), small_center, bold=True),
+            ]
+        ]
+        partial_cost = False
+        for item in rows:
+            has_cost = (
+                item.get("cost_per_unit") is not None
+                and _num(item.get("known_cost_qty") or item.get("qty")) > 0
+            )
+            complete = bool(item.get("cost_complete", has_cost))
+            partial_cost = partial_cost or (has_cost and not complete)
+            net_profit = item.get("net_profit") if has_cost else None
+            net_margin = item.get("net_margin") if has_cost else None
+            roi = item.get("roi") if has_cost else None
+            profit_text = (
+                f"{_money(net_profit, normalized_lang)}{' *' if not complete else ''}"
+                if net_profit is not None
+                else "-"
+            )
+            ratio_text = (
+                f"{_num(net_margin):.1f}% / {_num(roi):.1f}%"
+                if net_margin is not None and roi is not None
+                else "-"
+            )
+            known_tax = (
+                item.get("known_tax_expense")
+                if item.get("known_tax_expense") is not None
+                else item.get("tax_expense")
+            )
+            table_rows.append(
+                [
+                    _detail_product_cell(item, small, lang=normalized_lang),
+                    _paragraph(_qty(item.get("qty")), small_center),
+                    _paragraph(_money(item.get("revenue"), normalized_lang), small_right),
+                    _paragraph(_money(item.get("commission"), normalized_lang), small_right),
+                    _paragraph(_money(item.get("logistics"), normalized_lang), small_right),
+                    _paragraph(_money(item.get("payout"), normalized_lang), small_right),
+                    _paragraph(
+                        _money(item.get("cost_total"), normalized_lang)
+                        if has_cost
+                        else "-",
+                        small_right,
+                    ),
+                    _paragraph(
+                        _money(known_tax, normalized_lang) if has_cost else "-",
+                        small_right,
+                    ),
+                    _paragraph(profit_text, small_right),
+                    _paragraph(ratio_text, small_center),
+                ]
+            )
+        known_rows = [
+            item
+            for item in rows
+            if item.get("cost_per_unit") is not None
+            and _num(item.get("known_cost_qty") or item.get("qty")) > 0
+        ]
+        totals = {
+            key: sum(_num(item.get(key)) for item in rows)
+            for key in ("qty", "revenue", "commission", "logistics", "payout")
+        }
+        total_cost = sum(_num(item.get("cost_total")) for item in known_rows)
+        total_tax = sum(
+            _num(
+                item.get("known_tax_expense")
+                if item.get("known_tax_expense") is not None
+                else item.get("tax_expense")
+            )
+            for item in known_rows
+        )
+        total_profit = sum(_num(item.get("net_profit")) for item in known_rows)
+        total_margin = (
+            total_profit / _num(summary.get("known_revenue")) * 100
+            if _num(summary.get("known_revenue")) > 0
+            else 0.0
+        )
+        total_roi = total_profit / total_cost * 100 if total_cost > 0 else None
+        table_rows.append(
+            [
+                _paragraph(_t(normalized_lang, "Итого", "Jami"), small, bold=True),
+                _paragraph(_qty(totals["qty"]), small_center, bold=True),
+                _paragraph(_money(totals["revenue"], normalized_lang), small_right, bold=True),
+                _paragraph(_money(totals["commission"], normalized_lang), small_right, bold=True),
+                _paragraph(_money(totals["logistics"], normalized_lang), small_right, bold=True),
+                _paragraph(_money(totals["payout"], normalized_lang), small_right, bold=True),
+                _paragraph(
+                    _money(total_cost, normalized_lang) if known_rows else "-",
+                    small_right,
+                    bold=True,
+                ),
+                _paragraph(
+                    _money(total_tax, normalized_lang) if known_rows else "-",
+                    small_right,
+                    bold=True,
+                ),
+                _paragraph(
+                    _money(total_profit, normalized_lang) if known_rows else "-",
+                    small_right,
+                    bold=True,
+                ),
+                _paragraph(
+                    f"{total_margin:.1f}% / {total_roi:.1f}%"
+                    if known_rows and total_roi is not None
+                    else "-",
+                    small_center,
+                    bold=True,
+                ),
+            ]
+        )
+        detail_table = _table(
+            table_rows,
+            [
+                75 * mm,
+                13 * mm,
+                24 * mm,
+                21 * mm,
+                20 * mm,
+                24 * mm,
+                24 * mm,
+                20 * mm,
+                25 * mm,
+                24 * mm,
+            ],
+            total_row=True,
+        )
+        if len(table_rows) > 3:
+            detail_table.setStyle(
+                TableStyle(
+                    [
+                        (
+                            "ROWBACKGROUNDS",
+                            (0, 1),
+                            (-1, -2),
+                            [colors.white, colors.HexColor("#F7F7F7")],
+                        )
+                    ]
+                )
+            )
+        note = _t(
+            normalized_lang,
+            "Себестоимость берётся только из Uzum purchasePrice. Прибыль, маржа "
+            "и ROI показаны после налога, но без распределения общих расходов "
+            "Uzum и внешних расходов.",
+            "Tannarx faqat Uzum purchasePrice maydonidan olinadi. Foyda, marja "
+            "va ROI soliqdan keyin, lekin umumiy Uzum va tashqi xarajatlarni "
+            "taqsimlamasdan ko‘rsatiladi.",
+        )
+        if not known_rows:
+            note += _t(
+                normalized_lang,
+                " Uzum не передал себестоимость этих товаров, поэтому прибыль, "
+                "маржа и ROI не рассчитаны.",
+                " Uzum bu tovarlarning tannarxini bermagan, shuning uchun foyda, "
+                "marja va ROI hisoblanmagan.",
+            )
+        elif partial_cost:
+            note += _t(
+                normalized_lang,
+                " Знаком * отмечен частичный расчёт: Uzum передал себестоимость "
+                "не для всех вариантов товара.",
+                " * belgisi qisman hisobni bildiradi: Uzum tovarning barcha "
+                "variantlari uchun tannarx bermagan.",
+            )
+        story.extend(
+            [
+                detail_table,
+                Spacer(1, 2 * mm),
+                Paragraph(note, note_style),
+            ]
+        )
+
+    def footer(canvas: Any, document: Any) -> None:
+        canvas.saveState()
+        canvas.setFont(FONT_REGULAR, 7)
+        canvas.setFillColor(TEXT_GRAY)
+        canvas.drawString(
+            10 * mm,
+            6 * mm,
+            _t(
+                normalized_lang,
+                "Seller.pro.uz · данные Uzum API",
+                "Seller.pro.uz · Uzum API ma’lumotlari",
+            ),
+        )
+        canvas.drawRightString(
+            page_width - 10 * mm,
+            6 * mm,
             _t(
                 normalized_lang,
                 f"Страница {document.page}",
