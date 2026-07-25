@@ -560,24 +560,39 @@ def build_seller_pdf_report(
         "info": _t(normalized_lang, "Рекомендация", "Tavsiya"),
     }
     for item in actions[:10]:
+        action_title = (
+            item.get("title_uz")
+            or item.get("title")
+            or item.get("title_ru")
+            or item.get("problem_uz")
+            or item.get("problem_ru")
+        ) if normalized_lang == "uz" else (
+            item.get("title_ru")
+            or item.get("title")
+            or item.get("title_uz")
+            or item.get("problem_ru")
+            or item.get("problem_uz")
+        )
+        action_body = (
+            item.get("body_uz")
+            or item.get("recommendation_uz")
+            or item.get("problem_uz")
+            or item.get("body_ru")
+            or item.get("recommendation_ru")
+            or item.get("problem_ru")
+        ) if normalized_lang == "uz" else (
+            item.get("body_ru")
+            or item.get("recommendation_ru")
+            or item.get("problem_ru")
+            or item.get("body_uz")
+            or item.get("recommendation_uz")
+            or item.get("problem_uz")
+        )
         action_rows.append(
             [
                 _paragraph(priority_labels.get(str(item.get("priority")), "—"), small_center),
-                _paragraph(
-                    item.get("title_uz")
-                    if normalized_lang == "uz"
-                    else item.get("title_ru")
-                    or item.get("title"),
-                    small,
-                    bold=True,
-                ),
-                _paragraph(
-                    item.get("body_uz")
-                    if normalized_lang == "uz"
-                    else item.get("body_ru")
-                    or item.get("recommendation_ru"),
-                    small,
-                ),
+                _paragraph(action_title, small, bold=True),
+                _paragraph(action_body, small),
             ]
         )
     if len(action_rows) == 1:

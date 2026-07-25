@@ -62,6 +62,8 @@ from formatters import (
     format_product_line,
     format_shop_line,
     format_sku_stock_line,
+    localized_product_title,
+    localized_sku_title,
     pick,
     safe,
     status_display,
@@ -1597,7 +1599,7 @@ bot = Bot(
 )
 dp = Dispatcher()
 
-# --- Подписки / trial ---
+# --- Подписки / бесплатный демо-доступ ---
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -1655,7 +1657,199 @@ def init_subscription_tables() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trial_redemptions (
+                telegram_id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                trial_until TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trial_redemption_tokens (
+                token_fingerprint TEXT PRIMARY KEY,
+                telegram_id INTEGER NOT NULL,
+                redeemed_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trial_redemption_shops (
+                shop_id INTEGER PRIMARY KEY,
+                telegram_id INTEGER NOT NULL,
+                token_fingerprint TEXT NOT NULL,
+                redeemed_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trial_notice_state (
+                telegram_id INTEGER PRIMARY KEY,
+                connected_notice_sent_at TEXT,
+                day_before_notice_sent_at TEXT,
+                expired_notice_sent_at TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_trial_redemption_shops_user
+            ON trial_redemption_shops (telegram_id)
+            """
+        )
         conn.commit()
+
+
+def backfill_demo_redemptions_from_existing_connections() -> dict[str, int]:
+    """Register identifiers already used by historical r22 subscriptions.
+
+    The r23 anti-abuse tables are new.  Without this migration, an API key or
+    Shop ID from an older demo would only become known after that seller next
+    opened the bot.  Backfilling hashed token fingerprints and saved Shop IDs
+    closes that window while preserving all existing subscription dates.
+    """
+    counters = {"users": 0, "tokens": 0, "shops": 0, "decrypt_failed": 0}
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    with db.connect() as conn:
+        try:
+            rows = conn.execute(
+                """
+                SELECT
+                    s.telegram_id,
+                    s.trial_started_at,
+                    s.trial_until,
+                    s.subscription_until,
+                    s.created_at,
+                    u.uzum_token_encrypted,
+                    u.default_shop_id
+                FROM subscriptions AS s
+                LEFT JOIN users AS u
+                  ON u.telegram_id = s.telegram_id
+                WHERE s.trial_started_at IS NOT NULL
+                   OR s.trial_until IS NOT NULL
+                   OR s.subscription_until IS NOT NULL
+                """
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Some isolated test/first-boot databases create ``users`` later.
+            return counters
+
+        shop_ids_by_user: dict[int, set[int]] = {}
+        try:
+            saved_shops = conn.execute(
+                "SELECT telegram_id, shop_id FROM shops"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            saved_shops = []
+        for saved_shop in saved_shops:
+            try:
+                shop_ids_by_user.setdefault(
+                    int(saved_shop["telegram_id"]),
+                    set(),
+                ).add(int(saved_shop["shop_id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        for raw_row in rows:
+            row = dict(raw_row)
+            telegram_id = int(row["telegram_id"])
+            started_at = (
+                row.get("trial_started_at")
+                or row.get("created_at")
+                or now_text
+            )
+            trial_until = (
+                row.get("trial_until")
+                or row.get("subscription_until")
+                or started_at
+            )
+            before = conn.total_changes
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trial_redemptions
+                    (telegram_id, started_at, trial_until)
+                VALUES (?, ?, ?)
+                """,
+                (telegram_id, str(started_at), str(trial_until)),
+            )
+            counters["users"] += int(conn.total_changes > before)
+            historical_trial_until = _dt_from_db(row.get("trial_until"))
+            expired_notice_at = (
+                now_text
+                if historical_trial_until is not None
+                and historical_trial_until <= now
+                else None
+            )
+            conn.execute(
+                """
+                INSERT INTO trial_notice_state (
+                    telegram_id,
+                    connected_notice_sent_at,
+                    expired_notice_sent_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                    connected_notice_sent_at = COALESCE(
+                        trial_notice_state.connected_notice_sent_at,
+                        excluded.connected_notice_sent_at
+                    ),
+                    expired_notice_sent_at = COALESCE(
+                        trial_notice_state.expired_notice_sent_at,
+                        excluded.expired_notice_sent_at
+                    ),
+                    updated_at = excluded.updated_at
+                """,
+                (telegram_id, now_text, expired_notice_at, now_text),
+            )
+
+            encrypted_token = row.get("uzum_token_encrypted")
+            if not encrypted_token:
+                continue
+            try:
+                token = cipher.decrypt(str(encrypted_token))
+                token_fingerprint = _demo_token_fingerprint(token)
+            except Exception:
+                counters["decrypt_failed"] += 1
+                continue
+
+            before = conn.total_changes
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trial_redemption_tokens
+                    (token_fingerprint, telegram_id, redeemed_at)
+                VALUES (?, ?, ?)
+                """,
+                (token_fingerprint, telegram_id, str(started_at)),
+            )
+            counters["tokens"] += int(conn.total_changes > before)
+
+            shop_ids = shop_ids_by_user.get(telegram_id, set())
+            default_shop_id = row.get("default_shop_id")
+            try:
+                if default_shop_id is not None:
+                    shop_ids.add(int(default_shop_id))
+            except (TypeError, ValueError):
+                pass
+            for shop_id in shop_ids:
+                before = conn.total_changes
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO trial_redemption_shops
+                        (shop_id, telegram_id, token_fingerprint, redeemed_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (shop_id, telegram_id, token_fingerprint, str(started_at)),
+                )
+                counters["shops"] += int(conn.total_changes > before)
+        conn.commit()
+    return counters
 
 
 def get_subscription_row(telegram_id: int) -> dict[str, Any] | None:
@@ -1669,18 +1863,223 @@ def ensure_subscription(telegram_id: int) -> dict[str, Any]:
     if row:
         return row
     now = _utc_now()
-    trial_until = now + timedelta(days=TRIAL_DAYS)
     with db.connect() as conn:
         conn.execute(
             """
             INSERT OR IGNORE INTO subscriptions
             (telegram_id, trial_started_at, trial_until, subscription_until, blocked, created_at, updated_at)
-            VALUES (?, ?, ?, NULL, 0, ?, ?)
+            VALUES (?, NULL, NULL, NULL, 0, ?, ?)
             """,
-            (int(telegram_id), _dt_to_db(now), _dt_to_db(trial_until), _dt_to_db(now), _dt_to_db(now)),
+            (int(telegram_id), _dt_to_db(now), _dt_to_db(now)),
         )
         conn.commit()
     return get_subscription_row(telegram_id) or {}
+
+
+def _demo_token_fingerprint(token: str, *, shared_scope: str | None = None) -> str:
+    source = (
+        f"shared:{str(shared_scope).strip()}"
+        if shared_scope is not None
+        else f"seller:{str(token or '').strip()}"
+    )
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def _demo_shop_ids(shops: Iterable[Any]) -> list[int]:
+    result: set[int] = set()
+    for shop in shops:
+        value: Any = shop
+        if isinstance(shop, dict):
+            value = next(
+                (
+                    shop.get(key)
+                    for key in ("id", "shopId", "shop_id", "storeId")
+                    if shop.get(key) is not None
+                ),
+                None,
+            )
+        try:
+            if value is not None:
+                result.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return sorted(result)
+
+
+def activate_demo_after_connection(
+    telegram_id: int,
+    token: str,
+    shops: Iterable[Any],
+    *,
+    shared_token_scope: str | None = None,
+) -> dict[str, Any]:
+    """Activate the one-time demo only after a verified shop connection.
+
+    Existing subscription dates are never restarted or shortened.  For new
+    users, Telegram ID, API key fingerprint and every connected Shop ID are
+    registered transactionally so the same demo cannot be issued twice.
+    """
+    telegram_id = int(telegram_id)
+    ensure_subscription(telegram_id)
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    trial_until = now + timedelta(days=TRIAL_DAYS)
+    trial_until_text = _dt_to_db(trial_until) or ""
+    token_fingerprint = _demo_token_fingerprint(
+        token,
+        shared_scope=shared_token_scope,
+    )
+    shop_ids = _demo_shop_ids(shops)
+
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        raw_row = conn.execute(
+            "SELECT * FROM subscriptions WHERE telegram_id = ?",
+            (telegram_id,),
+        ).fetchone()
+        row = dict(raw_row) if raw_row else {}
+        paid_until = _dt_from_db(row.get("subscription_until"))
+        existing_started = _dt_from_db(row.get("trial_started_at"))
+        existing_until = _dt_from_db(row.get("trial_until"))
+
+        def register_identifiers(started_at: str, until: str) -> None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trial_redemptions
+                    (telegram_id, started_at, trial_until)
+                VALUES (?, ?, ?)
+                """,
+                (telegram_id, started_at, until),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO trial_redemption_tokens
+                    (token_fingerprint, telegram_id, redeemed_at)
+                VALUES (?, ?, ?)
+                """,
+                (token_fingerprint, telegram_id, now_text),
+            )
+            for shop_id in shop_ids:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO trial_redemption_shops
+                        (shop_id, telegram_id, token_fingerprint, redeemed_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (shop_id, telegram_id, token_fingerprint, now_text),
+                )
+
+        # Preserve every historical/manual date exactly as it is.  Reconnecting
+        # a shop only registers any newly seen identifiers; it never restarts
+        # the countdown.
+        if existing_started or existing_until:
+            register_identifiers(
+                _dt_to_db(existing_started) or now_text,
+                _dt_to_db(existing_until) or now_text,
+            )
+            conn.commit()
+            if paid_until and paid_until > now:
+                status = "paid"
+            elif existing_until and existing_until > now:
+                status = "active"
+            else:
+                status = "expired"
+            return {
+                "status": status,
+                "trial_until": existing_until,
+                "started": False,
+                "reason": "existing_dates",
+            }
+
+        # A paid user does not need a later free period.  Register the connected
+        # identifiers and mark the unused demo as consumed without affecting
+        # the paid subscription date.
+        if paid_until and paid_until > now:
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET trial_started_at = ?, trial_until = ?, updated_at = ?
+                WHERE telegram_id = ?
+                """,
+                (now_text, now_text, now_text, telegram_id),
+            )
+            register_identifiers(now_text, now_text)
+            conn.commit()
+            return {
+                "status": "paid",
+                "trial_until": None,
+                "started": False,
+                "reason": "paid",
+            }
+
+        reused: list[str] = []
+        if conn.execute(
+            "SELECT 1 FROM trial_redemptions WHERE telegram_id = ?",
+            (telegram_id,),
+        ).fetchone():
+            reused.append("telegram")
+        if conn.execute(
+            "SELECT 1 FROM trial_redemption_tokens WHERE token_fingerprint = ?",
+            (token_fingerprint,),
+        ).fetchone():
+            reused.append("token")
+        if shop_ids:
+            placeholders = ",".join("?" for _ in shop_ids)
+            if conn.execute(
+                f"SELECT 1 FROM trial_redemption_shops WHERE shop_id IN ({placeholders}) LIMIT 1",
+                tuple(shop_ids),
+            ).fetchone():
+                reused.append("shop")
+
+        if reused:
+            # Store an already-finished interval so this account cannot retry
+            # with another token and does not look like a not-yet-started demo.
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET trial_started_at = ?, trial_until = ?, updated_at = ?
+                WHERE telegram_id = ?
+                """,
+                (now_text, now_text, now_text, telegram_id),
+            )
+            register_identifiers(now_text, now_text)
+            conn.commit()
+            return {
+                "status": "already_used",
+                "trial_until": now,
+                "started": False,
+                "reason": ",".join(reused),
+            }
+
+        conn.execute(
+            """
+            UPDATE subscriptions
+            SET trial_started_at = ?, trial_until = ?, blocked = 0, updated_at = ?
+            WHERE telegram_id = ?
+            """,
+            (now_text, trial_until_text, now_text, telegram_id),
+        )
+        register_identifiers(now_text, trial_until_text)
+        conn.execute(
+            """
+            INSERT INTO trial_notice_state (telegram_id, updated_at)
+            VALUES (?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                connected_notice_sent_at = NULL,
+                day_before_notice_sent_at = NULL,
+                expired_notice_sent_at = NULL,
+                updated_at = excluded.updated_at
+            """,
+            (telegram_id, now_text),
+        )
+        conn.commit()
+
+    return {
+        "status": "active",
+        "trial_until": trial_until,
+        "started": True,
+        "reason": "new",
+    }
 
 
 def subscription_active_until(row: dict[str, Any] | None) -> datetime | None:
@@ -1725,6 +2124,13 @@ def subscription_access_level(telegram_id: int) -> str:
     if trial_until and trial_until > now:
         return "trial"
 
+    if (
+        not _dt_from_db(row.get("trial_started_at"))
+        and not trial_until
+        and not paid_until
+    ):
+        return "pending"
+
     return "expired"
 
 
@@ -1737,6 +2143,85 @@ def feature_access_allowed(telegram_id: int, feature: str) -> bool:
     if level in {"admin", "paid"}:
         return True
     return level == "trial" and str(feature) in TRIAL_ALLOWED_FEATURES
+
+
+def demo_remaining_text(telegram_id: int, lang: str | None = None) -> str:
+    row = ensure_subscription(telegram_id)
+    until = _dt_from_db(row.get("trial_until"))
+    seconds = max(0, int((until - _utc_now()).total_seconds())) if until else 0
+    lang = normalize_lang(lang or get_user_language(telegram_id))
+    if seconds <= 0:
+        return "tugagan" if lang == "uz" else "закончился"
+    days, remainder = divmod(seconds, 24 * 60 * 60)
+    hours = int(remainder // (60 * 60))
+    if days == 0 and hours == 0:
+        hours = 1
+    if lang == "uz":
+        parts = ([f"{days} kun"] if days else []) + ([f"{hours} soat"] if hours else [])
+    else:
+        parts = ([f"{days} дн."] if days else []) + ([f"{hours} ч."] if hours else [])
+    return " ".join(parts)
+
+
+def demo_status_banner(telegram_id: int, lang: str | None = None) -> str:
+    lang = normalize_lang(lang or get_user_language(telegram_id))
+    remaining = demo_remaining_text(telegram_id, lang)
+    if lang == "uz":
+        return (
+            "🎁 <b>Cheklangan bepul demo-kirish</b>\n"
+            f"Qoldi: <b>{remaining}</b>\n"
+            "3 ta asosiy imkoniyat ochiq. Qolganlari to‘liq obunada."
+        )
+    return (
+        "🎁 <b>Бесплатный демо-доступ с ограничениями</b>\n"
+        f"Осталось: <b>{remaining}</b>\n"
+        "Открыты 3 базовые функции. Остальные доступны по подписке."
+    )
+
+
+_TRIAL_NOTICE_COLUMNS = {
+    "connected": "connected_notice_sent_at",
+    "day_before": "day_before_notice_sent_at",
+    "expired": "expired_notice_sent_at",
+}
+
+
+def trial_notice_was_sent(telegram_id: int, notice: str) -> bool:
+    column = _TRIAL_NOTICE_COLUMNS.get(str(notice))
+    if column is None:
+        raise ValueError(f"Unknown demo notice: {notice}")
+    init_subscription_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            f"SELECT {column} FROM trial_notice_state WHERE telegram_id = ?",
+            (int(telegram_id),),
+        ).fetchone()
+    return bool(row and row[column])
+
+
+def mark_trial_notice_sent(telegram_id: int, notice: str) -> None:
+    column = _TRIAL_NOTICE_COLUMNS.get(str(notice))
+    if column is None:
+        raise ValueError(f"Unknown demo notice: {notice}")
+    now_text = _dt_to_db(_utc_now()) or ""
+    init_subscription_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO trial_notice_state (telegram_id, updated_at)
+            VALUES (?, ?)
+            """,
+            (int(telegram_id), now_text),
+        )
+        conn.execute(
+            f"""
+            UPDATE trial_notice_state
+            SET {column} = COALESCE({column}, ?), updated_at = ?
+            WHERE telegram_id = ?
+            """,
+            (now_text, now_text, int(telegram_id)),
+        )
+        conn.commit()
 
 
 def subscription_status_text(telegram_id: int) -> str:
@@ -1752,7 +2237,7 @@ def subscription_status_text(telegram_id: int) -> str:
     if until and until > now:
         if paid_until and paid_until == until:
             return f"✅ Подписка активна до {_fmt_dt(paid_until)}"
-        return f"🎁 Trial активен до {_fmt_dt(trial_until)}"
+        return f"🎁 Бесплатный демо-доступ активен до {_fmt_dt(trial_until)}"
     return "⛔ Подписка закончилась"
 
 
@@ -1765,7 +2250,7 @@ def subscription_full_text(telegram_id: int) -> str:
             "💎 <b>Моя подписка</b>\n\n"
             f"Telegram ID: <code>{telegram_id}</code>\n"
             f"Статус: {status}\n\n"
-            "Trial и дата оплаты для администратора не важны — доступ всегда открыт.\n\n"
+            "Демо и дата оплаты для администратора не важны — доступ всегда открыт.\n\n"
             "Команды администратора:\n"
             "• <code>/users</code> — пользователи\n"
             "• <code>/renewals</code> — очередь продлений и черновики\n"
@@ -1781,7 +2266,7 @@ def subscription_full_text(telegram_id: int) -> str:
         "💎 <b>Моя подписка</b>\n\n"
         f"Telegram ID: <code>{telegram_id}</code>\n"
         f"Статус: {status}\n"
-        f"Trial до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+        f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
         f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
         "Тарифы:\n"
         f"<b>{escape(SUBSCRIPTION_PLANS_TEXT)}</b>\n\n"
@@ -1917,8 +2402,13 @@ def set_trial_days(telegram_id: int, days: int) -> datetime:
     new_until = base + timedelta(days=max(1, int(days)))
     with db.connect() as conn:
         conn.execute(
-            "UPDATE subscriptions SET trial_until = ?, blocked = 0, updated_at = ? WHERE telegram_id = ?",
-            (_dt_to_db(new_until), _dt_to_db(now), int(telegram_id)),
+            """
+            UPDATE subscriptions
+            SET trial_started_at = COALESCE(trial_started_at, ?),
+                trial_until = ?, blocked = 0, updated_at = ?
+            WHERE telegram_id = ?
+            """,
+            (_dt_to_db(now), _dt_to_db(new_until), _dt_to_db(now), int(telegram_id)),
         )
         conn.commit()
     return new_until
@@ -2607,7 +3097,7 @@ def get_admin_stats() -> dict[str, int]:
         pending_receipts = conn.execute(
             "SELECT COUNT(*) FROM payment_requests WHERE status = 'pending_review'"
         ).fetchone()[0]
-    active = paid = trial = expired = blocked = 0
+    active = paid = trial = pending = expired = blocked = 0
     for r in rows:
         row = dict(r)
         if int(row.get("blocked") or 0) == 1:
@@ -2621,6 +3111,8 @@ def get_admin_stats() -> dict[str, int]:
                 paid += 1
             else:
                 trial += 1
+        elif not row.get("trial_started_at") and not row.get("trial_until") and not row.get("subscription_until"):
+            pending += 1
         else:
             expired += 1
     return {
@@ -2629,6 +3121,7 @@ def get_admin_stats() -> dict[str, int]:
         "active": active,
         "paid": paid,
         "trial": trial,
+        "pending": pending,
         "expired": expired,
         "blocked": blocked,
         "payments_today": int(payments_today or 0),
@@ -4115,6 +4608,14 @@ def save_claim_profile(telegram_id: int, profile: dict[str, Any]) -> None:
 
 
 init_subscription_tables()
+_demo_backfill_stats = backfill_demo_redemptions_from_existing_connections()
+logging.info(
+    "DEMO_R23_BACKFILL users=%s tokens=%s shops=%s decrypt_failed=%s",
+    _demo_backfill_stats["users"],
+    _demo_backfill_stats["tokens"],
+    _demo_backfill_stats["shops"],
+    _demo_backfill_stats["decrypt_failed"],
+)
 init_business_tables()
 init_subscription_automation_tables()
 init_payment_request_tables()
@@ -4199,7 +4700,7 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_ru": "🇷🇺 Русский",
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Админ-панель доступна только владельцу бота.",
-        "access_limited": "⛔ <b>Доступ ограничен</b>\n\nTrial или подписка закончились.\nВаш Uzum-токен и настройки сохранены — после продления всё снова заработает.\n\nПроверить подписку: <code>/my_subscription</code>\nОплата: <code>/subscribe</code>",
+        "access_limited": "⛔ <b>Доступ ограничен</b>\n\nБесплатный демо-доступ или подписка закончились.\nВаше подключение Uzum и настройки сохранены — после оплаты всё снова заработает.\n\nПроверить подписку: <code>/my_subscription</code>\nВыбрать тариф: <code>/subscribe</code>",
         "connect_first": "Сначала подключите Uzum API-токен: <code>/connect</code>",
         "connection_deleted": "✅ Подключение к Uzum API удалено. Можно подключить заново через <code>/connect</code>.",
         "token_instruction_title": "🔑 <b>Где взять Uzum Seller API-ключ</b>",
@@ -4217,7 +4718,7 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_ru": "🇷🇺 Русский",
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Admin panel faqat bot egasi uchun.",
-        "access_limited": "⛔ <b>Kirish cheklangan</b>\n\nTrial yoki obuna muddati tugagan.\nUzum tokeningiz va sozlamalaringiz saqlanadi — obuna uzaytirilgach hammasi yana ishlaydi.\n\nObunani tekshirish: <code>/my_subscription</code>\nTo‘lov: <code>/subscribe</code>",
+        "access_limited": "⛔ <b>Kirish cheklangan</b>\n\nBepul demo-kirish yoki obuna muddati tugagan.\nUzum ulanishi va sozlamalaringiz saqlangan — to‘lovdan keyin hammasi yana ishlaydi.\n\nObunani tekshirish: <code>/my_subscription</code>\nTarifni tanlash: <code>/subscribe</code>",
         "connect_first": "Avval Uzum API-kalitini ulang: <code>/connect</code>",
         "connection_deleted": "✅ Uzum API ulanishi o‘chirildi. Qayta ulash uchun <code>/connect</code> buyrug‘idan foydalaning.",
         "token_instruction_title": "🔑 <b>Uzum Seller API-kalitini qayerdan olish mumkin</b>",
@@ -4716,48 +5217,50 @@ MAIN_MENU_UZ_CONNECTED_ADMIN = ReplyKeyboardMarkup(
     input_field_placeholder="Bo‘limni tanlang",
 )
 
-# Trial menu deliberately exposes only the value promised for the free period.
-# Paid sections remain discoverable through one clear "full version" button.
+# Бесплатное демо показывает три доступные функции и отдельно объясняет,
+# какие возможности откроются после оплаты.
 TRIAL_MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="🌙 Утренний отчёт")],
-        [KeyboardButton(text="💎 Полная версия")],
+        [KeyboardButton(text="💰 Продажи сегодня")],
+        [KeyboardButton(text="🌙 Отчёт за вчера")],
+        [KeyboardButton(text="🔒 Остальные возможности")],
         [KeyboardButton(text="⚙️ Настройки")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Пробный период: продажи и утренний отчёт",
+    input_field_placeholder="Бесплатный демо-доступ",
 )
 
 TRIAL_MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="🌙 Ertalabki hisobot")],
-        [KeyboardButton(text="💎 To‘liq versiya")],
+        [KeyboardButton(text="💰 Bugungi savdo")],
+        [KeyboardButton(text="🌙 Kechagi hisobot")],
+        [KeyboardButton(text="🔒 Boshqa imkoniyatlar")],
         [KeyboardButton(text="⚙️ Sozlamalar")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Sinov: savdo va ertalabki hisobot",
+    input_field_placeholder="Bepul demo-kirish",
 )
 
 TRIAL_SALES_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Сегодня")],
+        [KeyboardButton(text="💰 Продажи сегодня")],
         [KeyboardButton(text="💸 Уведомления о продажах")],
-        [KeyboardButton(text="🌙 Утренний отчёт")],
-        [KeyboardButton(text="💎 Полная версия"), KeyboardButton(text="🏠 Главное")],
+        [KeyboardButton(text="🌙 Отчёт за вчера")],
+        [KeyboardButton(text="🔒 Остальные возможности"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Продажи в пробном периоде",
+    input_field_placeholder="Доступные функции демо",
 )
 
 TRIAL_SALES_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Bugun")],
+        [KeyboardButton(text="💰 Bugungi savdo")],
         [KeyboardButton(text="💸 Savdo xabarlari")],
-        [KeyboardButton(text="🌙 Ertalabki hisobot")],
-        [KeyboardButton(text="💎 To‘liq versiya"), KeyboardButton(text="🏠 Asosiy")],
+        [KeyboardButton(text="🌙 Kechagi hisobot")],
+        [KeyboardButton(text="🔒 Boshqa imkoniyatlar"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Sinov davridagi savdo",
+    input_field_placeholder="Demo uchun ochiq imkoniyatlar",
 )
 
 TRIAL_SETTINGS_MENU_RU = ReplyKeyboardMarkup(
@@ -4765,10 +5268,10 @@ TRIAL_SETTINGS_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="💸 Уведомления о продажах")],
         [KeyboardButton(text="🏪 Магазины"), KeyboardButton(text="🔐 Подключение Uzum")],
         [KeyboardButton(text="🌐 Язык"), KeyboardButton(text="ℹ️ Помощь")],
-        [KeyboardButton(text="💎 Полная версия"), KeyboardButton(text="🏠 Главное")],
+        [KeyboardButton(text="🔒 Остальные возможности"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Настройки пробного периода",
+    input_field_placeholder="Настройки демо-доступа",
 )
 
 TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
@@ -4776,10 +5279,32 @@ TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="💸 Savdo xabarlari")],
         [KeyboardButton(text="🏪 Do‘konlar"), KeyboardButton(text="🔐 Uzum ulanishi")],
         [KeyboardButton(text="🌐 Til"), KeyboardButton(text="ℹ️ Yordam")],
-        [KeyboardButton(text="💎 To‘liq versiya"), KeyboardButton(text="🏠 Asosiy")],
+        [KeyboardButton(text="🔒 Boshqa imkoniyatlar"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Sinov davri sozlamalari",
+    input_field_placeholder="Demo-kirish sozlamalari",
+)
+
+LIMITED_MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="💳 Выбрать тариф")],
+        [KeyboardButton(text="💎 Моя подписка")],
+        [KeyboardButton(text="🔐 Подключение Uzum"), KeyboardButton(text="🌐 Язык")],
+        [KeyboardButton(text="ℹ️ Помощь")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Выберите тариф для полного доступа",
+)
+
+LIMITED_MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="💳 Tarifni tanlash")],
+        [KeyboardButton(text="💎 Mening obunam")],
+        [KeyboardButton(text="🔐 Uzum ulanishi"), KeyboardButton(text="🌐 Til")],
+        [KeyboardButton(text="ℹ️ Yordam")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="To‘liq kirish uchun tarifni tanlang",
 )
 
 SALES_MENU_RU = ReplyKeyboardMarkup(
@@ -5081,21 +5606,26 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     lang = get_user_language(telegram_id)
     admin = is_admin(telegram_id)
     connected = _user_has_uzum_connection(telegram_id)
-    trial = bool(
-        telegram_id is not None
-        and subscription_access_level(int(telegram_id)) == "trial"
+    access_level = (
+        subscription_access_level(int(telegram_id))
+        if telegram_id is not None
+        else "pending"
     )
 
     if lang == "uz":
         if connected:
-            if trial:
+            if access_level == "trial":
                 return TRIAL_MAIN_MENU_UZ_CONNECTED
+            if access_level in {"pending", "expired", "blocked"}:
+                return LIMITED_MAIN_MENU_UZ_CONNECTED
             return MAIN_MENU_UZ_CONNECTED_ADMIN if admin else MAIN_MENU_UZ_CONNECTED
         return MAIN_MENU_UZ_ADMIN if admin else MAIN_MENU_UZ
 
     if connected:
-        if trial:
+        if access_level == "trial":
             return TRIAL_MAIN_MENU_RU_CONNECTED
+        if access_level in {"pending", "expired", "blocked"}:
+            return LIMITED_MAIN_MENU_RU_CONNECTED
         return MAIN_MENU_RU_CONNECTED_ADMIN if admin else MAIN_MENU_RU_CONNECTED
     return MAIN_MENU_RU_ADMIN if admin else MAIN_MENU_RU
 
@@ -5123,8 +5653,12 @@ def report_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
-    if telegram_id is not None and subscription_access_level(int(telegram_id)) == "trial":
-        return TRIAL_SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SETTINGS_MENU_RU
+    if telegram_id is not None:
+        level = subscription_access_level(int(telegram_id))
+        if level == "trial":
+            return TRIAL_SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SETTINGS_MENU_RU
+        if level in {"pending", "expired", "blocked"} and _user_has_uzum_connection(telegram_id):
+            return LIMITED_MAIN_MENU_UZ_CONNECTED if get_user_language(telegram_id) == "uz" else LIMITED_MAIN_MENU_RU_CONNECTED
     return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
 
 
@@ -5538,18 +6072,36 @@ async def paged_list_callback(callback: CallbackQuery) -> None:
 def subscription_status_text(telegram_id: int) -> str:
     row = ensure_subscription(telegram_id)
     lang = get_user_language(telegram_id)
+    level = subscription_access_level(telegram_id)
     if is_admin(telegram_id):
         return "👑 Admin kirish: cheklovsiz" if lang == "uz" else "👑 Админ-доступ: без ограничений"
     if int(row.get("blocked") or 0) == 1:
         return "⛔ Foydalanuvchi bloklangan" if lang == "uz" else "⛔ Пользователь заблокирован"
-    now = _utc_now()
-    trial_until = _dt_from_db(row.get("trial_until"))
+    if level == "pending":
+        return (
+            "🎁 Bepul demo-kirish do‘kon ulangandan keyin boshlanadi"
+            if lang == "uz"
+            else "🎁 Бесплатный демо-доступ начнётся после подключения магазина"
+        )
     paid_until = _dt_from_db(row.get("subscription_until"))
-    until = subscription_active_until(row)
-    if until and until > now:
-        if paid_until and paid_until == until:
-            return (f"✅ Obuna {_fmt_dt(paid_until)} gacha faol" if lang == "uz" else f"✅ Подписка активна до {_fmt_dt(paid_until)}")
-        return (f"🎁 Trial {_fmt_dt(trial_until)} gacha faol" if lang == "uz" else f"🎁 Trial активен до {_fmt_dt(trial_until)}")
+    if level == "paid":
+        return (
+            f"✅ Obuna {_fmt_dt(paid_until)} gacha faol"
+            if lang == "uz"
+            else f"✅ Подписка активна до {_fmt_dt(paid_until)}"
+        )
+    if level == "trial":
+        return (
+            f"🎁 Cheklangan bepul demo · qoldi {demo_remaining_text(telegram_id, lang)}"
+            if lang == "uz"
+            else f"🎁 Ограниченный бесплатный демо-доступ · осталось {demo_remaining_text(telegram_id, lang)}"
+        )
+    if row.get("trial_started_at") or row.get("trial_until"):
+        return (
+            "⛔ Bepul demo-kirish tugagan"
+            if lang == "uz"
+            else "⛔ Бесплатный демо-доступ закончился"
+        )
     return "⛔ Obuna muddati tugagan" if lang == "uz" else "⛔ Подписка закончилась"
 
 
@@ -5557,6 +6109,7 @@ def subscription_full_text(telegram_id: int) -> str:
     row = ensure_subscription(telegram_id)
     status = subscription_status_text(telegram_id)
     lang = get_user_language(telegram_id)
+    level = subscription_access_level(telegram_id)
 
     if is_admin(telegram_id):
         if lang == "uz":
@@ -5564,7 +6117,7 @@ def subscription_full_text(telegram_id: int) -> str:
                 "💎 <b>Mening obunam</b>\n\n"
                 f"Telegram ID: <code>{telegram_id}</code>\n"
                 f"Holat: {status}\n\n"
-                "Admin uchun trial va to‘lov sanasi muhim emas — kirish doim ochiq.\n\n"
+                "Admin uchun demo va to‘lov sanasi muhim emas — kirish doim ochiq.\n\n"
                 "Admin buyruqlari:\n"
                 "• <code>/admin</code> — admin panel\n"
                 "• <code>/users</code> — foydalanuvchilar\n"
@@ -5579,7 +6132,7 @@ def subscription_full_text(telegram_id: int) -> str:
             "💎 <b>Моя подписка</b>\n\n"
             f"Telegram ID: <code>{telegram_id}</code>\n"
             f"Статус: {status}\n\n"
-            "Trial и дата оплаты для администратора не важны — доступ всегда открыт.\n\n"
+            "Демо и дата оплаты для администратора не важны — доступ всегда открыт.\n\n"
             "Команды администратора:\n"
             "• <code>/admin</code> — админ-панель\n"
             "• <code>/users</code> — пользователи\n"
@@ -5592,13 +6145,24 @@ def subscription_full_text(telegram_id: int) -> str:
         )
 
     if lang == "uz":
+        demo_line = (
+            f"Demo tugash vaqti: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+            if row.get("trial_until")
+            else "Demo do‘kon ulangandan keyin boshlanadi.\n"
+        )
+        access_note = (
+            "Ulanish va sozlamalar saqlangan. To‘liq kirish uchun tarifni tanlang.\n\n"
+            if level == "expired"
+            else ""
+        )
         return (
             "💎 <b>Mening obunam</b>\n\n"
             f"Telegram ID: <code>{telegram_id}</code>\n"
             f"Holat: {status}\n"
-            f"Trial tugash vaqti: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+            f"{demo_line}"
             f"To‘langan muddat: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
-            "🎁 Trialda: bugungi savdo, yangi savdo xabarlari va ertalabki hisobot.\n"
+            f"{access_note}"
+            "🎁 Bepul demoda: bugungi savdo, savdo xabarlari va kechagi hisobot.\n"
             "💎 To‘liq obunada: botning barcha imkoniyatlari.\n\n"
             "Tariflar:\n"
             f"<b>{escape(SUBSCRIPTION_PLANS_TEXT_UZ)}</b>\n\n"
@@ -5608,13 +6172,24 @@ def subscription_full_text(telegram_id: int) -> str:
             "API-kalitni almashtirish: <code>/reconnect</code>\n"
             "API-kalitni o‘chirish: <code>/disconnect</code>"
         )
+    demo_line = (
+        f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+        if row.get("trial_until")
+        else "Демо начнётся после подключения магазина.\n"
+    )
+    access_note = (
+        "Подключение и настройки сохранены. Для полного доступа выберите тариф.\n\n"
+        if level == "expired"
+        else ""
+    )
     return (
         "💎 <b>Моя подписка</b>\n\n"
         f"Telegram ID: <code>{telegram_id}</code>\n"
         f"Статус: {status}\n"
-        f"Trial до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+        f"{demo_line}"
         f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
-        "🎁 В trial: продажи за сегодня, уведомления о новых продажах и утренний отчёт.\n"
+        f"{access_note}"
+        "🎁 В бесплатном демо: продажи за сегодня, уведомления о продажах и отчёт за вчера.\n"
         "💎 В полной подписке: все функции бота.\n\n"
         "Тарифы:\n"
         f"<b>{escape(SUBSCRIPTION_PLANS_TEXT)}</b>\n\n"
@@ -5883,22 +6458,51 @@ TRIAL_ALLOWED_COMMANDS = frozenset(
     }
 )
 
-TRIAL_ALLOWED_BUTTONS = frozenset(
+LIMITED_ALLOWED_COMMANDS = frozenset(
     {
-        "💰 Продажи",
-        "💰 Savdo",
-        "📊 Сегодня",
-        "📊 Bugun",
-        "🌙 Утренний отчёт",
-        "🌙 Ertalabki hisobot",
-        "💸 Уведомления о продажах",
-        "💸 Savdo xabarlari",
+        "start",
+        "help",
+        "menu",
+        "cancel",
+        "status",
+        "connect_shop",
+        "staff_connect",
+        "addshop",
+        "connect",
+        "reconnect",
+        "disconnect",
+        "pinguzum",
+        "shops",
+        "setshop",
+        "language",
+        "lang",
+        "til",
+        "video",
+        "api_video",
+        "instruction",
+        "api_token",
+        "token_help",
+        "how_token",
+        "security",
+        "privacy",
+        "support",
+        "subscribe",
+        "my_payments",
+        "my_subscription",
+        "subscription",
+    }
+)
+
+LIMITED_ALLOWED_BUTTONS = frozenset(
+    {
         "💎 Полная версия",
         "💎 To‘liq versiya",
         "💎 Подписка",
         "💎 Obuna",
-        "⚙️ Настройки",
-        "⚙️ Sozlamalar",
+        "💎 Моя подписка",
+        "💎 Mening obunam",
+        "💳 Выбрать тариф",
+        "💳 Tarifni tanlash",
         "⬅️ Настройки",
         "⬅️ Sozlamalar",
         "🏠 Главное",
@@ -5933,67 +6537,251 @@ TRIAL_ALLOWED_BUTTONS = frozenset(
     }
 )
 
+TRIAL_ALLOWED_BUTTONS = LIMITED_ALLOWED_BUTTONS | frozenset(
+    {
+        "💰 Продажи",
+        "💰 Savdo",
+        "💰 Продажи сегодня",
+        "💰 Bugungi savdo",
+        "📊 Сегодня",
+        "📊 Bugun",
+        "🌙 Утренний отчёт",
+        "🌙 Ertalabki hisobot",
+        "🌙 Отчёт за вчера",
+        "🌙 Kechagi hisobot",
+        "💸 Уведомления о продажах",
+        "💸 Savdo xabarlari",
+        "🔒 Остальные возможности",
+        "🔒 Boshqa imkoniyatlar",
+        "⚙️ Настройки",
+        "⚙️ Sozlamalar",
+    }
+)
+
 TRIAL_ALLOWED_CALLBACK_PREFIXES = (
     "set_lang:",
     "shop_select:",
     "payplan:",
     "paycancel:",
     "salesmode:",
+    "demo:",
 )
+
+LIMITED_ALLOWED_CALLBACK_PREFIXES = (
+    "set_lang:",
+    "shop_select:",
+    "payplan:",
+    "paycancel:",
+    "demo:",
+)
+
+
+def demo_capabilities_markup(lang: str) -> InlineKeyboardMarkup:
+    if normalize_lang(lang) == "uz":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💎 To‘liq obuna", callback_data="demo:full")],
+                [InlineKeyboardButton(text="💳 Tarifni tanlash", callback_data="demo:plans")],
+                [InlineKeyboardButton(text="⬅️ Orqaga", callback_data="demo:back")],
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💎 Полная подписка", callback_data="demo:full")],
+            [InlineKeyboardButton(text="💳 Выбрать тариф", callback_data="demo:plans")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="demo:back")],
+        ]
+    )
+
+
+def _locked_feature_description(event: Message | CallbackQuery, lang: str) -> str:
+    source = ""
+    if isinstance(event, Message):
+        source = str(event.text or "")
+    elif isinstance(event, CallbackQuery):
+        source = str(event.data or "")
+    source = source.lower()
+
+    if any(value in source for value in ("прибыл", "profit", "foyda")):
+        return (
+            "🔒 <b>30 kunlik foyda</b>\nBot tushum, Uzum to‘lovi, tannarx, "
+            "soliq, xarajat va yakuniy sof foydani alohida hisoblaydi."
+            if lang == "uz"
+            else "🔒 <b>Прибыль за 30 дней</b>\nБот отдельно рассчитает выручку, "
+            "выплату Uzum, себестоимость, налог, расходы и итоговую чистую прибыль."
+        )
+    if any(value in source for value in ("склад", "остат", "stock", "ombor", "qoldiq")):
+        return (
+            "🔒 <b>Ombor va yetkazish prognozi</b>\nBot FBO/FBS qoldiqlarini, "
+            "tugayotgan tovarlarni va qancha kunlik zaxira qolganini ko‘rsatadi."
+            if lang == "uz"
+            else "🔒 <b>Склад и прогноз поставки</b>\nБот покажет остатки FBO/FBS, "
+            "заканчивающиеся товары и на сколько дней хватит запаса."
+        )
+    if any(value in source for value in ("потер", "брак", "claim", "loss", "defect", "yo‘q", "brak")):
+        return (
+            "🔒 <b>Yo‘qotish, brak va pretenziya</b>\nBot alohida reyestrlar "
+            "tayyorlaydi va sotuvchi ma’lumotlari bilan PDF pretenziyani to‘ldiradi."
+            if lang == "uz"
+            else "🔒 <b>Потери, брак и претензии</b>\nБот сформирует отдельные реестры "
+            "и заполнит PDF-претензию сохранёнными реквизитами продавца."
+        )
+    if any(value in source for value in ("excel", "pdf", "отч", "report", "hisobot")):
+        return (
+            "🔒 <b>PDF va Excel hisobotlar</b>\nBot savdo, foyda, ombor va "
+            "muammolar bo‘yicha sodda, tayyor fayllarni yaratadi."
+            if lang == "uz"
+            else "🔒 <b>PDF и Excel</b>\nБот создаст простые готовые файлы по продажам, "
+            "прибыли, складу и проблемным товарам."
+        )
+    if any(value in source for value in ("отмен", "возврат", "cancel", "return", "bekor", "qaytar")):
+        return (
+            "🔒 <b>Bekor qilish va qaytarishlar</b>\nBot ularni alohida ko‘rsatadi; "
+            "bu bo‘lim hech qanday buyurtmani bekor qilmaydi."
+            if lang == "uz"
+            else "🔒 <b>Отмены и возвраты</b>\nБот покажет их отдельным отчётом; "
+            "этот раздел сам ничего не отменяет."
+        )
+    return ""
+
+
+def demo_capabilities_text(
+    telegram_id: int,
+    *,
+    event: Message | CallbackQuery | None = None,
+) -> str:
+    lang = get_user_language(telegram_id)
+    specific = _locked_feature_description(event, lang) if event is not None else ""
+    if lang == "uz":
+        details = (
+            "✅ <b>Hozir ochiq</b>\n"
+            "• bugungi savdo\n"
+            "• savdo xabarlari\n"
+            "• kechagi qisqa hisobot\n\n"
+            "🔒 <b>To‘liq obunada ochiladi</b>\n"
+            "• 7 va 30 kunlik savdo\n"
+            "• foyda, xarajat va tannarx\n"
+            "• qoldiq va yetkazish prognozi\n"
+            "• bekor qilish va qaytarishlar\n"
+            "• yo‘qotish, brak va tayyor pretenziyalar\n"
+            "• PDF va Excel\n"
+            "• avtomatik hisobotlar\n"
+            "• bir nechta do‘kon bo‘yicha tahlil\n"
+            "• veb-kabinet"
+        )
+    else:
+        details = (
+            "✅ <b>Доступно сейчас</b>\n"
+            "• продажи за сегодня\n"
+            "• уведомления о продажах\n"
+            "• краткий отчёт за вчера\n\n"
+            "🔒 <b>Откроется после оплаты</b>\n"
+            "• продажи за 7 и 30 дней\n"
+            "• прибыль, расходы и себестоимость\n"
+            "• остатки и прогноз поставки\n"
+            "• отмены и возвраты\n"
+            "• потери, брак и готовые претензии\n"
+            "• PDF и Excel\n"
+            "• автоматические отчёты\n"
+            "• аналитика по нескольким магазинам\n"
+            "• веб-кабинет"
+        )
+    return "\n\n".join(
+        part
+        for part in (
+            demo_status_banner(telegram_id, lang),
+            specific,
+            details,
+        )
+        if part
+    )
 
 
 async def send_trial_premium_locked(
     event: Message | CallbackQuery,
     telegram_id: int,
 ) -> None:
-    """Show one consistent, actionable upgrade screen to a trial user."""
+    """Show one clear comparison and, where possible, a feature explanation."""
     lang = get_user_language(telegram_id)
-    if lang == "uz":
-        text = (
-            "🔒 <b>Bu funksiya to‘liq obunada mavjud</b>\n\n"
-            f"{TRIAL_DAYS} kunlik sinovda quyidagilar ochiq:\n"
-            "✅ bugungi savdolar\n"
-            "✅ yangi savdolar haqida xabarlar\n"
-            "✅ ertalabki hisobot\n\n"
-            "To‘liq obunada ombor, FBO/FBS tahlili, foyda, Excel, "
-            "yo‘qotishlar, bekor qilishlar, avtohisobotlar va boshqa imkoniyatlar ochiladi.\n\n"
-            "Tarifni tanlang 👇"
-        )
-        alert = "Bu funksiya faqat to‘liq obunada mavjud"
-    else:
-        text = (
-            "🔒 <b>Эта функция доступна в полной подписке</b>\n\n"
-            f"В пробном периоде на {TRIAL_DAYS} дня доступны:\n"
-            "✅ продажи за сегодня\n"
-            "✅ уведомления о новых продажах\n"
-            "✅ утренний отчёт\n\n"
-            "Полная подписка открывает склад, аналитику FBO/FBS, прибыль, Excel, "
-            "потери, отмены, автоотчёты и остальные функции.\n\n"
-            "Выберите тариф 👇"
-        )
-        alert = "Функция доступна только в полной подписке"
+    text = demo_capabilities_text(telegram_id, event=event)
+    alert = (
+        "Bu funksiya to‘liq obunada mavjud"
+        if lang == "uz"
+        else "Эта функция доступна в полной подписке"
+    )
 
     if isinstance(event, CallbackQuery):
         await event.answer(alert, show_alert=True)
         if event.message:
-            await event.message.answer(text, reply_markup=payment_plan_markup(lang))
+            await event.message.answer(text, reply_markup=demo_capabilities_markup(lang))
         return
-    await event.answer(text, reply_markup=payment_plan_markup(lang))
+    await event.answer(text, reply_markup=demo_capabilities_markup(lang))
+
+
+async def send_limited_access_screen(
+    event: Message | CallbackQuery,
+    telegram_id: int,
+) -> None:
+    lang = get_user_language(telegram_id)
+    level = subscription_access_level(telegram_id)
+    if level == "pending":
+        text = (
+            "🎁 <b>Bepul demo-kirish hali boshlanmadi</b>\n\n"
+            "Uzum do‘konini ulang. Muvaffaqiyatli tekshiruvdan keyin 3 kunlik "
+            "cheklangan demo avtomatik boshlanadi."
+            if lang == "uz"
+            else "🎁 <b>Бесплатный демо-доступ ещё не начался</b>\n\n"
+            "Подключите магазин Uzum. После успешной проверки автоматически "
+            "начнутся 3 дня ограниченного демо-доступа."
+        )
+        markup: Any = main_menu_for_user(telegram_id)
+    elif level == "blocked":
+        text = (
+            "⛔ Kirish administrator tomonidan bloklangan. Yordamga yozing: /support"
+            if lang == "uz"
+            else "⛔ Доступ заблокирован администратором. Напишите в поддержку: /support"
+        )
+        markup = main_menu_for_user(telegram_id)
+    else:
+        text = tr_user(telegram_id, "access_limited")
+        markup = payment_plan_markup(lang)
+
+    if isinstance(event, CallbackQuery):
+        await event.answer(
+            "Kirish cheklangan" if lang == "uz" else "Доступ ограничен",
+            show_alert=True,
+        )
+        if event.message:
+            await event.message.answer(text, reply_markup=markup)
+        return
+    await event.answer(text, reply_markup=markup)
 
 
 class TrialFeatureMiddleware(BaseMiddleware):
-    """Prevent stale keyboards and direct commands from bypassing trial limits."""
+    """Keep stale buttons from bypassing demo or expired-access limits."""
 
     async def __call__(self, handler: Any, event: Any, data: dict[str, Any]) -> Any:
         user = getattr(event, "from_user", None)
-        if user is None or subscription_access_level(int(user.id)) != "trial":
+        if user is None:
+            return await handler(event, data)
+        telegram_id = int(user.id)
+        level = subscription_access_level(telegram_id)
+        if level in {"admin", "paid"}:
             return await handler(event, data)
 
         if isinstance(event, CallbackQuery):
             callback_data = str(event.data or "")
-            if callback_data.startswith(TRIAL_ALLOWED_CALLBACK_PREFIXES):
+            allowed_prefixes = (
+                TRIAL_ALLOWED_CALLBACK_PREFIXES
+                if level == "trial"
+                else LIMITED_ALLOWED_CALLBACK_PREFIXES
+            )
+            if callback_data.startswith(allowed_prefixes):
                 return await handler(event, data)
-            await send_trial_premium_locked(event, int(user.id))
+            if level == "trial":
+                await send_trial_premium_locked(event, telegram_id)
+            else:
+                await send_limited_access_screen(event, telegram_id)
             return None
 
         if not isinstance(event, Message):
@@ -6014,12 +6802,26 @@ class TrialFeatureMiddleware(BaseMiddleware):
 
         if text.startswith("/"):
             command = text.split(maxsplit=1)[0].split("@", 1)[0].lstrip("/").lower()
-            if command in TRIAL_ALLOWED_COMMANDS:
+            allowed_commands = (
+                TRIAL_ALLOWED_COMMANDS
+                if level == "trial"
+                else LIMITED_ALLOWED_COMMANDS
+            )
+            if command in allowed_commands:
                 return await handler(event, data)
-        elif text in TRIAL_ALLOWED_BUTTONS:
-            return await handler(event, data)
+        else:
+            allowed_buttons = (
+                TRIAL_ALLOWED_BUTTONS
+                if level == "trial"
+                else LIMITED_ALLOWED_BUTTONS
+            )
+            if text in allowed_buttons:
+                return await handler(event, data)
 
-        await send_trial_premium_locked(event, int(user.id))
+        if level == "trial":
+            await send_trial_premium_locked(event, telegram_id)
+        else:
+            await send_limited_access_screen(event, telegram_id)
         return None
 
 
@@ -6084,13 +6886,21 @@ def get_uzum_for_user(telegram_id: int) -> UzumClient | None:
     if not encrypted:
         return None
     token = cipher.decrypt(encrypted)
-    return UzumClient(token, UZUM_API_BASE_URL)
+    return UzumClient(
+        token,
+        UZUM_API_BASE_URL,
+        language=get_user_language(telegram_id),
+    )
 
 
-def get_staff_uzum_client() -> UzumClient | None:
+def get_staff_uzum_client(language: str = "ru") -> UzumClient | None:
     if not STAFF_CONNECT_ENABLED or not STAFF_UZUM_TOKEN:
         return None
-    return UzumClient(STAFF_UZUM_TOKEN, UZUM_API_BASE_URL)
+    return UzumClient(
+        STAFF_UZUM_TOKEN,
+        UZUM_API_BASE_URL,
+        language=language,
+    )
 
 
 def _shop_id_from_obj(shop: Any) -> int | None:
@@ -6160,10 +6970,11 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             )
         return
 
-    if not await require_active_subscription(message, telegram_id):
+    if subscription_access_level(telegram_id) == "blocked":
+        await send_limited_access_screen(message, telegram_id)
         return
 
-    staff_client = get_staff_uzum_client()
+    staff_client = get_staff_uzum_client(lang)
     if staff_client is None:
         await message.answer(
             "⚠️ Простой способ подключения пока не настроен.\n\n"
@@ -6202,6 +7013,12 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
 
         encrypted = cipher.encrypt(STAFF_UZUM_TOKEN)
         db.save_connection(telegram_id, encrypted, [shop_obj or _fallback_shop_obj(shop_id)])
+        demo_activation = activate_demo_after_connection(
+            telegram_id,
+            STAFF_UZUM_TOKEN,
+            [shop_obj or _fallback_shop_obj(shop_id)],
+            shared_token_scope=f"staff-shop:{shop_id}",
+        )
         try:
             db.set_default_shop_id(telegram_id, shop_id)
         except Exception:
@@ -6215,17 +7032,27 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             text_ok = (
                 "✅ <b>Do‘kon ulandi</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Xodim orqali kirish tasdiqlandi.\n\n"
-                "Boshlash uchun <b>🏠 Do‘kon holati</b> tugmasini bosing."
+                "Xodim orqali kirish tasdiqlandi."
             )
         else:
             text_ok = (
                 "✅ <b>Магазин подключён</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Доступ через сотрудника подтверждён.\n\n"
-                "Для начала нажмите <b>🏠 Обзор магазина</b>."
+                "Доступ через сотрудника подтверждён."
+            )
+        if demo_activation["status"] == "active":
+            text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
+        elif demo_activation["status"] in {"already_used", "expired"}:
+            text_ok += (
+                "\n\n⛔ Demo qayta berilmaydi. Tarifni tanlang: /subscribe"
+                if lang == "uz"
+                else "\n\n⛔ Демо повторно не выдаётся. Выберите тариф: /subscribe"
             )
         await message.answer(text_ok, reply_markup=menu_for_message(message))
+        if demo_activation.get("started"):
+            mark_trial_notice_sent(telegram_id, "connected")
+        elif demo_activation["status"] in {"already_used", "expired"}:
+            mark_trial_notice_sent(telegram_id, "expired")
         await notify_admins_staff_shop_connected(message, telegram_id, shop_id)
 
     except Exception as e:
@@ -6560,7 +7387,12 @@ async def load_sku_rows(
     products = await load_products(
         client, shop_id, search_query=search_query, max_pages=max_pages, page_size=100
     )
-    return _normalize_current_stock_rows(flatten_sku_rows(products))
+    return _normalize_current_stock_rows(
+        flatten_sku_rows(
+            products,
+            lang=getattr(client, "language", "ru"),
+        )
+    )
 
 
 UZUM_SKU_FINANCE_CACHE_SECONDS = max(
@@ -6738,7 +7570,11 @@ async def connect_token(
         return
 
     try:
-        client = UzumClient(token, UZUM_API_BASE_URL)
+        client = UzumClient(
+            token,
+            UZUM_API_BASE_URL,
+            language=get_user_language(telegram_id),
+        )
         data = await client.get_shops()
         shops = extract_items(data)
         if not shops:
@@ -6757,6 +7593,11 @@ async def connect_token(
 
         encrypted = cipher.encrypt(token)
         default_shop_id = db.save_connection(telegram_id, encrypted, shops)
+        demo_activation = activate_demo_after_connection(
+            telegram_id,
+            token,
+            shops,
+        )
 
         try:
             await message.delete()
@@ -6764,16 +7605,61 @@ async def connect_token(
             pass
 
         lang = get_user_language(telegram_id)
+        if demo_activation["status"] == "active":
+            demo_word = (
+                "boshlandi"
+                if demo_activation.get("started")
+                else "davom etmoqda"
+            )
+            if lang == "uz":
+                access_text = (
+                    f"\n\n{demo_status_banner(telegram_id, lang)}\n"
+                    f"Demo {demo_word}; tugash vaqti: "
+                    f"<b>{_fmt_dt(demo_activation.get('trial_until'))}</b>\n\n"
+                    "Hozir ochiq:\n"
+                    "• 💰 bugungi savdo\n"
+                    "• 💸 savdo xabarlari\n"
+                    "• 🌙 kechagi hisobot"
+                )
+            else:
+                demo_word = (
+                    "запущен"
+                    if demo_activation.get("started")
+                    else "продолжается"
+                )
+                access_text = (
+                    f"\n\n{demo_status_banner(telegram_id, lang)}\n"
+                    f"Демо-доступ {demo_word}; закончится: "
+                    f"<b>{_fmt_dt(demo_activation.get('trial_until'))}</b>\n\n"
+                    "Сейчас открыты:\n"
+                    "• 💰 продажи за сегодня\n"
+                    "• 💸 уведомления о продажах\n"
+                    "• 🌙 отчёт за вчера"
+                )
+        elif demo_activation["status"] in {"already_used", "expired"}:
+            access_text = (
+                "\n\n⛔ <b>Bepul demo-kirish qayta berilmaydi</b>\n"
+                "Bu Telegram akkaunti, API-kalit yoki do‘kon uchun demo avval ishlatilgan. "
+                "Ulanish va sozlamalar saqlandi; to‘liq kirish uchun tarifni tanlang."
+                if lang == "uz"
+                else "\n\n⛔ <b>Бесплатный демо-доступ повторно не выдаётся</b>\n"
+                "Для этого Telegram-аккаунта, API-ключа или магазина демо уже использовалось. "
+                "Подключение и настройки сохранены; для полного доступа выберите тариф."
+            )
+        else:
+            access_text = (
+                "\n\n✅ To‘liq obuna faol — barcha imkoniyatlar ochiq."
+                if lang == "uz"
+                else "\n\n✅ Полная подписка активна — все возможности открыты."
+            )
+
         if lang == "uz":
             text_ok = (
                 "✅ <b>Do‘kon ulandi</b>\n\n"
                 f"Topilgan do‘konlar: <b>{len(shops)}</b>\n"
                 "Faol do‘kon: "
                 + (f"<code>{default_shop_id}</code>" if default_shop_id else "tanlanmagan")
-                + "\n\nTayyor. Boshlash uchun:\n"
-                "🏠 <b>Do‘kon holati</b> — asosiy raqamlar\n"
-                "🚨 <b>Hozir muhim</b> — birinchi navbatdagi muammolar\n"
-                "💰 <b>Savdo</b> va 📦 <b>Ombor</b> — batafsil ma’lumot"
+                + access_text
             )
         else:
             text_ok = (
@@ -6781,12 +7667,13 @@ async def connect_token(
                 f"Найдено магазинов: <b>{len(shops)}</b>\n"
                 "Активный магазин: "
                 + (f"<code>{default_shop_id}</code>" if default_shop_id else "не выбран")
-                + "\n\nГотово. Начните с разделов:\n"
-                "🏠 <b>Обзор магазина</b> — главные цифры\n"
-                "🚨 <b>Важно сейчас</b> — проблемы в первую очередь\n"
-                "💰 <b>Продажи</b> и 📦 <b>Склад</b> — подробности"
+                + access_text
             )
         await message.answer(text_ok, reply_markup=menu_for_message(message))
+        if demo_activation.get("started"):
+            mark_trial_notice_sent(telegram_id, "connected")
+        elif demo_activation["status"] in {"already_used", "expired"}:
+            mark_trial_notice_sent(telegram_id, "expired")
         if state:
             await state.clear()
     except Exception as e:
@@ -6885,6 +7772,9 @@ def _web_subscription_payload(telegram_id: int) -> tuple[str, str | None]:
     elif trial_until and trial_until > now:
         state = "trial"
         until = trial_until
+    elif not trial_until and not paid_until:
+        state = "pending"
+        until = None
     else:
         state = "expired"
         until = max(
@@ -7079,23 +7969,49 @@ async def start(message: Message) -> None:
     ensure_subscription(telegram_id)
     lang = get_user_language(telegram_id)
     is_connected = db.has_uzum_connection(telegram_id)
+    demo_started_on_saved_connection = False
+    if is_connected and subscription_access_level(telegram_id) == "pending":
+        # Compatibility for a very old installation that already has a
+        # verified saved connection but no subscription dates yet.
+        try:
+            encrypted = db.get_encrypted_token(telegram_id)
+            saved_shops = [
+                dict(row) if not isinstance(row, dict) else row
+                for row in (db.list_shops(telegram_id) or [])
+            ]
+            default_shop_id = db.get_default_shop_id(telegram_id)
+            if not saved_shops and default_shop_id is not None:
+                saved_shops = [_fallback_shop_obj(int(default_shop_id))]
+            if encrypted and saved_shops:
+                activation = activate_demo_after_connection(
+                    telegram_id,
+                    cipher.decrypt(encrypted),
+                    saved_shops,
+                )
+                demo_started_on_saved_connection = bool(activation.get("started"))
+        except Exception:
+            logging.exception(
+                "Saved connection demo migration failed user=%s",
+                telegram_id,
+            )
     connected = "✅ подключён" if is_connected else "❌ не подключён"
     if lang == "uz":
         connected = "✅ ulangan" if is_connected else "❌ ulanmagan"
     sub_line = subscription_status_text(telegram_id)
-    trial = subscription_access_level(telegram_id) == "trial"
+    access_level = subscription_access_level(telegram_id)
 
     if lang == "uz":
         if is_connected:
-            if trial:
+            if access_level == "trial":
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
-                    f"Do‘kon: {connected}\nKirish: {sub_line}\n\n"
-                    "🎁 <b>Sinov davrida ochiq:</b>\n"
-                    "💰 bugungi savdolar\n💸 yangi savdo xabarlari\n🌙 ertalabki hisobot\n\n"
+                    f"Do‘kon: {connected}\n\n"
+                    f"{demo_status_banner(telegram_id, lang)}\n\n"
+                    "Hozir ochiq:\n"
+                    "💰 bugungi savdo\n💸 savdo xabarlari\n🌙 kechagi hisobot\n\n"
                     "Kerakli tugmani pastdan bosing 👇"
                 )
-            else:
+            elif access_level in {"admin", "paid"}:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Do‘kon: {connected}\n"
@@ -7106,6 +8022,13 @@ async def start(message: Message) -> None:
                     "💰 <b>Savdo</b> va 📦 <b>Ombor</b> — kundalik ishlar\n\n"
                     "Kerakli tugmani pastdan bosing 👇"
                 )
+            else:
+                text = (
+                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    f"Do‘kon: {connected}\nKirish: {sub_line}\n\n"
+                    "Uzum ulanishi va barcha sozlamalar saqlangan. "
+                    "To‘liq kirish uchun tarifni tanlang 👇"
+                )
         else:
             text = (
                 "👋 <b>Seller.pro.uz</b>\n\n"
@@ -7115,19 +8038,25 @@ async def start(message: Message) -> None:
                 "<b>Boshlash juda oson:</b>\n"
                 "1. <b>🎥 Qanday ulash kerak</b> — qisqa videoni ko‘ring\n"
                 "2. <b>🔌 Do‘konni ulash</b> — API-kalitni yuboring\n\n"
-                "Qolgan bo‘limlar ulanishdan keyin avtomatik ochiladi."
+                + (
+                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik cheklangan bepul demo boshlanadi:\n"
+                    "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
+                    if access_level == "pending"
+                    else "Bepul demo avval ishlatilgan. Ulanishdan keyin to‘liq kirish uchun tarifni tanlang."
+                )
             )
     else:
         if is_connected:
-            if trial:
+            if access_level == "trial":
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
-                    f"Магазин: {connected}\nДоступ: {sub_line}\n\n"
-                    "🎁 <b>В пробном периоде открыты:</b>\n"
-                    "💰 продажи за сегодня\n💸 уведомления о новых продажах\n🌙 утренний отчёт\n\n"
+                    f"Магазин: {connected}\n\n"
+                    f"{demo_status_banner(telegram_id, lang)}\n\n"
+                    "Сейчас открыты:\n"
+                    "💰 продажи за сегодня\n💸 уведомления о продажах\n🌙 отчёт за вчера\n\n"
                     "Нажмите нужную кнопку внизу 👇"
                 )
-            else:
+            elif access_level in {"admin", "paid"}:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Магазин: {connected}\n"
@@ -7138,6 +8067,13 @@ async def start(message: Message) -> None:
                     "💰 <b>Продажи</b> и 📦 <b>Склад</b> — ежедневная работа\n\n"
                     "Нажмите нужную кнопку внизу 👇"
                 )
+            else:
+                text = (
+                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    f"Магазин: {connected}\nДоступ: {sub_line}\n\n"
+                    "Подключение Uzum и все настройки сохранены. "
+                    "Для полного доступа выберите тариф 👇"
+                )
         else:
             text = (
                 "👋 <b>Seller.pro.uz</b>\n\n"
@@ -7147,15 +8083,25 @@ async def start(message: Message) -> None:
                 "<b>Начать очень просто:</b>\n"
                 "1. <b>🎥 Как подключить</b> — посмотрите короткое видео\n"
                 "2. <b>🔌 Подключить магазин</b> — отправьте API-ключ\n\n"
-                "Остальные разделы откроются автоматически после подключения."
+                + (
+                    "После успешного подключения начнутся 3 дня ограниченного бесплатного демо:\n"
+                    "• продажи за сегодня\n• уведомления о продажах\n• отчёт за вчера."
+                    if access_level == "pending"
+                    else "Бесплатное демо уже использовалось. После подключения выберите тариф для полного доступа."
+                )
             )
     await message.answer(text, reply_markup=menu_for_message(message))
+    if demo_started_on_saved_connection:
+        mark_trial_notice_sent(telegram_id, "connected")
 
 
 @dp.message(Command("menu"))
 async def menu(message: Message) -> None:
-    upsert_from_message(message)
-    await message.answer(tr_user(upsert_from_message(message), "choose_section"), reply_markup=menu_for_message(message))
+    telegram_id = upsert_from_message(message)
+    text = tr_user(telegram_id, "choose_section")
+    if subscription_access_level(telegram_id) == "trial":
+        text = demo_status_banner(telegram_id) + "\n\n" + text
+    await message.answer(text, reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("cancel"))
@@ -7175,18 +8121,28 @@ async def cancel(message: Message, state: FSMContext) -> None:
 async def status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     ensure_subscription(telegram_id)
+    lang = get_user_language(telegram_id)
     user = db.get_user(telegram_id)
     shops = db.list_shops(telegram_id)
     connected = bool(user and user["uzum_token_encrypted"])
     default_shop_id = user["default_shop_id"] if user else None
-    await message.answer(
-        "⚙️ <b>Статус</b>\n\n"
-        f"Uzum API: {'✅ подключён' if connected else '❌ не подключён'}\n"
-        f"Магазинов: {len(shops)}\n"
-        f"Основной магазин: {f'<code>{default_shop_id}</code>' if default_shop_id else 'не выбран'}\n"
-        f"Подписка: {subscription_status_text(telegram_id)}\n",
-        reply_markup=menu_for_message(message),
-    )
+    if lang == "uz":
+        text = (
+            "⚙️ <b>Holat</b>\n\n"
+            f"Uzum API: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
+            f"Do‘konlar: {len(shops)}\n"
+            f"Asosiy do‘kon: {f'<code>{default_shop_id}</code>' if default_shop_id else 'tanlanmagan'}\n"
+            f"Obuna: {subscription_status_text(telegram_id)}\n"
+        )
+    else:
+        text = (
+            "⚙️ <b>Статус</b>\n\n"
+            f"Uzum API: {'✅ подключён' if connected else '❌ не подключён'}\n"
+            f"Магазинов: {len(shops)}\n"
+            f"Основной магазин: {f'<code>{default_shop_id}</code>' if default_shop_id else 'не выбран'}\n"
+            f"Подписка: {subscription_status_text(telegram_id)}\n"
+        )
+    await message.answer(text, reply_markup=menu_for_message(message))
 
 
 def api_already_connected_text(lang: str) -> str:
@@ -7542,6 +8498,17 @@ async def shops(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted:
             db.save_connection(telegram_id, encrypted, items)
+            try:
+                activate_demo_after_connection(
+                    telegram_id,
+                    cipher.decrypt(encrypted),
+                    items,
+                )
+            except Exception:
+                logging.exception(
+                    "Demo identifier refresh failed user=%s",
+                    telegram_id,
+                )
 
         current = db.get_default_shop_id(telegram_id)
         markup = shop_selection_markup(items, current, lang)
@@ -7903,7 +8870,7 @@ def _finance_status(item: dict[str, Any]) -> str:
     return str(value or "UNKNOWN")
 
 
-def _finance_title(item: dict[str, Any]) -> str:
+def _finance_title(item: dict[str, Any], lang: str | None = None) -> str:
     """Return the Uzum product-card name, never a SKU/variant name.
 
     The Seller OpenAPI exposes ``productTitle`` and ``skuTitle`` as different
@@ -7912,6 +8879,16 @@ def _finance_title(item: dict[str, Any]) -> str:
     unrelated cards.  Generic ``title``/``name`` fields are accepted only when
     they are not the same value as the documented SKU fields.
     """
+
+    if lang is not None:
+        localized = localized_product_title(
+            item,
+            lang,
+            default="",
+            include_generic=False,
+        )
+        if localized:
+            return localized
 
     sku_value = _deep_pick_value(
         item,
@@ -8038,6 +9015,31 @@ async def _finance_orders_request(
     return await client._request("GET", path)
 
 
+def _localized_finance_rows(
+    rows: Iterable[dict[str, Any]],
+    client: UzumClient,
+) -> list[dict[str, Any]]:
+    lang = normalize_lang(getattr(client, "language", "ru"))
+    localized_rows: list[dict[str, Any]] = []
+    for source in rows:
+        if not isinstance(source, dict):
+            continue
+        item = dict(source)
+        product_title = localized_product_title(
+            source,
+            lang,
+            default="",
+            include_generic=False,
+        )
+        if product_title:
+            item["productTitle"] = product_title
+        sku_title = localized_sku_title(source, lang, default="")
+        if sku_title:
+            item["skuTitle"] = sku_title
+        localized_rows.append(item)
+    return localized_rows
+
+
 async def _load_finance_orders(
     client: UzumClient,
     shop_id: int,
@@ -8055,7 +9057,7 @@ async def _load_finance_orders(
         max_pages=max_pages,
         page_size=page_size,
     )
-    return rows, first_response
+    return _localized_finance_rows(rows, client), first_response
 
 
 def _build_sales_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -8448,7 +9450,11 @@ async def _load_finance_range_flexible(
             date_to_ms,
             max_pages * page_size,
         )
-    return all_rows, first_response, "; ".join(used_attempts)
+    return (
+        _localized_finance_rows(all_rows, client),
+        first_response,
+        "; ".join(used_attempts),
+    )
 
 
 UZUM_EXPENSE_MAX_PAGES = max(
@@ -9090,7 +10096,10 @@ async def _load_all_time_loss_rows_legacy(
             if not isinstance(product, dict):
                 continue
             product_archived = bool(product.get("archived")) or product_filter == "ARCHIVE"
-            for source_row in flatten_sku_rows([product]):
+            for source_row in flatten_sku_rows(
+                [product],
+                lang=getattr(client, "language", "ru"),
+            ):
                 row = dict(source_row)
                 raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
                 row["archived"] = product_archived or bool(raw.get("archived"))
@@ -9746,10 +10755,14 @@ async def fbo_invoices(message: Message) -> None:
         await send_api_error(message, e)
 
 
-def _format_invoice_product_line(item: dict[str, Any], idx: int) -> str:
-    product_title = _value_by_path(item, "productTitle", "title", "product.name")
-    sku_title = _value_by_path(item, "skuTitle", "sku.title", "skuName")
-    product_text = str(product_title or "—")
+def _format_invoice_product_line(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    lang: str = "ru",
+) -> str:
+    product_text = localized_product_title(item, lang, default="—")
+    sku_title = localized_sku_title(item, lang, default="")
     title = escape(_short_text(product_text, 90))
     distinct_sku = _distinct_sku_for_display(product_text, sku_title)
     sku_text = escape(_short_text(distinct_sku, 90)) if distinct_sku else ""
@@ -9779,7 +10792,12 @@ def _format_invoice_product_line(item: dict[str, Any], idx: int) -> str:
         for sku in sku_list[:3]:
             if not isinstance(sku, dict):
                 continue
-            sku_name = escape(_short_text(_value_by_path(sku, "skuTitle", "title", "name") or "SKU", 60))
+            sku_name = escape(
+                _short_text(
+                    localized_sku_title(sku, lang, default="SKU"),
+                    60,
+                )
+            )
             sku_to = _value_by_path(sku, "quantityToStock", "quantity", "toStock")
             sku_acc = _value_by_path(sku, "quantityAccepted", "accepted", "acceptedQuantity")
             sku_lines.append(f"• {sku_name}: {_fmt_qty(sku_to)} / принято {_fmt_qty(sku_acc)}")
@@ -9794,7 +10812,8 @@ async def fbo_invoice_products(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
     arg = parse_args(message.text or "")
     if not arg or not arg.split()[0].isdigit():
         await message.answer(
@@ -9847,7 +10866,7 @@ async def fbo_invoice_products(message: Message) -> None:
             lines.append(f"Сумма по закупочной цене: <b>{_format_money(total_purchase)}</b>")
 
         for idx, item in enumerate(products[:80], start=1):
-            lines.append(_format_invoice_product_line(item, idx))
+            lines.append(_format_invoice_product_line(item, idx, lang=lang))
         if len(products) > 80:
             lines.append(f"Показаны первые 80 позиций из {len(products)}.")
 
@@ -10334,9 +11353,9 @@ def _review_answer(review: Any) -> str:
     return str(pick(review, "answer", "reply", "sellerAnswer", "sellerReply", "response", "commentAnswer", default="—"))
 
 
-def format_review_line(review: Any) -> str:
+def format_review_line(review: Any, lang: str = "ru") -> str:
     review_id = _review_id(review)
-    product = pick(review, "productTitle", "productName", default="—")
+    product = localized_product_title(review, lang, default="—")
     rating = pick(review, "rating", "stars", "mark", "grade", "score", default="—")
     author = pick(review, "customerName", "userName", "buyerName", "clientName", "author", default="—")
     created = pick(review, "createdAt", "date", "createdDate", "publishedAt", default="—")
@@ -10383,7 +11402,8 @@ async def reviews(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
 
     items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=10)
     if error and not items:
@@ -10405,7 +11425,7 @@ async def reviews(message: Message) -> None:
         await message.answer("⭐ Отзывы не найдены.", reply_markup=menu_for_message(message))
         return
 
-    lines = [format_review_line(item) for item in items[:10]]
+    lines = [format_review_line(item, lang) for item in items[:10]]
     await message.answer(
         "⭐ <b>Последние отзывы</b>\n\n"
         + "\n\n".join(lines)
@@ -10570,7 +11590,7 @@ def _review_seen_key(review: Any) -> str:
 def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> str:
     lang = normalize_lang(lang)
     review_id = escape(_review_id(review))
-    product = safe(pick(review, "productTitle", "productName", default="—"))
+    product = safe(localized_product_title(review, lang))
     rating = safe(pick(review, "rating", "stars", "mark", "grade", "score", default="—"))
     author = safe(pick(review, "customerName", "userName", "buyerName", "clientName", "author", default="—"))
     created = safe(pick(review, "createdAt", "date", "createdDate", "publishedAt", default="—"))
@@ -10613,7 +11633,7 @@ async def check_new_reviews_once() -> None:
         telegram_ids = [int(x) for x in group["telegram_ids"]]
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=20)
             if error and not items:
                 logging.warning("Reviews watcher: no access shop=%s path=%s error=%s", shop_id, path, str(error)[:300])
@@ -10682,6 +11702,47 @@ def payment_plan_markup(lang: str) -> InlineKeyboardMarkup:
             )
         ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "demo:plans")
+async def demo_plans_callback(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            "Tarifni tanlang 👇" if lang == "uz" else "Выберите тариф 👇",
+            reply_markup=payment_plan_markup(lang),
+        )
+
+
+@dp.callback_query(F.data == "demo:full")
+async def demo_full_subscription_callback(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            demo_capabilities_text(telegram_id),
+            reply_markup=payment_plan_markup(lang),
+        )
+
+
+@dp.callback_query(F.data == "demo:back")
+async def demo_back_callback(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    await callback.answer()
+    if callback.message:
+        text = (
+            demo_status_banner(telegram_id, lang)
+            if subscription_access_level(telegram_id) == "trial"
+            else subscription_status_text(telegram_id)
+        )
+        await callback.message.answer(
+            text,
+            reply_markup=main_menu_for_user(telegram_id),
+        )
 
 
 def payment_cancel_markup(request_id: int, lang: str) -> InlineKeyboardMarkup:
@@ -10772,7 +11833,8 @@ async def subscribe(message: Message) -> None:
     if lang == "uz":
         text = (
             "💎 <b>Uzum Seller Assistant obunasi</b>\n\n"
-            f"🎁 <b>{TRIAL_DAYS} kunlik sinov:</b> bugungi savdo, yangi savdo xabarlari va ertalabki hisobot.\n\n"
+            f"🎁 <b>{TRIAL_DAYS} kunlik cheklangan bepul demo:</b> do‘kon muvaffaqiyatli "
+            "ulangandan keyin boshlanadi; bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.\n\n"
             "<b>To‘liq obunaga kiradi:</b>\n"
             "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar\n"
             "✅ qoldiqlar va tugab borayotgan tovarlar\n"
@@ -10786,7 +11848,9 @@ async def subscribe(message: Message) -> None:
     else:
         text = (
             "💎 <b>Подписка Uzum Seller Assistant</b>\n\n"
-            f"🎁 <b>Пробный период {TRIAL_DAYS} дня:</b> продажи за сегодня, уведомления о новых продажах и утренний отчёт.\n\n"
+            f"🎁 <b>Ограниченное бесплатное демо на {TRIAL_DAYS} дня:</b> начинается после "
+            "успешного подключения магазина; доступны продажи за сегодня, уведомления о продажах "
+            "и отчёт за вчера.\n\n"
             "<b>В полную подписку входят:</b>\n"
             "✅ продажи FBO/FBS за сегодня, вчера, 7 и 30 дней\n"
             "✅ остатки и товары, которые заканчиваются\n"
@@ -11272,6 +12336,7 @@ async def my_payments(message: Message) -> None:
     await message.answer("\n\n".join(parts), reply_markup=menu_for_message(message))
 
 @dp.message(Command("my_subscription", "subscription"))
+@dp.message(F.text.in_({"💎 Моя подписка", "💎 Mening obunam"}))
 async def my_subscription(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     await message.answer(subscription_full_text(telegram_id), reply_markup=menu_for_message(message))
@@ -11298,7 +12363,8 @@ async def admin_panel(message: Message) -> None:
         f"🔑 Подключили Uzum API: <b>{stats['connected']}</b>\n"
         f"✅ Активных доступов: <b>{stats['active']}</b>\n"
         f"💳 Платных: <b>{stats['paid']}</b>\n"
-        f"🎁 Trial: <b>{stats['trial']}</b>\n"
+        f"🎁 Демо: <b>{stats['trial']}</b>\n"
+        f"⏳ Демо ещё не запущено: <b>{stats['pending']}</b>\n"
         f"⛔ Истекли: <b>{stats['expired']}</b>\n"
         f"🚫 Заблокированы: <b>{stats['blocked']}</b>\n\n"
         f"💰 Оплаты сегодня: <b>{money_today}</b> сум\n"
@@ -11339,6 +12405,17 @@ async def check_connection(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted and shops:
             db.save_connection(telegram_id, encrypted, shops)
+            try:
+                activate_demo_after_connection(
+                    telegram_id,
+                    cipher.decrypt(encrypted),
+                    shops,
+                )
+            except Exception:
+                logging.exception(
+                    "Demo identifier refresh failed user=%s",
+                    telegram_id,
+                )
         lines.append(f"Магазинов найдено: <b>{len(shops)}</b>")
     except Exception as e:
         lines.append("Магазины: ❌ ошибка")
@@ -11720,7 +12797,7 @@ async def admin_user_info(message: Message) -> None:
         f"Uzum API: {'✅ подключён' if user and user['uzum_token_encrypted'] else '❌ не подключён'}\n"
         f"Магазин: {shop_text}\n"
         f"Статус: {subscription_status_text(target)}\n"
-        f"Trial до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
+        f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
         f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
         f"💳 Последние оплаты:\n{payments_text}",
         reply_markup=menu_for_message(message),
@@ -11964,20 +13041,20 @@ async def admin_backup_db(message: Message) -> None:
     finally:
         backup_path.unlink(missing_ok=True)
 
-@dp.message(Command("trial"))
+@dp.message(Command("demo", "trial"))
 async def admin_trial(message: Message) -> None:
     admin_id = upsert_from_message(message)
     if not admin_only(admin_id):
         return
     parts = parse_args(message.text or "").split()
     if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        await message.answer("Напишите так: <code>/trial TELEGRAM_ID 3</code>", reply_markup=menu_for_message(message))
+        await message.answer("Напишите так: <code>/demo TELEGRAM_ID 3</code>", reply_markup=menu_for_message(message))
         return
     target = int(parts[0])
     days = int(parts[1])
     new_until = set_trial_days(target, days)
     await message.answer(
-        f"🎁 Пользователю <code>{target}</code> добавлено <b>{max(1, days)}</b> дн. trial. "
+        f"🎁 Пользователю <code>{target}</code> добавлено <b>{max(1, days)}</b> дн. демо. "
         f"Новый срок: <b>{_fmt_dt(new_until)}</b>",
         reply_markup=menu_for_message(message),
     )
@@ -13371,7 +14448,11 @@ async def check_new_orders_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = UzumClient(
+                token,
+                UZUM_API_BASE_URL,
+                language=get_user_language(telegram_id),
+            )
             data = await client.get_fbs_orders(shop_id, status="CREATED", page=0, size=20)
             items = extract_items(data)
         except Exception:
@@ -13493,7 +14574,11 @@ async def check_low_stock_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = UzumClient(
+                token,
+                UZUM_API_BASE_URL,
+                language=get_user_language(telegram_id),
+            )
             rows = await load_sku_rows(client, shop_id, max_pages=50)
         except Exception:
             logging.exception("Low stock watcher: failed to check stocks for %s", telegram_id)
@@ -13611,7 +14696,11 @@ async def check_out_of_stock_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = UzumClient(
+                token,
+                UZUM_API_BASE_URL,
+                language=get_user_language(telegram_id),
+            )
             rows = await load_sku_rows(client, shop_id, max_pages=50)
         except Exception:
             logging.exception("Out of stock watcher: failed to check stocks for %s", telegram_id)
@@ -13870,7 +14959,11 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = UzumClient(
+                token,
+                UZUM_API_BASE_URL,
+                language=get_user_language(telegram_id),
+            )
             rows, first_response = await _load_finance_orders(
                 client,
                 shop_id,
@@ -14039,7 +15132,11 @@ async def check_stock_change_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = UzumClient(
+                token,
+                UZUM_API_BASE_URL,
+                language=get_user_language(telegram_id),
+            )
             rows = await load_sku_rows(client, shop_id, max_pages=20)
             snapshot_now = _stock_change_snapshot(rows)
         except Exception:
@@ -14306,15 +15403,18 @@ async def button_admin_blocked(message: Message) -> None:
 async def button_sales_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    text = (
-        "💰 <b>Savdo</b>\n\n"
-        "Savdo — qancha sotildi va qancha to‘lov bo‘ladi.\n"
-        "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi."
-        if lang == "uz"
-        else "💰 <b>Продажи</b>\n\n"
-        "Продажи — сколько продано и сколько будет выплачено.\n"
-        "Прибыль — сколько осталось после себестоимости, налога и расходов."
-    )
+    if subscription_access_level(telegram_id) == "trial":
+        text = demo_status_banner(telegram_id, lang)
+    else:
+        text = (
+            "💰 <b>Savdo</b>\n\n"
+            "Savdo — qancha sotildi va qancha to‘lov bo‘ladi.\n"
+            "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi."
+            if lang == "uz"
+            else "💰 <b>Продажи</b>\n\n"
+            "Продажи — сколько продано и сколько будет выплачено.\n"
+            "Прибыль — сколько осталось после себестоимости, налога и расходов."
+        )
     await message.answer(text, reply_markup=sales_menu_for_message(message))
 
 
@@ -14620,7 +15720,11 @@ async def button_check_connection(message: Message) -> None:
 @dp.message(F.text == "Menyu")
 @dp.message(F.text == "Меню")
 async def button_main_menu(message: Message) -> None:
-    await message.answer(tr_user(upsert_from_message(message), "main_menu"), reply_markup=menu_for_message(message))
+    telegram_id = upsert_from_message(message)
+    text = tr_user(telegram_id, "main_menu")
+    if subscription_access_level(telegram_id) == "trial":
+        text = demo_status_banner(telegram_id) + "\n\n" + text
+    await message.answer(text, reply_markup=menu_for_message(message))
 
 
 
@@ -14978,6 +16082,8 @@ async def button_balance(message: Message) -> None:
 
 @dp.message(F.text == "📊 Bugun")
 @dp.message(F.text == "📊 Сегодня")
+@dp.message(F.text == "💰 Bugungi savdo")
+@dp.message(F.text == "💰 Продажи сегодня")
 async def button_today(message: Message) -> None:
     await today_sales(message)
 
@@ -15036,8 +16142,16 @@ async def button_lost(message: Message) -> None:
 @dp.message(F.text == "💎 Подписка")
 @dp.message(F.text == "💎 To‘liq versiya")
 @dp.message(F.text == "💎 Полная версия")
+@dp.message(F.text == "💳 Tarifni tanlash")
+@dp.message(F.text == "💳 Выбрать тариф")
 async def button_subscription(message: Message) -> None:
     await subscribe(message)
+
+
+@dp.message(F.text.in_({"🔒 Остальные возможности", "🔒 Boshqa imkoniyatlar"}))
+async def button_demo_capabilities(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    await send_trial_premium_locked(message, telegram_id)
 
 
 @dp.message(F.text == "ℹ️ Yordam")
@@ -15047,18 +16161,20 @@ async def button_help(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     connected = db.has_uzum_connection(telegram_id)
-    trial = subscription_access_level(telegram_id) == "trial"
+    access_level = subscription_access_level(telegram_id)
+    trial = access_level == "trial"
     if lang == "uz":
         if connected:
             if trial:
                 text = (
-                    "ℹ️ <b>Sinov davri</b>\n\n"
-                    "💰 <b>Savdo</b> — bugungi savdolar\n"
+                    "ℹ️ <b>Cheklangan bepul demo-kirish</b>\n\n"
+                    f"{demo_status_banner(telegram_id, lang)}\n\n"
+                    "💰 <b>Bugungi savdo</b> — bugungi savdolar\n"
                     "💸 <b>Savdo xabarlari</b> — yangi savdolarni darhol yoki soatlik olish\n"
-                    "🌙 <b>Ertalabki hisobot</b> — kunlik qisqa hisobot\n\n"
+                    "🌙 <b>Kechagi hisobot</b> — kechagi qisqa xulosa\n\n"
                     "Qolgan imkoniyatlar to‘liq obunada ochiladi."
                 )
-            else:
+            elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Qayerga bosish kerak?</b>\n\n"
                     "🏠 <b>Do‘kon holati</b> — asosiy ko‘rsatkichlar\n"
@@ -15068,6 +16184,12 @@ async def button_help(message: Message) -> None:
                     "📊 <b>Hisobotlar</b> — Excel va tayyor xulosalar\n"
                     "⚙️ <b>Sozlamalar</b> — xabarnomalar, moliya va ulanish\n\n"
                     "Muammo bo‘lsa, pastdagi tugma orqali administratorga yozing."
+                )
+            else:
+                text = (
+                    "ℹ️ <b>Kirish cheklangan</b>\n\n"
+                    "Uzum ulanishi, do‘konlar va sozlamalar saqlangan. "
+                    "To‘liq kirish uchun <b>💳 Tarifni tanlash</b> tugmasini bosing."
                 )
         else:
             text = (
@@ -15081,13 +16203,14 @@ async def button_help(message: Message) -> None:
         if connected:
             if trial:
                 text = (
-                    "ℹ️ <b>Пробный период</b>\n\n"
-                    "💰 <b>Продажи</b> — продажи за сегодня\n"
+                    "ℹ️ <b>Ограниченный бесплатный демо-доступ</b>\n\n"
+                    f"{demo_status_banner(telegram_id, lang)}\n\n"
+                    "💰 <b>Продажи сегодня</b> — продажи за текущий день\n"
                     "💸 <b>Уведомления о продажах</b> — сразу или сводкой раз в час\n"
-                    "🌙 <b>Утренний отчёт</b> — ежедневная краткая сводка\n\n"
+                    "🌙 <b>Отчёт за вчера</b> — краткая сводка прошлого дня\n\n"
                     "Остальные возможности открываются в полной подписке."
                 )
-            else:
+            elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Куда нажимать?</b>\n\n"
                     "🏠 <b>Обзор магазина</b> — главные показатели\n"
@@ -15097,6 +16220,12 @@ async def button_help(message: Message) -> None:
                     "📊 <b>Отчёты</b> — Excel и готовые сводки\n"
                     "⚙️ <b>Настройки</b> — уведомления, финансы и подключение\n\n"
                     "Если что-то не получается, напишите администратору кнопкой ниже."
+                )
+            else:
+                text = (
+                    "ℹ️ <b>Доступ ограничен</b>\n\n"
+                    "Подключение Uzum, магазины и настройки сохранены. "
+                    "Для полного доступа нажмите <b>💳 Выбрать тариф</b>."
                 )
         else:
             text = (
@@ -15141,13 +16270,13 @@ async def section_settings(message: Message) -> None:
     trial = subscription_access_level(telegram_id) == "trial"
     if get_user_language(telegram_id) == "uz":
         text = (
-            "⚙️ <b>Sinov sozlamalari</b>\n\nSavdo xabarlari, do‘konlar va Uzum ulanishini boshqaring."
+            "⚙️ <b>Demo-kirish sozlamalari</b>\n\nSavdo xabarlari, do‘konlar va Uzum ulanishini boshqaring."
             if trial
             else "⚙️ <b>Sozlamalar</b>\n\nXabarnomalar, do‘konlar, moliya va Uzum ulanishini shu yerda boshqaring."
         )
     else:
         text = (
-            "⚙️ <b>Настройки пробного периода</b>\n\nЗдесь можно настроить уведомления о продажах, магазины и подключение Uzum."
+            "⚙️ <b>Настройки демо-доступа</b>\n\nЗдесь можно настроить уведомления о продажах, магазины и подключение Uzum."
             if trial
             else "⚙️ <b>Настройки</b>\n\nУведомления, магазины, финансы и подключение Uzum собраны здесь."
         )
@@ -15323,6 +16452,17 @@ async def _user_shop_list(telegram_id: int, client: UzumClient | None = None) ->
             encrypted = db.get_encrypted_token(telegram_id)
             if encrypted and items:
                 db.save_connection(telegram_id, encrypted, items)
+                try:
+                    activate_demo_after_connection(
+                        telegram_id,
+                        cipher.decrypt(encrypted),
+                        items,
+                    )
+                except Exception:
+                    logging.exception(
+                        "Demo identifier refresh failed user=%s",
+                        telegram_id,
+                    )
             shops_raw = db.list_shops(telegram_id) or items
         except Exception:
             shops_raw = []
@@ -16880,11 +18020,22 @@ async def morning_report(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not await require_active_subscription(message, telegram_id):
         return
+    lang = get_user_language(telegram_id)
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer("Сначала подключите Uzum API-токен: <code>/connect</code>", reply_markup=menu_for_message(message))
+        await message.answer(
+            "Avval Uzum API-kalitini ulang: <code>/connect</code>"
+            if lang == "uz"
+            else "Сначала подключите Uzum API-ключ: <code>/connect</code>",
+            reply_markup=menu_for_message(message),
+        )
         return
-    await message.answer("⌛ Готовлю утренний отчёт за вчера...", reply_markup=menu_for_message(message))
+    await message.answer(
+        "⌛ Kechagi hisobot tayyorlanmoqda..."
+        if lang == "uz"
+        else "⌛ Готовлю отчёт за вчера...",
+        reply_markup=menu_for_message(message),
+    )
     try:
         await message.answer(await _build_morning_report_text(telegram_id, client), reply_markup=menu_for_message(message))
     except Exception as e:
@@ -18339,6 +19490,8 @@ async def button_dead_stock(message: Message) -> None:
 @dp.message(F.text == "🌙 Краткий отчёт")
 @dp.message(F.text == "🌙 Kechagi xulosa")
 @dp.message(F.text == "🌙 Сводка за вчера")
+@dp.message(F.text == "🌙 Kechagi hisobot")
+@dp.message(F.text == "🌙 Отчёт за вчера")
 async def button_morning_report(message: Message) -> None:
     await morning_report(message)
 
@@ -18521,7 +19674,11 @@ async def daily_report_loop() -> None:
                     continue
                 try:
                     token = cipher.decrypt(row["uzum_token_encrypted"])
-                    client = UzumClient(token, UZUM_API_BASE_URL)
+                    client = UzumClient(
+                        token,
+                        UZUM_API_BASE_URL,
+                        language=get_user_language(telegram_id),
+                    )
                 except Exception:
                     logging.exception("Scheduled report: token failed user=%s", telegram_id)
                     continue
@@ -18593,6 +19750,123 @@ async def subscription_reminder_loop() -> None:
         await asyncio.sleep(3600)
 
 
+def _demo_notice_candidates() -> list[dict[str, Any]]:
+    init_subscription_tables()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                s.telegram_id,
+                s.trial_started_at,
+                s.trial_until,
+                s.subscription_until,
+                s.blocked,
+                n.connected_notice_sent_at,
+                n.day_before_notice_sent_at,
+                n.expired_notice_sent_at
+            FROM subscriptions AS s
+            JOIN trial_redemptions AS r
+              ON r.telegram_id = s.telegram_id
+            JOIN users AS u
+              ON u.telegram_id = s.telegram_id
+            LEFT JOIN trial_notice_state AS n
+              ON n.telegram_id = s.telegram_id
+            WHERE u.uzum_token_encrypted IS NOT NULL
+              AND s.trial_started_at IS NOT NULL
+              AND s.trial_until IS NOT NULL
+            ORDER BY s.telegram_id
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
+    """Send the one 24-hour warning and the one service expiry message."""
+    now = (now or _utc_now()).astimezone(timezone.utc)
+    summary = {"day_before": 0, "expired": 0, "skipped": 0}
+    for row in _demo_notice_candidates():
+        telegram_id = int(row["telegram_id"])
+        if (
+            is_admin(telegram_id)
+            or int(row.get("blocked") or 0) == 1
+            or not telegram_delivery_allowed(telegram_id)
+        ):
+            summary["skipped"] += 1
+            continue
+        paid_until = _dt_from_db(row.get("subscription_until"))
+        if paid_until and paid_until > now:
+            summary["skipped"] += 1
+            continue
+        trial_until = _dt_from_db(row.get("trial_until"))
+        if trial_until is None:
+            summary["skipped"] += 1
+            continue
+
+        lang = get_user_language(telegram_id)
+        notice: str | None = None
+        if trial_until <= now:
+            if not row.get("expired_notice_sent_at"):
+                notice = "expired"
+                text = (
+                    "⛔ <b>Bepul demo-kirish tugadi</b>\n\n"
+                    "Uzum ulanishi, do‘konlar va barcha sozlamalar saqlangan. "
+                    "API-kalitni qayta ulash shart emas.\n\n"
+                    "To‘liq kirish uchun tarifni tanlang 👇"
+                    if lang == "uz"
+                    else "⛔ <b>Бесплатный демо-доступ закончился</b>\n\n"
+                    "Подключение Uzum, магазины и все настройки сохранены. "
+                    "Повторно подключать API-ключ не нужно.\n\n"
+                    "Для полного доступа выберите тариф 👇"
+                )
+                markup: Any = payment_plan_markup(lang)
+        elif trial_until - now <= timedelta(hours=24):
+            if not row.get("day_before_notice_sent_at"):
+                notice = "day_before"
+                text = (
+                    "⏳ <b>Bepul demo-kirish tugashiga 24 soatdan kam qoldi</b>\n\n"
+                    f"Qoldi: <b>{demo_remaining_text(telegram_id, lang)}</b>.\n"
+                    "Ulanish va sozlamalar saqlanadi. Uzluksiz ishlash uchun tarifni tanlang."
+                    if lang == "uz"
+                    else "⏳ <b>До конца бесплатного демо-доступа меньше 24 часов</b>\n\n"
+                    f"Осталось: <b>{demo_remaining_text(telegram_id, lang)}</b>.\n"
+                    "Подключение и настройки сохранятся. Выберите тариф, чтобы работа не прерывалась."
+                )
+                markup = demo_capabilities_markup(lang)
+
+        if notice is None:
+            continue
+        try:
+            await bot.send_message(
+                telegram_id,
+                text,
+                reply_markup=markup,
+            )
+            mark_trial_notice_sent(telegram_id, notice)
+            summary[notice] += 1
+        except TelegramForbiddenError as error:
+            mark_telegram_delivery_blocked(telegram_id, error)
+            summary["skipped"] += 1
+        except Exception:
+            logging.exception(
+                "Demo lifecycle notice failed user=%s notice=%s",
+                telegram_id,
+                notice,
+            )
+        await asyncio.sleep(0.1)
+    return summary
+
+
+async def trial_lifecycle_loop() -> None:
+    await asyncio.sleep(45)
+    logging.info("Demo lifecycle loop started: one 24h warning + one expiry notice")
+    while True:
+        try:
+            await trial_lifecycle_once()
+        except Exception:
+            logging.exception("Demo lifecycle loop error")
+        await asyncio.sleep(3600)
+
+
 # --- OPTIMIZED WATCHERS: защита от 429 Too Many Requests ---
 # Если один и тот же Uzum API-токен / магазин подключён у нескольких Telegram-пользователей
 # (например, владелец и жена), старые watcher-функции делали одинаковый запрос для каждого пользователя.
@@ -18620,12 +19894,19 @@ def connected_watch_groups(
             token_fingerprint = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         except Exception:
             token_fingerprint = hashlib.sha256(str(encrypted_token).encode("utf-8")).hexdigest()
-        key = hashlib.sha1(f"{shop_id}:{token_fingerprint}".encode("utf-8")).hexdigest()
+        lang = get_user_language(telegram_id)
+        # Product titles are localized by Uzum through Accept-Language.  Keep
+        # Russian and Uzbek watcher fetches separate so a shared API token can
+        # never leak a Russian cached title into an Uzbek notification/report.
+        key = hashlib.sha1(
+            f"{shop_id}:{token_fingerprint}:{lang}".encode("utf-8")
+        ).hexdigest()
         if key not in groups:
             groups[key] = {
                 "watch_key": key,
                 "shop_id": shop_id,
                 "shop_title": shop_title,
+                "lang": lang,
                 "uzum_token_encrypted": encrypted_token,
                 "telegram_ids": [],
                 "shop_titles_by_user": {},
@@ -18637,6 +19918,14 @@ def connected_watch_groups(
     return list(groups.values())
 
 
+def _uzum_client_for_group(token: str, group: dict[str, Any]) -> UzumClient:
+    return UzumClient(
+        token,
+        UZUM_API_BASE_URL,
+        language=normalize_lang(str(group.get("lang") or "ru")),
+    )
+
+
 _WATCH_STOCK_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _WATCH_STOCK_CACHE_LOCKS: dict[str, tuple[Any, asyncio.Lock]] = {}
 
@@ -18646,7 +19935,7 @@ def _watch_group_key(group: dict[str, Any]) -> str:
     if stored:
         return stored
     return hashlib.sha1(
-        f"{group.get('shop_id')}:{group.get('uzum_token_encrypted')}".encode("utf-8")
+        f"{group.get('shop_id')}:{group.get('uzum_token_encrypted')}:{group.get('lang', 'ru')}".encode("utf-8")
     ).hexdigest()
 
 
@@ -18654,7 +19943,12 @@ def _watch_stock_cache_key(client: UzumClient, shop_id: int) -> str:
     headers = getattr(client, "headers", {}) or {}
     token = str(headers.get("Authorization") or "")
     token_fingerprint = hashlib.sha1(token.encode("utf-8")).hexdigest() if token else str(id(client))
-    return f"{int(shop_id)}:{token_fingerprint}"
+    language = str(
+        headers.get("Accept-Language")
+        or getattr(client, "language", "ru")
+        or "ru"
+    ).lower()
+    return f"{int(shop_id)}:{token_fingerprint}:{language}"
 
 
 def _watch_stock_cache_lock(cache_key: str) -> asyncio.Lock:
@@ -18710,7 +20004,7 @@ async def check_new_orders_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             data = await client.get_fbs_orders(shop_id, status="CREATED", page=0, size=20)
             items = extract_items(data)
             _watcher_access_resume(watcher_name, group)
@@ -18776,7 +20070,7 @@ async def check_low_stock_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows = await _load_watch_stock_rows(client, shop_id)
         except Exception as error:
             _log_watcher_api_failure(
@@ -18833,7 +20127,7 @@ async def check_out_of_stock_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows = await _load_watch_stock_rows(client, shop_id)
         except Exception as error:
             _log_watcher_api_failure(
@@ -18890,7 +20184,7 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows, first_response = await _load_finance_orders(
                 client,
                 shop_id,
@@ -18952,7 +20246,7 @@ async def check_stock_change_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows = await _load_watch_stock_rows(client, shop_id)
             snapshot_now = _stock_change_snapshot(rows)
         except Exception as error:
@@ -19089,7 +20383,7 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows, first_response = await _load_finance_orders(
                 client,
                 shop_id,
@@ -20003,9 +21297,9 @@ async def sales_mode_callback(callback: CallbackQuery) -> None:
                     else "💸 Настройки уведомлений о продажах сохранены."
                 )
                 await callback.message.answer(
-                    "Kerakli sinov funksiyasini tanlang 👇"
+                    "Demo uchun ochiq funksiyani tanlang 👇"
                     if normalize_lang(lang) == "uz"
-                    else "Выберите доступную функцию пробного периода 👇",
+                    else "Выберите доступную функцию демо 👇",
                     reply_markup=sales_menu_for_user(telegram_id),
                 )
             elif back_to == "sales":
@@ -21023,7 +22317,7 @@ def translate_runtime_text_to_uz(text: str) -> str:
         ("Для оплаты напишите администратору", "To‘lov uchun administratorga yozing"),
         ("После проверки чекa администратор продлит доступ.", "Chek tekshirilgach, administrator kirishni uzaytiradi."),
         ("Проверить статус", "Holatni tekshirish"),
-        ("Trial до:", "Trial muddati:"),
+        ("Демо до:", "Demo muddati:"),
         ("Оплачено до:", "To‘langan sana:"),
         ("Тарифы:", "Tariflar:"),
         ("История оплат:", "To‘lovlar tarixi:"),
@@ -21046,7 +22340,7 @@ def translate_runtime_text_to_uz(text: str) -> str:
         ("Язык изменён", "Til o‘zgartirildi"),
         ("Админ-панель доступна только владельцу бота.", "Admin panel faqat bot egasi uchun."),
         ("Доступ ограничен", "Kirish cheklangan"),
-        ("Trial или подписка закончились.", "Trial yoki obuna muddati tugagan."),
+        ("Бесплатный демо-доступ или подписка закончились.", "Bepul demo-kirish yoki obuna muddati tugagan."),
         ("Ваш Uzum-токен и настройки сохранены — после продления всё снова заработает.", "Uzum tokeningiz va sozlamalaringiz saqlanadi — obuna uzaytirilgach hammasi yana ishlaydi."),
         ("Проверить подписку", "Obunani tekshirish"),
         ("Оплата", "To‘lov"),
@@ -22150,7 +23444,7 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows, _ = await _load_finance_orders(
                 client,
                 shop_id,
@@ -23104,7 +24398,7 @@ async def check_loss_defect_once() -> None:
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             rows, unavailable_filters = await _load_all_time_loss_rows(client, shop_id)
             current = _loss_watch_snapshot(rows)
             _watcher_access_resume(watcher_name, group)
@@ -23254,7 +24548,7 @@ async def check_fbo_acceptance_once() -> None:
         )
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             invoices, _ = await _load_fbo_invoices(
                 client,
                 shop_id,
@@ -23747,7 +25041,7 @@ async def check_logistics_reminders_once() -> None:
         ]
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
         except Exception as error:
             _log_watcher_api_failure(
                 "Logistics reminder token",
@@ -24644,9 +25938,16 @@ def build_new_sale_message(
     lang: str = "ru",
 ) -> str:
     lang = normalize_lang(lang)
-    title_raw = _finance_title(item)
+    title_raw = _finance_title(item, lang)
     title = escape(title_raw)
-    sku_raw = _distinct_sku_for_display(title_raw, _finance_sku_title(item))
+    sku_raw = _distinct_sku_for_display(
+        title_raw,
+        localized_sku_title(
+            item,
+            lang,
+            default=_finance_sku_title(item),
+        ),
+    )
     sku = escape(sku_raw)
     qty = _finance_qty(item)
     unit_price = _finance_unit_price(item)
@@ -24752,9 +26053,16 @@ def build_cancel_message(
     cancel_qty: float | None = None,
 ) -> str:
     lang = normalize_lang(lang)
-    title_raw = _finance_title(item)
+    title_raw = _finance_title(item, lang)
     title = escape(title_raw)
-    sku_raw = _distinct_sku_for_display(title_raw, _finance_sku_title(item))
+    sku_raw = _distinct_sku_for_display(
+        title_raw,
+        localized_sku_title(
+            item,
+            lang,
+            default=_finance_sku_title(item),
+        ),
+    )
     sku = escape(sku_raw)
     qty = _finance_cancelled_qty(item) if cancel_qty is None else max(0.0, float(cancel_qty))
     unit_price = _finance_unit_price(item)
@@ -25481,7 +26789,7 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
 
             state_by_user = {
                 telegram_id: _load_finance_watch_state(telegram_id, shop_id)
@@ -25713,8 +27021,13 @@ _STOCK_WATCH_FETCH_LOCK = asyncio.Lock()
 async def _stock_rows_for_watch(
     encrypted_token: str,
     shop_id: int,
+    *,
+    lang: str = "ru",
 ) -> list[dict[str, Any]]:
-    cache_key = hashlib.sha1(f"{shop_id}:{encrypted_token}".encode("utf-8")).hexdigest()
+    normalized_language = normalize_lang(lang)
+    cache_key = hashlib.sha1(
+        f"{shop_id}:{encrypted_token}:{normalized_language}".encode("utf-8")
+    ).hexdigest()
     now_mono = time.monotonic()
     cached = _STOCK_WATCH_FETCH_CACHE.get(cache_key)
     if cached and now_mono - cached[0] <= STOCK_WATCH_CACHE_SECONDS:
@@ -25726,7 +27039,11 @@ async def _stock_rows_for_watch(
         if cached and now_mono - cached[0] <= STOCK_WATCH_CACHE_SECONDS:
             return cached[1]
         token = cipher.decrypt(encrypted_token)
-        client = UzumClient(token, UZUM_API_BASE_URL)
+        client = UzumClient(
+            token,
+            UZUM_API_BASE_URL,
+            language=normalized_language,
+        )
         rows = await load_sku_rows(client, shop_id, max_pages=50)
         _STOCK_WATCH_FETCH_CACHE[cache_key] = (time.monotonic(), rows)
         return rows
@@ -25741,7 +27058,11 @@ async def check_low_stock_once() -> None:
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
-            rows = await _stock_rows_for_watch(encrypted_token, shop_id)
+            rows = await _stock_rows_for_watch(
+                encrypted_token,
+                shop_id,
+                lang=str(group.get("lang") or "ru"),
+            )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             _watcher_access_pause(watcher_name, group, error)
@@ -25830,7 +27151,11 @@ async def check_out_of_stock_once() -> None:
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
-            rows = await _stock_rows_for_watch(encrypted_token, shop_id)
+            rows = await _stock_rows_for_watch(
+                encrypted_token,
+                shop_id,
+                lang=str(group.get("lang") or "ru"),
+            )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             _watcher_access_pause(watcher_name, group, error)
@@ -25911,7 +27236,11 @@ async def check_stock_change_once() -> None:
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
-            rows = await _stock_rows_for_watch(encrypted_token, shop_id)
+            rows = await _stock_rows_for_watch(
+                encrypted_token,
+                shop_id,
+                lang=str(group.get("lang") or "ru"),
+            )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             _watcher_access_pause(watcher_name, group, error)
@@ -25997,7 +27326,7 @@ async def check_stock_change_once() -> None:
         await asyncio.sleep(0.2)
 
 
-_LOSS_REPORT_CACHE: dict[int, tuple[float, list[dict[str, Any]], list[str]]] = {}
+_LOSS_REPORT_CACHE: dict[str, tuple[float, list[dict[str, Any]], list[str]]] = {}
 
 
 async def _load_all_time_loss_rows(
@@ -26006,7 +27335,8 @@ async def _load_all_time_loss_rows(
     *,
     force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    cached = _LOSS_REPORT_CACHE.get(int(shop_id))
+    cache_key = _watch_stock_cache_key(client, shop_id)
+    cached = _LOSS_REPORT_CACHE.get(cache_key)
     if (
         not force_refresh
         and cached
@@ -26060,7 +27390,10 @@ async def _load_all_time_loss_rows(
             if not isinstance(product, dict):
                 continue
             product_archived = bool(product.get("archived")) or product_filter == "ARCHIVE"
-            for source_row in flatten_sku_rows([product]):
+            for source_row in flatten_sku_rows(
+                [product],
+                lang=getattr(client, "language", "ru"),
+            ):
                 row = dict(source_row)
                 raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
                 row["archived"] = product_archived or bool(raw.get("archived"))
@@ -26123,13 +27456,13 @@ async def _load_all_time_loss_rows(
     # должен превращаться в ложное «потерь нет» на весь срок кэша.
     if rows and not unavailable_filters:
         import copy
-        _LOSS_REPORT_CACHE[int(shop_id)] = (
+        _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
             copy.deepcopy(rows),
             [],
         )
     else:
-        _LOSS_REPORT_CACHE.pop(int(shop_id), None)
+        _LOSS_REPORT_CACHE.pop(cache_key, None)
     return rows, unavailable_filters
 
 
@@ -26188,7 +27521,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.24-premium-r22-release-ready-claims-ui"
+PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r23-limited-demo-localized-products"
 
 WATCHER_ACCESS_BACKOFF_SECONDS = max(
     300,
@@ -26242,7 +27575,7 @@ async def check_new_sales_once() -> None:
 
         try:
             token = cipher.decrypt(encrypted_token)
-            client = UzumClient(token, UZUM_API_BASE_URL)
+            client = _uzum_client_for_group(token, group)
             state_by_user = {
                 telegram_id: _load_finance_watch_state(telegram_id, shop_id)
                 for telegram_id in telegram_ids
@@ -26480,7 +27813,7 @@ async def main() -> None:
         CANCEL_WATCH_DEEP_SCAN_INTERVAL_SECONDS,
     )
     logging.info("PREMIUM_UI_LOADED: compact main menu + guided sections + honest financial wording")
-    logging.info("TRIAL_FEATURE_GATING_LOADED: sales today + sale alerts + morning report")
+    logging.info("DEMO_FEATURE_GATING_LOADED: sales today + sale alerts + yesterday report")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
@@ -26493,6 +27826,8 @@ async def main() -> None:
     logging.info("RELEASE_UI_R22_LOADED: sales/profit split + clear action center + compact menus")
     logging.info("CLAIMS_R22_LOADED: encrypted seller profile + automatic loss/defect PDF claims")
     logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
+    logging.info("DEMO_R23_LOADED: starts after verified connection + clear limits + one-time anti-abuse")
+    logging.info("PRODUCT_LOCALE_R23_LOADED: ru-RU/uz-UZ product titles + language-isolated report caches")
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
     logging.info("LOGISTICS_REMINDERS_LOADED: FBO slots + return paid-storage deadlines")
@@ -26527,6 +27862,7 @@ async def main() -> None:
     _spawn_background_task(fbo_acceptance_watch_loop(), "fbo_acceptance_watch")
     _spawn_background_task(logistics_reminder_watch_loop(), "logistics_reminder_watch")
     _spawn_background_task(daily_report_loop(), "daily_report")
+    _spawn_background_task(trial_lifecycle_loop(), "demo_lifecycle")
     if SUBSCRIPTION_REMINDERS:
         _spawn_background_task(subscription_reminder_loop(), "subscription_reminder")
     _spawn_background_task(reviews_watch_loop(), "reviews_watch")

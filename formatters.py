@@ -44,6 +44,231 @@ def pick(obj: Any, *keys: str, default: Any = "—") -> Any:
     return default
 
 
+def _localized_text_value(value: Any) -> str:
+    if isinstance(value, str):
+        return " ".join(value.split())
+    if isinstance(value, dict):
+        lower_map = {str(key).lower(): key for key in value}
+        for key in (
+            "producttitle",
+            "productname",
+            "skutitle",
+            "skuname",
+            "title",
+            "name",
+            "value",
+            "text",
+            "label",
+        ):
+            actual = lower_map.get(key)
+            if actual is None:
+                continue
+            text = _localized_text_value(value.get(actual))
+            if text:
+                return text
+    return ""
+
+
+def _walk_localization_dicts(
+    value: Any,
+    depth: int = 0,
+    *,
+    max_depth: int = 5,
+    skip_nested_keys: frozenset[str] = frozenset(),
+):
+    """Yield nested mappings without following an unbounded API payload."""
+    if depth > max_depth:
+        return
+    if isinstance(value, dict):
+        yield value
+        for key, nested in value.items():
+            normalized_key = "".join(character for character in str(key).lower() if character.isalnum())
+            if normalized_key in skip_nested_keys:
+                continue
+            if isinstance(nested, (dict, list)):
+                yield from _walk_localization_dicts(
+                    nested,
+                    depth + 1,
+                    max_depth=max_depth,
+                    skip_nested_keys=skip_nested_keys,
+                )
+    elif isinstance(value, list):
+        for nested in value:
+            if isinstance(nested, (dict, list)):
+                yield from _walk_localization_dicts(
+                    nested,
+                    depth + 1,
+                    max_depth=max_depth,
+                    skip_nested_keys=skip_nested_keys,
+                )
+
+
+def _explicit_localized_text(
+    obj: Any,
+    *,
+    lang: str,
+    stems: tuple[str, ...],
+    max_depth: int = 5,
+    skip_nested_keys: frozenset[str] = frozenset(),
+    include_translation_containers: bool = True,
+) -> str:
+    """Read common localized field shapes returned by Uzum services.
+
+    Seller API deployments have used both direct fields (``titleUz``) and
+    translation containers (``translations.uz.title``).  Supporting both keeps
+    reports language-correct while the canonical ``productTitle`` fallback
+    remains compatible with older responses.
+    """
+    target = "uz" if str(lang or "").lower().startswith("uz") else "ru"
+    locale_keys = (
+        (target, f"{target}-uz", f"{target}_uz", "uz-uz", "uz_latn")
+        if target == "uz"
+        else (target, f"{target}-ru", f"{target}_ru", "ru-ru", "ru_cyrl")
+    )
+    direct_names = {
+        f"{stem}{suffix}".lower()
+        for stem in stems
+        for suffix in (
+            target,
+            target.upper(),
+            target.capitalize(),
+            f"_{target}",
+            f"-{target}",
+        )
+    }
+    translation_containers = {
+        "translations",
+        "translation",
+        "localizations",
+        "localization",
+        "localizedtitles",
+        "producttitles",
+        "skutitles",
+        "titles",
+        "names",
+        "i18n",
+    }
+
+    for mapping in _walk_localization_dicts(
+        obj,
+        max_depth=max_depth,
+        skip_nested_keys=skip_nested_keys,
+    ):
+        lower_map = {str(key).lower(): key for key in mapping}
+        for field_name in direct_names:
+            actual = lower_map.get(field_name)
+            if actual is not None:
+                text = _localized_text_value(mapping.get(actual))
+                if text and text not in {"-", "—"}:
+                    return text
+
+        if not include_translation_containers:
+            continue
+        for container_name in translation_containers:
+            actual_container = lower_map.get(container_name)
+            if actual_container is None:
+                continue
+            container = mapping.get(actual_container)
+            if isinstance(container, dict):
+                container_keys = {str(key).lower(): key for key in container}
+                for locale_key in locale_keys:
+                    actual_locale = container_keys.get(locale_key.lower())
+                    if actual_locale is None:
+                        continue
+                    text = _localized_text_value(container.get(actual_locale))
+                    if text and text not in {"-", "—"}:
+                        return text
+            elif isinstance(container, list):
+                for entry in container:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_keys = {str(key).lower(): key for key in entry}
+                    locale_value = ""
+                    for locale_field in ("lang", "language", "locale", "code"):
+                        actual_locale_field = entry_keys.get(locale_field)
+                        if actual_locale_field is not None:
+                            locale_value = str(entry.get(actual_locale_field) or "").lower()
+                            break
+                    if locale_value not in {key.lower() for key in locale_keys}:
+                        continue
+                    text = _localized_text_value(entry)
+                    if text and text not in {"-", "—"}:
+                        return text
+    return ""
+
+
+def localized_product_title(
+    obj: Any,
+    lang: str = "ru",
+    *,
+    default: Any = "—",
+    include_generic: bool = True,
+) -> str:
+    """Return the product-card title in the requested interface language."""
+    explicit = _explicit_localized_text(
+        obj,
+        lang=lang,
+        stems=("productTitle", "productName"),
+        skip_nested_keys=frozenset(
+            {
+                "sku",
+                "skus",
+                "skulist",
+                "variant",
+                "variants",
+                "offers",
+            }
+        ),
+    )
+    if not explicit:
+        # Some endpoints use a generic localized title at the row root.  Do
+        # not recurse here: a nested SKU title must never replace the product
+        # card name in a client-facing report.
+        explicit = _explicit_localized_text(
+            obj,
+            lang=lang,
+            stems=("title", "name"),
+            max_depth=0,
+        )
+    if explicit:
+        return explicit
+    value = pick(obj, "productTitle", "productName", default=None)
+    if value in (None, "", "-", "—") and include_generic:
+        value = pick(obj, "title", "name", default=None)
+    text = _localized_text_value(value)
+    if text and text not in {"-", "—"}:
+        return text
+    return str(default if default not in (None, "") else "—")
+
+
+def localized_sku_title(
+    obj: Any,
+    lang: str = "ru",
+    *,
+    default: Any = "—",
+) -> str:
+    """Return a localized variant/SKU title when Uzum supplies one."""
+    explicit = _explicit_localized_text(
+        obj,
+        lang=lang,
+        stems=("skuTitle", "skuName", "skuFullTitle", "offerName"),
+    )
+    if explicit:
+        return explicit
+    value = pick(
+        obj,
+        "skuTitle",
+        "skuFullTitle",
+        "skuName",
+        "offerName",
+        default=None,
+    )
+    text = _localized_text_value(value)
+    if text and text not in {"-", "—"}:
+        return text
+    return str(default if default not in (None, "") else "—")
+
+
 def compact_json_preview(obj: Any, limit: int = 700) -> str:
     text = json.dumps(obj, ensure_ascii=False, indent=2, default=str)
     return text if len(text) <= limit else text[:limit] + "\n..."
@@ -163,13 +388,17 @@ def format_shop_line(shop: Any) -> str:
     return f"• ID: `{safe(shop_id)}` — {safe(title)}"
 
 
-def flatten_sku_rows(products: list[Any]) -> list[dict[str, Any]]:
+def flatten_sku_rows(
+    products: list[Any],
+    *,
+    lang: str = "ru",
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for product in products:
         if not isinstance(product, dict):
             continue
         product_id = product.get("productId") or product.get("id")
-        product_title = pick(product, "productTitle", "title", "name", default="—")
+        product_title = localized_product_title(product, lang)
         product_status = find_status(product)
         category = pick(product, "category", default="—")
         product_commission = first_number(product, "commission")
@@ -202,14 +431,39 @@ def flatten_sku_rows(products: list[Any]) -> list[dict[str, Any]]:
             else:
                 fbo = None
             sku_status = find_status(sku) or product_status
+            sku_product_title = _explicit_localized_text(
+                sku,
+                lang=lang,
+                stems=("productTitle", "productName"),
+                skip_nested_keys=frozenset(
+                    {"sku", "skus", "skulist", "variant", "variants", "offers"}
+                ),
+                include_translation_containers=False,
+            )
+            if not sku_product_title:
+                sku_product_title = (
+                    product_title
+                    if product_title not in {"", "-", "—"}
+                    else localized_product_title(
+                        sku,
+                        lang,
+                        default="—",
+                        include_generic=False,
+                    )
+                )
+            sku_title = localized_sku_title(sku, lang)
             rows.append({
                 "product_id": product_id,
                 "sku_id": sku.get("skuId") or sku.get("id"),
                 "barcode": sku.get("barcode"),
                 "seller_item_code": sku.get("sellerItemCode") or sku.get("article"),
-                "product_title": sku.get("productTitle") or product_title,
-                "sku_title": sku.get("skuTitle") or sku.get("skuFullTitle") or sku.get("title") or "—",
-                "sku_full_title": sku.get("skuFullTitle") or sku.get("skuTitle") or "—",
+                "product_title": sku_product_title,
+                "sku_title": sku_title,
+                "sku_full_title": localized_sku_title(
+                    sku,
+                    lang,
+                    default=sku_title,
+                ),
                 "category": category,
                 "price": sku.get("price") or sku.get("marketPrice"),
                 "market_price": sku.get("marketPrice"),

@@ -10,15 +10,34 @@ class UzumApiError(Exception):
 
 
 class UzumClient:
-    def __init__(self, token: str, base_url: str = "https://api-seller.uzum.uz/api/seller-openapi") -> None:
+    def __init__(
+        self,
+        token: str,
+        base_url: str = "https://api-seller.uzum.uz/api/seller-openapi",
+        *,
+        language: str = "ru",
+    ) -> None:
         if not token:
             raise ValueError("Uzum API token is empty")
         self.base_url = base_url.rstrip("/")
+        self.language = "uz" if str(language or "").lower().startswith("uz") else "ru"
         self.headers = {
             "Authorization": token,
             "Accept": "application/json",
             "Content-Type": "application/json",
+            # Uzum keeps separate Russian and Uzbek catalogue titles.  The
+            # selected bot language must therefore be sent with every Seller
+            # API request; translating only report headers is not sufficient.
+            "Accept-Language": "uz-UZ" if self.language == "uz" else "ru-RU",
         }
+
+    def set_language(self, language: str) -> "UzumClient":
+        """Switch response localization without changing the API token."""
+        self.language = "uz" if str(language or "").lower().startswith("uz") else "ru"
+        self.headers["Accept-Language"] = (
+            "uz-UZ" if self.language == "uz" else "ru-RU"
+        )
+        return self
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
