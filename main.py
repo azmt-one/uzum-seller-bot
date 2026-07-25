@@ -7013,6 +7013,10 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
 
         encrypted = cipher.encrypt(STAFF_UZUM_TOKEN)
         db.save_connection(telegram_id, encrypted, [shop_obj or _fallback_shop_obj(shop_id)])
+        _clear_verified_uzum_access(
+            STAFF_UZUM_TOKEN,
+            [shop_obj or _fallback_shop_obj(shop_id)],
+        )
         demo_activation = activate_demo_after_connection(
             telegram_id,
             STAFF_UZUM_TOKEN,
@@ -7593,6 +7597,7 @@ async def connect_token(
 
         encrypted = cipher.encrypt(token)
         default_shop_id = db.save_connection(telegram_id, encrypted, shops)
+        _clear_verified_uzum_access(token, shops)
         demo_activation = activate_demo_after_connection(
             telegram_id,
             token,
@@ -8498,6 +8503,7 @@ async def shops(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted:
             db.save_connection(telegram_id, encrypted, items)
+            _clear_verified_uzum_access(cipher.decrypt(encrypted), items)
             try:
                 activate_demo_after_connection(
                     telegram_id,
@@ -10082,6 +10088,8 @@ async def _load_all_time_loss_rows_legacy(
             )
             successful_filters += 1
         except Exception as exc:
+            if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
+                raise
             first_error = first_error or exc
             unavailable_filters.append(product_filter)
             logging.warning(
@@ -11393,6 +11401,8 @@ async def get_reviews_from_uzum(client: UzumClient, shop_id: int, *, page: int =
         except Exception as e:
             last_error = str(e)
             last_path = path
+            if _uzum_access_error_kind(e) or _is_uzum_rate_limit_error(e):
+                break
             continue
     return [], last_path, last_error
 
@@ -11627,7 +11637,10 @@ _reviews_watch_initialized_scopes: set[tuple[int, int]] = set()
 
 
 async def check_new_reviews_once() -> None:
+    watcher_name = "Reviews watcher"
     for group in connected_watch_groups("notify_reviews"):
+        if _watcher_access_is_paused(watcher_name, group):
+            continue
         shop_id = int(group["shop_id"])
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(x) for x in group["telegram_ids"]]
@@ -11636,16 +11649,23 @@ async def check_new_reviews_once() -> None:
             client = _uzum_client_for_group(token, group)
             items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=20)
             if error and not items:
+                access_error = RuntimeError(error)
+                if (
+                    _uzum_access_error_kind(access_error)
+                    or _is_uzum_rate_limit_error(access_error)
+                ):
+                    await _handle_watcher_api_failure(
+                        watcher_name,
+                        group,
+                        access_error,
+                    )
+                    continue
                 logging.warning("Reviews watcher: no access shop=%s path=%s error=%s", shop_id, path, str(error)[:300])
                 await asyncio.sleep(2)
                 continue
+            _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _log_watcher_api_failure(
-                "Reviews watcher",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         keys_now = [_review_seen_key(item) for item in items]
@@ -12405,6 +12425,7 @@ async def check_connection(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted and shops:
             db.save_connection(telegram_id, encrypted, shops)
+            _clear_verified_uzum_access(cipher.decrypt(encrypted), shops)
             try:
                 activate_demo_after_connection(
                     telegram_id,
@@ -16452,6 +16473,7 @@ async def _user_shop_list(telegram_id: int, client: UzumClient | None = None) ->
             encrypted = db.get_encrypted_token(telegram_id)
             if encrypted and items:
                 db.save_connection(telegram_id, encrypted, items)
+                _clear_verified_uzum_access(cipher.decrypt(encrypted), items)
                 try:
                     activate_demo_after_connection(
                         telegram_id,
@@ -16652,7 +16674,14 @@ def _format_all_shops_balance(days_title: str, shops_count: int, stats: dict[str
     return text
 
 
-async def _all_shops_finance_stats(telegram_id: int, client: UzumClient, date_from: int, date_to: int) -> tuple[dict[str, Any], list[str], int]:
+async def _all_shops_finance_stats(
+    telegram_id: int,
+    client: UzumClient,
+    date_from: int,
+    date_to: int,
+    *,
+    respect_access_pause: bool = False,
+) -> tuple[dict[str, Any], list[str], int]:
     lang = get_user_language(telegram_id)
     shops_list = await _user_shop_list(telegram_id, client)
     if not shops_list:
@@ -16661,12 +16690,27 @@ async def _all_shops_finance_stats(telegram_id: int, client: UzumClient, date_fr
             shops_list = [{"shop_id": int(default_shop), "name": "", "raw": {}}]
     stats_list: list[dict[str, Any]] = []
     per_shop: list[str] = []
+    access_blocked = 0
     for shop in shops_list:
         sid = int(shop["shop_id"])
+        access_group = _access_group_for_client(client, sid, [telegram_id])
+        if (
+            respect_access_pause
+            and _watcher_access_is_paused("Scheduled finance report", access_group)
+        ):
+            access_blocked += 1
+            per_shop.append(
+                f"• <code>{sid}</code>: kirish vaqtincha to‘xtatilgan"
+                if lang == "uz"
+                else f"• <code>{sid}</code>: доступ временно приостановлен"
+            )
+            continue
         try:
             rows, _, _ = await _load_finance_range_flexible(client, sid, date_from, date_to)
             stats = _build_noorza_today_stats(rows)
             stats_list.append(stats)
+            if respect_access_pause:
+                _watcher_access_resume("Scheduled finance report", access_group)
             name = f" — {escape(shop['name'])}" if shop.get("name") else ""
             if lang == "uz":
                 per_shop.append(
@@ -16680,8 +16724,23 @@ async def _all_shops_finance_stats(telegram_id: int, client: UzumClient, date_fr
                 )
             await asyncio.sleep(0.2)
         except Exception as e:
-            logging.exception("All shops balance: failed for shop=%s", sid)
+            if respect_access_pause and (
+                _uzum_access_error_kind(e) or _is_uzum_rate_limit_error(e)
+            ):
+                await _handle_watcher_api_failure(
+                    "Scheduled finance report",
+                    access_group,
+                    e,
+                )
+                if _uzum_access_error_kind(e):
+                    access_blocked += 1
+            else:
+                logging.exception("All shops balance: failed for shop=%s", sid)
             per_shop.append(f"• <code>{sid}</code>: ошибка API — {escape(str(e)[:80])}")
+    if respect_access_pause and shops_list and access_blocked >= len(shops_list):
+        raise BackgroundUzumAccessPaused(
+            "All connected shops are paused after Uzum access denial"
+        )
     return _merge_noorza_stats(stats_list), per_shop, len(shops_list)
 
 
@@ -17557,7 +17616,10 @@ async def _daily_fbs_scheme_index(
                     break
                 await asyncio.sleep(0.04)
         except Exception as error:
-            if _uzum_access_error_kind(error):
+            access_kind = _uzum_access_error_kind(error)
+            if access_kind in {"token_inactive", "shop_unavailable"}:
+                raise
+            if access_kind:
                 _log_watcher_api_failure(
                     "Daily FBS/DBS scheme mapping",
                     error,
@@ -17685,6 +17747,8 @@ async def _collect_market_daily_report(
     telegram_id: int,
     client: UzumClient,
     report_date: date,
+    *,
+    respect_access_pause: bool = False,
 ) -> dict[str, Any]:
     start = datetime(report_date.year, report_date.month, report_date.day, tzinfo=UZT)
     end = start + timedelta(days=1)
@@ -17698,8 +17762,24 @@ async def _collect_market_daily_report(
             shops = [{"shop_id": int(default_shop), "name": "", "raw": {}}]
     per_shop: list[dict[str, Any]] = []
     errors: list[str] = []
+    access_blocked = 0
     for shop in shops:
         shop_id = int(shop["shop_id"])
+        access_group = _access_group_for_client(
+            client,
+            shop_id,
+            [telegram_id],
+        )
+        if (
+            respect_access_pause
+            and _watcher_access_is_paused(
+                "Scheduled daily report",
+                access_group,
+            )
+        ):
+            access_blocked += 1
+            errors.append(f"{shop_id}: access paused")
+            continue
         try:
             rows, _, _ = await _load_finance_range_flexible(
                 client,
@@ -17724,6 +17804,8 @@ async def _collect_market_daily_report(
                 # Historical Finance purchasePrice remains usable.  The exact
                 # coverage below will reveal any SKU that still lacks a cost.
                 if _uzum_access_error_kind(error):
+                    if respect_access_pause:
+                        raise
                     _log_watcher_api_failure(
                         "Daily report catalog sync",
                         error,
@@ -17755,18 +17837,37 @@ async def _collect_market_daily_report(
                     shop_name=str(shop.get("name") or ""),
                 )
             )
+            if respect_access_pause:
+                _watcher_access_resume(
+                    "Scheduled daily report",
+                    access_group,
+                )
         except Exception as error:
             errors.append(f"{shop_id}: {str(error)[:160]}")
             if _uzum_access_error_kind(error) or _is_uzum_rate_limit_error(error):
-                _log_watcher_api_failure(
-                    "Daily finance report",
-                    error,
-                    shop_id=shop_id,
-                    telegram_ids=[telegram_id],
-                )
+                if respect_access_pause:
+                    await _handle_watcher_api_failure(
+                        "Scheduled daily report",
+                        access_group,
+                        error,
+                    )
+                    if _uzum_access_error_kind(error):
+                        access_blocked += 1
+                else:
+                    _log_watcher_api_failure(
+                        "Daily finance report",
+                        error,
+                        shop_id=shop_id,
+                        telegram_ids=[telegram_id],
+                    )
             else:
                 logging.exception("Daily finance report failed shop=%s", shop_id)
         await asyncio.sleep(0.15)
+
+    if respect_access_pause and shops and access_blocked >= len(shops):
+        raise BackgroundUzumAccessPaused(
+            "Daily report skipped because every connected shop is paused"
+        )
 
     accepted = _merge_noorza_stats([dict(item.get("accepted") or {}) for item in per_shop])
     issued = _merge_noorza_stats([dict(item.get("issued") or {}) for item in per_shop])
@@ -18009,9 +18110,19 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
     return "\n".join(lines)
 
 
-async def _build_morning_report_text(telegram_id: int, client: UzumClient) -> str:
+async def _build_morning_report_text(
+    telegram_id: int,
+    client: UzumClient,
+    *,
+    respect_access_pause: bool = False,
+) -> str:
     report_date = (datetime.now(UZT) - timedelta(days=1)).date()
-    payload = await _collect_market_daily_report(telegram_id, client, report_date)
+    payload = await _collect_market_daily_report(
+        telegram_id,
+        client,
+        report_date,
+        respect_access_pause=respect_access_pause,
+    )
     return _format_market_daily_report(payload, lang=get_user_language(telegram_id))
 
 
@@ -19573,18 +19684,26 @@ async def _build_scheduled_period_text(
     *,
     days: int,
     kind: str,
+    respect_access_pause: bool = False,
 ) -> str:
     lang = get_user_language(telegram_id)
     now = datetime.now(UZT)
     date_to = int(now.timestamp() * 1000)
     date_from = int((now - timedelta(days=days)).timestamp() * 1000)
     shift = days * 24 * 60 * 60 * 1000
-    stats, per_shop, shops_count = await _all_shops_finance_stats(telegram_id, client, date_from, date_to)
+    stats, per_shop, shops_count = await _all_shops_finance_stats(
+        telegram_id,
+        client,
+        date_from,
+        date_to,
+        respect_access_pause=respect_access_pause,
+    )
     previous, _, _ = await _all_shops_finance_stats(
         telegram_id,
         client,
         date_from - shift,
         date_to - shift,
+        respect_access_pause=respect_access_pause,
     )
     revenue_change = _format_change(
         _percent_change(float(stats.get("revenue") or 0), float(previous.get("revenue") or 0)),
@@ -19687,9 +19806,19 @@ async def daily_report_loop() -> None:
                         continue
                     try:
                         text = (
-                            await _build_morning_report_text(telegram_id, client)
+                            await _build_morning_report_text(
+                                telegram_id,
+                                client,
+                                respect_access_pause=True,
+                            )
                             if kind == "daily"
-                            else await _build_scheduled_period_text(telegram_id, client, days=days, kind=kind)
+                            else await _build_scheduled_period_text(
+                                telegram_id,
+                                client,
+                                days=days,
+                                kind=kind,
+                                respect_access_pause=True,
+                            )
                         )
                         await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
                         mark_scheduled_report_sent(telegram_id, kind, period_key)
@@ -19700,6 +19829,13 @@ async def daily_report_loop() -> None:
                         mark_telegram_delivery_blocked(telegram_id, error)
                         logging.warning(
                             "Scheduled reports paused user=%s kind=%s reason=bot_blocked",
+                            telegram_id,
+                            kind,
+                        )
+                        break
+                    except BackgroundUzumAccessPaused:
+                        logging.info(
+                            "Scheduled report skipped user=%s kind=%s reason=uzum_access_paused",
                             telegram_id,
                             kind,
                         )
@@ -19907,6 +20043,7 @@ def connected_watch_groups(
                 "shop_id": shop_id,
                 "shop_title": shop_title,
                 "lang": lang,
+                "token_fingerprint": token_fingerprint,
                 "uzum_token_encrypted": encrypted_token,
                 "telegram_ids": [],
                 "shop_titles_by_user": {},
@@ -19924,6 +20061,33 @@ def _uzum_client_for_group(token: str, group: dict[str, Any]) -> UzumClient:
         UZUM_API_BASE_URL,
         language=normalize_lang(str(group.get("lang") or "ru")),
     )
+
+
+def _access_group_for_client(
+    client: UzumClient,
+    shop_id: int,
+    telegram_ids: Iterable[int],
+) -> dict[str, Any]:
+    """Build the safe identity used by background access circuit breakers."""
+    headers = getattr(client, "headers", {}) or {}
+    token = str(headers.get("Authorization") or "")
+    token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    lang = normalize_lang(
+        str(
+            headers.get("Accept-Language")
+            or getattr(client, "language", "ru")
+            or "ru"
+        )
+    )
+    return {
+        "watch_key": hashlib.sha1(
+            f"{int(shop_id)}:{token_fingerprint}:{lang}".encode("utf-8")
+        ).hexdigest(),
+        "shop_id": int(shop_id),
+        "lang": lang,
+        "token_fingerprint": token_fingerprint,
+        "telegram_ids": sorted({int(value) for value in telegram_ids}),
+    }
 
 
 _WATCH_STOCK_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -20009,13 +20173,7 @@ async def check_new_orders_once() -> None:
             items = extract_items(data)
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         keys_now = [order_key(item) for item in items]
@@ -24403,13 +24561,7 @@ async def check_loss_defect_once() -> None:
             current = _loss_watch_snapshot(rows)
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         for telegram_id in telegram_ids:
@@ -24566,18 +24718,13 @@ async def check_fbo_acceptance_once() -> None:
                     FBO_ACCEPTANCE_FULL_SCAN_INTERVAL_SECONDS,
                 )
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         products_cache: dict[str, list[dict[str, Any]]] = {}
         products_error: set[str] = set()
         products_retry_later: set[str] = set()
+        group_access_failed = False
         for telegram_id in telegram_ids:
             initialized = operational_watcher_initialized(
                 telegram_id,
@@ -24661,6 +24808,16 @@ async def check_fbo_acceptance_once() -> None:
                     except Exception as error:
                         products_error.add(invoice_key)
                         products_cache[invoice_key] = []
+                        if _uzum_access_error_kind(error):
+                            products_retry_later.add(invoice_key)
+                            _fbo_full_scan_at_by_group.pop(watch_key, None)
+                            await _handle_watcher_api_failure(
+                                watcher_name,
+                                group,
+                                error,
+                            )
+                            group_access_failed = True
+                            break
                         if _is_uzum_rate_limit_error(error):
                             products_retry_later.add(invoice_key)
                             _fbo_full_scan_at_by_group.pop(watch_key, None)
@@ -24773,6 +24930,10 @@ async def check_fbo_acceptance_once() -> None:
                             pdf_path.unlink(missing_ok=True)
                         except OSError:
                             pass
+            if group_access_failed:
+                break
+        if group_access_failed:
+            continue
         await asyncio.sleep(0.5)
 
 
@@ -25023,10 +25184,13 @@ async def _load_return_invoices(
 
 async def check_logistics_reminders_once() -> None:
     now = _utc_now()
+    watcher_name = "Logistics reminder watcher"
     for group in connected_watch_groups(
         "notify_supply_reminders",
         "notify_return_pickup",
     ):
+        if _watcher_access_is_paused(watcher_name, group):
+            continue
         shop_id = int(group["shop_id"])
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         supply_users = [
@@ -25043,12 +25207,7 @@ async def check_logistics_reminders_once() -> None:
             token = cipher.decrypt(group["uzum_token_encrypted"])
             client = _uzum_client_for_group(token, group)
         except Exception as error:
-            _log_watcher_api_failure(
-                "Logistics reminder token",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         invoices: list[dict[str, Any]] = []
@@ -25061,13 +25220,14 @@ async def check_logistics_reminders_once() -> None:
                     max_pages=LOGISTICS_REMINDER_INVOICE_PAGES,
                     page_size=20,
                 )
+                _watcher_access_resume(watcher_name, group)
             except Exception as error:
-                _log_watcher_api_failure(
-                    "Supply deadline reminder",
-                    error,
-                    shop_id=shop_id,
-                    telegram_ids=supply_users,
-                )
+                await _handle_watcher_api_failure(watcher_name, group, error)
+                if (
+                    _uzum_access_error_kind(error)
+                    or _is_uzum_rate_limit_error(error)
+                ):
+                    continue
         if return_users:
             try:
                 returns = await _load_return_invoices(
@@ -25075,13 +25235,14 @@ async def check_logistics_reminders_once() -> None:
                     shop_id,
                     max_pages=LOGISTICS_REMINDER_RETURN_PAGES,
                 )
+                _watcher_access_resume(watcher_name, group)
             except Exception as error:
-                _log_watcher_api_failure(
-                    "Return pickup reminder",
-                    error,
-                    shop_id=shop_id,
-                    telegram_ids=return_users,
-                )
+                await _handle_watcher_api_failure(watcher_name, group, error)
+                if (
+                    _uzum_access_error_kind(error)
+                    or _is_uzum_rate_limit_error(error)
+                ):
+                    continue
 
         for invoice in invoices:
             if _logistics_is_terminal(_invoice_status(invoice)):
@@ -26178,6 +26339,29 @@ def init_release_watch_tables() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS uzum_access_pause (
+                scope_type TEXT NOT NULL,
+                token_fingerprint TEXT NOT NULL,
+                shop_id INTEGER NOT NULL DEFAULT 0,
+                access_kind TEXT NOT NULL,
+                incident_id TEXT NOT NULL,
+                paused_at TEXT NOT NULL,
+                next_retry_at TEXT NOT NULL,
+                last_checked_at TEXT NOT NULL,
+                last_logged_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (scope_type, token_fingerprint, shop_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_uzum_access_pause_retry
+            ON uzum_access_pause (next_retry_at, scope_type)
+            """
+        )
         conn.commit()
 
 
@@ -26317,7 +26501,9 @@ def _pending_notifications(limit: int) -> list[dict[str, Any]]:
             FROM notification_outbox
             WHERE status = 'pending'
               AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-            ORDER BY id ASC
+            ORDER BY
+                CASE WHEN event_type = 'access_issue' THEN 0 ELSE 1 END,
+                id ASC
             LIMIT ?
             """,
             (now_text, max(1, int(limit))),
@@ -26496,12 +26682,15 @@ async def _deliver_pending_notifications() -> None:
             event_type = str(row["event_type"])
             if not telegram_delivery_allowed(telegram_id):
                 continue
-            required_feature = (
+            required_feature = None if event_type == "access_issue" else (
                 "sales_notifications"
                 if event_type in {"sale", "sale_digest"}
                 else "premium"
             )
-            if not feature_access_allowed(telegram_id, required_feature):
+            if (
+                required_feature is not None
+                and not feature_access_allowed(telegram_id, required_feature)
+            ):
                 # Do not retry an event that is no longer allowed after a
                 # subscription transition.  The durable row remains auditable.
                 _mark_notification_sent(notification_id)
@@ -26520,6 +26709,15 @@ async def _deliver_pending_notifications() -> None:
                 text = build_sale_digest_message(
                     summary,
                     shop_id=shop_id,
+                    lang=get_user_language(telegram_id),
+                )
+            elif event_type == "access_issue":
+                access_kind = str(payload.get("access_kind") or "forbidden")
+                reported_shop_id = int(payload.get("reported_shop_id") or 0)
+                text = build_uzum_access_issue_message(
+                    access_kind,
+                    shop_id=reported_shop_id,
+                    next_retry_at=payload.get("next_retry_at"),
                     lang=get_user_language(telegram_id),
                 )
             elif event_type in {"supply_reminder", "return_pickup_reminder"}:
@@ -27065,13 +27263,7 @@ async def check_low_stock_once() -> None:
             )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         current = _minimal_stock_snapshot(rows)
@@ -27158,13 +27350,7 @@ async def check_out_of_stock_once() -> None:
             )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         current = _minimal_stock_snapshot(rows)
@@ -27243,13 +27429,7 @@ async def check_stock_change_once() -> None:
             )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
         current = _minimal_stock_snapshot(rows)
@@ -27376,6 +27556,10 @@ async def _load_all_time_loss_rows(
                 pages_per_filter,
             )
         except Exception as exc:
+            # Access is common to every filter. Continuing with ARCHIVE and
+            # DEFECTED would only repeat the same 403 and delay every shop.
+            if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
+                raise
             first_error = first_error or exc
             unavailable_filters.append(product_filter)
             logging.warning(
@@ -27503,11 +27687,27 @@ def _cleanup_release_state() -> None:
     cutoff = _dt_to_db(_utc_now() - timedelta(days=WATCH_STATE_RETENTION_DAYS)) or ""
     with db.connect() as conn:
         conn.execute(
-            "DELETE FROM notification_outbox WHERE status IN ('sent', 'dead') AND updated_at < ?",
+            """
+            DELETE FROM notification_outbox
+            WHERE status IN ('sent', 'dead')
+              AND updated_at < ?
+              AND (
+                    event_type <> 'access_issue'
+                    OR NOT EXISTS (
+                        SELECT 1
+                        FROM uzum_access_pause AS access_state
+                        WHERE access_state.incident_id = notification_outbox.event_key
+                    )
+                  )
+            """,
             (cutoff,),
         )
         conn.execute(
             "DELETE FROM finance_watch_state WHERE updated_at < ?",
+            (cutoff,),
+        )
+        conn.execute(
+            "DELETE FROM uzum_access_pause WHERE updated_at < ?",
             (cutoff,),
         )
         conn.commit()
@@ -27521,37 +27721,583 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r23-limited-demo-localized-products"
+PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r24-access-circuit-breaker"
 
-WATCHER_ACCESS_BACKOFF_SECONDS = max(
-    300,
-    int(os.getenv("WATCHER_ACCESS_BACKOFF_SECONDS", "3600") or "3600"),
+UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
+    3600,
+    int(os.getenv("UZUM_ACCESS_RECHECK_INTERVAL_SECONDS", "43200") or "43200"),
 )
-_WATCHER_ACCESS_BACKOFF_UNTIL: dict[tuple[str, str], float] = {}
+UZUM_ACCESS_PROBE_LEASE_SECONDS = max(
+    60,
+    min(
+        900,
+        int(os.getenv("UZUM_ACCESS_PROBE_LEASE_SECONDS", "300") or "300"),
+    ),
+)
 
 
-def _watcher_access_backoff_key(watcher: str, group: dict[str, Any]) -> tuple[str, str]:
-    return str(watcher), _watch_group_key(group)
+class BackgroundUzumAccessPaused(RuntimeError):
+    """A scheduled report had no accessible shop and must not send false zeroes."""
+
+
+def _watcher_token_fingerprint(group: dict[str, Any]) -> str:
+    stored = str(group.get("token_fingerprint") or "").strip().lower()
+    if len(stored) == 64 and all(char in "0123456789abcdef" for char in stored):
+        return stored
+    encrypted = str(group.get("uzum_token_encrypted") or "")
+    if encrypted:
+        try:
+            token = cipher.decrypt(encrypted)
+            return hashlib.sha256(token.encode("utf-8")).hexdigest()
+        except Exception:
+            return hashlib.sha256(encrypted.encode("utf-8")).hexdigest()
+    return hashlib.sha256(b"missing-uzum-token").hexdigest()
+
+
+def _access_scope_identity(
+    scope_type: str,
+    group: dict[str, Any],
+) -> tuple[str, str, int]:
+    normalized_scope = "token" if scope_type == "token" else "shop"
+    return (
+        normalized_scope,
+        _watcher_token_fingerprint(group),
+        0 if normalized_scope == "token" else int(group.get("shop_id") or 0),
+    )
 
 
 def _watcher_access_is_paused(watcher: str, group: dict[str, Any]) -> bool:
-    key = _watcher_access_backoff_key(watcher, group)
-    until = float(_WATCHER_ACCESS_BACKOFF_UNTIL.get(key, 0.0))
-    if until <= time.monotonic():
-        _WATCHER_ACCESS_BACKOFF_UNTIL.pop(key, None)
+    """Return True while access is paused; lease one safe recheck when due.
+
+    Token pauses are shared by every watcher, shop and interface language using
+    that API key. Shop pauses are shared only by the same token + Shop ID.
+    SQLite keeps this state across deploys and ensures only one background task
+    can claim the recheck after the 12-hour interval.
+    """
+    del watcher  # Kept in the signature for compatibility with existing loops.
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    lease_until = _dt_to_db(
+        now + timedelta(seconds=UZUM_ACCESS_PROBE_LEASE_SECONDS)
+    ) or ""
+    scopes = (
+        _access_scope_identity("token", group),
+        _access_scope_identity("shop", group),
+    )
+
+    selected_scope: tuple[str, str, int] | None = None
+    selected_row: Any = None
+    with db.connect() as conn:
+        for scope_type, token_fingerprint, shop_id in scopes:
+            row = conn.execute(
+                """
+                SELECT incident_id, next_retry_at
+                FROM uzum_access_pause
+                WHERE scope_type = ? AND token_fingerprint = ? AND shop_id = ?
+                """,
+                (scope_type, token_fingerprint, int(shop_id)),
+            ).fetchone()
+            if row is not None:
+                selected_scope = (scope_type, token_fingerprint, int(shop_id))
+                selected_row = row
+                break
+
+    if selected_scope is None or selected_row is None:
         return False
-    return True
+    retry_at = _dt_from_db(selected_row["next_retry_at"])
+    if retry_at is not None and retry_at > now:
+        return True
+
+    scope_type, token_fingerprint, shop_id = selected_scope
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                """
+                SELECT incident_id, next_retry_at
+                FROM uzum_access_pause
+                WHERE scope_type = ? AND token_fingerprint = ? AND shop_id = ?
+                """,
+                (scope_type, token_fingerprint, int(shop_id)),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return False
+            retry_at = _dt_from_db(row["next_retry_at"])
+            if retry_at is not None and retry_at > now:
+                conn.commit()
+                return True
+            cursor = conn.execute(
+                """
+                UPDATE uzum_access_pause
+                SET next_retry_at = ?, last_checked_at = ?, updated_at = ?
+                WHERE scope_type = ? AND token_fingerprint = ? AND shop_id = ?
+                  AND next_retry_at <= ?
+                """,
+                (
+                    lease_until,
+                    now_text,
+                    now_text,
+                    scope_type,
+                    token_fingerprint,
+                    int(shop_id),
+                    now_text,
+                ),
+            )
+            conn.commit()
+            if cursor.rowcount:
+                logging.info(
+                    "Uzum access recheck claimed scope=%s shop=%s incident=%s",
+                    scope_type,
+                    int(shop_id) or "all",
+                    row["incident_id"],
+                )
+                return False
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
 
-def _watcher_access_pause(watcher: str, group: dict[str, Any], error: BaseException) -> None:
-    if _uzum_access_error_kind(error):
-        _WATCHER_ACCESS_BACKOFF_UNTIL[_watcher_access_backoff_key(watcher, group)] = (
-            time.monotonic() + WATCHER_ACCESS_BACKOFF_SECONDS
-        )
+def _watcher_access_pause(
+    watcher: str,
+    group: dict[str, Any],
+    error: BaseException,
+) -> dict[str, Any] | None:
+    """Persist one access incident and return whether it needs a notice/log."""
+    del watcher
+    access_kind = _uzum_access_error_kind(error)
+    if access_kind is None:
+        return None
+    scope_type = "token" if access_kind == "token_inactive" else "shop"
+    scope_type, token_fingerprint, shop_id = _access_scope_identity(
+        scope_type,
+        group,
+    )
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    next_retry_at = _dt_to_db(
+        now + timedelta(seconds=UZUM_ACCESS_RECHECK_INTERVAL_SECONDS)
+    ) or ""
+
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = conn.execute(
+                """
+                SELECT incident_id, paused_at, last_logged_at
+                FROM uzum_access_pause
+                WHERE scope_type = ? AND token_fingerprint = ? AND shop_id = ?
+                """,
+                (scope_type, token_fingerprint, int(shop_id)),
+            ).fetchone()
+            new_incident = existing is None
+            incident_id = (
+                hashlib.sha256(
+                    (
+                        f"{scope_type}:{token_fingerprint}:{shop_id}:"
+                        f"{now_text}:{time.time_ns()}"
+                    ).encode("utf-8")
+                ).hexdigest()[:32]
+                if new_incident
+                else str(existing["incident_id"])
+            )
+            paused_at = now_text if new_incident else str(existing["paused_at"])
+            previous_logged = (
+                _dt_from_db(existing["last_logged_at"])
+                if existing is not None
+                else None
+            )
+            should_log = (
+                new_incident
+                or previous_logged is None
+                or (now - previous_logged).total_seconds()
+                >= UZUM_ACCESS_RECHECK_INTERVAL_SECONDS
+            )
+            last_logged_at = (
+                now_text
+                if should_log
+                else str(existing["last_logged_at"])
+            )
+
+            # A shop-specific 403 proves that the key itself answered. Remove a
+            # stale token-wide pause before saving the narrower shop pause.
+            if access_kind == "shop_unavailable":
+                resolved_token_incidents = [
+                    str(row["incident_id"])
+                    for row in conn.execute(
+                        """
+                        SELECT incident_id
+                        FROM uzum_access_pause
+                        WHERE scope_type = 'token' AND token_fingerprint = ?
+                        """,
+                        (token_fingerprint,),
+                    ).fetchall()
+                ]
+                conn.execute(
+                    """
+                    DELETE FROM uzum_access_pause
+                    WHERE scope_type = 'token' AND token_fingerprint = ?
+                    """,
+                    (token_fingerprint,),
+                )
+                _cancel_resolved_access_notifications(
+                    conn,
+                    resolved_token_incidents,
+                )
+
+            conn.execute(
+                """
+                INSERT INTO uzum_access_pause (
+                    scope_type, token_fingerprint, shop_id, access_kind,
+                    incident_id, paused_at, next_retry_at, last_checked_at,
+                    last_logged_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_type, token_fingerprint, shop_id) DO UPDATE SET
+                    access_kind = excluded.access_kind,
+                    incident_id = excluded.incident_id,
+                    paused_at = excluded.paused_at,
+                    next_retry_at = excluded.next_retry_at,
+                    last_checked_at = excluded.last_checked_at,
+                    last_logged_at = excluded.last_logged_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    scope_type,
+                    token_fingerprint,
+                    int(shop_id),
+                    access_kind,
+                    incident_id,
+                    paused_at,
+                    next_retry_at,
+                    now_text,
+                    last_logged_at,
+                    now_text,
+                ),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    return {
+        "scope_type": scope_type,
+        "token_fingerprint": token_fingerprint,
+        "shop_id": int(shop_id),
+        "reported_shop_id": int(group.get("shop_id") or 0),
+        "access_kind": access_kind,
+        "incident_id": incident_id,
+        "next_retry_at": next_retry_at,
+        "new_incident": new_incident,
+        "should_log": should_log,
+    }
+
+
+def _cancel_resolved_access_notifications(
+    conn: sqlite3.Connection,
+    incident_ids: Iterable[str],
+) -> None:
+    resolved = sorted({str(value) for value in incident_ids if str(value)})
+    if not resolved:
+        return
+    placeholders = ",".join("?" for _ in resolved)
+    now_text = _dt_to_db(_utc_now()) or ""
+    conn.execute(
+        f"""
+        UPDATE notification_outbox
+        SET status = 'dead',
+            last_error = 'access_resolved_before_delivery',
+            updated_at = ?
+        WHERE event_type = 'access_issue'
+          AND status = 'pending'
+          AND event_key IN ({placeholders})
+        """,
+        (now_text, *resolved),
+    )
 
 
 def _watcher_access_resume(watcher: str, group: dict[str, Any]) -> None:
-    _WATCHER_ACCESS_BACKOFF_UNTIL.pop(_watcher_access_backoff_key(watcher, group), None)
+    del watcher
+    token_fingerprint = _watcher_token_fingerprint(group)
+    shop_id = int(group.get("shop_id") or 0)
+    with db.connect() as conn:
+        incident_ids = [
+            str(row["incident_id"])
+            for row in conn.execute(
+                """
+                SELECT incident_id
+                FROM uzum_access_pause
+                WHERE token_fingerprint = ?
+                  AND (
+                        scope_type = 'token'
+                        OR (scope_type = 'shop' AND shop_id = ?)
+                      )
+                """,
+                (token_fingerprint, shop_id),
+            ).fetchall()
+        ]
+        cursor = conn.execute(
+            """
+            DELETE FROM uzum_access_pause
+            WHERE token_fingerprint = ?
+              AND (
+                    scope_type = 'token'
+                    OR (scope_type = 'shop' AND shop_id = ?)
+                  )
+            """,
+            (token_fingerprint, shop_id),
+        )
+        _cancel_resolved_access_notifications(conn, incident_ids)
+        conn.commit()
+    if cursor.rowcount:
+        logging.info(
+            "Uzum background access resumed shop=%s cleared_scopes=%s",
+            shop_id,
+            cursor.rowcount,
+        )
+
+
+def _clear_verified_uzum_access(
+    token: str,
+    shops: Iterable[Any],
+) -> int:
+    """Resume a freshly verified key and every shop returned by Uzum."""
+    token_fingerprint = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+    shop_ids = {
+        int(shop_id)
+        for item in shops
+        if (shop_id := _shop_id_from_obj(item)) is not None
+    }
+    with db.connect() as conn:
+        incident_ids = [
+            str(row["incident_id"])
+            for row in conn.execute(
+                """
+                SELECT incident_id
+                FROM uzum_access_pause
+                WHERE token_fingerprint = ? AND scope_type = 'token'
+                """,
+                (token_fingerprint,),
+            ).fetchall()
+        ]
+        if shop_ids:
+            placeholders = ",".join("?" for _ in shop_ids)
+            incident_ids.extend(
+                str(row["incident_id"])
+                for row in conn.execute(
+                    f"""
+                    SELECT incident_id
+                    FROM uzum_access_pause
+                    WHERE token_fingerprint = ?
+                      AND scope_type = 'shop'
+                      AND shop_id IN ({placeholders})
+                    """,
+                    (token_fingerprint, *sorted(shop_ids)),
+                ).fetchall()
+            )
+        cleared = int(
+            conn.execute(
+                """
+                DELETE FROM uzum_access_pause
+                WHERE token_fingerprint = ? AND scope_type = 'token'
+                """,
+                (token_fingerprint,),
+            ).rowcount
+            or 0
+        )
+        if shop_ids:
+            cleared += int(
+                conn.execute(
+                    f"""
+                    DELETE FROM uzum_access_pause
+                    WHERE token_fingerprint = ?
+                      AND scope_type = 'shop'
+                      AND shop_id IN ({placeholders})
+                    """,
+                    (token_fingerprint, *sorted(shop_ids)),
+                ).rowcount
+                or 0
+            )
+        _cancel_resolved_access_notifications(conn, incident_ids)
+        conn.commit()
+    if cleared:
+        logging.info(
+            "Verified Uzum connection resumed background access shops=%s cleared_scopes=%s",
+            len(shop_ids),
+            cleared,
+        )
+    return cleared
+
+
+def _access_incident_users(
+    state: dict[str, Any],
+    group: dict[str, Any],
+) -> list[int]:
+    """Find every connected user affected by the same safe token scope."""
+    target_fingerprint = str(state["token_fingerprint"])
+    target_shop_id = int(state.get("reported_shop_id") or 0)
+    affected = {int(value) for value in group.get("telegram_ids") or []}
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT u.telegram_id, u.uzum_token_encrypted,
+                   COALESCE(s.shop_id, u.default_shop_id) AS shop_id
+            FROM users AS u
+            LEFT JOIN shops AS s ON s.telegram_id = u.telegram_id
+            WHERE u.uzum_token_encrypted IS NOT NULL
+            """
+        ).fetchall()
+    for row in rows:
+        encrypted = str(row["uzum_token_encrypted"] or "")
+        try:
+            fingerprint = hashlib.sha256(
+                cipher.decrypt(encrypted).encode("utf-8")
+            ).hexdigest()
+        except Exception:
+            continue
+        if fingerprint != target_fingerprint:
+            continue
+        if (
+            state.get("scope_type") == "shop"
+            and int(row["shop_id"] or 0) != target_shop_id
+        ):
+            continue
+        affected.add(int(row["telegram_id"]))
+    return sorted(affected)
+
+
+def build_uzum_access_issue_message(
+    access_kind: str,
+    *,
+    shop_id: int,
+    next_retry_at: Any,
+    lang: str,
+) -> str:
+    uz = normalize_lang(lang) == "uz"
+    retry_text = _fmt_dt(next_retry_at)
+    if access_kind == "token_inactive":
+        if uz:
+            return (
+                "🔐 <b>Uzum API-kaliti endi faol emas</b>\n\n"
+                "Bildirishnomalar va avtomatik hisobotlarning fon tekshiruvlari "
+                "vaqtincha to‘xtatildi.\n\n"
+                "Yangi API-kalit yarating va quyidagi bo‘limni oching:\n"
+                "<b>⚙️ Sozlamalar → 🔐 API va ulanish → 🔌 API-kalitni yangilash</b>\n\n"
+                "Do‘konlar va sozlamalar saqlanadi. Yangi kalit muvaffaqiyatli "
+                "tekshirilishi bilan bot ishni avtomatik davom ettiradi.\n\n"
+                f"Kalit almashtirilmasa, keyingi avtomatik tekshiruv: <b>{retry_text}</b>."
+            )
+        return (
+            "🔐 <b>API-ключ Uzum больше не активен</b>\n\n"
+            "Фоновые проверки уведомлений и автоматических отчётов временно "
+            "приостановлены.\n\n"
+            "Создайте новый API-ключ и откройте:\n"
+            "<b>⚙️ Настройки → 🔐 API и подключение → 🔌 Обновить API-ключ</b>\n\n"
+            "Магазины и настройки сохранятся. Сразу после успешной проверки "
+            "нового ключа бот автоматически возобновит работу.\n\n"
+            f"Если ключ не заменить, следующая автоматическая проверка: <b>{retry_text}</b>."
+        )
+
+    if access_kind == "shop_unavailable":
+        if uz:
+            return (
+                f"🏪 <b>{shop_id} do‘koni joriy API-kalit uchun mavjud emas</b>\n\n"
+                "Fon tekshiruvlari faqat shu do‘kon uchun to‘xtatildi. Boshqa "
+                "mavjud do‘konlar ishlashda davom etadi.\n\n"
+                "API-kalitni yangilang yoki <b>⚙️ Sozlamalar → 🏪 Do‘konlar</b> "
+                "bo‘limida mavjud do‘konlar ro‘yxatini yangilang.\n\n"
+                "Kirish qayta paydo bo‘lsa, bot ishni avtomatik davom ettiradi.\n"
+                f"Keyingi avtomatik tekshiruv: <b>{retry_text}</b>."
+            )
+        return (
+            f"🏪 <b>Магазин {shop_id} недоступен текущему API-ключу</b>\n\n"
+            "Фоновые проверки приостановлены только для этого магазина. Другие "
+            "доступные магазины продолжат работать.\n\n"
+            "Обновите API-ключ или откройте <b>⚙️ Настройки → 🏪 Магазины</b>, "
+            "чтобы обновить список доступных магазинов.\n\n"
+            "Когда доступ появится, бот автоматически возобновит работу.\n"
+            f"Следующая автоматическая проверка: <b>{retry_text}</b>."
+        )
+
+    if uz:
+        return (
+            f"⛔ <b>Uzum {shop_id} do‘koniga fon kirishini taqiqladi</b>\n\n"
+            "Tekshiruvlar faqat shu do‘kon uchun vaqtincha to‘xtatildi. API-kalit "
+            "huquqlarini tekshiring yoki kalitni yangilang.\n\n"
+            f"Keyingi avtomatik tekshiruv: <b>{retry_text}</b>."
+        )
+    return (
+        f"⛔ <b>Uzum запретил фоновый доступ к магазину {shop_id}</b>\n\n"
+        "Проверки временно приостановлены только для этого магазина. Проверьте "
+        "права API-ключа или обновите ключ.\n\n"
+        f"Следующая автоматическая проверка: <b>{retry_text}</b>."
+    )
+
+
+def _enqueue_access_issue_notifications(
+    state: dict[str, Any],
+    group: dict[str, Any],
+) -> int:
+    event_shop_id = (
+        0
+        if state.get("scope_type") == "token"
+        else int(state.get("reported_shop_id") or 0)
+    )
+    created = 0
+    for telegram_id in _access_incident_users(state, group):
+        created += int(
+            _enqueue_notification(
+                "access_issue",
+                telegram_id,
+                event_shop_id,
+                str(state["incident_id"]),
+                {
+                    "access_kind": str(state["access_kind"]),
+                    "reported_shop_id": int(state.get("reported_shop_id") or 0),
+                    "next_retry_at": str(state["next_retry_at"]),
+                },
+            )
+        )
+    return created
+
+
+async def _handle_watcher_api_failure(
+    watcher: str,
+    group: dict[str, Any],
+    error: BaseException,
+) -> dict[str, Any] | None:
+    shop_id = int(group.get("shop_id") or 0)
+    telegram_ids = [int(value) for value in group.get("telegram_ids") or []]
+    state = _watcher_access_pause(watcher, group, error)
+    if state is None:
+        _log_watcher_api_failure(
+            watcher,
+            error,
+            shop_id=shop_id,
+            telegram_ids=telegram_ids,
+        )
+        return None
+
+    affected_users = _access_incident_users(state, group)
+    if state.get("should_log"):
+        scope_label = (
+            "all-shops-for-token"
+            if state["scope_type"] == "token"
+            else f"shop:{int(state.get('reported_shop_id') or 0)}"
+        )
+        logging.warning(
+            "Uzum background access paused scope=%s reason=%s users=%s "
+            "next_recheck=%s; snapshots kept",
+            scope_label,
+            state["access_kind"],
+            affected_users,
+            state["next_retry_at"],
+        )
+    queued = _enqueue_access_issue_notifications(state, group)
+    if queued:
+        await _deliver_pending_notifications()
+    return state
 
 
 async def check_new_sales_once() -> None:
@@ -27627,13 +28373,7 @@ async def check_new_sales_once() -> None:
             rows = list(merged.values())
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
-            _watcher_access_pause(watcher_name, group, error)
-            _log_watcher_api_failure(
-                watcher_name,
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
+            await _handle_watcher_api_failure(watcher_name, group, error)
             await asyncio.sleep(2)
             continue
 
@@ -27828,6 +28568,10 @@ async def main() -> None:
     logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
     logging.info("DEMO_R23_LOADED: starts after verified connection + clear limits + one-time anti-abuse")
     logging.info("PRODUCT_LOCALE_R23_LOADED: ru-RU/uz-UZ product titles + language-isolated report caches")
+    logging.info(
+        "ACCESS_CIRCUIT_R24_LOADED: token-wide/shop-specific pause + one notice + %sh recheck",
+        UZUM_ACCESS_RECHECK_INTERVAL_SECONDS // 3600,
+    )
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
     logging.info("LOGISTICS_REMINDERS_LOADED: FBO slots + return paid-storage deadlines")
