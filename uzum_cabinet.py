@@ -164,7 +164,7 @@ class UzumCabinetClient:
     ) -> Any:
         headers = {
             "Accept": "application/json",
-            "User-Agent": "Seller.pro.uz FBO Slot Assistant",
+            "User-Agent": "Seller.pro.uz Cabinet Assistant",
         }
         if body is not None:
             headers["Content-Type"] = content_type
@@ -278,6 +278,10 @@ class UzumCabinetClient:
         if not isinstance(invoice, dict):
             raise CabinetApiError(502, "invoice response has an unexpected format", code="invalid_invoice")
         return invoice
+
+    async def get_shops(self) -> Any:
+        """Return shops visible to the connected service manager."""
+        return await self.request("GET", "/seller/shop/")
 
     async def get_time_slots(
         self,

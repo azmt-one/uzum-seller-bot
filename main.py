@@ -23,7 +23,7 @@ from typing import Any, Iterable
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -86,6 +86,12 @@ from uzum_finance import (
     return_reminder_bucket,
     summarize_expenses,
     supply_reminder_bucket,
+)
+from uzum_reviews import (
+    build_review_reply_payload,
+    extract_review_items,
+    review_list_candidates,
+    review_reply_candidates,
 )
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
@@ -1453,21 +1459,28 @@ WEB_APP_URL = os.getenv("WEB_APP_URL", "").strip().rstrip("/")
 WEB_SYNC_SECRET = os.getenv("WEB_SYNC_SECRET", "").strip()
 WEB_SYNC_TIMEOUT_SECONDS = max(5, min(60, int(os.getenv("WEB_SYNC_TIMEOUT_SECONDS", "25") or "25")))
 
-# Старый вариант подключения магазина общим OpenAPI-ключом остаётся
-# отключённым. API-ключ каждого продавца по-прежнему подключается через
-# /connect. Отдельная менеджерская сессия ниже используется только для
-# поиска и бронирования FBO-таймслотов.
-STAFF_UZUM_TOKEN = (
-    os.getenv("STAFF_UZUM_TOKEN", "").strip()
-    or os.getenv("TECHNICAL_UZUM_TOKEN", "").strip()
-    or os.getenv("MASTER_UZUM_TOKEN", "").strip()
-)
+# Два уровня подключения магазина:
+# 1) личный Seller OpenAPI-ключ продавца — продажи, остатки, финансы, отчёты и
+#    уведомления, но без отзывов и FBO-таймслотов;
+# 2) полное подключение — тот же личный OpenAPI-ключ продавца плюс отдельная
+#    веб-сессия служебного менеджера Seller.pro.uz для отзывов и таймслотов.
+#
+# Uzum не разрешает сотруднику-менеджеру выпускать OpenAPI-ключ магазина.
+# Поэтому служебного OpenAPI-ключа не существует и сервер его не запрашивает.
+# Клиент не передаёт пароль, SMS-код или токены веб-сессии: он отправляет свой
+# обычный API-ключ и добавляет служебный номер менеджером выбранного магазина.
+# Привязка Shop ID к Telegram-пользователю подтверждается администратором.
 STAFF_PHONE = (
-    os.getenv("STAFF_PHONE", "").strip()
+    os.getenv("FBO_SERVICE_PHONE", "").strip()
+    or os.getenv("MANAGER_SERVICE_PHONE", "").strip()
+    or os.getenv("STAFF_PHONE", "").strip()
     or os.getenv("BOT_STAFF_PHONE", "").strip()
     or os.getenv("TECHNICAL_STAFF_PHONE", "").strip()
 )
-STAFF_CONNECT_ENABLED = False
+STAFF_CONNECT_ENABLED = (
+    os.getenv("MANAGER_CONNECT_ENABLED", "1").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
 
 FBO_BOOKING_ENABLED = (
     os.getenv("FBO_BOOKING_ENABLED", "0").strip().lower()
@@ -3144,9 +3157,17 @@ def _subscription_until_for_row(row: dict[str, Any]) -> datetime | None:
 
 def get_admin_stats() -> dict[str, int]:
     now = _utc_now()
+    init_connection_mode_tables()
     with db.connect() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         connected = conn.execute("SELECT COUNT(*) FROM users WHERE uzum_token_encrypted IS NOT NULL").fetchone()[0]
+        manager_connected = conn.execute(
+            """
+            SELECT COUNT(DISTINCT telegram_id)
+            FROM shop_connection_modes
+            WHERE mode = 'manager'
+            """
+        ).fetchone()[0]
         rows = conn.execute("SELECT telegram_id, trial_until, subscription_until, blocked FROM subscriptions").fetchall()
         payments_today = conn.execute(
             "SELECT COALESCE(SUM(amount), 0) FROM payment_history WHERE created_at >= ?",
@@ -3180,6 +3201,11 @@ def get_admin_stats() -> dict[str, int]:
     return {
         "total_users": int(total_users or 0),
         "connected": int(connected or 0),
+        "api_only_connected": max(
+            0,
+            int(connected or 0) - int(manager_connected or 0),
+        ),
+        "manager_connected": int(manager_connected or 0),
         "active": active,
         "paid": paid,
         "trial": trial,
@@ -3589,7 +3615,357 @@ def list_staff_shop_connections(limit: int = 30) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-# --- FBO-таймслоты через отдельную менеджерскую сессию Uzum Seller ---
+# --- Способ подключения каждого магазина ---
+CONNECTION_MODE_API = "api"
+CONNECTION_MODE_MANAGER = "manager"
+CONNECTION_MODES = {CONNECTION_MODE_API, CONNECTION_MODE_MANAGER}
+
+
+def init_connection_mode_tables() -> None:
+    """Create durable connection-mode and manager-approval tables.
+
+    Old installations did not record a mode. Existing shops are therefore
+    backfilled as API connections: manager-only features must never be opened
+    merely because the global service session can see a Shop ID.
+    """
+    with db.connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shop_connection_modes (
+                telegram_id INTEGER NOT NULL,
+                shop_id INTEGER NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'api',
+                verified_at TEXT,
+                verified_by INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (telegram_id, shop_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_shop_connection_modes_mode
+            ON shop_connection_modes (mode, shop_id, telegram_id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS manager_connection_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                shop_id INTEGER NOT NULL,
+                shop_title TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                requested_at TEXT NOT NULL,
+                reviewed_at TEXT,
+                reviewed_by INTEGER,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_manager_connection_requests_status
+            ON manager_connection_requests (status, updated_at DESC, id DESC)
+            """
+        )
+        # The production Database creates shops before main.py is imported.
+        # The QA stub intentionally does not, so the migration is best-effort.
+        try:
+            now_text = _dt_to_db(_utc_now()) or ""
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO shop_connection_modes (
+                    telegram_id, shop_id, mode, created_at, updated_at
+                )
+                SELECT telegram_id, shop_id, 'api', ?, ?
+                FROM shops
+                """,
+                (now_text, now_text),
+            )
+        except sqlite3.OperationalError:
+            pass
+        conn.commit()
+
+
+def ensure_api_connection_modes(
+    telegram_id: int,
+    shops: Iterable[Any],
+) -> None:
+    """Register newly connected API shops without downgrading manager access."""
+    init_connection_mode_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    rows = [
+        (
+            int(telegram_id),
+            int(shop_id),
+            CONNECTION_MODE_API,
+            now_text,
+            now_text,
+        )
+        for shop_id in _demo_shop_ids(shops)
+    ]
+    if not rows:
+        return
+    with db.connect() as conn:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO shop_connection_modes (
+                telegram_id, shop_id, mode, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+
+
+def set_shop_connection_mode(
+    telegram_id: int,
+    shop_id: int,
+    mode: str,
+    *,
+    verified_by: int | None = None,
+) -> None:
+    normalized = str(mode or "").strip().lower()
+    if normalized not in CONNECTION_MODES:
+        raise ValueError(f"Unsupported connection mode: {mode}")
+    init_connection_mode_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    verified_at = now_text if normalized == CONNECTION_MODE_MANAGER else None
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO shop_connection_modes (
+                telegram_id, shop_id, mode, verified_at, verified_by,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                mode = excluded.mode,
+                verified_at = excluded.verified_at,
+                verified_by = excluded.verified_by,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                normalized,
+                verified_at,
+                int(verified_by) if verified_by is not None else None,
+                now_text,
+                now_text,
+            ),
+        )
+        conn.commit()
+
+
+def get_shop_connection_mode(telegram_id: int, shop_id: int | None) -> str | None:
+    if shop_id is None:
+        return None
+    init_connection_mode_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT mode
+            FROM shop_connection_modes
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+    if row:
+        value = row["mode"] if isinstance(row, sqlite3.Row) else row[0]
+        return (
+            CONNECTION_MODE_MANAGER
+            if str(value or "").lower() == CONNECTION_MODE_MANAGER
+            else CONNECTION_MODE_API
+        )
+    # Compatibility: an old saved shop without a mode row is API-only.
+    try:
+        if any(
+            int(item["shop_id"]) == int(shop_id)
+            for item in (db.list_shops(int(telegram_id)) or [])
+        ):
+            return CONNECTION_MODE_API
+    except Exception:
+        pass
+    return None
+
+
+def default_connection_mode(telegram_id: int) -> str | None:
+    try:
+        shop_id = db.get_default_shop_id(int(telegram_id))
+    except Exception:
+        shop_id = None
+    return get_shop_connection_mode(int(telegram_id), shop_id)
+
+
+def manager_features_enabled_for_shop(telegram_id: int, shop_id: int | None) -> bool:
+    return (
+        get_shop_connection_mode(int(telegram_id), shop_id)
+        == CONNECTION_MODE_MANAGER
+    )
+
+
+def manager_shop_ids_for_user(telegram_id: int) -> list[int]:
+    init_connection_mode_tables()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT shop_id
+            FROM shop_connection_modes
+            WHERE telegram_id = ? AND mode = 'manager'
+            ORDER BY shop_id
+            """,
+            (int(telegram_id),),
+        ).fetchall()
+    return [int(row["shop_id"] if isinstance(row, sqlite3.Row) else row[0]) for row in rows]
+
+
+def save_manager_connection_request(
+    telegram_id: int,
+    shop_id: int,
+    shop_title: str = "",
+) -> dict[str, Any]:
+    init_connection_mode_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        existing = conn.execute(
+            """
+            SELECT *
+            FROM manager_connection_requests
+            WHERE telegram_id = ? AND shop_id = ? AND status = 'pending'
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE manager_connection_requests
+                SET shop_title = ?, last_error = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(shop_title or "")[:250] or None,
+                    now_text,
+                    int(existing["id"]),
+                ),
+            )
+            request_id = int(existing["id"])
+        else:
+            cursor = conn.execute(
+                """
+                INSERT INTO manager_connection_requests (
+                    telegram_id, shop_id, shop_title, status,
+                    requested_at, updated_at
+                )
+                VALUES (?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    int(telegram_id),
+                    int(shop_id),
+                    str(shop_title or "")[:250] or None,
+                    now_text,
+                    now_text,
+                ),
+            )
+            request_id = int(cursor.lastrowid)
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM manager_connection_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+    return dict(row) if row else {}
+
+
+def get_manager_connection_request(request_id: int) -> dict[str, Any] | None:
+    init_connection_mode_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM manager_connection_requests WHERE id = ?",
+            (int(request_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def list_manager_connection_requests(
+    status: str = "pending",
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    init_connection_mode_tables()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM manager_connection_requests
+            WHERE status = ?
+            ORDER BY updated_at ASC, id ASC
+            LIMIT ?
+            """,
+            (str(status), max(1, min(200, int(limit)))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def update_manager_connection_request(
+    request_id: int,
+    status: str,
+    *,
+    reviewed_by: int | None = None,
+    error: str = "",
+) -> bool:
+    normalized = str(status or "").strip().lower()
+    if normalized not in {"approved", "rejected", "failed", "pending"}:
+        raise ValueError(f"Unsupported manager request status: {status}")
+    init_connection_mode_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE manager_connection_requests
+            SET status = ?, reviewed_at = ?, reviewed_by = ?,
+                last_error = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                normalized,
+                now_text if normalized != "pending" else None,
+                int(reviewed_by) if reviewed_by is not None else None,
+                str(error or "")[:1000] or None,
+                now_text,
+                int(request_id),
+            ),
+        )
+        conn.commit()
+    return bool(cursor.rowcount)
+
+
+def record_manager_connection_request_error(
+    request_id: int,
+    error: str,
+) -> None:
+    init_connection_mode_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE manager_connection_requests
+            SET last_error = ?, updated_at = ?
+            WHERE id = ? AND status = 'pending'
+            """,
+            (
+                str(error or "")[:1000] or None,
+                _dt_to_db(_utc_now()) or "",
+                int(request_id),
+            ),
+        )
+        conn.commit()
+
+
+# --- Функции кабинета через отдельную менеджерскую сессию Uzum Seller ---
 FBO_SLOT_ACTIVE_STATUSES = {
     "searching",
     "checking",
@@ -4511,7 +4887,7 @@ def ensure_product_settings(telegram_id: int) -> dict[str, Any]:
                 "hourly",
                 1 if LOW_STOCK_NOTIFICATIONS else 0,
                 1 if OUT_OF_STOCK_NOTIFICATIONS else 0,
-                1 if REVIEW_NOTIFICATIONS else 0,
+                0,
                 1 if STOCK_CHANGE_NOTIFICATIONS else 0,
                 1 if DAILY_REPORTS else 0,
                 max(0, min(23, int(DAILY_REPORT_HOUR_UZT))),
@@ -5284,6 +5660,7 @@ init_subscription_automation_tables()
 init_payment_request_tables()
 init_unit_economy_tables()
 init_staff_connect_tables()
+init_connection_mode_tables()
 init_product_value_tables()
 init_claim_profile_tables()
 init_fbo_booking_tables()
@@ -5370,8 +5747,8 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Админ-панель доступна только владельцу бота.",
         "access_limited": "⛔ <b>Доступ ограничен</b>\n\nБесплатный демо-доступ или подписка закончились.\nВаше подключение Uzum и настройки сохранены — после оплаты всё снова заработает.\n\nПроверить подписку: <code>/my_subscription</code>\nВыбрать тариф: <code>/subscribe</code>",
-        "connect_first": "Сначала подключите Uzum API-токен: <code>/connect</code>",
-        "connection_deleted": "✅ Подключение к Uzum API удалено. Можно подключить заново через <code>/connect</code>.",
+        "connect_first": "Сначала подключите магазин и выберите способ: <code>/connect</code>",
+        "connection_deleted": "✅ Подключение Uzum удалено. Можно подключить заново через <code>/connect</code>.",
         "token_instruction_title": "🔑 <b>Где взять Uzum Seller API-ключ</b>",
         "support_title": "🆘 <b>Поддержка</b>",
         "security_title": "🔐 <b>Безопасность API-ключа</b>",
@@ -5388,8 +5765,8 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Admin panel faqat bot egasi uchun.",
         "access_limited": "⛔ <b>Kirish cheklangan</b>\n\nBepul demo-kirish yoki obuna muddati tugagan.\nUzum ulanishi va sozlamalaringiz saqlangan — to‘lovdan keyin hammasi yana ishlaydi.\n\nObunani tekshirish: <code>/my_subscription</code>\nTarifni tanlash: <code>/subscribe</code>",
-        "connect_first": "Avval Uzum API-kalitini ulang: <code>/connect</code>",
-        "connection_deleted": "✅ Uzum API ulanishi o‘chirildi. Qayta ulash uchun <code>/connect</code> buyrug‘idan foydalaning.",
+        "connect_first": "Avval do‘konni ulang va usulni tanlang: <code>/connect</code>",
+        "connection_deleted": "✅ Uzum ulanishi o‘chirildi. Qayta ulash uchun <code>/connect</code> buyrug‘idan foydalaning.",
         "token_instruction_title": "🔑 <b>Uzum Seller API-kalitini qayerdan olish mumkin</b>",
         "support_title": "🆘 <b>Yordam</b>",
         "security_title": "🔐 <b>API-kalit xavfsizligi</b>",
@@ -5847,6 +6224,7 @@ MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
         [KeyboardButton(text="🏠 Обзор магазина")],
         [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
         [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🗓 Бронь таймслота"), KeyboardButton(text="⭐ Отзывы")],
         [KeyboardButton(text="⚙️ Настройки")],
     ],
     resize_keyboard=True,
@@ -5858,6 +6236,7 @@ MAIN_MENU_RU_CONNECTED_ADMIN = ReplyKeyboardMarkup(
         [KeyboardButton(text="🏠 Обзор магазина")],
         [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
         [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🗓 Бронь таймслота"), KeyboardButton(text="⭐ Отзывы")],
         [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="👑 Админ")],
     ],
     resize_keyboard=True,
@@ -5869,6 +6248,7 @@ MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
         [KeyboardButton(text="🏠 Do‘kon holati")],
         [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
         [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🗓 Taymslot bron qilish"), KeyboardButton(text="⭐ Sharhlar")],
         [KeyboardButton(text="⚙️ Sozlamalar")],
     ],
     resize_keyboard=True,
@@ -5880,10 +6260,61 @@ MAIN_MENU_UZ_CONNECTED_ADMIN = ReplyKeyboardMarkup(
         [KeyboardButton(text="🏠 Do‘kon holati")],
         [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
         [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🗓 Taymslot bron qilish"), KeyboardButton(text="⭐ Sharhlar")],
         [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="👑 Admin")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Bo‘limni tanlang",
+)
+
+# API-only connection: keep the missing cabinet capabilities visible as one
+# explicit upgrade entry instead of showing buttons that will fail at runtime.
+MAIN_MENU_RU_CONNECTED_API = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🏠 Обзор магазина")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🔒 Отзывы и таймслоты")],
+        [KeyboardButton(text="⚙️ Настройки")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Подключено через API",
+)
+
+MAIN_MENU_RU_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🏠 Обзор магазина")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🔒 Отзывы и таймслоты")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="👑 Админ")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Подключено через API",
+)
+
+MAIN_MENU_UZ_CONNECTED_API = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🏠 Do‘kon holati")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🔒 Sharhlar va taymslotlar")],
+        [KeyboardButton(text="⚙️ Sozlamalar")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="API orqali ulangan",
+)
+
+MAIN_MENU_UZ_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🏠 Do‘kon holati")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🔒 Sharhlar va taymslotlar")],
+        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="👑 Admin")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="API orqali ulangan",
 )
 
 # Бесплатное демо показывает три доступные функции и отдельно объясняет,
@@ -6137,6 +6568,7 @@ FINANCE_MENU_UZ = ReplyKeyboardMarkup(
 CONNECTION_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="✅ Проверить подключение")],
+        [KeyboardButton(text="🌟 Полное подключение")],
         [KeyboardButton(text="🔌 Обновить API-ключ"), KeyboardButton(text="🔐 Безопасность")],
         [KeyboardButton(text="⬅️ Настройки"), KeyboardButton(text="🏠 Главное")],
     ],
@@ -6147,6 +6579,7 @@ CONNECTION_MENU_RU = ReplyKeyboardMarkup(
 CONNECTION_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="✅ Ulanishni tekshirish")],
+        [KeyboardButton(text="🌟 To‘liq ulanish")],
         [KeyboardButton(text="🔌 API-kalitni yangilash"), KeyboardButton(text="🔐 Xavfsizlik")],
         [KeyboardButton(text="⬅️ Sozlamalar"), KeyboardButton(text="🏠 Asosiy")],
     ],
@@ -6202,7 +6635,7 @@ ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
 
 ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔑 Подключение API")],
+        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
         [KeyboardButton(text="💳 Оплаты")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -6215,7 +6648,7 @@ ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
 
 ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔑 API ulanishi")],
+        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
         [KeyboardButton(text="💳 To‘lovlar")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -6228,7 +6661,7 @@ ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
 
 ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔑 Подключение API")],
+        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
         [KeyboardButton(text="💳 Оплаты")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -6240,7 +6673,7 @@ ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
 
 ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔑 API ulanishi")],
+        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
         [KeyboardButton(text="💳 To‘lovlar")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -6275,6 +6708,11 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     lang = get_user_language(telegram_id)
     admin = is_admin(telegram_id)
     connected = _user_has_uzum_connection(telegram_id)
+    manager_mode = (
+        default_connection_mode(int(telegram_id)) == CONNECTION_MODE_MANAGER
+        if telegram_id is not None and connected
+        else False
+    )
     access_level = (
         subscription_access_level(int(telegram_id))
         if telegram_id is not None
@@ -6287,7 +6725,13 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
                 return TRIAL_MAIN_MENU_UZ_CONNECTED
             if access_level in {"pending", "expired", "blocked"}:
                 return LIMITED_MAIN_MENU_UZ_CONNECTED
-            return MAIN_MENU_UZ_CONNECTED_ADMIN if admin else MAIN_MENU_UZ_CONNECTED
+            if manager_mode:
+                return MAIN_MENU_UZ_CONNECTED_ADMIN if admin else MAIN_MENU_UZ_CONNECTED
+            return (
+                MAIN_MENU_UZ_CONNECTED_API_ADMIN
+                if admin
+                else MAIN_MENU_UZ_CONNECTED_API
+            )
         return MAIN_MENU_UZ_ADMIN if admin else MAIN_MENU_UZ
 
     if connected:
@@ -6295,7 +6739,13 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
             return TRIAL_MAIN_MENU_RU_CONNECTED
         if access_level in {"pending", "expired", "blocked"}:
             return LIMITED_MAIN_MENU_RU_CONNECTED
-        return MAIN_MENU_RU_CONNECTED_ADMIN if admin else MAIN_MENU_RU_CONNECTED
+        if manager_mode:
+            return MAIN_MENU_RU_CONNECTED_ADMIN if admin else MAIN_MENU_RU_CONNECTED
+        return (
+            MAIN_MENU_RU_CONNECTED_API_ADMIN
+            if admin
+            else MAIN_MENU_RU_CONNECTED_API
+        )
     return MAIN_MENU_RU_ADMIN if admin else MAIN_MENU_RU
 
 
@@ -6832,14 +7282,16 @@ def subscription_full_text(telegram_id: int) -> str:
             f"To‘langan muddat: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
             f"{access_note}"
             "🎁 Bepul demoda: bugungi savdo, savdo xabarlari va kechagi hisobot.\n"
-            "💎 To‘liq obunada: botning barcha imkoniyatlari.\n\n"
+            "💎 To‘liq obunada: tanlangan ulanish usuli imkoniyatlari.\n"
+            "Sharhlar va taymslotlar uchun to‘liq ulanishda API-kalitga "
+            "qo‘shimcha ravishda xizmat menejeri ham kerak.\n\n"
             "Tariflar:\n"
             f"<b>{escape(SUBSCRIPTION_PLANS_TEXT_UZ)}</b>\n\n"
             "Tarifni tanlash va chek yuborish: <code>/subscribe</code>\n\n"
             "To‘lovlar tarixi: <code>/my_payments</code>\n"
             "Yordam: <code>/support</code>\n"
             "API-kalitni almashtirish: <code>/reconnect</code>\n"
-            "API-kalitni o‘chirish: <code>/disconnect</code>"
+            "Ulanishni o‘chirish: <code>/disconnect</code>"
         )
     demo_line = (
         f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
@@ -6859,14 +7311,16 @@ def subscription_full_text(telegram_id: int) -> str:
         f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
         f"{access_note}"
         "🎁 В бесплатном демо: продажи за сегодня, уведомления о продажах и отчёт за вчера.\n"
-        "💎 В полной подписке: все функции бота.\n\n"
+        "💎 В полной подписке: функции выбранного способа подключения.\n"
+        "Для отзывов и таймслотов в полном режиме к API-ключу дополнительно "
+        "нужен служебный менеджер.\n\n"
         "Тарифы:\n"
         f"<b>{escape(SUBSCRIPTION_PLANS_TEXT)}</b>\n\n"
         "Выбрать тариф и отправить чек: <code>/subscribe</code>\n\n"
         "История оплат: <code>/my_payments</code>\n"
         "Поддержка: <code>/support</code>\n"
         "Заменить API-ключ: <code>/reconnect</code>\n"
-        "Удалить API-ключ: <code>/disconnect</code>"
+        "Удалить подключение: <code>/disconnect</code>"
     )
 
 class ConnectStates(StatesGroup):
@@ -6901,6 +7355,10 @@ class ClaimProfileStates(StatesGroup):
 class FboSlotStates(StatesGroup):
     waiting_for_date_range = State()
     waiting_for_time_range = State()
+
+
+class ReviewReplyStates(StatesGroup):
+    waiting_for_text = State()
 
 
 CLAIM_PROFILE_PROMPTS = {
@@ -7193,6 +7651,10 @@ LIMITED_ALLOWED_BUTTONS = frozenset(
         "🔌 Do‘konni ulash",
         "🔌 Обновить API-ключ",
         "🔌 API-kalitni yangilash",
+        "👤 Подключить все функции",
+        "👤 Barcha imkoniyatlarni ulash",
+        "🔒 Отзывы и таймслоты",
+        "🔒 Sharhlar va taymslotlar",
         "✅ Проверить подключение",
         "✅ Ulanishni tekshirish",
         "🎥 Видеоинструкция",
@@ -7239,6 +7701,7 @@ TRIAL_ALLOWED_CALLBACK_PREFIXES = (
     "paycancel:",
     "salesmode:",
     "demo:",
+    "conn:",
 )
 
 LIMITED_ALLOWED_CALLBACK_PREFIXES = (
@@ -7247,6 +7710,7 @@ LIMITED_ALLOWED_CALLBACK_PREFIXES = (
     "payplan:",
     "paycancel:",
     "demo:",
+    "conn:",
 )
 
 
@@ -7567,16 +8031,6 @@ def get_uzum_for_user(telegram_id: int) -> UzumClient | None:
     )
 
 
-def get_staff_uzum_client(language: str = "ru") -> UzumClient | None:
-    if not STAFF_CONNECT_ENABLED or not STAFF_UZUM_TOKEN:
-        return None
-    return UzumClient(
-        STAFF_UZUM_TOKEN,
-        UZUM_API_BASE_URL,
-        language=language,
-    )
-
-
 def _shop_id_from_obj(shop: Any) -> int | None:
     if not isinstance(shop, dict):
         return None
@@ -7606,25 +8060,217 @@ def _fallback_shop_obj(shop_id: int) -> dict[str, Any]:
     }
 
 
-async def notify_admins_staff_shop_connected(message: Message, telegram_id: int, shop_id: int) -> None:
+def _shop_title_from_obj(shop: Any, shop_id: int) -> str:
+    if isinstance(shop, dict):
+        for key in ("title", "name", "shopTitle", "shopName"):
+            value = str(shop.get(key) or "").strip()
+            if value:
+                return value[:250]
+    return f"Магазин {int(shop_id)}"
+
+
+def manager_connection_review_markup(request_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Подтвердить",
+                    callback_data=f"mgrconn:approve:{int(request_id)}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Отклонить",
+                    callback_data=f"mgrconn:reject:{int(request_id)}",
+                ),
+            ]
+        ]
+    )
+
+
+async def notify_admins_manager_connection_request(
+    message: Message,
+    request_row: dict[str, Any],
+) -> None:
+    telegram_id = int(request_row["telegram_id"])
+    shop_id = int(request_row["shop_id"])
     user = message.from_user
     username = f"@{user.username}" if user and user.username else "—"
     first_name = user.first_name if user and user.first_name else "—"
     text = (
-        "🆕 <b>Магазин подключён через сотрудника</b>\n\n"
+        "👤 <b>Заявка на полное подключение</b>\n\n"
         f"Пользователь: {escape(first_name)} {escape(username)}\n"
         f"Telegram ID: <code>{telegram_id}</code>\n"
         f"Shop ID: <code>{shop_id}</code>\n"
-        f"Доступ: {subscription_status_text(telegram_id)}"
+        f"Магазин: <b>{escape(str(request_row.get('shop_title') or '—'))}</b>\n"
+        f"Подписка: {subscription_status_text(telegram_id)}\n\n"
+        "✅ Служебная менеджерская сессия уже видит этот магазин.\n"
+        "Подтвердите только после сверки клиента и Shop ID. До подтверждения "
+        "данные магазина пользователю не выдаются."
     )
     for admin_id in ADMIN_IDS:
-        if int(admin_id) == int(telegram_id):
-            continue
         try:
-            await bot.send_message(int(admin_id), text, reply_markup=admin_menu_for_user(int(admin_id)))
+            await bot.send_message(
+                int(admin_id),
+                text,
+                reply_markup=manager_connection_review_markup(
+                    int(request_row["id"])
+                ),
+            )
             await asyncio.sleep(0.1)
         except Exception:
-            logging.exception("Failed to notify admin about staff shop connection")
+            logging.exception(
+                "Failed to notify admin about manager connection request=%s",
+                request_row.get("id"),
+            )
+
+
+async def _cabinet_shop_visible(shop_id: int) -> dict[str, Any] | None:
+    cabinet = get_fbo_cabinet_client()
+    if cabinet is None:
+        return None
+    payload = await cabinet.get_shops()
+    rows = _cabinet_shop_rows(payload)
+    if not rows:
+        rows = [
+            item
+            for item in extract_items(payload)
+            if isinstance(item, dict)
+        ]
+    return _find_shop_in_list(rows, int(shop_id))
+
+
+async def _verify_openapi_shop_access(
+    client: UzumClient,
+    shop_id: int,
+) -> None:
+    await client.get_products(int(shop_id), page=0, size=1)
+    date_from, date_to = _days_range_ms(30)
+    await _load_finance_orders(
+        client,
+        int(shop_id),
+        date_from_ms=date_from,
+        date_to_ms=date_to,
+        max_pages=1,
+        page_size=1,
+    )
+
+
+def _saved_user_token(telegram_id: int) -> str | None:
+    try:
+        encrypted = db.get_encrypted_token(int(telegram_id))
+        if not encrypted:
+            return None
+        return str(cipher.decrypt(encrypted))
+    except Exception:
+        logging.exception(
+            "Could not decrypt saved API token user=%s",
+            telegram_id,
+        )
+        return None
+
+
+def _upsert_connected_shop(
+    telegram_id: int,
+    shop_obj: dict[str, Any],
+) -> None:
+    shop_id = _shop_id_from_obj(shop_obj)
+    if shop_id is None:
+        raise ValueError("Shop ID is missing")
+    title = _shop_title_from_obj(shop_obj, shop_id)
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO shops (telegram_id, shop_id, title)
+            VALUES (?, ?, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                title = excluded.title
+            """,
+            (int(telegram_id), int(shop_id), title),
+        )
+        conn.execute(
+            """
+            UPDATE users
+            SET default_shop_id = COALESCE(default_shop_id, ?),
+                updated_at = ?
+            WHERE telegram_id = ?
+            """,
+            (
+                int(shop_id),
+                _dt_to_db(_utc_now()) or "",
+                int(telegram_id),
+            ),
+        )
+        conn.commit()
+
+
+async def finalize_manager_connection(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    verified_by: int,
+) -> dict[str, Any]:
+    """Open cabinet-only features for one API-connected, verified shop.
+
+    Ordinary data always uses the seller's own OpenAPI key. The global,
+    encrypted manager web-session is used only for reviews and time slots.
+    This keeps tenants isolated and does not depend on a manager OpenAPI key,
+    which Uzum does not allow an employee to create.
+    """
+    telegram_id = int(telegram_id)
+    shop_id = int(shop_id)
+
+    saved_token = _saved_user_token(telegram_id)
+    if not saved_token:
+        raise RuntimeError("personal_api_required")
+
+    personal_client = UzumClient(
+        saved_token,
+        UZUM_API_BASE_URL,
+        language=get_user_language(telegram_id),
+    )
+    try:
+        await _verify_openapi_shop_access(personal_client, shop_id)
+    except Exception as error:
+        logging.warning(
+            "Full connection API does not cover shop user=%s shop=%s error=%s",
+            telegram_id,
+            shop_id,
+            str(error)[:300],
+        )
+        raise RuntimeError("existing_api_does_not_cover_manager_shop") from error
+
+    cabinet_shop = await _cabinet_shop_visible(shop_id)
+    if cabinet_shop is None:
+        raise RuntimeError("manager_shop_not_visible")
+
+    shop_obj = dict(cabinet_shop)
+    shop_obj.setdefault("id", shop_id)
+    shop_obj.setdefault("shopId", shop_id)
+    shop_obj.setdefault("title", _shop_title_from_obj(cabinet_shop, shop_id))
+    _upsert_connected_shop(telegram_id, shop_obj)
+    _clear_verified_uzum_access(saved_token, [shop_obj])
+    demo_activation = activate_demo_after_connection(
+        telegram_id,
+        saved_token,
+        [shop_obj],
+    )
+    set_shop_connection_mode(
+        telegram_id,
+        shop_id,
+        CONNECTION_MODE_MANAGER,
+        verified_by=int(verified_by),
+    )
+    save_staff_shop_status(telegram_id, shop_id, "connected")
+    try:
+        db.set_default_shop_id(telegram_id, shop_id)
+    except Exception:
+        pass
+    return {
+        "telegram_id": telegram_id,
+        "shop_id": shop_id,
+        "shop_title": _shop_title_from_obj(shop_obj, shop_id),
+        "demo": demo_activation,
+        "base_access": "personal_api_plus_manager",
+    }
 
 
 async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMContext | None = None) -> None:
@@ -7648,11 +8294,19 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
         await send_limited_access_screen(message, telegram_id)
         return
 
-    staff_client = get_staff_uzum_client(lang)
-    if staff_client is None:
+    if (
+        not STAFF_CONNECT_ENABLED
+        or not FBO_SERVICE_PHONE
+        or get_fbo_cabinet_client() is None
+    ):
         await message.answer(
-            "⚠️ Простой способ подключения пока не настроен.\n\n"
-            "Можно подключиться старым способом через API-ключ: <code>/connect</code>",
+            (
+                "⚠️ To‘liq API + menejer ulanishi hozircha serverda sozlanmagan.\n\n"
+                "Hozircha API orqali ulanishni tanlang yoki administratorga yozing."
+                if lang == "uz"
+                else "⚠️ Полное подключение API + менеджер пока не настроено на сервере.\n\n"
+                "Пока выберите подключение через API или напишите администратору."
+            ),
             reply_markup=menu_for_message(message),
         )
         if state:
@@ -7663,95 +8317,152 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
     save_staff_shop_status(telegram_id, shop_id, "pending")
 
     try:
-        shops: list[Any] = []
-        shop_obj: dict[str, Any] | None = None
+        saved_token = _saved_user_token(telegram_id)
+        if not saved_token:
+            raise RuntimeError("personal_api_required")
+
+        candidate = UzumClient(
+            saved_token,
+            UZUM_API_BASE_URL,
+            language=lang,
+        )
         try:
-            shops_data = await staff_client.get_shops()
-            shops = extract_items(shops_data)
-            shop_obj = _find_shop_in_list(shops, shop_id)
-        except Exception:
-            logging.exception("Staff connect: failed to load shops list")
+            await _verify_openapi_shop_access(candidate, shop_id)
+        except Exception as error:
+            raise RuntimeError(
+                "existing_api_does_not_cover_manager_shop"
+            ) from error
 
-        await staff_client.get_products(shop_id, page=0, size=1)
+        shop_obj = await _cabinet_shop_visible(shop_id)
+        if shop_obj is None:
+            raise RuntimeError("manager_shop_not_visible")
 
-        # Проверяем доступ к Finance. Даже если продаж нет, метод должен ответить без 403.
-        date_from, date_to = _days_range_ms(30)
-        await _load_finance_orders(
-            staff_client,
-            shop_id,
-            date_from_ms=date_from,
-            date_to_ms=date_to,
-            max_pages=1,
-            page_size=1,
-        )
-
-        encrypted = cipher.encrypt(STAFF_UZUM_TOKEN)
-        db.save_connection(telegram_id, encrypted, [shop_obj or _fallback_shop_obj(shop_id)])
-        _clear_verified_uzum_access(
-            STAFF_UZUM_TOKEN,
-            [shop_obj or _fallback_shop_obj(shop_id)],
-        )
-        demo_activation = activate_demo_after_connection(
+        request_row = save_manager_connection_request(
             telegram_id,
-            STAFF_UZUM_TOKEN,
-            [shop_obj or _fallback_shop_obj(shop_id)],
-            shared_token_scope=f"staff-shop:{shop_id}",
+            shop_id,
+            _shop_title_from_obj(shop_obj, shop_id),
         )
-        try:
-            db.set_default_shop_id(telegram_id, shop_id)
-        except Exception:
-            pass
-        save_staff_shop_status(telegram_id, shop_id, "connected")
-
         if state:
             await state.clear()
 
+        if is_admin(telegram_id):
+            result = await finalize_manager_connection(
+                telegram_id,
+                shop_id,
+                verified_by=telegram_id,
+            )
+            update_manager_connection_request(
+                int(request_row["id"]),
+                "approved",
+                reviewed_by=telegram_id,
+            )
+            demo_activation = result["demo"]
+            if lang == "uz":
+                text_ok = (
+                    "✅ <b>To‘liq ulanish tayyor</b>\n\n"
+                    f"Shop ID: <code>{shop_id}</code>\n"
+                    "Savdo, qoldiq va hisobotlar bilan birga sharhlar hamda "
+                    "taymslotlar ham ochildi."
+                )
+            else:
+                text_ok = (
+                    "✅ <b>Полное подключение готово</b>\n\n"
+                    f"Shop ID: <code>{shop_id}</code>\n"
+                    "Доступны продажи, остатки и отчёты, а также отзывы "
+                    "и таймслоты."
+                )
+            if demo_activation["status"] == "active":
+                text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
+            elif demo_activation["status"] in {"already_used", "expired"}:
+                text_ok += (
+                    "\n\n⛔ Demo qayta berilmaydi. Tarifni tanlang: /subscribe"
+                    if lang == "uz"
+                    else "\n\n⛔ Демо повторно не выдаётся. Выберите тариф: /subscribe"
+                )
+            await message.answer(text_ok, reply_markup=menu_for_message(message))
+            return
+
+        await notify_admins_manager_connection_request(message, request_row)
         if lang == "uz":
             text_ok = (
-                "✅ <b>Do‘kon ulandi</b>\n\n"
+                "🕐 <b>Ulanish tekshiruvga yuborildi</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Xodim orqali kirish tasdiqlandi."
+                "Bot xizmat menejeri do‘konni ko‘rayotganini tasdiqladi. "
+                "Xavfsizlik uchun administrator Shop ID ni tekshiradi.\n\n"
+                "Tasdiqlangandan keyin bot sizga xabar beradi va barcha "
+                "imkoniyatlarni ochadi."
             )
         else:
             text_ok = (
-                "✅ <b>Магазин подключён</b>\n\n"
+                "🕐 <b>Подключение отправлено на проверку</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Доступ через сотрудника подтверждён."
-            )
-        if demo_activation["status"] == "active":
-            text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
-        elif demo_activation["status"] in {"already_used", "expired"}:
-            text_ok += (
-                "\n\n⛔ Demo qayta berilmaydi. Tarifni tanlang: /subscribe"
-                if lang == "uz"
-                else "\n\n⛔ Демо повторно не выдаётся. Выберите тариф: /subscribe"
+                "Бот уже подтвердил, что служебный менеджер видит магазин. "
+                "Для безопасности администратор сверит Shop ID.\n\n"
+                "После подтверждения бот пришлёт сообщение и откроет все функции."
             )
         await message.answer(text_ok, reply_markup=menu_for_message(message))
-        if demo_activation.get("started"):
-            mark_trial_notice_sent(telegram_id, "connected")
-        elif demo_activation["status"] in {"already_used", "expired"}:
-            mark_trial_notice_sent(telegram_id, "expired")
-        await notify_admins_staff_shop_connected(message, telegram_id, shop_id)
 
     except Exception as e:
         save_staff_shop_status(telegram_id, shop_id, "no_access", str(e))
         raw = str(e)
         low = raw.lower()
-        if "403" in raw or "rbac" in low or "forbidden" in low or "access" in low:
+        if "personal_api_required" in low:
+            text = (
+                "🔑 <b>Avval shaxsiy API-kalitingizni ulang</b>\n\n"
+                "To‘liq ulanish ikki kirishdan iborat:\n"
+                "1. Sizning API-kalitingiz — savdo, qoldiq, moliya va hisobotlar uchun.\n"
+                "2. Xizmat menejeri — sharhlar va taymslotlar uchun.\n\n"
+                "Uzum xodim-menejerga do‘kon API-kalitini yaratishga ruxsat "
+                "bermaydi, shuning uchun bitta menejer sessiyasi API-kalitni "
+                "almashtirmaydi."
+                if lang == "uz"
+                else "🔑 <b>Сначала подключите свой API-ключ</b>\n\n"
+                "Полное подключение состоит из двух доступов:\n"
+                "1. Ваш API-ключ — для продаж, остатков, финансов и отчётов.\n"
+                "2. Служебный менеджер — для отзывов и таймслотов.\n\n"
+                "Uzum не разрешает сотруднику-менеджеру создавать API-ключ "
+                "магазина, поэтому одна менеджерская сессия не заменяет API."
+            )
+            await message.answer(
+                text,
+                reply_markup=connection_choice_markup(lang),
+            )
+            return
+        if "existing_api_does_not_cover_manager_shop" in low:
+            text = (
+                "⚠️ Bu Shop ID joriy API-kalitingizdagi do‘konlar orasida yo‘q.\n\n"
+                "Do‘kon egasi akkauntida aynan shu do‘kon uchun API-kalit "
+                "yarating yoki yangilang, botga ulang va keyin qayta urinib ko‘ring."
+                if lang == "uz"
+                else "⚠️ Этого Shop ID нет среди магазинов текущего API-ключа.\n\n"
+                "Создайте или обновите API-ключ именно для этого магазина в "
+                "аккаунте владельца, подключите его к боту и повторите попытку."
+            )
+            await message.answer(text, reply_markup=menu_for_message(message))
+            return
+        if (
+            "manager_shop_not_visible" in low
+            or "403" in raw
+            or "rbac" in low
+            or "forbidden" in low
+            or "access" in low
+        ):
             if lang == "uz":
                 text = (
                     "⛔ <b>Do‘konga kirish topilmadi</b>\n\n"
-                    "Ehtimol, xodim hali qo‘shilmagan yoki unga savdo/moliya/tovarlar bo‘yicha huquqlar berilmagan.\n\n"
-                    "1. Uzum Seller kabinetida xodim qo‘shilganini tekshiring.\n"
-                    "2. Savdo, moliya, tovarlar va qoldiq huquqlarini bering.\n"
+                    "Xizmat raqami hali qo‘shilmagan yoki aynan shu do‘kon uchun "
+                    "«Menejer» roli tanlanmagan.\n\n"
+                    "1. Uzum Seller → Xodimlar bo‘limini tekshiring.\n"
+                    f"2. <code>{escape(FBO_SERVICE_PHONE)}</code> raqamiga «Menejer» rolini bering.\n"
                     "3. Keyin Shop ID ni qayta yuboring."
                 )
             else:
                 text = (
                     "⛔ <b>Доступ к магазину не найден</b>\n\n"
-                    "Скорее всего, сотрудник ещё не добавлен или ему не дали права на продажи/финансы/товары.\n\n"
+                    "Служебный номер ещё не добавлен либо для этого магазина "
+                    "выбрана не роль «Менеджер».\n\n"
                     "1. Проверьте, что сотрудник добавлен в Uzum Seller.\n"
-                    "2. Дайте права на продажи, финансы, товары и остатки.\n"
+                    f"2. Дайте номеру <code>{escape(FBO_SERVICE_PHONE)}</code> роль «Менеджер».\n"
                     "3. После этого отправьте Shop ID ещё раз."
                 )
             await message.answer(text, reply_markup=menu_for_message(message))
@@ -7800,9 +8511,63 @@ async def require_connection(message: Message) -> tuple[int, UzumClient, int] | 
     return telegram_id, client, int(shop_id)
 
 
+def manager_features_locked_text(lang: str) -> str:
+    if normalize_lang(lang) == "uz":
+        return (
+            "🔒 <b>Sharhlar va taymslotlar mavjud emas</b>\n\n"
+            "Bu do‘kon API orqali ulangan. API savdo, qoldiq, moliya, hisobot "
+            "va xabarnomalarni beradi, lekin Uzum API’da sharhlar va "
+            "taymslotlar yo‘q.\n\n"
+            "To‘liq rejimda joriy API-kalit saqlanadi va unga xizmat menejeri "
+            "qo‘shiladi. Pastdagi tugmani bosing."
+        )
+    return (
+        "🔒 <b>Отзывы и таймслоты недоступны</b>\n\n"
+        "Этот магазин подключён через API. Через него работают продажи, остатки, "
+        "финансы, отчёты и уведомления, но Uzum не отдаёт через Seller API "
+        "отзывы и таймслоты.\n\n"
+        "В полном режиме текущий API-ключ сохраняется, а к нему добавляется "
+        "служебный менеджер. Нажмите кнопку ниже."
+    )
+
+
+def manager_upgrade_markup(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "🌟 To‘liq ulanish"
+                        if normalize_lang(lang) == "uz"
+                        else "🌟 Полное подключение"
+                    ),
+                    callback_data="conn:manager",
+                )
+            ]
+        ]
+    )
+
+
+async def require_manager_features(
+    message: Message,
+    telegram_id: int,
+    shop_id: int,
+) -> bool:
+    if manager_features_enabled_for_shop(telegram_id, shop_id):
+        return True
+    lang = get_user_language(telegram_id)
+    await message.answer(
+        manager_features_locked_text(lang),
+        reply_markup=manager_upgrade_markup(lang),
+    )
+    return False
+
+
 async def send_api_error(message: Message, error: Exception) -> None:
     raw = str(error)
     low = raw.lower()
+    telegram_id = int(message.from_user.id) if message.from_user else 0
+    lang = get_user_language(telegram_id) if telegram_id else "ru"
     if "token inactive" in low:
         user_text = (
             "🔐 <b>API-ключ Uzum больше не активен</b>\n\n"
@@ -8234,6 +8999,10 @@ async def connect_token(
     message: Message, token: str, state: FSMContext | None = None
 ) -> None:
     telegram_id = upsert_from_message(message)
+    state_data = await state.get_data() if state is not None else {}
+    continue_full_connection = (
+        str(state_data.get("connection_target") or "").strip().lower() == "full"
+    )
     token = token.strip()
     if not token or len(token) < 20:
         lang = get_user_language(telegram_id)
@@ -8269,8 +9038,33 @@ async def connect_token(
             )
             return
 
+        manager_shop_ids = set(manager_shop_ids_for_user(telegram_id))
+        connected_shop_ids = set(_demo_shop_ids(shops))
+        missing_manager_shops = sorted(manager_shop_ids - connected_shop_ids)
+        if missing_manager_shops:
+            lang = get_user_language(telegram_id)
+            missing_text = ", ".join(str(value) for value in missing_manager_shops)
+            await message.answer(
+                (
+                    "⛔ Yangi API-kalit to‘liq rejim yoqilgan barcha do‘konlarni "
+                    "qamramaydi.\n\n"
+                    f"Yetishmayotgan Shop ID: <code>{escape(missing_text)}</code>\n\n"
+                    "Kalit almashtirilmadi. Avval shu do‘konlarni yangi API-kalitga "
+                    "qo‘shing yoki administratorga yozing."
+                    if lang == "uz"
+                    else "⛔ Новый API-ключ не охватывает все магазины, для которых "
+                    "уже включён полный режим API + менеджер.\n\n"
+                    f"Не хватает Shop ID: <code>{escape(missing_text)}</code>\n\n"
+                    "Ключ не заменён. Сначала добавьте эти магазины к новому API-ключу "
+                    "либо обратитесь к администратору."
+                ),
+                reply_markup=CONNECT_INPUT_MENU_UZ if lang == "uz" else CONNECT_INPUT_MENU_RU,
+            )
+            return
+
         encrypted = cipher.encrypt(token)
         default_shop_id = db.save_connection(telegram_id, encrypted, shops)
+        ensure_api_connection_modes(telegram_id, shops)
         _clear_verified_uzum_access(token, shops)
         demo_activation = activate_demo_after_connection(
             telegram_id,
@@ -8327,18 +9121,43 @@ async def connect_token(
             )
         else:
             access_text = (
-                "\n\n✅ To‘liq obuna faol — barcha imkoniyatlar ochiq."
+                "\n\n✅ To‘liq obuna faol."
                 if lang == "uz"
-                else "\n\n✅ Полная подписка активна — все возможности открыты."
+                else "\n\n✅ Полная подписка активна."
             )
 
-        if lang == "uz":
+        if lang == "uz" and continue_full_connection:
+            text_ok = (
+                "✅ <b>1/2-qadam tayyor — API-kalit ulandi</b>\n\n"
+                f"Topilgan do‘konlar: <b>{len(shops)}</b>\n"
+                "Faol do‘kon: "
+                + (f"<code>{default_shop_id}</code>" if default_shop_id else "tanlanmagan")
+                + access_text
+                + "\n\nEndi 2-qadamda xizmat raqamini do‘konga menejer "
+                "qilib qo‘shamiz. Shundan keyin sharhlar va taymslotlar ochiladi."
+            )
+        elif lang == "uz":
             text_ok = (
                 "✅ <b>Do‘kon ulandi</b>\n\n"
                 f"Topilgan do‘konlar: <b>{len(shops)}</b>\n"
                 "Faol do‘kon: "
                 + (f"<code>{default_shop_id}</code>" if default_shop_id else "tanlanmagan")
                 + access_text
+                + "\n\n🔑 Ulanish usuli: <b>API</b>\n"
+                "✅ Savdo, qoldiq, moliya, hisobot va xabarnomalar ishlaydi.\n"
+                "❌ Sharhlar va taymslotlar bu usulda mavjud emas.\n\n"
+                "Ularni ham ochish uchun <b>🌟 To‘liq ulanish</b> "
+                "tugmasidan foydalaning."
+            )
+        elif continue_full_connection:
+            text_ok = (
+                "✅ <b>Шаг 1 из 2 готов — API-ключ подключён</b>\n\n"
+                f"Найдено магазинов: <b>{len(shops)}</b>\n"
+                "Активный магазин: "
+                + (f"<code>{default_shop_id}</code>" if default_shop_id else "не выбран")
+                + access_text
+                + "\n\nТеперь добавим служебный номер менеджером магазина. "
+                "После проверки откроются отзывы и таймслоты."
             )
         else:
             text_ok = (
@@ -8347,6 +9166,11 @@ async def connect_token(
                 "Активный магазин: "
                 + (f"<code>{default_shop_id}</code>" if default_shop_id else "не выбран")
                 + access_text
+                + "\n\n🔑 Способ подключения: <b>API</b>\n"
+                "✅ Работают продажи, остатки, финансы, отчёты и уведомления.\n"
+                "❌ Отзывы и таймслоты при этом способе недоступны.\n\n"
+                "Чтобы открыть их, используйте кнопку "
+                "<b>🌟 Полное подключение</b>."
             )
         await message.answer(text_ok, reply_markup=menu_for_message(message))
         if demo_activation.get("started"):
@@ -8355,6 +9179,11 @@ async def connect_token(
             mark_trial_notice_sent(telegram_id, "expired")
         if state:
             await state.clear()
+        if continue_full_connection:
+            await message.answer(
+                manager_connection_text(lang),
+                reply_markup=manager_connection_markup(lang),
+            )
     except Exception as e:
         await send_api_error(message, e)
         if state:
@@ -8678,6 +9507,8 @@ async def start(message: Message) -> None:
         connected = "✅ ulangan" if is_connected else "❌ ulanmagan"
     sub_line = subscription_status_text(telegram_id)
     access_level = subscription_access_level(telegram_id)
+    connection_mode = default_connection_mode(telegram_id) if is_connected else None
+    manager_mode = connection_mode == CONNECTION_MODE_MANAGER
 
     if lang == "uz":
         if is_connected:
@@ -8694,6 +9525,7 @@ async def start(message: Message) -> None:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Do‘kon: {connected}\n"
+                    f"Ulanish: <b>{'To‘liq — API + menejer' if manager_mode else 'API — sharhlar va taymslotlarsiz'}</b>\n"
                     f"Kirish: {sub_line}\n\n"
                     "<b>Nimadan boshlash kerak?</b>\n"
                     "🏠 <b>Do‘kon holati</b> — asosiy raqamlarni bir joyda ko‘rish\n"
@@ -8715,8 +9547,8 @@ async def start(message: Message) -> None:
                 f"Do‘kon: {connected}\n"
                 f"Kirish: {sub_line}\n\n"
                 "<b>Boshlash juda oson:</b>\n"
-                "1. <b>🎥 Qanday ulash kerak</b> — qisqa videoni ko‘ring\n"
-                "2. <b>🔌 Do‘konni ulash</b> — API-kalitni yuboring\n\n"
+                "1. <b>🔌 Do‘konni ulash</b> tugmasini bosing\n"
+                "2. Oddiy API yoki to‘liq <b>API + menejer</b> usulini tanlang\n\n"
                 + (
                     "Muvaffaqiyatli ulanishdan keyin 3 kunlik cheklangan bepul demo boshlanadi:\n"
                     "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
@@ -8739,6 +9571,7 @@ async def start(message: Message) -> None:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Магазин: {connected}\n"
+                    f"Подключение: <b>{'полное — API + менеджер' if manager_mode else 'API — без отзывов и таймслотов'}</b>\n"
                     f"Доступ: {sub_line}\n\n"
                     "<b>С чего начать?</b>\n"
                     "🏠 <b>Обзор магазина</b> — главные цифры на одном экране\n"
@@ -8760,8 +9593,8 @@ async def start(message: Message) -> None:
                 f"Магазин: {connected}\n"
                 f"Доступ: {sub_line}\n\n"
                 "<b>Начать очень просто:</b>\n"
-                "1. <b>🎥 Как подключить</b> — посмотрите короткое видео\n"
-                "2. <b>🔌 Подключить магазин</b> — отправьте API-ключ\n\n"
+                "1. Нажмите <b>🔌 Подключить магазин</b>\n"
+                "2. Выберите обычный API или полный режим <b>API + менеджер</b>\n\n"
                 + (
                     "После успешного подключения начнутся 3 дня ограниченного бесплатного демо:\n"
                     "• продажи за сегодня\n• уведомления о продажах\n• отчёт за вчера."
@@ -8805,20 +9638,28 @@ async def status(message: Message) -> None:
     shops = db.list_shops(telegram_id)
     connected = bool(user and user["uzum_token_encrypted"])
     default_shop_id = user["default_shop_id"] if user else None
+    mode = get_shop_connection_mode(telegram_id, default_shop_id)
+    manager_mode = mode == CONNECTION_MODE_MANAGER
     if lang == "uz":
         text = (
             "⚙️ <b>Holat</b>\n\n"
-            f"Uzum API: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
+            f"Uzum: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
+            f"Ulanish usuli: <b>{'To‘liq (API + menejer)' if manager_mode else ('API' if connected else '—')}</b>\n"
             f"Do‘konlar: {len(shops)}\n"
             f"Asosiy do‘kon: {f'<code>{default_shop_id}</code>' if default_shop_id else 'tanlanmagan'}\n"
+            f"Sharhlar: {'✅ mavjud' if manager_mode else '❌ API usulida yo‘q'}\n"
+            f"Taymslotlar: {'✅ mavjud' if manager_mode else '❌ API usulida yo‘q'}\n"
             f"Obuna: {subscription_status_text(telegram_id)}\n"
         )
     else:
         text = (
             "⚙️ <b>Статус</b>\n\n"
-            f"Uzum API: {'✅ подключён' if connected else '❌ не подключён'}\n"
+            f"Uzum: {'✅ подключён' if connected else '❌ не подключён'}\n"
+            f"Способ: <b>{'полный (API + менеджер)' if manager_mode else ('API' if connected else '—')}</b>\n"
             f"Магазинов: {len(shops)}\n"
             f"Основной магазин: {f'<code>{default_shop_id}</code>' if default_shop_id else 'не выбран'}\n"
+            f"Отзывы: {'✅ доступны' if manager_mode else '❌ недоступны через API'}\n"
+            f"Таймслоты: {'✅ доступны' if manager_mode else '❌ недоступны через API'}\n"
             f"Подписка: {subscription_status_text(telegram_id)}\n"
         )
     await message.answer(text, reply_markup=menu_for_message(message))
@@ -8828,45 +9669,178 @@ def api_already_connected_text(lang: str) -> str:
     if lang == "uz":
         return (
             "✅ <b>Do‘kon allaqachon ulangan</b>\n\n"
-            "Amaldagi API-kalit xavfsiz saqlangan. Uni almashtirish kerak bo‘lsa:\n"
-            "<b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → 🔌 API-kalitni yangilash</b>."
+            "Amaldagi API-kalit xavfsiz saqlangan.\n\n"
+            "API orqali sharhlar va taymslotlar mavjud emas. Ularni ham ochish "
+            "uchun <b>🌟 To‘liq ulanish</b> tugmasini bosing.\n\n"
+            "Kalitni almashtirish: <b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → "
+            "🔌 API-kalitni yangilash</b>."
         )
     return (
         "✅ <b>Магазин уже подключён</b>\n\n"
-        "Текущий API-ключ сохранён и продолжает работать. Если его нужно заменить:\n"
-        "<b>⚙️ Настройки → 🔐 Подключение Uzum → 🔌 Обновить API-ключ</b>."
+        "Текущий API-ключ сохранён и продолжает работать.\n\n"
+        "При подключении через API отзывы и таймслоты недоступны. Чтобы открыть "
+        "их, нажмите <b>🌟 Полное подключение</b>.\n\n"
+        "Заменить ключ: <b>⚙️ Настройки → 🔐 Подключение Uzum → "
+        "🔌 Обновить API-ключ</b>."
+    )
+
+
+def connected_method_text(telegram_id: int, lang: str) -> str:
+    shop_id = db.get_default_shop_id(int(telegram_id))
+    if not manager_features_enabled_for_shop(int(telegram_id), shop_id):
+        return api_already_connected_text(lang)
+    if normalize_lang(lang) == "uz":
+        return (
+            "✅ <b>To‘liq ulanish faol: API + menejer</b>\n\n"
+            "Sizda barcha imkoniyatlar ochiq: savdo, qoldiq, moliya, "
+            "hisobotlar, xabarnomalar, sharhlar va taymslotlar.\n\n"
+            "Boshqa do‘konni ulash uchun <b>🌟 To‘liq: API + menejer</b> "
+            "usulini yana tanlashingiz mumkin."
+        )
+    return (
+        "✅ <b>Полное подключение активно: API + менеджер</b>\n\n"
+        "У вас открыт полный набор функций: продажи, остатки, финансы, "
+        "отчёты, уведомления, отзывы и таймслоты.\n\n"
+        "Чтобы подключить ещё один магазин, снова выберите "
+        "<b>🌟 Полное: API + менеджер</b>."
+    )
+
+
+def connection_choice_text(lang: str) -> str:
+    if normalize_lang(lang) == "uz":
+        return (
+            "🔌 <b>Ulanish usulini tanlang</b>\n\n"
+            "<b>🔑 API orqali</b>\n"
+            "✅ Savdo, qoldiq, moliya, hisobot va xabarnomalar\n"
+            "❌ Sharhlar va taymslotlar bo‘lmaydi\n\n"
+            "<b>🌟 To‘liq ulanish: API + menejer</b>\n"
+            "✅ API usulidagi barcha funksiyalar\n"
+            "✅ Yangi sharhlar, javob tayyorlash va tasdiqlab yuborish\n"
+            "✅ Bo‘sh taymslotlarni izlash va tasdiqlab bron qilish\n\n"
+            "To‘liq ulanishda 2 qadam bor:\n"
+            "1. O‘zingizning API-kalitingizni botga ulaysiz.\n"
+            "2. Seller.pro.uz xizmat raqamini tanlangan do‘konga «Menejer» "
+            "qilib qo‘shasiz.\n\n"
+            "Uzum xodim-menejerga do‘kon API-kalitini yaratishga ruxsat "
+            "bermaydi. Shu sababli to‘liq rejimda ikkala kirish ham kerak.\n\n"
+            "Parol, SMS-kod va shaxsiy sessiya tokenlarini botga yubormaysiz.\n\n"
+            "ℹ️ Uzumdagi «Menejer» roli pul yechishdan tashqari do‘konni "
+            "boshqarish huquqlarini beradi. Kirishni istalgan vaqtda "
+            "«Xodimlar» bo‘limidan olib tashlashingiz mumkin."
+        )
+    return (
+        "🔌 <b>Выберите способ подключения</b>\n\n"
+        "<b>🔑 Через API</b>\n"
+        "✅ Продажи, остатки, финансы, отчёты и уведомления\n"
+        "❌ Отзывов и таймслотов не будет\n\n"
+        "<b>🌟 Полное подключение: API + менеджер</b>\n"
+        "✅ Всё, что доступно через API\n"
+        "✅ Новые отзывы, подготовка ответа и публикация после подтверждения\n"
+        "✅ Поиск свободного таймслота и бронь после подтверждения\n\n"
+        "Полное подключение состоит из 2 шагов:\n"
+        "1. Вы подключаете к боту свой API-ключ.\n"
+        "2. Добавляете служебный номер Seller.pro.uz менеджером выбранного "
+        "магазина.\n\n"
+        "Uzum не разрешает сотруднику-менеджеру создавать API-ключ магазина, "
+        "поэтому для полного режима нужны оба доступа.\n\n"
+        "Пароль, SMS-код и личные токены сессии отправлять боту не нужно.\n\n"
+        "ℹ️ Роль «Менеджер» в Uzum даёт права управления магазином, кроме "
+        "вывода денег. Доступ можно в любой момент удалить в разделе «Сотрудники»."
+    )
+
+
+def connection_choice_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔑 API orqali" if uz else "🔑 Через API",
+                    callback_data="conn:api",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "🌟 To‘liq: API + menejer"
+                        if uz
+                        else "🌟 Полное: API + менеджер"
+                    ),
+                    callback_data="conn:manager",
+                )
+            ],
+        ]
+    )
+
+
+def manager_connection_text(lang: str) -> str:
+    phone = escape(FBO_SERVICE_PHONE or "не настроен")
+    if normalize_lang(lang) == "uz":
+        return (
+            "🌟 <b>To‘liq ulanish · 2/2-qadam</b>\n\n"
+            "✅ 1-qadam: shaxsiy API-kalit ulangan.\n\n"
+            "1. Uzum Seller’da <b>Profil → Xodimlar → Xodim qo‘shish</b> "
+            "bo‘limini oching.\n"
+            f"2. Xizmat raqamini kiriting: <code>{phone}</code>\n"
+            "3. <b>Menejer</b> rolini tanlang.\n"
+            "4. Bot ishlashi kerak bo‘lgan do‘konni belgilang va saqlang.\n"
+            "5. Pastdagi <b>✅ Menejer qo‘shildi</b> tugmasini bosing.\n\n"
+            "Keyin bot Shop ID ni so‘raydi va ulanishni tekshiradi. "
+            "Administrator tasdiqlamaguncha do‘kon ma’lumotlari ochilmaydi."
+        )
+    return (
+        "🌟 <b>Полное подключение · шаг 2 из 2</b>\n\n"
+        "✅ Шаг 1: личный API-ключ подключён.\n\n"
+        "1. В Uzum Seller откройте <b>Профиль → Сотрудники → Добавить сотрудника</b>.\n"
+        f"2. Укажите служебный номер: <code>{phone}</code>\n"
+        "3. Выберите роль <b>Менеджер</b>.\n"
+        "4. Отметьте магазин, с которым должен работать бот, и сохраните.\n"
+        "5. Нажмите ниже <b>✅ Менеджер добавлен</b>.\n\n"
+        "Затем бот попросит Shop ID и проверит доступ. До подтверждения "
+        "администратором данные магазина не открываются."
+    )
+
+
+def manager_connection_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    rows: list[list[InlineKeyboardButton]] = []
+    if FBO_SERVICE_PHONE and STAFF_CONNECT_ENABLED:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "✅ Menejer qo‘shildi"
+                        if uz
+                        else "✅ Менеджер добавлен"
+                    ),
+                    callback_data="conn:manager_ready",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Orqaga" if uz else "⬅️ Назад",
+                callback_data="conn:back",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_connection_choice(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    await message.answer(
+        connection_choice_text(lang),
+        reply_markup=connection_choice_markup(lang),
     )
 
 
 @dp.message(Command("connect_shop", "staff_connect", "addshop"))
 async def connect_shop_command(message: Message, state: FSMContext) -> None:
-    # Подключение только через API-ключ продавца.
-    # Безопасность: если API уже подключён, обычная кнопка/команда не переводит пользователя
-    # в режим замены и не трогает старый ключ. Для замены есть отдельная команда /reconnect.
-    telegram_id = upsert_from_message(message)
-    lang = get_user_language(telegram_id)
-    if db.has_uzum_connection(telegram_id):
-        await state.clear()
-        await message.answer(api_already_connected_text(lang), reply_markup=menu_for_message(message))
-        return
-
-    await state.set_state(ConnectStates.waiting_for_token)
-    if lang == "uz":
-        text = (
-            "🔌 <b>Do‘konni ulash</b>\n\n"
-            "Uzum Seller kabinetida yaratilgan API-kalitni nusxalang va keyingi xabarda yuboring.\n\n"
-            "🔐 Kalit Telegram chatida ko‘rsatilmaydi va bot uni ishlashdan oldin tekshiradi."
-        )
-    else:
-        text = (
-            "🔌 <b>Подключение магазина</b>\n\n"
-            "Скопируйте API-ключ из кабинета Uzum Seller и отправьте его следующим сообщением.\n\n"
-            "🔐 Ключ не показывается в интерфейсе и будет проверен до сохранения."
-        )
-    await message.answer(
-        text,
-        reply_markup=CONNECT_INPUT_MENU_UZ if lang == "uz" else CONNECT_INPUT_MENU_RU,
-    )
+    await state.clear()
+    await send_connection_choice(message)
 
 
 @dp.message(F.text.in_({"🔌 Подключить", "🔌 Подключить магазин", "🔌 Ulash", "🔌 Do‘konni ulash"}))
@@ -8874,11 +9848,178 @@ async def connect_shop_button(message: Message, state: FSMContext) -> None:
     await connect_shop_command(message, state)
 
 
+@dp.message(F.text.in_({
+    "👤 Подключить все функции",
+    "👤 Barcha imkoniyatlarni ulash",
+    "🌟 Полное подключение",
+    "🌟 To‘liq ulanish",
+    "🔒 Отзывы и таймслоты",
+    "🔒 Sharhlar va taymslotlar",
+}))
+async def manager_connection_button(message: Message, state: FSMContext) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    await state.clear()
+    await message.answer(
+        connection_choice_text(lang),
+        reply_markup=connection_choice_markup(lang),
+    )
+
+
+@dp.callback_query(F.data.startswith("conn:"))
+async def connection_method_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    action = str(callback.data or "").split(":", 1)[-1]
+
+    if action == "back":
+        await state.clear()
+        await callback.message.edit_text(
+            connection_choice_text(lang),
+            reply_markup=connection_choice_markup(lang),
+        )
+        await callback.answer()
+        return
+
+    if action == "manager":
+        await state.clear()
+        if not _user_has_uzum_connection(telegram_id):
+            await state.set_state(ConnectStates.waiting_for_token)
+            await state.update_data(connection_target="full")
+            text = (
+                "🌟 <b>To‘liq ulanish · 1/2-qadam</b>\n\n"
+                "Avval do‘kon egasi akkauntida yaratilgan shaxsiy API-kalitni "
+                "yuboring.\n\n"
+                "Bu kalit savdo, qoldiq, moliya, hisobot va xabarnomalar uchun "
+                "ishlatiladi. Tekshiruvdan keyin bot avtomatik ravishda "
+                "menejerni qo‘shish bo‘yicha 2-qadamni ko‘rsatadi.\n\n"
+                "Kalitni qayerdan olish: <code>/api_token</code>"
+                if normalize_lang(lang) == "uz"
+                else "🌟 <b>Полное подключение · шаг 1 из 2</b>\n\n"
+                "Сначала отправьте личный API-ключ, созданный в аккаунте "
+                "владельца магазина.\n\n"
+                "Он нужен для продаж, остатков, финансов, отчётов и "
+                "уведомлений. После проверки бот автоматически покажет шаг 2 — "
+                "добавление менеджера.\n\n"
+                "Где взять ключ: <code>/api_token</code>"
+            )
+            await callback.message.edit_text(text)
+            await callback.answer()
+            return
+        await callback.message.edit_text(
+            manager_connection_text(lang),
+            reply_markup=manager_connection_markup(lang),
+        )
+        await callback.answer()
+        return
+
+    if action == "manager_ready":
+        if not _user_has_uzum_connection(telegram_id):
+            await state.clear()
+            await state.set_state(ConnectStates.waiting_for_token)
+            await state.update_data(connection_target="full")
+            await callback.message.edit_text(
+                (
+                    "🔑 Avval shaxsiy API-kalitingizni yuboring. Shundan keyin "
+                    "to‘liq ulanishning menejer qismini tekshiramiz."
+                    if normalize_lang(lang) == "uz"
+                    else "🔑 Сначала отправьте свой API-ключ. После этого "
+                    "проверим подключение служебного менеджера."
+                )
+            )
+            await callback.answer()
+            return
+        if (
+            not STAFF_CONNECT_ENABLED
+            or not FBO_SERVICE_PHONE
+            or get_fbo_cabinet_client() is None
+        ):
+            await callback.answer(
+                (
+                    "Menejer ulanishi serverda sozlanmagan"
+                    if normalize_lang(lang) == "uz"
+                    else "Полное подключение пока не настроено на сервере"
+                ),
+                show_alert=True,
+            )
+            return
+        await state.set_state(ConnectStates.waiting_for_shop_id)
+        text = (
+            "🏪 <b>Shop ID ni yuboring</b>\n\n"
+            "Faqat raqamni yuboring. Masalan: <code>113982</code>\n\n"
+            "Shop ID Uzum Seller’da do‘kon nomi yonida ko‘rsatiladi."
+            if normalize_lang(lang) == "uz"
+            else "🏪 <b>Отправьте Shop ID</b>\n\n"
+            "Пришлите только цифры. Например: <code>113982</code>\n\n"
+            "Shop ID указан в Uzum Seller рядом с названием магазина."
+        )
+        await callback.message.edit_text(text)
+        await callback.answer()
+        return
+
+    if action == "api":
+        if _user_has_uzum_connection(telegram_id):
+            await state.clear()
+            await callback.message.edit_text(
+                connected_method_text(telegram_id, lang),
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=(
+                                    "🌟 To‘liq ulanish"
+                                    if normalize_lang(lang) == "uz"
+                                    else "🌟 Полное подключение"
+                                ),
+                                callback_data="conn:manager",
+                            )
+                        ],
+                        [
+                            InlineKeyboardButton(
+                                text="⬅️ Orqaga" if normalize_lang(lang) == "uz" else "⬅️ Назад",
+                                callback_data="conn:back",
+                            )
+                        ],
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        await state.clear()
+        await state.set_state(ConnectStates.waiting_for_token)
+        await state.update_data(connection_target="api")
+        text = (
+            "🔑 <b>API-kalit orqali ulanish</b>\n\n"
+            "Uzum Seller kabinetidagi API-kalitni keyingi xabarda yuboring.\n\n"
+            "✅ Savdo, qoldiq, moliya, hisobot va xabarnomalar ishlaydi.\n"
+            "❌ Sharhlar va taymslotlar bu usulda bo‘lmaydi.\n\n"
+            "Yordam: <code>/api_token</code>"
+            if normalize_lang(lang) == "uz"
+            else "🔑 <b>Подключение через API</b>\n\n"
+            "Отправьте следующим сообщением API-ключ из кабинета Uzum Seller.\n\n"
+            "✅ Будут работать продажи, остатки, финансы, отчёты и уведомления.\n"
+            "❌ Отзывы и таймслоты при этом способе недоступны.\n\n"
+            "Где взять ключ: <code>/api_token</code>"
+        )
+        await callback.message.edit_text(text)
+        await callback.answer()
+        return
+
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
 @dp.message(F.text.in_({"🔌 Обновить API-ключ", "🔌 API-kalitni yangilash"}))
 async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
+    await state.clear()
     await state.set_state(ConnectStates.waiting_for_token)
+    await state.update_data(connection_target="api")
     if lang == "uz":
         text = (
             "🔁 <b>API-kalitni yangilash</b>\n\n"
@@ -8897,6 +10038,7 @@ async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
     )
 
 
+@dp.message(ConnectStates.waiting_for_shop_id, F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 @dp.message(ConnectStates.waiting_for_token, F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 async def cancel_connect_button(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
@@ -8909,7 +10051,7 @@ async def cancel_connect_button(message: Message, state: FSMContext) -> None:
 
 @dp.message(ConnectStates.waiting_for_shop_id, F.text)
 async def connect_waiting_shop_id(message: Message, state: FSMContext) -> None:
-    await connect_token(message, message.text or "", state)
+    await connect_shop_by_staff(message, message.text or "", state)
 
 
 @dp.message(Command("connect", "reconnect"))
@@ -8925,14 +10067,26 @@ async def connect(message: Message, state: FSMContext) -> None:
     # Замена разрешена только через явную команду /reconnect или если пользователь сразу передал токен в /reconnect <token>.
     if db.has_uzum_connection(telegram_id) and not is_reconnect:
         await state.clear()
-        await message.answer(api_already_connected_text(lang), reply_markup=menu_for_message(message))
+        await message.answer(
+            connected_method_text(telegram_id, lang),
+            reply_markup=menu_for_message(message),
+        )
         return
 
     if token:
+        await state.clear()
+        await state.update_data(connection_target="api")
         await connect_token(message, token, state)
         return
 
+    if not is_reconnect:
+        await state.clear()
+        await send_connection_choice(message)
+        return
+
+    await state.clear()
     await state.set_state(ConnectStates.waiting_for_token)
+    await state.update_data(connection_target="api")
     if lang == "uz":
         title = "🔁 <b>API-kalitni almashtirish</b>" if is_reconnect else "🔑 <b>API-kalitni ulash</b>"
         text_connect = (
@@ -9009,25 +10163,78 @@ async def connect_waiting_token(message: Message, state: FSMContext) -> None:
 def disconnect_uzum_for_user(telegram_id: int) -> None:
     if hasattr(db, "disconnect_uzum"):
         db.disconnect_uzum(telegram_id)
-        return
+    else:
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE users SET uzum_token_encrypted = NULL, default_shop_id = NULL, updated_at = ? WHERE telegram_id = ?",
+                (_dt_to_db(_utc_now()), int(telegram_id)),
+            )
+            try:
+                conn.execute("DELETE FROM shops WHERE telegram_id = ?", (int(telegram_id),))
+            except Exception:
+                pass
+            conn.commit()
+    init_connection_mode_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
     with db.connect() as conn:
         conn.execute(
-            "UPDATE users SET uzum_token_encrypted = NULL, default_shop_id = NULL, updated_at = ? WHERE telegram_id = ?",
-            (_dt_to_db(_utc_now()), int(telegram_id)),
+            "DELETE FROM shop_connection_modes WHERE telegram_id = ?",
+            (int(telegram_id),),
         )
-        try:
-            conn.execute("DELETE FROM shops WHERE telegram_id = ?", (int(telegram_id),))
-        except Exception:
-            pass
+        conn.execute(
+            """
+            UPDATE manager_connection_requests
+            SET status = 'rejected', reviewed_at = ?, last_error = ?,
+                updated_at = ?
+            WHERE telegram_id = ? AND status = 'pending'
+            """,
+            (
+                now_text,
+                "connection_deleted_by_user",
+                now_text,
+                int(telegram_id),
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE fbo_slot_requests
+            SET status = 'cancelled', cancelled_at = ?, next_check_at = NULL,
+                last_error = 'connection_deleted_by_user', updated_at = ?
+            WHERE telegram_id = ?
+              AND status IN ('searching', 'checking', 'awaiting_confirmation',
+                             'booking', 'verification_required', 'paused')
+            """,
+            (now_text, now_text, int(telegram_id)),
+        )
         conn.commit()
 
 
 @dp.message(Command("disconnect"))
 async def disconnect(message: Message) -> None:
     telegram_id = upsert_from_message(message)
+    had_manager_access = bool(manager_shop_ids_for_user(telegram_id))
+    lang = get_user_language(telegram_id)
     disconnect_uzum_for_user(telegram_id)
     await message.answer(
-        "✅ Подключение к Uzum API удалено. Можно подключить заново через <code>/connect</code>.",
+        (
+            "✅ Uzum ulanishi o‘chirildi.\n\n"
+            + (
+                "Muhim: xizmat raqamining Uzumdagi huquqini ham butunlay olib "
+                "tashlash uchun <b>Profil → Xodimlar</b> bo‘limidan uni o‘chiring.\n\n"
+                if had_manager_access
+                else ""
+            )
+            + "Qayta ulash: <code>/connect</code>"
+            if lang == "uz"
+            else "✅ Подключение Uzum удалено.\n\n"
+            + (
+                "Важно: чтобы полностью отозвать права служебного номера в Uzum, "
+                "удалите его также в разделе <b>Профиль → Сотрудники</b>.\n\n"
+                if had_manager_access
+                else ""
+            )
+            + "Подключить заново: <code>/connect</code>"
+        ),
         reply_markup=menu_for_message(message),
     )
 
@@ -9045,7 +10252,14 @@ async def ping_uzum(message: Message) -> None:
     try:
         data = await client.get_shops()
         shops = extract_items(data)
-        await message.answer(f"✅ Uzum API отвечает. Найдено магазинов: {len(shops)}", reply_markup=menu_for_message(message))
+        await message.answer(
+            (
+                f"✅ Uzum отвечает. Подтверждено магазинов: {len(shops)}"
+                if get_user_language(telegram_id) == "ru"
+                else f"✅ Uzum javob berdi. Tasdiqlangan do‘konlar: {len(shops)}"
+            ),
+            reply_markup=menu_for_message(message),
+        )
     except Exception as e:
         await send_api_error(message, e)
 
@@ -9177,6 +10391,7 @@ async def shops(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted:
             db.save_connection(telegram_id, encrypted, items)
+            ensure_api_connection_modes(telegram_id, items)
             _clear_verified_uzum_access(cipher.decrypt(encrypted), items)
             try:
                 activate_demo_after_connection(
@@ -11885,6 +13100,10 @@ async def _render_fbo_slot_menu(
     if edit:
         try:
             await target.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest as error:
+            if "message is not modified" in str(error).lower():
+                return
+            raise
         except Exception:
             await target.answer(text, reply_markup=markup)
     else:
@@ -11895,6 +13114,12 @@ def _fbo_date_markup(lang: str) -> InlineKeyboardMarkup:
     uz = normalize_lang(lang) == "uz"
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📍 Bugun" if uz else "📍 Сегодня",
+                    callback_data="fboslot:date:1",
+                )
+            ],
             [
                 InlineKeyboardButton(
                     text="📅 3 kun" if uz else "📅 Ближайшие 3 дня",
@@ -12578,6 +13803,25 @@ async def _execute_fbo_booking(
 async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
     request_id = int(row["id"])
     telegram_id = int(row["telegram_id"])
+    if not manager_features_enabled_for_shop(
+        telegram_id,
+        int(row["shop_id"]),
+    ):
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"searching", "checking", "paused"},
+            status="failed",
+            next_check_at=None,
+            last_error="manager_connection_required",
+        )
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "search_stopped",
+            "manager_connection_required",
+            {"shop_id": int(row["shop_id"])},
+        )
+        return
     if not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
         update_fbo_slot_request(
             request_id,
@@ -12618,7 +13862,8 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
             last_error="invalid_criteria",
         )
         return
-    if date_to < datetime.now(UZT).date():
+    search_deadline = datetime.combine(date_to, time_to, tzinfo=UZT)
+    if search_deadline <= datetime.now(UZT):
         update_fbo_slot_request(
             request_id,
             expected_statuses={"checking"},
@@ -12841,8 +14086,10 @@ async def fbo_slot_screen(message: Message, state: FSMContext) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    telegram_id, _, _ = req
+    telegram_id, _, shop_id = req
     if not await require_premium_subscription(message, telegram_id):
+        return
+    if not await require_manager_features(message, telegram_id, shop_id):
         return
     await state.clear()
     await _render_fbo_slot_menu(message, telegram_id)
@@ -12857,6 +14104,21 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
     uz = normalize_lang(lang) == "uz"
     if not has_paid_subscription(telegram_id):
         await send_trial_premium_locked(callback, telegram_id)
+        return
+    shop_id = db.get_default_shop_id(telegram_id)
+    if not manager_features_enabled_for_shop(telegram_id, shop_id):
+        await callback.answer(
+            (
+                "Taymslotlar faqat to‘liq API + menejer ulanishida mavjud"
+                if uz
+                else "Таймслоты доступны только в полном режиме API + менеджер"
+            ),
+            show_alert=True,
+        )
+        await callback.message.answer(
+            manager_features_locked_text(lang),
+            reply_markup=manager_upgrade_markup(lang),
+        )
         return
     parts = str(callback.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -13139,9 +14401,9 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             return
         if _fbo_cabinet_reservation(invoice) is not None:
             await callback.message.answer(
-                "Bu yukxatda taymslot allaqachon bor. r27 mavjud bronni o‘zgartirmaydi."
+                "Bu yukxatda taymslot allaqachon bor. Bot mavjud bronni o‘zgartirmaydi."
                 if uz
-                else "У этой накладной уже есть таймслот. r27 не изменяет существующую бронь."
+                else "У этой накладной уже есть таймслот. Бот не изменяет существующую бронь."
             )
             return
         if _fbo_cabinet_invoice_status(invoice).upper() != "CREATED":
@@ -13212,7 +14474,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             )
             await callback.answer()
             return
-        if value not in {"3", "7", "14"}:
+        if value not in {"1", "3", "7", "14"}:
             await callback.answer("Noto‘g‘ri davr" if uz else "Неизвестный период", show_alert=True)
             return
         days = min(int(value), FBO_SLOT_LOOKAHEAD_DAYS)
@@ -14128,82 +15390,344 @@ async def dashboard(message: Message) -> None:
 
 
 # --- Отзывы покупателей ---
-# В официальном Seller OpenAPI Uzum раздел отзывов может быть недоступен.
-# Поэтому список/ответы сделаны безопасно: сначала используются переменные окружения
-# REVIEWS_LIST_PATH и REVIEWS_REPLY_PATH, а если их нет — бот пробует несколько
-# типовых путей и честно сообщает ошибку, если endpoint не найден.
-REVIEWS_LIST_PATH = os.getenv("REVIEWS_LIST_PATH", "").strip()
-REVIEWS_REPLY_PATH = os.getenv("REVIEWS_REPLY_PATH", "").strip()
-REVIEWS_REPLY_METHOD = os.getenv("REVIEWS_REPLY_METHOD", "POST").strip().upper() or "POST"
-REVIEWS_REPLY_BODY_FIELD = os.getenv("REVIEWS_REPLY_BODY_FIELD", "text").strip() or "text"
-REVIEW_NOTIFICATIONS = (
-    os.getenv("REVIEW_NOTIFICATIONS", "0").strip().lower()
+# Официальный Seller OpenAPI не содержит методы отзывов. r28 читает и
+# публикует их через уже зашифрованную сессию служебного менеджера. Внутренние
+# пути кабинета можно переопределить переменными CABINET_REVIEWS_* без
+# изменения API-ключей магазинов.
+CABINET_REVIEWS_ENABLED = (
+    os.getenv("CABINET_REVIEWS_ENABLED", "1").strip().lower()
     in {"1", "true", "yes", "on", "да"}
 )
-REVIEW_CHECK_INTERVAL_SECONDS = int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "600") or "600")
+CABINET_REVIEWS_LIST_PATH = os.getenv(
+    "CABINET_REVIEWS_LIST_PATH",
+    "",
+).strip()
+CABINET_REVIEWS_REPLY_PATH = os.getenv(
+    "CABINET_REVIEWS_REPLY_PATH",
+    "",
+).strip()
+CABINET_REVIEWS_REPLY_METHOD = (
+    os.getenv("CABINET_REVIEWS_REPLY_METHOD", "POST").strip().upper()
+    or "POST"
+)
+CABINET_REVIEWS_REPLY_BODY_FIELD = (
+    os.getenv("CABINET_REVIEWS_REPLY_BODY_FIELD", "text").strip()
+    or "text"
+)
+CABINET_REVIEWS_REPLY_INCLUDE_IDS = (
+    os.getenv("CABINET_REVIEWS_REPLY_INCLUDE_IDS", "0").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+REVIEW_NOTIFICATIONS = (
+    os.getenv("REVIEW_NOTIFICATIONS", "1").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+REVIEW_CHECK_INTERVAL_SECONDS = max(
+    60,
+    int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "600") or "600"),
+)
+
+_CABINET_REVIEW_PATH_CACHE: dict[int, str] = {}
+_CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 
 
-def _format_endpoint_template(template: str, *, shop_id: int, review_id: str = "", page: int = 0, size: int = 10) -> str:
-    return (
-        template.replace("{shop_id}", str(shop_id))
-        .replace("{shopId}", str(shop_id))
-        .replace("{review_id}", str(review_id))
-        .replace("{reviewId}", str(review_id))
-        .replace("{page}", str(page))
-        .replace("{size}", str(size))
-    )
+def init_cabinet_review_tables() -> None:
+    with db.connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cabinet_review_scopes (
+                telegram_id INTEGER NOT NULL,
+                shop_id INTEGER NOT NULL,
+                initialized_at TEXT NOT NULL,
+                last_checked_at TEXT,
+                last_error TEXT,
+                PRIMARY KEY (telegram_id, shop_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cabinet_review_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                shop_id INTEGER NOT NULL,
+                review_key TEXT NOT NULL,
+                review_id TEXT,
+                seller_id TEXT,
+                source_path TEXT,
+                review_json TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                notified_at TEXT,
+                draft_text TEXT,
+                reply_status TEXT,
+                replied_at TEXT,
+                last_error TEXT,
+                UNIQUE (telegram_id, shop_id, review_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_cabinet_review_pending
+            ON cabinet_review_items (
+                telegram_id, shop_id, notified_at, first_seen_at
+            )
+            """
+        )
+        conn.commit()
 
 
-def _review_candidates(shop_id: int, page: int = 0, size: int = 10) -> list[str]:
-    if REVIEWS_LIST_PATH:
-        return [_format_endpoint_template(REVIEWS_LIST_PATH, shop_id=shop_id, page=page, size=size)]
-    return [
-        f"/v1/reviews?shopId={shop_id}&page={page}&size={size}",
-        f"/v1/reviews/shop/{shop_id}?page={page}&size={size}",
-        f"/v1/shop/{shop_id}/reviews?page={page}&size={size}",
-        f"/v1/feedbacks?shopId={shop_id}&page={page}&size={size}",
-        f"/v1/shop/{shop_id}/feedbacks?page={page}&size={size}",
-        f"/v1/comments?shopId={shop_id}&page={page}&size={size}",
-        f"/v1/shop/{shop_id}/comments?page={page}&size={size}",
-    ]
+def _cabinet_review_scope_initialized(telegram_id: int, shop_id: int) -> bool:
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM cabinet_review_scopes
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+    return bool(row)
 
 
-def _reply_candidates(shop_id: int, review_id: str) -> list[str]:
-    if REVIEWS_REPLY_PATH:
-        return [_format_endpoint_template(REVIEWS_REPLY_PATH, shop_id=shop_id, review_id=review_id)]
-    return [
-        f"/v1/reviews/{review_id}/reply",
-        f"/v1/reviews/{review_id}/answer",
-        f"/v1/review/{review_id}/reply",
-        f"/v1/feedbacks/{review_id}/reply",
-        f"/v1/feedback/{review_id}/answer",
-        f"/v1/shop/{shop_id}/reviews/{review_id}/reply",
-        f"/v1/shop/{shop_id}/feedbacks/{review_id}/reply",
-        "/v1/reviews/reply",
-        "/v1/feedbacks/reply",
-    ]
+def _set_cabinet_review_scope(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    error: str | None = None,
+) -> None:
+    init_cabinet_review_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO cabinet_review_scopes (
+                telegram_id, shop_id, initialized_at,
+                last_checked_at, last_error
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                last_checked_at = excluded.last_checked_at,
+                last_error = excluded.last_error
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                now_text,
+                now_text,
+                str(error or "")[:500] or None,
+            ),
+        )
+        conn.commit()
 
 
-def _find_review_lists(obj: Any) -> list[Any]:
-    """Best-effort поиск списков отзывов в неизвестной структуре ответа."""
-    direct = extract_items(obj)
-    if direct:
-        return direct
-    found: list[Any] = []
-    if isinstance(obj, dict):
-        for key, value in obj.items():
-            key_l = str(key).lower()
-            if isinstance(value, list) and any(x in key_l for x in ("review", "feedback", "comment", "rating")):
-                found.extend(value)
-            elif isinstance(value, (dict, list)):
-                found.extend(_find_review_lists(value))
-    elif isinstance(obj, list):
-        for value in obj:
-            if isinstance(value, dict):
-                found.append(value)
-            elif isinstance(value, (dict, list)):
-                found.extend(_find_review_lists(value))
-    return found
+def _record_cabinet_review_scope_error(
+    telegram_id: int,
+    shop_id: int,
+    error: str,
+) -> None:
+    """Store an error only after a successful baseline already exists.
+
+    A failed first request must not initialize the scope. Otherwise the next
+    successful check would treat every old review as new and notify the user.
+    """
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE cabinet_review_scopes
+            SET last_checked_at = ?, last_error = ?
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (
+                _dt_to_db(_utc_now()) or "",
+                str(error or "")[:500] or None,
+                int(telegram_id),
+                int(shop_id),
+            ),
+        )
+        conn.commit()
+
+
+def _upsert_cabinet_review_record(
+    telegram_id: int,
+    shop_id: int,
+    review: dict[str, Any],
+    *,
+    seller_id: int | str | None,
+    source_path: str | None,
+    mark_seen: bool,
+) -> tuple[dict[str, Any], bool]:
+    init_cabinet_review_tables()
+    review_key = _review_seen_key(review)
+    review_id = _review_id(review)
+    now_text = _dt_to_db(_utc_now()) or ""
+    review_json = json.dumps(
+        review,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )[:30000]
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """
+            SELECT id
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ? AND review_key = ?
+            """,
+            (int(telegram_id), int(shop_id), review_key),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE cabinet_review_items
+                SET review_id = ?, seller_id = ?, source_path = ?,
+                    review_json = ?, last_seen_at = ?,
+                    notified_at = CASE
+                        WHEN ? = 1 THEN COALESCE(notified_at, ?)
+                        ELSE notified_at
+                    END
+                WHERE id = ?
+                """,
+                (
+                    str(review_id)[:200],
+                    str(seller_id or "")[:100] or None,
+                    str(source_path or "")[:1000] or None,
+                    review_json,
+                    now_text,
+                    1 if mark_seen else 0,
+                    now_text,
+                    int(existing["id"]),
+                ),
+            )
+            record_id = int(existing["id"])
+            created = False
+        else:
+            cursor = conn.execute(
+                """
+                INSERT INTO cabinet_review_items (
+                    telegram_id, shop_id, review_key, review_id,
+                    seller_id, source_path, review_json,
+                    first_seen_at, last_seen_at, notified_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(telegram_id),
+                    int(shop_id),
+                    review_key,
+                    str(review_id)[:200],
+                    str(seller_id or "")[:100] or None,
+                    str(source_path or "")[:1000] or None,
+                    review_json,
+                    now_text,
+                    now_text,
+                    now_text if mark_seen else None,
+                ),
+            )
+            record_id = int(cursor.lastrowid)
+            created = True
+        row = conn.execute(
+            "SELECT * FROM cabinet_review_items WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        conn.commit()
+    return dict(row), created
+
+
+def _cabinet_review_record(
+    record_id: int,
+    *,
+    telegram_id: int | None = None,
+) -> dict[str, Any] | None:
+    init_cabinet_review_tables()
+    query = "SELECT * FROM cabinet_review_items WHERE id = ?"
+    params: tuple[Any, ...] = (int(record_id),)
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        params += (int(telegram_id),)
+    with db.connect() as conn:
+        row = conn.execute(query, params).fetchone()
+    return dict(row) if row else None
+
+
+def _cabinet_review_payload(row: dict[str, Any]) -> dict[str, Any]:
+    try:
+        payload = json.loads(str(row.get("review_json") or "{}"))
+    except (TypeError, json.JSONDecodeError):
+        payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _cabinet_review_pending_records(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ?
+              AND notified_at IS NULL
+            ORDER BY first_seen_at, id
+            LIMIT ?
+            """,
+            (int(telegram_id), int(shop_id), max(1, min(100, int(limit)))),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _mark_cabinet_review_notified(record_id: int) -> None:
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE cabinet_review_items
+            SET notified_at = COALESCE(notified_at, ?), last_error = NULL
+            WHERE id = ?
+            """,
+            (_dt_to_db(_utc_now()) or "", int(record_id)),
+        )
+        conn.commit()
+
+
+def _update_cabinet_review_reply(
+    record_id: int,
+    *,
+    draft_text: str | None = None,
+    reply_status: str | None = None,
+    replied: bool = False,
+    last_error: str | None = None,
+) -> None:
+    init_cabinet_review_tables()
+    assignments: list[str] = []
+    values: list[Any] = []
+    if draft_text is not None:
+        assignments.append("draft_text = ?")
+        values.append(str(draft_text)[:1000])
+    if reply_status is not None:
+        assignments.append("reply_status = ?")
+        values.append(str(reply_status)[:80])
+    if replied:
+        assignments.append("replied_at = ?")
+        values.append(_dt_to_db(_utc_now()) or "")
+    assignments.append("last_error = ?")
+    values.append(str(last_error or "")[:500] or None)
+    values.append(int(record_id))
+    with db.connect() as conn:
+        conn.execute(
+            f"UPDATE cabinet_review_items SET {', '.join(assignments)} WHERE id = ?",
+            tuple(values),
+        )
+        conn.commit()
 
 
 def _review_id(review: Any) -> str:
@@ -14244,21 +15768,432 @@ def format_review_line(review: Any, lang: str = "ru") -> str:
     )
 
 
-async def get_reviews_from_uzum(client: UzumClient, shop_id: int, *, page: int = 0, size: int = 10) -> tuple[list[Any], str | None, str | None]:
+def _cabinet_shop_rows(payload: Any) -> list[dict[str, Any]]:
+    rows = extract_items(payload)
+    if rows:
+        return [item for item in rows if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        for key in ("shops", "stores", "payload", "data", "content", "items"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+            if isinstance(value, dict):
+                nested = _cabinet_shop_rows(value)
+                if nested:
+                    return nested
+    return []
+
+
+async def _cabinet_seller_id_for_shop(
+    cabinet: UzumCabinetClient,
+    shop_id: int,
+) -> str:
+    cached = _CABINET_REVIEW_SELLER_CACHE.get(int(shop_id))
+    if cached:
+        return cached
+    seller_id = ""
+    try:
+        payload = await cabinet.get_shops()
+        for item in _cabinet_shop_rows(payload):
+            item_shop_id = pick(
+                item,
+                "shopId",
+                "shop_id",
+                "id",
+                default=None,
+            )
+            try:
+                matches = int(item_shop_id) == int(shop_id)
+            except (TypeError, ValueError):
+                matches = False
+            if not matches:
+                continue
+            seller_id = str(
+                pick(
+                    item,
+                    "sellerId",
+                    "seller_id",
+                    "ownerId",
+                    "merchantId",
+                    default="",
+                )
+                or ""
+            ).strip()
+            nested = item.get("seller")
+            if not seller_id and isinstance(nested, dict):
+                seller_id = str(
+                    pick(
+                        nested,
+                        "id",
+                        "sellerId",
+                        "seller_id",
+                        default="",
+                    )
+                    or ""
+                ).strip()
+            break
+    except CabinetApiError:
+        raise
+    except Exception:
+        logging.exception(
+            "Cabinet reviews: failed to resolve seller id shop=%s",
+            shop_id,
+        )
+    if not seller_id:
+        seller_id = str(int(shop_id))
+    _CABINET_REVIEW_SELLER_CACHE[int(shop_id)] = seller_id
+    return seller_id
+
+
+async def get_reviews_from_cabinet(
+    shop_id: int,
+    *,
+    page: int = 0,
+    size: int = 20,
+    rating: str = "ALL",
+) -> tuple[list[dict[str, Any]], str | None, str | None, str | None]:
+    if not CABINET_REVIEWS_ENABLED:
+        return [], None, "cabinet_reviews_disabled", None
+    cabinet = get_fbo_cabinet_client()
+    if cabinet is None:
+        return [], None, "manager_session_missing", None
+    try:
+        seller_id = await _cabinet_seller_id_for_shop(cabinet, int(shop_id))
+    except CabinetApiError as error:
+        return [], None, str(error), None
+
+    paths = review_list_candidates(
+        shop_id=int(shop_id),
+        seller_id=seller_id,
+        page=page,
+        size=size,
+        rating=rating,
+        configured_path=CABINET_REVIEWS_LIST_PATH,
+    )
+    cached = _CABINET_REVIEW_PATH_CACHE.get(int(shop_id))
+    if cached:
+        formatted_cached = review_list_candidates(
+            shop_id=int(shop_id),
+            seller_id=seller_id,
+            page=page,
+            size=size,
+            rating=rating,
+            configured_path=cached,
+        )[0]
+        paths = [formatted_cached] + [
+            path for path in paths if path != formatted_cached
+        ]
+
     last_error: str | None = None
     last_path: str | None = None
-    for path in _review_candidates(shop_id, page=page, size=size):
+    for path in paths:
+        last_path = path
         try:
-            data = await client._request("GET", path)
-            items = _find_review_lists(data)
-            return items, path, None
-        except Exception as e:
-            last_error = str(e)
-            last_path = path
-            if _uzum_access_error_kind(e) or _is_uzum_rate_limit_error(e):
-                break
+            payload = await cabinet.request("GET", path)
+        except CabinetApiError as error:
+            last_error = str(error)
+            if error.status in {404, 405}:
+                if cached and path == cached:
+                    _CABINET_REVIEW_PATH_CACHE.pop(int(shop_id), None)
+                continue
+            if error.status == 400 and not CABINET_REVIEWS_LIST_PATH:
+                continue
+            return [], path, last_error, seller_id
+        items, recognized = extract_review_items(payload)
+        if not recognized:
+            last_error = "review_response_unrecognized"
             continue
-    return [], last_path, last_error
+        _CABINET_REVIEW_PATH_CACHE[int(shop_id)] = path
+        return items, path, None, seller_id
+    return [], last_path, last_error or "review_endpoint_not_found", seller_id
+
+
+async def _cabinet_review_answer_visible(
+    shop_id: int,
+    review_id: str,
+) -> bool:
+    items, _, error, _ = await get_reviews_from_cabinet(
+        int(shop_id),
+        page=0,
+        size=50,
+    )
+    if error:
+        return False
+    for item in items:
+        if _review_id(item) != str(review_id):
+            continue
+        answer = _review_answer(item)
+        return answer not in (None, "", "—", "None")
+    return False
+
+
+async def _send_cabinet_review_reply(
+    row: dict[str, Any],
+    answer_text: str,
+) -> tuple[str, str | None, str | None]:
+    cabinet = get_fbo_cabinet_client()
+    if cabinet is None:
+        return "failed", "manager_session_missing", None
+    shop_id = int(row["shop_id"])
+    review_id = str(row.get("review_id") or "")
+    seller_id = str(row.get("seller_id") or "").strip()
+    if not seller_id:
+        try:
+            seller_id = await _cabinet_seller_id_for_shop(cabinet, shop_id)
+        except CabinetApiError as error:
+            return "failed", str(error), None
+    if not review_id or review_id == "—":
+        return "failed", "review_id_missing", None
+    payload = build_review_reply_payload(
+        text=answer_text,
+        field=CABINET_REVIEWS_REPLY_BODY_FIELD,
+        review_id=review_id,
+        shop_id=shop_id,
+        seller_id=seller_id,
+        include_ids=CABINET_REVIEWS_REPLY_INCLUDE_IDS,
+    )
+    paths = review_reply_candidates(
+        shop_id=shop_id,
+        seller_id=seller_id,
+        review_id=review_id,
+        configured_path=CABINET_REVIEWS_REPLY_PATH,
+    )
+    last_error: str | None = None
+    last_path: str | None = None
+    for path in paths:
+        last_path = path
+        try:
+            await cabinet.request(
+                CABINET_REVIEWS_REPLY_METHOD,
+                path,
+                payload,
+            )
+            return "sent", None, path
+        except CabinetApiError as error:
+            last_error = str(error)
+            if error.status in {404, 405} and not CABINET_REVIEWS_REPLY_PATH:
+                continue
+            if error.status == 0 or error.retryable:
+                visible = await _cabinet_review_answer_visible(
+                    shop_id,
+                    review_id,
+                )
+                if visible:
+                    return "sent", None, path
+                return "verification_required", last_error, path
+            return "failed", last_error, path
+    return "failed", last_error or "review_reply_endpoint_not_found", last_path
+
+
+def _review_short_line(review: dict[str, Any], number: int, lang: str) -> str:
+    product = safe(localized_product_title(review, lang, default="—"))
+    rating = safe(
+        pick(review, "rating", "stars", "mark", "grade", "score", default="—")
+    )
+    text = safe(
+        pick(
+            review,
+            "text",
+            "comment",
+            "review",
+            "content",
+            "message",
+            "description",
+            default="—",
+        )
+    )
+    if len(product) > 70:
+        product = product[:67] + "..."
+    if len(text) > 180:
+        text = text[:177] + "..."
+    answered = _review_answer(review) not in (None, "", "—", "None")
+    status = "✅" if answered else "🟠"
+    return (
+        f"{number}. {status} ⭐ <b>{rating}</b> · {product}\n"
+        f"   {text}"
+    )
+
+
+def _reviews_menu_markup(
+    telegram_id: int,
+    records: list[dict[str, Any]],
+) -> InlineKeyboardMarkup:
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    rows: list[list[InlineKeyboardButton]] = []
+    for number, row in enumerate(records[:8], start=1):
+        review = _cabinet_review_payload(row)
+        rating = str(
+            pick(
+                review,
+                "rating",
+                "stars",
+                "mark",
+                "grade",
+                "score",
+                default="—",
+            )
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"{number}. ⭐{rating} · Ko‘rish"
+                        if uz
+                        else f"{number}. ⭐{rating} · Открыть"
+                    ),
+                    callback_data=f"review:open:{int(row['id'])}",
+                )
+            ]
+        )
+    enabled = product_setting_enabled(telegram_id, "notify_reviews")
+    rows.extend(
+        [
+            [
+                InlineKeyboardButton(
+                    text=(
+                        ("🔕 Xabarnomani o‘chirish" if enabled else "🔔 Xabarnomani yoqish")
+                        if uz
+                        else (
+                            "🔕 Выключить уведомления"
+                            if enabled
+                            else "🔔 Включить уведомления"
+                        )
+                    ),
+                    callback_data="review:toggle",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Yangilash" if uz else "🔄 Обновить",
+                    callback_data="review:refresh",
+                )
+            ],
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _load_and_store_reviews(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    mark_seen: bool,
+    size: int = 20,
+) -> tuple[list[dict[str, Any]], str | None]:
+    items, path, error, seller_id = await get_reviews_from_cabinet(
+        int(shop_id),
+        page=0,
+        size=size,
+    )
+    if error:
+        _record_cabinet_review_scope_error(
+            telegram_id,
+            int(shop_id),
+            error,
+        )
+        return [], error
+    records: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        row, _ = _upsert_cabinet_review_record(
+            telegram_id,
+            int(shop_id),
+            item,
+            seller_id=seller_id,
+            source_path=path,
+            mark_seen=mark_seen,
+        )
+        records.append(row)
+    _set_cabinet_review_scope(telegram_id, int(shop_id), error=None)
+    return records, None
+
+
+async def _render_reviews_menu(
+    target: Message,
+    telegram_id: int,
+    shop_id: int,
+    *,
+    edit: bool = False,
+) -> None:
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    records, error = await _load_and_store_reviews(
+        telegram_id,
+        int(shop_id),
+        mark_seen=True,
+        size=20,
+    )
+    if error:
+        if "manager_session_missing" in error:
+            text = (
+                "⏸ <b>Menejer sessiyasi ulanmagan</b>"
+                if uz
+                else "⏸ <b>Сессия служебного менеджера не подключена</b>"
+            )
+        elif "403" in error:
+            text = (
+                "⛔ <b>Xizmat menejeri bu do‘kon sharhlarini ko‘rmayapti</b>\n\n"
+                "Uzum Seller'da xizmat raqamiga aynan shu do‘kon uchun "
+                "«Menejer» huquqini bering."
+                if uz
+                else "⛔ <b>Служебный менеджер не видит отзывы этого магазина</b>\n\n"
+                "В Uzum Seller дайте служебному номеру роль «Менеджер» "
+                "именно для этого магазина."
+            )
+        else:
+            text = (
+                "⚠️ <b>Sharhlarni hozir yuklab bo‘lmadi</b>\n\n"
+                "Uzum kabineti so‘rovi o‘zgargan bo‘lishi mumkin. "
+                "Administrator diagnostika orqali yo‘lni tekshirishi kerak."
+                if uz
+                else "⚠️ <b>Сейчас не удалось загрузить отзывы</b>\n\n"
+                "Возможно, Uzum изменил внутренний запрос кабинета. "
+                "Владелец может проверить его командой /reviews_check."
+            )
+        if edit:
+            await target.edit_text(text)
+        else:
+            await target.answer(text, reply_markup=menu_for_message(target))
+        return
+    if not records:
+        text = (
+            "⭐ <b>Sharhlar</b>\n\nHozir sharhlar topilmadi."
+            if uz
+            else "⭐ <b>Отзывы</b>\n\nОтзывы пока не найдены."
+        )
+    else:
+        lines = [
+            "⭐ <b>Sharhlar</b>" if uz else "⭐ <b>Отзывы</b>",
+            (
+                f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
+                "🟠 — javob kutilmoqda, ✅ — javob berilgan"
+                if uz
+                else f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
+                "🟠 — без ответа, ✅ — ответ опубликован"
+            ),
+            "",
+        ]
+        for number, row in enumerate(records[:8], start=1):
+            lines.append(
+                _review_short_line(
+                    _cabinet_review_payload(row),
+                    number,
+                    lang,
+                )
+            )
+        text = "\n\n".join(lines)
+    markup = _reviews_menu_markup(telegram_id, records)
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest as error:
+            if "message is not modified" in str(error).lower():
+                return
+            raise
+    else:
+        await target.answer(text, reply_markup=markup)
 
 
 @dp.message(Command("reviews"))
@@ -14266,35 +16201,683 @@ async def reviews(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    telegram_id, client, shop_id = req
-    lang = get_user_language(telegram_id)
+    telegram_id, _, shop_id = req
+    if not await require_premium_subscription(message, telegram_id):
+        return
+    if not await require_manager_features(message, telegram_id, shop_id):
+        return
+    await _render_reviews_menu(message, telegram_id, int(shop_id))
 
-    items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=10)
-    if error and not items:
+
+def _cabinet_review_record_by_external_id(
+    telegram_id: int,
+    shop_id: int,
+    review_id: str,
+) -> dict[str, Any] | None:
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT *
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ? AND review_id = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (int(telegram_id), int(shop_id), str(review_id)),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _review_reply_suggestion(review: dict[str, Any], lang: str) -> str:
+    try:
+        rating = int(
+            float(
+                pick(
+                    review,
+                    "rating",
+                    "stars",
+                    "mark",
+                    "grade",
+                    "score",
+                    default=0,
+                )
+                or 0
+            )
+        )
+    except (TypeError, ValueError):
+        rating = 0
+    if normalize_lang(lang) == "uz":
+        if rating >= 5:
+            return (
+                "Yuqori bahongiz uchun rahmat! Xaridingiz sizga manzur "
+                "bo‘lganidan xursandmiz. Sizni yana kutib qolamiz!"
+            )
+        if rating >= 4:
+            return (
+                "Sharhingiz va yuqori bahongiz uchun rahmat! Fikringiz biz "
+                "uchun juda muhim. Sizni yana kutib qolamiz!"
+            )
+        return (
+            "Fikr bildirganingiz uchun rahmat. Xaridingiz kutganingizdek "
+            "bo‘lmaganidan afsusdamiz. Kamchiliklarni hisobga olib, xizmat "
+            "sifatini yaxshilaymiz."
+        )
+    if rating >= 5:
+        return (
+            "Спасибо за высокую оценку! Мы рады, что покупка вам понравилась. "
+            "Будем ждать вас снова!"
+        )
+    if rating >= 4:
+        return (
+            "Спасибо за отзыв и высокую оценку! Ваше мнение очень важно для "
+            "нас. Будем рады видеть вас снова!"
+        )
+    return (
+        "Спасибо, что поделились впечатлением. Нам жаль, что покупка не "
+        "полностью оправдала ожидания. Мы учтём замечания и постараемся стать лучше."
+    )
+
+
+def _review_record_is_answered(row: dict[str, Any]) -> bool:
+    if str(row.get("reply_status") or "") == "sent":
+        return True
+    answer = _review_answer(_cabinet_review_payload(row))
+    return answer not in (None, "", "—", "None")
+
+
+def _review_record_text(
+    row: dict[str, Any],
+    lang: str,
+    *,
+    confirmation: bool = False,
+) -> str:
+    review = _cabinet_review_payload(row)
+    uz = normalize_lang(lang) == "uz"
+    product = safe(localized_product_title(review, lang, default="—"))
+    rating = safe(
+        pick(review, "rating", "stars", "mark", "grade", "score", default="—")
+    )
+    author_value = pick(
+        review,
+        "customerName",
+        "userName",
+        "buyerName",
+        "clientName",
+        "author",
+        default="—",
+    )
+    if isinstance(author_value, dict):
+        author_value = pick(
+            author_value,
+            "name",
+            "fullName",
+            "displayName",
+            default="—",
+        )
+    author = safe(author_value)
+    created = safe(
+        pick(
+            review,
+            "createdAt",
+            "date",
+            "createdDate",
+            "publishedAt",
+            default="—",
+        )
+    )
+    review_text = safe(
+        pick(
+            review,
+            "text",
+            "comment",
+            "review",
+            "content",
+            "message",
+            "description",
+            default="—",
+        )
+    )
+    if len(review_text) > 1600:
+        review_text = review_text[:1597] + "..."
+    existing_answer = _review_answer(review)
+    if str(row.get("reply_status") or "") == "sent":
+        existing_answer = str(row.get("draft_text") or existing_answer)
+    answer_block = ""
+    if existing_answer not in (None, "", "—", "None"):
+        answer_block = (
+            f"\n\n✅ <b>Javobingiz:</b>\n{safe(existing_answer)}"
+            if uz
+            else f"\n\n✅ <b>Ваш ответ:</b>\n{safe(existing_answer)}"
+        )
+    draft = str(row.get("draft_text") or "").strip()
+    draft_block = ""
+    if confirmation and draft:
+        draft_block = (
+            "\n\n📝 <b>Nashr qilinadigan javob:</b>\n"
+            f"{escape(draft)}\n\n"
+            "Javob faqat «Nashr qilish» tugmasidan keyin Uzum'ga yuboriladi."
+            if uz
+            else "\n\n📝 <b>Ответ для публикации:</b>\n"
+            f"{escape(draft)}\n\n"
+            "Ответ уйдёт в Uzum только после нажатия «Опубликовать»."
+        )
+    header = (
+        "⭐ <b>Sharh</b>" if uz else "⭐ <b>Отзыв покупателя</b>"
+    )
+    details = (
+        f"🏪 Do‘kon: <code>{int(row['shop_id'])}</code>\n"
+        f"📦 Tovar: <b>{product}</b>\n"
+        f"⭐ Baho: <b>{rating}</b>\n"
+        f"👤 Xaridor: {author}\n"
+        f"🕒 Sana: {created}\n\n"
+        f"💬 <b>Sharh:</b>\n{review_text}"
+        if uz
+        else f"🏪 Магазин: <code>{int(row['shop_id'])}</code>\n"
+        f"📦 Товар: <b>{product}</b>\n"
+        f"⭐ Оценка: <b>{rating}</b>\n"
+        f"👤 Покупатель: {author}\n"
+        f"🕒 Дата: {created}\n\n"
+        f"💬 <b>Отзыв:</b>\n{review_text}"
+    )
+    return header + "\n\n" + details + answer_block + draft_block
+
+
+def _review_record_markup(
+    row: dict[str, Any],
+    lang: str,
+    *,
+    confirmation: bool = False,
+    verification: bool = False,
+) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    record_id = int(row["id"])
+    rows: list[list[InlineKeyboardButton]] = []
+    if verification:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔎 Uzum'da tekshirish" if uz else "🔎 Проверить в Uzum",
+                    callback_data=f"review:verify:{record_id}",
+                )
+            ]
+        )
+    elif confirmation:
+        rows.extend(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="✅ Nashr qilish" if uz else "✅ Опубликовать",
+                        callback_data=f"review:publish:{record_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✍️ O‘zgartirish" if uz else "✍️ Изменить",
+                        callback_data=f"review:write:{record_id}",
+                    ),
+                    InlineKeyboardButton(
+                        text="❌ Bekor qilish" if uz else "❌ Отмена",
+                        callback_data=f"review:cancel:{record_id}",
+                    ),
+                ],
+            ]
+        )
+    elif not _review_record_is_answered(row):
+        rows.extend(
+            [
+                [
+                    InlineKeyboardButton(
+                        text="✨ Tayyor javob" if uz else "✨ Готовый ответ",
+                        callback_data=f"review:draft:{record_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✍️ O‘z javobim" if uz else "✍️ Свой ответ",
+                        callback_data=f"review:write:{record_id}",
+                    )
+                ],
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Sharhlar" if uz else "⬅️ К отзывам",
+                callback_data="review:back",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _review_notification_markup(
+    record_id: int,
+    lang: str,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "⭐ Sharhni ochish"
+                        if normalize_lang(lang) == "uz"
+                        else "⭐ Открыть отзыв"
+                    ),
+                    callback_data=f"review:open:{int(record_id)}",
+                )
+            ]
+        ]
+    )
+
+
+async def _show_review_record(
+    message: Message,
+    row: dict[str, Any],
+    lang: str,
+    *,
+    confirmation: bool = False,
+    verification: bool = False,
+) -> None:
+    await message.edit_text(
+        _review_record_text(row, lang, confirmation=confirmation),
+        reply_markup=_review_record_markup(
+            row,
+            lang,
+            confirmation=confirmation,
+            verification=verification,
+        ),
+    )
+
+
+@dp.callback_query(F.data.startswith("review:"))
+async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    if not has_paid_subscription(telegram_id):
+        await send_trial_premium_locked(callback, telegram_id)
+        return
+    parts = str(callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    gate_shop_id = db.get_default_shop_id(telegram_id)
+    if len(parts) > 2 and parts[2].isdigit():
+        gate_row = _cabinet_review_record(
+            int(parts[2]),
+            telegram_id=telegram_id,
+        )
+        if gate_row:
+            gate_shop_id = int(gate_row["shop_id"])
+    if not manager_features_enabled_for_shop(telegram_id, gate_shop_id):
+        await callback.answer(
+            (
+                "Sharhlar faqat to‘liq API + menejer ulanishida mavjud"
+                if uz
+                else "Отзывы доступны только в полном режиме API + менеджер"
+            ),
+            show_alert=True,
+        )
+        await callback.message.answer(
+            manager_features_locked_text(lang),
+            reply_markup=manager_upgrade_markup(lang),
+        )
+        return
+    if action in {"back", "refresh", "toggle"}:
+        shop_id = db.get_default_shop_id(telegram_id)
+        if shop_id is None:
+            await callback.answer(
+                "Faol do‘kon tanlanmagan"
+                if uz
+                else "Активный магазин не выбран",
+                show_alert=True,
+            )
+            return
+        if action == "toggle":
+            enabled = product_setting_enabled(telegram_id, "notify_reviews")
+            if not enabled:
+                _, error = await _load_and_store_reviews(
+                    telegram_id,
+                    int(shop_id),
+                    mark_seen=True,
+                    size=20,
+                )
+                if error:
+                    await callback.answer(
+                        "Avval sharhlarga kirishni tekshiring"
+                        if uz
+                        else "Сначала нужно проверить доступ к отзывам",
+                        show_alert=True,
+                    )
+                    return
+            update_product_setting(
+                telegram_id,
+                "notify_reviews",
+                0 if enabled else 1,
+            )
+        await state.clear()
+        await _render_reviews_menu(
+            callback.message,
+            telegram_id,
+            int(shop_id),
+            edit=True,
+        )
+        await callback.answer(
+            (
+                "Saqlandi"
+                if uz
+                else "Сохранено"
+            )
+            if action == "toggle"
+            else None
+        )
+        return
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer(
+            "Noto‘g‘ri sharh" if uz else "Некорректный отзыв",
+            show_alert=True,
+        )
+        return
+    record_id = int(parts[2])
+    row = _cabinet_review_record(record_id, telegram_id=telegram_id)
+    if row is None or int(row["shop_id"]) not in connected_shop_ids_for_user(
+        telegram_id
+    ):
+        await callback.answer(
+            "Sharh topilmadi" if uz else "Отзыв не найден",
+            show_alert=True,
+        )
+        return
+    if action == "open":
+        await state.clear()
+        await _show_review_record(callback.message, row, lang)
+        await callback.answer()
+        return
+    if action == "draft":
+        if _review_record_is_answered(row):
+            await callback.answer(
+                "Bu sharhga javob berilgan"
+                if uz
+                else "На этот отзыв уже ответили",
+                show_alert=True,
+            )
+            return
+        _update_cabinet_review_reply(
+            record_id,
+            draft_text=_review_reply_suggestion(
+                _cabinet_review_payload(row),
+                lang,
+            ),
+            reply_status="draft",
+        )
+        latest = _cabinet_review_record(
+            record_id,
+            telegram_id=telegram_id,
+        ) or row
+        await _show_review_record(
+            callback.message,
+            latest,
+            lang,
+            confirmation=True,
+        )
+        await callback.answer()
+        return
+    if action == "write":
+        if _review_record_is_answered(row):
+            await callback.answer(
+                "Bu sharhga javob berilgan"
+                if uz
+                else "На этот отзыв уже ответили",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+        await state.update_data(review_record_id=record_id)
+        await state.set_state(ReviewReplyStates.waiting_for_text)
+        await callback.message.answer(
+            (
+                "✍️ Javob matnini bitta xabar bilan yuboring.\n"
+                "Ko‘pi bilan 1000 ta belgi. Hozircha Uzum'ga hech narsa yuborilmaydi."
+                if uz
+                else "✍️ Отправьте текст ответа одним сообщением.\n"
+                "Не более 1000 символов. Пока ничего не публикуется в Uzum."
+            ),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="❌ Bekor qilish" if uz else "❌ Отмена",
+                            callback_data=f"review:cancel:{record_id}",
+                        )
+                    ]
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+    if action == "cancel":
+        await state.clear()
+        _update_cabinet_review_reply(
+            record_id,
+            draft_text="",
+            reply_status="cancelled",
+        )
+        latest = _cabinet_review_record(
+            record_id,
+            telegram_id=telegram_id,
+        ) or row
+        await _show_review_record(callback.message, latest, lang)
+        await callback.answer(
+            "Bekor qilindi" if uz else "Отменено"
+        )
+        return
+    if action == "publish":
+        draft = str(row.get("draft_text") or "").strip()
+        if not draft:
+            await callback.answer(
+                "Avval javob yozing"
+                if uz
+                else "Сначала подготовьте ответ",
+                show_alert=True,
+            )
+            return
+        if _review_record_is_answered(row):
+            await callback.answer(
+                "Bu sharhga javob berilgan"
+                if uz
+                else "На этот отзыв уже ответили",
+                show_alert=True,
+            )
+            return
+        await callback.answer(
+            "Uzum'ga yuborilmoqda..." if uz else "Отправляю в Uzum..."
+        )
+        outcome, error, path = await _send_cabinet_review_reply(row, draft)
+        if outcome == "sent":
+            _update_cabinet_review_reply(
+                record_id,
+                reply_status="sent",
+                replied=True,
+            )
+            latest = _cabinet_review_record(
+                record_id,
+                telegram_id=telegram_id,
+            ) or row
+            await callback.message.edit_text(
+                (
+                    "✅ <b>Javob Uzum'da nashr qilindi</b>\n\n"
+                    f"{escape(draft)}"
+                    if uz
+                    else "✅ <b>Ответ опубликован в Uzum</b>\n\n"
+                    f"{escape(draft)}"
+                ),
+                reply_markup=_review_record_markup(latest, lang),
+            )
+            logging.info(
+                "Cabinet review reply sent user=%s shop=%s review=%s path=%s",
+                telegram_id,
+                int(row["shop_id"]),
+                str(row.get("review_id") or "")[:80],
+                str(path or "")[:300],
+            )
+            return
+        if outcome == "verification_required":
+            _update_cabinet_review_reply(
+                record_id,
+                reply_status="verification_required",
+                last_error=error,
+            )
+            latest = _cabinet_review_record(
+                record_id,
+                telegram_id=telegram_id,
+            ) or row
+            await callback.message.edit_text(
+                (
+                    "⚠️ <b>Natija noaniq</b>\n\n"
+                    "Uzum javobni tasdiqlamadi. Takroriy javob yubormaslik "
+                    "uchun bot avtomatik qayta urinmaydi."
+                    if uz
+                    else "⚠️ <b>Результат не подтверждён</b>\n\n"
+                    "Uzum не подтвердил публикацию. Чтобы не отправить "
+                    "дубликат, бот не повторяет запрос автоматически."
+                ),
+                reply_markup=_review_record_markup(
+                    latest,
+                    lang,
+                    verification=True,
+                ),
+            )
+            return
+        _update_cabinet_review_reply(
+            record_id,
+            reply_status="failed",
+            last_error=error,
+        )
+        await callback.message.edit_text(
+            (
+                "⚠️ <b>Javob nashr qilinmadi</b>\n\n"
+                "Matn qoralamada saqlandi. Uzum kabinetining javob berish "
+                "so‘rovi o‘zgargan bo‘lishi mumkin."
+                if uz
+                else "⚠️ <b>Ответ не опубликован</b>\n\n"
+                "Текст сохранён в черновике. Возможно, Uzum изменил "
+                "внутренний запрос публикации ответа."
+            ),
+            reply_markup=_review_record_markup(
+                row,
+                lang,
+                confirmation=True,
+            ),
+        )
+        logging.warning(
+            "Cabinet review reply failed user=%s shop=%s review=%s path=%s error=%s",
+            telegram_id,
+            int(row["shop_id"]),
+            str(row.get("review_id") or "")[:80],
+            str(path or "")[:300],
+            str(error or "")[:300],
+        )
+        return
+    if action == "verify":
+        await callback.answer(
+            "Uzum tekshirilmoqda..." if uz else "Проверяю Uzum..."
+        )
+        visible = await _cabinet_review_answer_visible(
+            int(row["shop_id"]),
+            str(row.get("review_id") or ""),
+        )
+        if visible:
+            _update_cabinet_review_reply(
+                record_id,
+                reply_status="sent",
+                replied=True,
+            )
+            latest = _cabinet_review_record(
+                record_id,
+                telegram_id=telegram_id,
+            ) or row
+            await callback.message.edit_text(
+                "✅ Javob Uzum'da ko‘rinmoqda."
+                if uz
+                else "✅ Ответ виден в Uzum.",
+                reply_markup=_review_record_markup(latest, lang),
+            )
+        else:
+            await callback.message.edit_text(
+                (
+                    "⏳ Javob hozircha Uzum'da ko‘rinmadi. Bot uni qayta "
+                    "yubormadi — keyinroq yana tekshiring."
+                    if uz
+                    else "⏳ Ответ пока не появился в Uzum. Бот не отправлял "
+                    "его повторно — проверьте ещё раз позже."
+                ),
+                reply_markup=_review_record_markup(
+                    row,
+                    lang,
+                    verification=True,
+                ),
+            )
+        return
+    await callback.answer(
+        "Noma’lum amal" if uz else "Неизвестное действие",
+        show_alert=True,
+    )
+
+
+@dp.message(ReviewReplyStates.waiting_for_text)
+async def review_reply_text(message: Message, state: FSMContext) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    data = await state.get_data()
+    record_id = data.get("review_record_id")
+    row = (
+        _cabinet_review_record(int(record_id), telegram_id=telegram_id)
+        if str(record_id or "").isdigit()
+        else None
+    )
+    if row is None:
+        await state.clear()
         await message.answer(
-            "⭐ <b>Отзывы</b>\n\n"
-            "Не смог получить отзывы через текущий Uzum API.\n"
-            "Скорее всего, в вашем Seller OpenAPI нет открытого метода для отзывов.\n\n"
-            "Что можно сделать:\n"
-            "1. Если у вас есть endpoint отзывов из кабинета Uzum, добавьте в bothost переменные:\n"
-            "<code>REVIEWS_LIST_PATH</code> и <code>REVIEWS_REPLY_PATH</code>.\n"
-            "2. Потом перезапустите бота.\n\n"
-            f"Последний путь: <code>{escape(str(path))}</code>\n"
-            f"Ошибка: <code>{escape(error[:1000])}</code>",
+            "Sharh topilmadi. Sharhlar bo‘limini qayta oching."
+            if uz
+            else "Отзыв не найден. Откройте раздел отзывов заново.",
             reply_markup=menu_for_message(message),
         )
         return
-
-    if not items:
-        await message.answer("⭐ Отзывы не найдены.", reply_markup=menu_for_message(message))
+    answer_text = str(message.text or "").strip()
+    if not answer_text:
+        await message.answer(
+            "Javob matnini yuboring."
+            if uz
+            else "Отправьте текст ответа."
+        )
         return
-
-    lines = [format_review_line(item, lang) for item in items[:10]]
+    if len(answer_text) > 1000:
+        await message.answer(
+            f"Javob juda uzun: {len(answer_text)} belgi. Ko‘pi bilan 1000."
+            if uz
+            else f"Ответ слишком длинный: {len(answer_text)} символов. Максимум 1000."
+        )
+        return
+    _update_cabinet_review_reply(
+        int(row["id"]),
+        draft_text=answer_text,
+        reply_status="draft",
+    )
+    await state.clear()
+    latest = _cabinet_review_record(
+        int(row["id"]),
+        telegram_id=telegram_id,
+    ) or row
     await message.answer(
-        "⭐ <b>Последние отзывы</b>\n\n"
-        + "\n\n".join(lines)
-        + "\n\nЧтобы ответить: <code>/reply ID_ОТЗЫВА ваш ответ</code>",
-        reply_markup=menu_for_message(message),
+        _review_record_text(latest, lang, confirmation=True),
+        reply_markup=_review_record_markup(
+            latest,
+            lang,
+            confirmation=True,
+        ),
     )
 
 
@@ -14303,14 +16886,24 @@ async def reply_review(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, _, shop_id = req
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    if not await require_manager_features(message, telegram_id, shop_id):
+        return
 
     arg = parse_args(message.text or "")
     if not arg or " " not in arg:
         await message.answer(
-            "Напишите так:\n"
-            "<code>/reply ID_ОТЗЫВА Спасибо за отзыв!</code>\n\n"
-            "ID отзыва можно посмотреть через <code>/reviews</code>.",
+            (
+                "Shunday yuboring:\n"
+                "<code>/reply SHARH_ID Javob matni</code>\n\n"
+                "Javob avval qoralama bo‘ladi va tasdiqsiz nashr qilinmaydi."
+                if uz
+                else "Напишите так:\n"
+                "<code>/reply ID_ОТЗЫВА Текст ответа</code>\n\n"
+                "Ответ сначала станет черновиком и не будет опубликован без подтверждения."
+            ),
             reply_markup=menu_for_message(message),
         )
         return
@@ -14319,126 +16912,182 @@ async def reply_review(message: Message) -> None:
     review_id = review_id.strip()
     answer_text = answer_text.strip()
     if not review_id or not answer_text:
-        await message.answer("Не вижу ID отзыва или текст ответа.", reply_markup=menu_for_message(message))
+        await message.answer(
+            "Sharh ID yoki javob matni topilmadi."
+            if uz
+            else "Не вижу ID отзыва или текст ответа.",
+            reply_markup=menu_for_message(message),
+        )
         return
     if len(answer_text) > 1000:
-        await message.answer("Ответ слишком длинный. Сделайте до 1000 символов.", reply_markup=menu_for_message(message))
+        await message.answer(
+            "Javob juda uzun. 1000 belgigacha qisqartiring."
+            if uz
+            else "Ответ слишком длинный. Сократите до 1000 символов.",
+            reply_markup=menu_for_message(message),
+        )
         return
 
-    payloads = [
-        {REVIEWS_REPLY_BODY_FIELD: answer_text},
-        {"text": answer_text},
-        {"reply": answer_text},
-        {"answer": answer_text},
-        {"message": answer_text},
-        {"reviewId": review_id, "shopId": shop_id, "text": answer_text},
-        {"feedbackId": review_id, "shopId": shop_id, "answer": answer_text},
-    ]
-
-    errors: list[str] = []
-    tried = 0
-    for path in _reply_candidates(shop_id, review_id):
-        # Для кастомного REVIEWS_REPLY_PATH пробуем только первый payload, заданный полем REVIEWS_REPLY_BODY_FIELD.
-        selected_payloads = payloads[:1] if REVIEWS_REPLY_PATH else payloads
-        for payload in selected_payloads:
-            tried += 1
-            try:
-                await client._request(REVIEWS_REPLY_METHOD, path, json=payload)
-                await message.answer(
-                    "✅ Ответ на отзыв отправлен.\n\n"
-                    f"ID отзыва: <code>{escape(review_id)}</code>",
-                    reply_markup=menu_for_message(message),
-                )
-                return
-            except Exception as e:
-                errors.append(f"{path}: {str(e)[:250]}")
-                continue
-
+    row = _cabinet_review_record_by_external_id(
+        telegram_id,
+        int(shop_id),
+        review_id,
+    )
+    if row is None:
+        await _load_and_store_reviews(
+            telegram_id,
+            int(shop_id),
+            mark_seen=True,
+            size=50,
+        )
+        row = _cabinet_review_record_by_external_id(
+            telegram_id,
+            int(shop_id),
+            review_id,
+        )
+    if row is None:
+        await message.answer(
+            (
+                "Sharh topilmadi. Avval «⭐ Sharhlar» bo‘limini oching."
+                if uz
+                else "Отзыв не найден. Сначала откройте раздел «⭐ Отзывы»."
+            ),
+            reply_markup=menu_for_message(message),
+        )
+        return
+    if _review_record_is_answered(row):
+        await message.answer(
+            "Bu sharhga allaqachon javob berilgan."
+            if uz
+            else "На этот отзыв уже опубликован ответ.",
+            reply_markup=menu_for_message(message),
+        )
+        return
+    _update_cabinet_review_reply(
+        int(row["id"]),
+        draft_text=answer_text,
+        reply_status="draft",
+    )
+    latest = _cabinet_review_record(
+        int(row["id"]),
+        telegram_id=telegram_id,
+    ) or row
     await message.answer(
-        "⚠️ Не получилось отправить ответ на отзыв.\n\n"
-        "Вероятно, ваш текущий Uzum Seller OpenAPI не поддерживает ответы на отзывы, "
-        "или нужен точный endpoint из кабинета продавца.\n\n"
-        "Можно добавить в bothost:\n"
-        "<code>REVIEWS_REPLY_PATH=/точный/путь/{review_id}/reply</code>\n"
-        "<code>REVIEWS_REPLY_BODY_FIELD=text</code>\n\n"
-        f"Попыток: <b>{tried}</b>\n"
-        f"Последняя ошибка:\n<code>{escape(errors[-1] if errors else '—')}</code>",
-        reply_markup=menu_for_message(message),
+        _review_record_text(latest, lang, confirmation=True),
+        reply_markup=_review_record_markup(
+            latest,
+            lang,
+            confirmation=True,
+        ),
     )
 
 
 @dp.message(Command("reviews_check"))
 async def reviews_check(message: Message) -> None:
-    """Проверить, доступен ли endpoint отзывов для текущего API-ключа."""
+    """Проверить чтение отзывов через сессию служебного менеджера."""
     req = await require_connection(message)
     if req is None:
         return
-    telegram_id, client, shop_id = req
+    telegram_id, _, shop_id = req
     lang = get_user_language(telegram_id)
-    items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=5)
+    if not await require_manager_features(message, telegram_id, shop_id):
+        return
+    items, path, error, _ = await get_reviews_from_cabinet(
+        int(shop_id),
+        page=0,
+        size=5,
+    )
     if not error:
+        await _load_and_store_reviews(
+            telegram_id,
+            int(shop_id),
+            mark_seen=True,
+            size=20,
+        )
         if lang == "uz":
             await message.answer(
-                "✅ <b>Sharhlar API tekshiruvi</b>\n\n"
+                "✅ <b>Sharhlarga kirish ishlayapti</b>\n\n"
                 f"Do‘kon: <code>{shop_id}</code>\n"
-                f"Ishlagan yo‘l: <code>{escape(str(path))}</code>\n"
+                "Manba: <b>xizmat menejeri sessiyasi</b>\n"
                 f"Topilgan sharhlar: <b>{len(items)}</b>\n\n"
-                "Endi <code>/reviews</code> orqali sharhlarni ko‘rish mumkin.",
+                "Endi «⭐ Sharhlar» tugmasi orqali ularni ko‘rish mumkin.",
                 reply_markup=menu_for_message(message),
             )
         else:
             await message.answer(
-                "✅ <b>Проверка отзывов</b>\n\n"
+                "✅ <b>Доступ к отзывам работает</b>\n\n"
                 f"Магазин: <code>{shop_id}</code>\n"
-                f"Рабочий путь: <code>{escape(str(path))}</code>\n"
+                "Источник: <b>сессия служебного менеджера</b>\n"
                 f"Найдено отзывов: <b>{len(items)}</b>\n\n"
-                "Теперь можно смотреть отзывы через <code>/reviews</code>.",
+                "Теперь их можно смотреть кнопкой «⭐ Отзывы».",
                 reply_markup=menu_for_message(message),
             )
+        logging.info(
+            "Cabinet reviews check succeeded user=%s shop=%s count=%s path=%s",
+            telegram_id,
+            int(shop_id),
+            len(items),
+            str(path or "")[:300],
+        )
         return
 
     if lang == "uz":
         await message.answer(
-            "⚠️ <b>Sharhlar API hozircha ishlamadi</b>\n\n"
-            "Uzum Seller OpenAPI sizning kalitingiz bilan sharhlarni bermayapti. "
-            "Bu odatda endpoint yopiq yoki huquq yetarli emasligini bildiradi.\n\n"
-            f"Oxirgi yo‘l: <code>{escape(str(path))}</code>\n"
-            f"Xatolik: <code>{escape(str(error)[:1000])}</code>\n\n"
-            "Agar Uzum aniq sharhlar endpointini bersa, bothost’da "
-            "<code>REVIEWS_LIST_PATH</code> o‘zgaruvchisini qo‘shamiz.",
+            "⚠️ <b>Sharhlarni olishning iloji bo‘lmadi</b>\n\n"
+            "Xizmat menejeriga aynan shu do‘kon uchun «Menejer» huquqi "
+            "berilganini tekshiring. Agar huquq mavjud bo‘lsa, Uzum kabinetining "
+            "ichki so‘rovi o‘zgargan bo‘lishi mumkin.\n\n"
+            f"Xatolik: <code>{escape(str(error)[:1000])}</code>",
             reply_markup=menu_for_message(message),
         )
     else:
         await message.answer(
-            "⚠️ <b>Отзывы пока не удалось получить</b>\n\n"
-            "Uzum Seller OpenAPI не отдаёт отзывы по текущему API-ключу. "
-            "Обычно это значит, что endpoint закрыт или не хватает прав.\n\n"
-            f"Последний путь: <code>{escape(str(path))}</code>\n"
-            f"Ошибка: <code>{escape(str(error)[:1000])}</code>\n\n"
-            "Если Uzum даст точный endpoint отзывов, добавим в bothost "
-            "переменную <code>REVIEWS_LIST_PATH</code>.",
+            "⚠️ <b>Не удалось получить отзывы</b>\n\n"
+            "Проверьте, что служебному номеру дана роль «Менеджер» именно "
+            "для этого магазина. Если доступ уже есть, возможно, Uzum изменил "
+            "внутренний запрос кабинета.\n\n"
+            f"Ошибка: <code>{escape(str(error)[:1000])}</code>",
             reply_markup=menu_for_message(message),
         )
+    logging.warning(
+        "Cabinet reviews check failed user=%s shop=%s path=%s error=%s",
+        telegram_id,
+        int(shop_id),
+        str(path or "")[:300],
+        str(error or "")[:300],
+    )
 
 
 @dp.message(Command("reviews_notify_status"))
 async def reviews_notify_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
+    shop_id = db.get_default_shop_id(telegram_id)
+    if not manager_features_enabled_for_shop(telegram_id, shop_id):
+        await message.answer(
+            manager_features_locked_text(lang),
+            reply_markup=manager_upgrade_markup(lang),
+        )
+        return
     enabled = product_setting_enabled(telegram_id, "notify_reviews")
+    session_ready = bool(fbo_cabinet_session_info().get("configured"))
     if lang == "uz":
         text = (
             "⭐ <b>Sharhlar xabarnomalari</b>\n\n"
             f"Holat: {'✅ yoqilgan' if enabled else '❌ o‘chirilgan'}\n"
+            f"Menejer sessiyasi: {'✅ ulangan' if session_ready else '❌ ulanmagan'}\n"
             f"Tekshiruv har <b>{REVIEW_CHECK_INTERVAL_SECONDS}</b> soniya\n\n"
-            "Ishlashi uchun <code>/reviews_check</code> tekshiruvi muvaffaqiyatli bo‘lishi kerak."
+            "Birinchi tekshiruv mavjud sharhlarni eslab qoladi; keyin faqat "
+            "yangi sharhlar haqida xabar beradi."
         )
     else:
         text = (
             "⭐ <b>Уведомления о новых отзывах</b>\n\n"
             f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
+            f"Сессия менеджера: {'✅ подключена' if session_ready else '❌ не подключена'}\n"
             f"Проверка каждые <b>{REVIEW_CHECK_INTERVAL_SECONDS}</b> сек.\n\n"
-            "Будет работать только если <code>/reviews_check</code> найдёт рабочий метод отзывов."
+            "Первая проверка запоминает существующие отзывы; затем бот "
+            "уведомляет только о новых."
         )
     await message.answer(text, reply_markup=menu_for_message(message))
 
@@ -14471,7 +17120,7 @@ def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> st
             f"🕒 Sana: {created}\n\n"
             f"💬 Sharh:\n{text}\n\n"
             f"ID: <code>{review_id}</code>\n"
-            "Javob berish: <code>/reply ID matn</code>"
+            "Ko‘rish va javob berish uchun pastdagi tugmani bosing."
         )
     return (
         "⭐ <b>Новый отзыв</b>\n\n"
@@ -14482,77 +17131,119 @@ def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> st
         f"🕒 Дата: {created}\n\n"
         f"💬 Отзыв:\n{text}\n\n"
         f"ID: <code>{review_id}</code>\n"
-        "Ответить: <code>/reply ID текст</code>"
+        "Чтобы посмотреть и ответить, нажмите кнопку ниже."
     )
 
 
-_seen_review_keys_by_scope: dict[tuple[int, int], set[str]] = {}
-_reviews_watch_initialized_scopes: set[tuple[int, int]] = set()
-
-
 async def check_new_reviews_once() -> None:
-    watcher_name = "Reviews watcher"
+    if not CABINET_REVIEWS_ENABLED or get_fbo_cabinet_client() is None:
+        return
     for group in connected_watch_groups("notify_reviews"):
-        if _watcher_access_is_paused(watcher_name, group):
-            continue
         shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            items, path, error = await get_reviews_from_uzum(client, shop_id, page=0, size=20)
-            if error and not items:
-                access_error = RuntimeError(error)
-                if (
-                    _uzum_access_error_kind(access_error)
-                    or _is_uzum_rate_limit_error(access_error)
-                ):
-                    await _handle_watcher_api_failure(
-                        watcher_name,
-                        group,
-                        access_error,
-                    )
-                    continue
-                logging.warning("Reviews watcher: no access shop=%s path=%s error=%s", shop_id, path, str(error)[:300])
-                await asyncio.sleep(2)
-                continue
-            _watcher_access_resume(watcher_name, group)
-        except Exception as error:
-            await _handle_watcher_api_failure(watcher_name, group, error)
+        telegram_ids = [
+            int(value)
+            for value in group["telegram_ids"]
+            if manager_features_enabled_for_shop(int(value), shop_id)
+        ]
+        if not telegram_ids:
+            continue
+        items, path, error, seller_id = await get_reviews_from_cabinet(
+            shop_id,
+            page=0,
+            size=50,
+        )
+        if error:
+            for telegram_id in telegram_ids:
+                _record_cabinet_review_scope_error(
+                    telegram_id,
+                    shop_id,
+                    error,
+                )
+            logging.warning(
+                "Reviews watcher: manager access failed shop=%s path=%s error=%s",
+                shop_id,
+                str(path or "")[:300],
+                str(error)[:300],
+            )
+            await asyncio.sleep(0.5)
             continue
 
-        keys_now = [_review_seen_key(item) for item in items]
         for telegram_id in telegram_ids:
-            scope = (telegram_id, shop_id)
-            known = _seen_review_keys_by_scope.setdefault(scope, set())
-            if scope not in _reviews_watch_initialized_scopes:
-                known.update(keys_now)
-                _reviews_watch_initialized_scopes.add(scope)
-                logging.info("Reviews watcher initialized for user=%s shop=%s reviews=%s", telegram_id, shop_id, len(keys_now))
+            initialized = _cabinet_review_scope_initialized(
+                telegram_id,
+                shop_id,
+            )
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                _upsert_cabinet_review_record(
+                    telegram_id,
+                    shop_id,
+                    item,
+                    seller_id=seller_id,
+                    source_path=path,
+                    mark_seen=not initialized,
+                )
+            _set_cabinet_review_scope(
+                telegram_id,
+                shop_id,
+                error=None,
+            )
+            if not initialized:
+                logging.info(
+                    "Reviews watcher initialized user=%s shop=%s reviews=%s",
+                    telegram_id,
+                    shop_id,
+                    len(items),
+                )
                 continue
 
-            new_items = [item for item, key in zip(items, keys_now) if key not in known]
-            known.update(keys_now)
-            if len(known) > 2000:
-                _seen_review_keys_by_scope[scope] = set(keys_now)
-            for item in new_items[:10]:
+            pending = _cabinet_review_pending_records(
+                telegram_id,
+                shop_id,
+                limit=10,
+            )
+            for row in pending:
                 try:
                     await bot.send_message(
                         telegram_id,
-                        build_review_notification(item, shop_id=shop_id, lang=get_user_language(telegram_id)),
-                        reply_markup=main_menu_for_user(telegram_id),
+                        build_review_notification(
+                            _cabinet_review_payload(row),
+                            shop_id=shop_id,
+                            lang=get_user_language(telegram_id),
+                        ),
+                        reply_markup=_review_notification_markup(
+                            int(row["id"]),
+                            get_user_language(telegram_id),
+                        ),
                     )
+                    _mark_cabinet_review_notified(int(row["id"]))
                     await asyncio.sleep(0.15)
                 except Exception:
-                    logging.exception("Reviews watcher: failed to send notification to %s", telegram_id)
+                    logging.exception(
+                        "Reviews watcher: failed to send notification user=%s record=%s",
+                        telegram_id,
+                        int(row["id"]),
+                    )
         await asyncio.sleep(0.5)
 
 
 async def reviews_watch_loop() -> None:
-    logging.info("Reviews watcher started. Interval: %s seconds. Enabled: %s", REVIEW_CHECK_INTERVAL_SECONDS, REVIEW_NOTIFICATIONS)
+    logging.info(
+        "Reviews watcher started. Interval: %s seconds. Enabled: %s manager_session=%s",
+        REVIEW_CHECK_INTERVAL_SECONDS,
+        REVIEW_NOTIFICATIONS and CABINET_REVIEWS_ENABLED,
+        bool(fbo_cabinet_session_info().get("configured")),
+    )
     if not REVIEW_NOTIFICATIONS:
-        logging.info("Reviews watcher disabled globally; no Uzum review API requests will be made")
+        logging.info(
+            "Reviews watcher disabled globally; no Uzum cabinet review requests will be made"
+        )
+        return
+    if not CABINET_REVIEWS_ENABLED:
+        logging.info(
+            "Cabinet reviews disabled; no Uzum cabinet review requests will be made"
+        )
         return
     while True:
         try:
@@ -15064,21 +17755,31 @@ async def video_instruction(message: Message) -> None:
     lang = get_user_language(telegram_id)
     if lang == "uz":
         text = (
-            "🎥 <b>API-kalitni ulash bo‘yicha video</b>\n\n"
-            "Videoda qisqa ko‘rsatilgan:\n"
+            "🎥 <b>Do‘konni ulash</b>\n\n"
+            "Bot ikki usulni taklif qiladi:\n"
+            "• <b>API</b> — sharhlar va taymslotlarsiz;\n"
+            "• <b>To‘liq: API + menejer</b> — barcha imkoniyatlar bilan.\n\n"
+            "Pastdagi video API usulini ko‘rsatadi:\n"
             "1. Uzum Seller kabinetida API kalit qayerda joylashgan.\n"
             "2. Yangi kalit qanday yaratiladi.\n"
             "3. Kalit <b>🔌 Do‘konni ulash</b> tugmasi orqali qanday ulanadi.\n\n"
-            "Videoni ko‘rish uchun pastdagi tugmani bosing 👇"
+            "To‘liq usul uchun <b>🔌 Do‘konni ulash → 🌟 To‘liq: API + "
+            "menejer</b> tugmalarini bosing. Bot avval API-kalitni, keyin "
+            "xizmat menejerini ulashni ko‘rsatadi."
         )
     else:
         text = (
-            "🎥 <b>Видеоинструкция по подключению API</b>\n\n"
-            "В видео коротко показано:\n"
+            "🎥 <b>Подключение магазина</b>\n\n"
+            "Бот предложит два способа:\n"
+            "• <b>API</b> — без отзывов и таймслотов;\n"
+            "• <b>Полный: API + менеджер</b> — со всеми функциями.\n\n"
+            "Видео ниже показывает способ через API:\n"
             "1. Где в кабинете Uzum Seller находятся ключи API.\n"
             "2. Как создать новый ключ.\n"
             "3. Как подключить ключ кнопкой <b>🔌 Подключить магазин</b>.\n\n"
-            "Нажмите кнопку ниже, чтобы открыть видео 👇"
+            "Для полного способа нажмите <b>🔌 Подключить магазин → "
+            "🌟 Полное: API + менеджер</b>. Бот сначала подключит API-ключ, "
+            "затем покажет добавление служебного менеджера."
         )
     await message.answer(text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
 
@@ -15100,7 +17801,11 @@ async def api_token_help(message: Message) -> None:
             "4. <b>Kalit yaratish</b> ni bosing.\n"
             "5. API-kalitni nusxa oling.\n"
             "6. Botga qayting va <b>🔌 Do‘konni ulash</b> tugmasini bosing.\n"
-            "7. Kalitni bitta xabar qilib yuboring.\n\n"
+            "7. <b>API orqali</b> usulini tanlang va kalitni bitta xabar qilib yuboring.\n\n"
+            "API usulida savdo, qoldiq, moliya, hisobot va xabarnomalar "
+            "ishlaydi, lekin <b>sharhlar va taymslotlar bo‘lmaydi</b>. "
+            "Ular uchun ulanish oynasida <b>To‘liq: API + menejer</b> "
+            "usulini tanlang. To‘liq rejimda ham sizning API-kalitingiz kerak.\n\n"
             "⚠️ API-kalitni begonalarga yubormang. Bot uni himoyalangan ko‘rinishda saqlaydi va xabarni o‘chirishga harakat qiladi."
         )
     else:
@@ -15116,7 +17821,11 @@ async def api_token_help(message: Message) -> None:
             "4. Нажмите <b>Создать ключ</b>.\n"
             "5. Скопируйте API-ключ.\n"
             "6. Вернитесь в бот и нажмите <b>🔌 Подключить магазин</b>.\n"
-            "7. Отправьте ключ одним сообщением.\n\n"
+            "7. Выберите <b>Через API</b> и отправьте ключ одним сообщением.\n\n"
+            "Через API работают продажи, остатки, финансы, отчёты и "
+            "уведомления, но <b>отзывов и таймслотов не будет</b>. Для них "
+            "выберите в окне подключения <b>Полное: API + менеджер</b>. "
+            "В полном режиме ваш API-ключ также обязателен.\n\n"
             "⚠️ Не отправляйте ключ посторонним. Бот хранит его защищённо и старается удалить сообщение с ключом после проверки."
         )
     await message.answer(text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
@@ -15126,24 +17835,52 @@ async def api_token_help(message: Message) -> None:
 async def security(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
+    shop_id = db.get_default_shop_id(telegram_id)
+    manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
     if lang == "uz":
-        text = (
-            "🔐 <b>API-kalit xavfsizligi</b>\n\n"
-            "Uzum API-kalitingiz botda ko‘rsatilmaydi va sizga qayta xabar qilib yuborilmaydi.\n"
-            "Ulangandan keyin bot kalit yuborilgan xabarni o‘chirishga harakat qiladi.\n"
-            "Bazaga faqat himoyalangan versiya saqlanadi.\n\n"
-            "Kalitni almashtirish uchun <b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → "
-            "🔌 API-kalitni yangilash</b> bo‘limidan foydalaning."
-        )
+        if manager_mode:
+            text = (
+                "🔐 <b>To‘liq ulanish xavfsizligi</b>\n\n"
+                "Savdo va hisobotlar uchun o‘zingizning himoyalangan "
+                "API-kalitingiz ishlatiladi. Sharh va taymslotlar uchun esa "
+                "xizmat raqami tanlangan do‘konda «Menejer» bo‘lib turadi.\n\n"
+                "Botga parol, SMS-kod yoki shaxsiy sessiya tokenlarini "
+                "yubormaysiz.\n\n"
+                "Uzumdagi «Menejer» roli pul yechishdan tashqari do‘konni "
+                "boshqarish huquqlarini beradi. Kirishni bekor qilish uchun "
+                "<b>Profil → Xodimlar</b> bo‘limidan xizmat raqamini o‘chiring."
+            )
+        else:
+            text = (
+                "🔐 <b>API-kalit xavfsizligi</b>\n\n"
+                "Uzum API-kalitingiz botda ko‘rsatilmaydi va sizga qayta xabar qilib yuborilmaydi.\n"
+                "Ulangandan keyin bot kalit yuborilgan xabarni o‘chirishga harakat qiladi.\n"
+                "Bazaga faqat himoyalangan versiya saqlanadi.\n\n"
+                "Kalitni almashtirish uchun <b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → "
+                "🔌 API-kalitni yangilash</b> bo‘limidan foydalaning."
+            )
     else:
-        text = (
-            "🔐 <b>Безопасность API-ключа</b>\n\n"
-            "Ваш Uzum API-ключ не показывается в боте и не отправляется обратно сообщением.\n"
-            "После подключения бот старается удалить сообщение, где был отправлен ключ.\n"
-            "В базе хранится только защищённая версия ключа.\n\n"
-            "Чтобы заменить ключ, откройте <b>⚙️ Настройки → 🔐 Подключение Uzum → "
-            "🔌 Обновить API-ключ</b>."
-        )
+        if manager_mode:
+            text = (
+                "🔐 <b>Безопасность полного подключения</b>\n\n"
+                "Для продаж и отчётов используется ваш защищённый API-ключ. "
+                "Для отзывов и таймслотов служебный номер добавляется "
+                "менеджером только выбранного магазина.\n\n"
+                "Вы не отправляете боту пароль, SMS-код или личные токены сессии. "
+                "\n\n"
+                "Роль «Менеджер» в Uzum даёт права управления магазином, кроме "
+                "вывода денег. Чтобы полностью отозвать доступ, удалите служебный "
+                "номер в разделе <b>Профиль → Сотрудники</b>."
+            )
+        else:
+            text = (
+                "🔐 <b>Безопасность API-ключа</b>\n\n"
+                "Ваш Uzum API-ключ не показывается в боте и не отправляется обратно сообщением.\n"
+                "После подключения бот старается удалить сообщение, где был отправлен ключ.\n"
+                "В базе хранится только защищённая версия ключа.\n\n"
+                "Чтобы заменить ключ, откройте <b>⚙️ Настройки → 🔐 Подключение Uzum → "
+                "🔌 Обновить API-ключ</b>."
+            )
     await message.answer(text, reply_markup=connection_menu_for_message(message))
 
 
@@ -15154,32 +17891,66 @@ async def support(message: Message) -> None:
     user = db.get_user(telegram_id)
     shops = db.list_shops(telegram_id)
     connected = bool(user and user["uzum_token_encrypted"])
+    shop_id = db.get_default_shop_id(telegram_id)
+    manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
     if lang == "uz":
-        text = (
-            "🛟 <b>Uzum Seller Assistant yordami</b>\n\n"
-            f"Telegram ID: <code>{telegram_id}</code>\n"
-            f"Uzum API: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
-            f"Topilgan do‘konlar: <b>{len(shops)}</b>\n"
-            f"Obuna: {subscription_status_text(telegram_id)}\n\n"
-            "Agar bot ma’lumotlarni ko‘rsatmasa, tekshiring:\n"
+        method = (
+            "To‘liq — API + menejer"
+            if manager_mode
+            else ("API — sharhlar va taymslotlarsiz" if connected else "—")
+        )
+        checks = (
+            "1. Shaxsiy API-kalit Uzum Seller kabinetida faol.\n"
+            "2. Xizmat raqami Uzum Seller’dagi <b>Xodimlar</b> bo‘limida "
+            "tanlangan do‘kon uchun «Menejer» bo‘lib turibdi.\n"
+            "3. Shop ID botdagi do‘kon bilan mos.\n"
+            "4. Muammo davom etsa, administratorga Shop ID ni yuboring."
+            if manager_mode
+            else
             "1. API-kalit Uzum Seller kabinetida faol.\n"
             "2. Kalit kerakli do‘konga ruxsatga ega.\n"
             "3. Tanlangan davr bo‘yicha Uzum kabinetida savdolar bor.\n"
-            "4. API-kalitni o‘zgartirgan bo‘lsangiz — <code>/reconnect</code> ni bosing.\n\n"
+            "4. API-kalitni o‘zgartirgan bo‘lsangiz — <code>/reconnect</code> ni bosing."
+        )
+        text = (
+            "🛟 <b>Uzum Seller Assistant yordami</b>\n\n"
+            f"Telegram ID: <code>{telegram_id}</code>\n"
+            f"Uzum: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
+            f"Ulanish usuli: <b>{method}</b>\n"
+            f"Topilgan do‘konlar: <b>{len(shops)}</b>\n"
+            f"Obuna: {subscription_status_text(telegram_id)}\n\n"
+            "Agar bot ma’lumotlarni ko‘rsatmasa, tekshiring:\n"
+            f"{checks}\n\n"
             f"Administrator bilan bog‘lanish: <b>{admin_contact_text()}</b>"
         )
     else:
-        text = (
-            "🛟 <b>Поддержка Uzum Seller Assistant</b>\n\n"
-            f"Ваш Telegram ID: <code>{telegram_id}</code>\n"
-            f"Uzum API: {'✅ подключён' if connected else '❌ не подключён'}\n"
-            f"Магазинов найдено: <b>{len(shops)}</b>\n"
-            f"Подписка: {subscription_status_text(telegram_id)}\n\n"
-            "Если бот не показывает данные, проверьте:\n"
+        method = (
+            "полный — API + менеджер"
+            if manager_mode
+            else ("через API — без отзывов и таймслотов" if connected else "—")
+        )
+        checks = (
+            "1. Личный API-ключ активен в кабинете Uzum Seller.\n"
+            "2. Служебный номер остаётся сотрудником с ролью «Менеджер» "
+            "для выбранного магазина.\n"
+            "3. Shop ID совпадает с магазином, выбранным в боте.\n"
+            "4. Если проблема сохраняется, отправьте администратору Shop ID."
+            if manager_mode
+            else
             "1. API-ключ активен в кабинете Uzum Seller.\n"
             "2. У ключа есть доступ к нужному магазину.\n"
             "3. В кабинете Uzum есть продажи за выбранный период.\n"
-            "4. Если меняли API-ключ — нажмите <code>/reconnect</code>.\n\n"
+            "4. Если меняли API-ключ — нажмите <code>/reconnect</code>."
+        )
+        text = (
+            "🛟 <b>Поддержка Uzum Seller Assistant</b>\n\n"
+            f"Ваш Telegram ID: <code>{telegram_id}</code>\n"
+            f"Uzum: {'✅ подключён' if connected else '❌ не подключён'}\n"
+            f"Способ: <b>{method}</b>\n"
+            f"Магазинов найдено: <b>{len(shops)}</b>\n"
+            f"Подписка: {subscription_status_text(telegram_id)}\n\n"
+            "Если бот не показывает данные, проверьте:\n"
+            f"{checks}\n\n"
             f"Связаться с администратором: <b>{admin_contact_text()}</b>"
         )
     await message.answer(text, reply_markup=admin_contact_markup() or menu_for_message(message))
@@ -15234,7 +18005,9 @@ async def admin_panel(message: Message) -> None:
     await message.answer(
         "👑 <b>Админ-панель</b>\n\n"
         f"👥 Пользователей всего: <b>{stats['total_users']}</b>\n"
-        f"🔑 Подключили Uzum API: <b>{stats['connected']}</b>\n"
+        f"🔌 Подключили Uzum: <b>{stats['connected']}</b>\n"
+        f"├ Только API: <b>{stats['api_only_connected']}</b>\n"
+        f"└ Полное (API + менеджер): <b>{stats['manager_connected']}</b>\n"
         f"✅ Активных доступов: <b>{stats['active']}</b>\n"
         f"💳 Платных: <b>{stats['paid']}</b>\n"
         f"🎁 Демо: <b>{stats['trial']}</b>\n"
@@ -15262,15 +18035,18 @@ async def check_connection(message: Message) -> None:
     user = db.get_user(telegram_id)
     client = get_uzum_for_user(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id)
+    manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
     lines = [
         "✅ <b>Проверка подключения</b>",
         f"Telegram ID: <code>{telegram_id}</code>",
         f"Подписка: {subscription_status_text(telegram_id)}",
-        f"Uzum API: {'✅ подключён' if client else '❌ не подключён'}",
+        f"Uzum: {'✅ подключён' if client else '❌ не подключён'}",
+        f"Способ: <b>{'полный (API + менеджер)' if manager_mode else ('API' if client else '—')}</b>",
         f"Активный магазин: {f'<code>{shop_id}</code>' if shop_id else '—'}",
+        f"Отзывы и таймслоты: {'✅ доступны' if manager_mode else '❌ недоступны через API'}",
     ]
     if client is None:
-        lines.append("\nЧто делать: нажмите <code>/connect</code> и отправьте Uzum API-ключ.")
+        lines.append("\nЧто делать: нажмите <code>/connect</code> и выберите способ подключения.")
         await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
         return
     try:
@@ -15279,6 +18055,7 @@ async def check_connection(message: Message) -> None:
         encrypted = db.get_encrypted_token(telegram_id)
         if encrypted and shops:
             db.save_connection(telegram_id, encrypted, shops)
+            ensure_api_connection_modes(telegram_id, shops)
             _clear_verified_uzum_access(cipher.decrypt(encrypted), shops)
             try:
                 activate_demo_after_connection(
@@ -15311,6 +18088,19 @@ async def check_connection(message: Message) -> None:
         except Exception as e:
             lines.append("Finance API: ❌ ошибка")
             lines.append(f"Причина: <code>{escape(str(e))[:500]}</code>")
+        if manager_mode:
+            try:
+                cabinet_shop = await _cabinet_shop_visible(int(shop_id))
+                lines.append(
+                    "Менеджерский доступ: ✅ магазин виден"
+                    if cabinet_shop is not None
+                    else "Менеджерский доступ: ❌ магазин не виден"
+                )
+            except Exception as error:
+                lines.append("Менеджерский доступ: ❌ ошибка")
+                lines.append(
+                    f"Причина: <code>{escape(str(error))[:500]}</code>"
+                )
     lines.append("\nЕсли здесь всё ✅ — бот готов к работе.")
     await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
 
@@ -15549,11 +18339,35 @@ async def admin_blocked_users(message: Message) -> None:
 
 
 @dp.message(Command("staff_connections"))
+@dp.message(Command("manager_requests"))
 async def staff_connections_admin(message: Message) -> None:
+    admin_id = upsert_from_message(message)
+    if not admin_only(admin_id):
+        await message.answer(tr_user(admin_id, "admin_only"))
+        return
+    rows = list_manager_connection_requests("pending", 50)
+    if not rows:
+        await message.answer(
+            "✅ Заявок на полное подключение нет.",
+            reply_markup=admin_menu_for_message(message),
+        )
+        return
     await message.answer(
-        "🔑 Подключение через сотрудника отключено. Сейчас используется официальный способ через API-ключ: /connect",
+        "🌟 <b>Полные подключения: API + менеджер</b>\n\n"
+        "Каждая заявка проверена сервером: служебный менеджер видит Shop ID. "
+        "Перед подтверждением сверьте, что магазин принадлежит указанному клиенту.",
         reply_markup=admin_menu_for_message(message),
     )
+    for row in rows:
+        await message.answer(
+            f"Заявка: <b>#{int(row['id'])}</b>\n"
+            f"Telegram ID: <code>{int(row['telegram_id'])}</code>\n"
+            f"Shop ID: <code>{int(row['shop_id'])}</code>\n"
+            f"Магазин: <b>{escape(str(row.get('shop_title') or '—'))}</b>\n"
+            f"Создана: <b>{_fmt_dt(row.get('requested_at'))}</b>",
+            reply_markup=manager_connection_review_markup(int(row["id"])),
+        )
+        await asyncio.sleep(0.05)
 
 
 @dp.message(F.text == "🔌 Через сотрудника")
@@ -15562,8 +18376,165 @@ async def staff_connections_button(message: Message) -> None:
     await staff_connections_admin(message)
 
 
+@dp.callback_query(F.data.startswith("mgrconn:"))
+async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    admin_id = int(callback.from_user.id)
+    if not admin_only(admin_id):
+        await callback.answer("Только для администратора", show_alert=True)
+        return
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer("Некорректная заявка", show_alert=True)
+        return
+    action = parts[1]
+    request_id = int(parts[2])
+    row = get_manager_connection_request(request_id)
+    if not row or str(row.get("status")) != "pending":
+        await callback.answer(
+            "Заявка уже обработана или не найдена",
+            show_alert=True,
+        )
+        return
+    telegram_id = int(row["telegram_id"])
+    shop_id = int(row["shop_id"])
 
-@dp.message(F.text.in_({"🔑 Подключение API", "🔑 API ulanishi"}))
+    if action == "reject":
+        if not update_manager_connection_request(
+            request_id,
+            "rejected",
+            reviewed_by=admin_id,
+        ):
+            await callback.answer("Заявка уже обработана", show_alert=True)
+            return
+        save_staff_shop_status(
+            telegram_id,
+            shop_id,
+            "rejected",
+            "rejected_by_admin",
+        )
+        try:
+            lang = get_user_language(telegram_id)
+            await bot.send_message(
+                telegram_id,
+                (
+                    "❌ <b>To‘liq ulanish tasdiqlanmadi</b>\n\n"
+                    f"Shop ID: <code>{shop_id}</code>\n"
+                    "Shop ID va xodim huquqlarini tekshirib, qayta urinib ko‘ring."
+                    if lang == "uz"
+                    else "❌ <b>Полное подключение не подтверждено</b>\n\n"
+                    f"Shop ID: <code>{shop_id}</code>\n"
+                    "Проверьте Shop ID и права сотрудника, затем создайте заявку повторно."
+                ),
+                reply_markup=main_menu_for_user(telegram_id),
+            )
+        except Exception:
+            logging.exception(
+                "Manager connection rejection notification failed request=%s",
+                request_id,
+            )
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.answer("Заявка отклонена")
+        return
+
+    if action != "approve":
+        await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    await callback.answer("Проверяю доступ…")
+    try:
+        result = await finalize_manager_connection(
+            telegram_id,
+            shop_id,
+            verified_by=admin_id,
+        )
+    except Exception as error:
+        record_manager_connection_request_error(request_id, str(error))
+        logging.exception(
+            "Manager connection approval failed request=%s user=%s shop=%s",
+            request_id,
+            telegram_id,
+            shop_id,
+        )
+        await callback.message.answer(
+            "⚠️ <b>Подключение пока не подтверждено</b>\n\n"
+            f"Заявка: <b>#{request_id}</b>\n"
+            f"Shop ID: <code>{shop_id}</code>\n"
+            f"Причина: <code>{escape(str(error)[:500])}</code>\n\n"
+            "Заявка осталась в очереди. Исправьте доступ и нажмите "
+            "«Подтвердить» ещё раз.",
+            reply_markup=manager_connection_review_markup(request_id),
+        )
+        return
+
+    if not update_manager_connection_request(
+        request_id,
+        "approved",
+        reviewed_by=admin_id,
+    ):
+        await callback.message.answer(
+            "Подключение проверено, но заявка уже была обработана.",
+            reply_markup=admin_menu_for_user(admin_id),
+        )
+        return
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer(
+        "✅ <b>Полное подключение подтверждено</b>\n\n"
+        f"Telegram ID: <code>{telegram_id}</code>\n"
+        f"Shop ID: <code>{shop_id}</code>\n"
+        f"Доступ к данным: <b>{escape(str(result['base_access']))}</b>",
+        reply_markup=admin_menu_for_user(admin_id),
+    )
+    demo_activation = dict(result.get("demo") or {})
+    try:
+        lang = get_user_language(telegram_id)
+        client_text = (
+            "✅ <b>To‘liq ulanish tasdiqlandi</b>\n\n"
+            f"Shop ID: <code>{shop_id}</code>\n\n"
+            "Endi savdo, qoldiq va hisobotlar bilan birga yangi sharhlar "
+            "hamda taymslotlar ham mavjud."
+            if lang == "uz"
+            else "✅ <b>Полное подключение подтверждено</b>\n\n"
+            f"Shop ID: <code>{shop_id}</code>\n\n"
+            "Теперь доступны продажи, остатки и отчёты, а также новые отзывы "
+            "и таймслоты."
+        )
+        if demo_activation.get("status") == "active":
+            client_text += "\n\n" + demo_status_banner(telegram_id, lang)
+        elif demo_activation.get("status") in {"already_used", "expired"}:
+            client_text += (
+                "\n\nTo‘liq kirish uchun tarifni tanlang: /subscribe"
+                if lang == "uz"
+                else "\n\nДля полного доступа выберите тариф: /subscribe"
+            )
+        await bot.send_message(
+            telegram_id,
+            client_text,
+            reply_markup=main_menu_for_user(telegram_id),
+        )
+        if demo_activation.get("started"):
+            mark_trial_notice_sent(telegram_id, "connected")
+    except Exception:
+        logging.exception(
+            "Manager connection approval client notification failed request=%s",
+            request_id,
+        )
+
+
+
+@dp.message(F.text.in_({
+    "🔌 Подключения Uzum",
+    "🔌 Uzum ulanishlari",
+    "🔑 Подключение API",
+    "🔑 API ulanishi",
+}))
 async def admin_api_connections(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not admin_only(telegram_id):
@@ -15587,13 +18558,13 @@ async def admin_api_connections(message: Message) -> None:
     not_connected = [dict(r) for r in rows if not r["uzum_token_encrypted"]]
 
     lines = [
-        "🔑 <b>Подключение Uzum API</b>",
+        "🔌 <b>Подключения Uzum</b>",
         "",
         f"👥 Всего пользователей: <b>{len(rows)}</b>",
-        f"✅ Подключили API: <b>{len(connected)}</b>",
-        f"❌ Не подключили API: <b>{len(not_connected)}</b>",
+        f"✅ Подключили Uzum: <b>{len(connected)}</b>",
+        f"❌ Не подключили Uzum: <b>{len(not_connected)}</b>",
         "",
-        "✅ <b>API подключён</b>",
+        "✅ <b>Uzum подключён</b>",
     ]
 
     def user_line(row: dict[str, Any], ok: bool) -> str:
@@ -15602,9 +18573,15 @@ async def admin_api_connections(message: Message) -> None:
         label = f"@{username}" if username else (name or "без имени")
         shop = row.get("default_shop_id")
         shop_text = str(shop) if shop else "магазин не выбран"
+        mode = get_shop_connection_mode(
+            int(row["telegram_id"]),
+            int(shop) if shop else None,
+        )
+        mode_text = "менеджер" if mode == CONNECTION_MODE_MANAGER else "API"
         return (
             f"{'✅' if ok else '❌'} <code>{int(row['telegram_id'])}</code> — "
             f"{escape(label)} | 🏪 {escape(shop_text)}"
+            + (f" | {mode_text}" if ok else "")
         )
 
     if connected:
@@ -15612,11 +18589,11 @@ async def admin_api_connections(message: Message) -> None:
     else:
         lines.append("— пока никого")
 
-    lines.extend(["", "❌ <b>API не подключён</b>"])
+    lines.extend(["", "❌ <b>Uzum не подключён</b>"])
     if not_connected:
         lines.extend(user_line(row, False) for row in not_connected)
     else:
-        lines.append("— все подключили API")
+        lines.append("— все подключили Uzum")
 
     # Telegram ограничивает одно сообщение примерно 4096 символами.
     chunk = ""
@@ -18442,17 +21419,25 @@ async def button_finance_section(message: Message) -> None:
 async def button_connection_section(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     connected = db.has_uzum_connection(telegram_id)
+    shop_id = db.get_default_shop_id(telegram_id) if connected else None
+    manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
     if get_user_language(telegram_id) == "uz":
         text = (
             "🔐 <b>Uzum ulanishi</b>\n\n"
             f"Holat: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
-            "Bu yerda ulanishni tekshirish yoki API-kalitni xavfsiz yangilash mumkin."
+            f"Usul: <b>{'To‘liq — API + menejer' if manager_mode else ('API' if connected else '—')}</b>\n"
+            f"Sharh va taymslot: {'✅ mavjud' if manager_mode else '❌ API usulida yo‘q'}\n\n"
+            "Bu yerda ulanishni tekshirish, API-kalitni yangilash yoki API-ga "
+            "xizmat menejerini qo‘shib to‘liq rejimni ochish mumkin."
         )
     else:
         text = (
             "🔐 <b>Подключение Uzum</b>\n\n"
             f"Статус: {'✅ подключено' if connected else '❌ не подключено'}\n"
-            "Здесь можно проверить соединение или безопасно обновить API-ключ."
+            f"Способ: <b>{'полный — API + менеджер' if manager_mode else ('API' if connected else '—')}</b>\n"
+            f"Отзывы и таймслоты: {'✅ доступны' if manager_mode else '❌ недоступны через API'}\n\n"
+            "Здесь можно проверить соединение, безопасно обновить API-ключ "
+            "или добавить к API служебного менеджера и открыть полный режим."
         )
     await message.answer(text, reply_markup=connection_menu_for_message(message))
 
@@ -19141,10 +22126,11 @@ async def button_help(message: Message) -> None:
         else:
             text = (
                 "ℹ️ <b>Do‘konni ulash</b>\n\n"
-                "1. Pastdagi videoni ko‘ring.\n"
-                "2. <b>🔌 Do‘konni ulash</b> tugmasini bosing.\n"
-                "3. Uzum Seller kabinetidagi API-kalitni yuboring.\n\n"
-                "Bot kalitni tekshiradi va asosiy menyuni avtomatik ochadi."
+                "<b>🔌 Do‘konni ulash</b> tugmasini bosing va usulni tanlang:\n\n"
+                "🔑 <b>API</b> — savdo, qoldiq, moliya va hisobotlar; "
+                "sharhlar va taymslotlar bo‘lmaydi.\n\n"
+                "👤 <b>Menejer</b> — barcha funksiyalar, shu jumladan "
+                "sharhlar va taymslotlar."
             )
     else:
         if connected:
@@ -19177,10 +22163,10 @@ async def button_help(message: Message) -> None:
         else:
             text = (
                 "ℹ️ <b>Как подключить магазин</b>\n\n"
-                "1. Посмотрите видео по кнопке ниже.\n"
-                "2. Нажмите <b>🔌 Подключить магазин</b>.\n"
-                "3. Отправьте API-ключ из кабинета Uzum Seller.\n\n"
-                "Бот проверит ключ и автоматически откроет рабочее меню."
+                "Нажмите <b>🔌 Подключить магазин</b> и выберите способ:\n\n"
+                "🔑 <b>API</b> — продажи, остатки, финансы и отчёты; "
+                "отзывов и таймслотов не будет.\n\n"
+                "👤 <b>Менеджер</b> — все функции, включая отзывы и таймслоты."
             )
     await message.answer(text, reply_markup=help_links_markup(lang) or settings_menu_for_message(message))
 
@@ -19399,6 +22385,7 @@ async def _user_shop_list(telegram_id: int, client: UzumClient | None = None) ->
             encrypted = db.get_encrypted_token(telegram_id)
             if encrypted and items:
                 db.save_connection(telegram_id, encrypted, items)
+                ensure_api_connection_modes(telegram_id, items)
                 _clear_verified_uzum_access(cipher.decrypt(encrypted), items)
                 try:
                     activate_demo_after_connection(
@@ -29942,6 +32929,7 @@ async def _deliver_pending_notifications() -> None:
                     shop_id=reported_shop_id,
                     next_retry_at=payload.get("next_retry_at"),
                     lang=get_user_language(telegram_id),
+                    telegram_id=telegram_id,
                 )
             elif event_type in {"supply_reminder", "return_pickup_reminder"}:
                 text = str(payload.get("text") or "").strip()
@@ -30944,7 +33932,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.27-premium-r27-fbo-slot-booking"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r30-full-connection"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -31396,6 +34384,7 @@ def build_uzum_access_issue_message(
     shop_id: int,
     next_retry_at: Any,
     lang: str,
+    telegram_id: int | None = None,
 ) -> str:
     uz = normalize_lang(lang) == "uz"
     retry_text = _fmt_dt(next_retry_at)
@@ -31803,11 +34792,26 @@ async def main() -> None:
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
     logging.info(
-        "FBO_SLOT_BOOKING_R27_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
+        "CONNECTION_CHOICE_R30_LOADED: api=True full_requires_personal_api=True "
+        "manager_enabled=%s service_phone=%s manager_session=%s approval_required=True",
+        STAFF_CONNECT_ENABLED,
+        bool(FBO_SERVICE_PHONE),
+        bool(fbo_cabinet_session_info().get("configured")),
+    )
+    logging.info(
+        "FBO_SLOT_BOOKING_R30_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
         FBO_BOOKING_ENABLED,
         FBO_BOOKING_LIVE_ENABLED,
         bool(fbo_cabinet_session_info().get("configured")),
         FBO_SLOT_CHECK_INTERVAL_SECONDS,
+    )
+    logging.info(
+        "CABINET_REVIEWS_R30_LOADED: enabled=%s notifications=%s "
+        "manager_session=%s confirmation_required=True interval=%ss",
+        CABINET_REVIEWS_ENABLED,
+        REVIEW_NOTIFICATIONS,
+        bool(fbo_cabinet_session_info().get("configured")),
+        REVIEW_CHECK_INTERVAL_SECONDS,
     )
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
@@ -31831,6 +34835,7 @@ async def main() -> None:
     init_language_tables()
     init_product_value_tables()
     init_fbo_booking_tables()
+    init_cabinet_review_tables()
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING_UPDATES)
 
     # Loops have staggered initial sleeps inside their implementations.
