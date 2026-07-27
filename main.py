@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from html import escape
 from urllib.parse import urlencode
 from pathlib import Path
@@ -69,6 +69,14 @@ from formatters import (
     status_display,
 )
 from uzum_client import UzumClient
+from uzum_cabinet import (
+    CabinetApiError,
+    SlotUnavailableError,
+    UzumCabinetClient,
+    filter_time_slots,
+    parse_slot_datetime,
+    same_slot_time,
+)
 from uzum_finance import (
     build_stock_records,
     expense_display_name,
@@ -1445,8 +1453,10 @@ WEB_APP_URL = os.getenv("WEB_APP_URL", "").strip().rstrip("/")
 WEB_SYNC_SECRET = os.getenv("WEB_SYNC_SECRET", "").strip()
 WEB_SYNC_TIMEOUT_SECONDS = max(5, min(60, int(os.getenv("WEB_SYNC_TIMEOUT_SECONDS", "25") or "25")))
 
-# Подключение через сотрудника было экспериментом и отключено.
-# Основной официальный способ: API-ключ продавца через /connect.
+# Старый вариант подключения магазина общим OpenAPI-ключом остаётся
+# отключённым. API-ключ каждого продавца по-прежнему подключается через
+# /connect. Отдельная менеджерская сессия ниже используется только для
+# поиска и бронирования FBO-таймслотов.
 STAFF_UZUM_TOKEN = (
     os.getenv("STAFF_UZUM_TOKEN", "").strip()
     or os.getenv("TECHNICAL_UZUM_TOKEN", "").strip()
@@ -1458,6 +1468,48 @@ STAFF_PHONE = (
     or os.getenv("TECHNICAL_STAFF_PHONE", "").strip()
 )
 STAFF_CONNECT_ENABLED = False
+
+FBO_BOOKING_ENABLED = (
+    os.getenv("FBO_BOOKING_ENABLED", "0").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+FBO_BOOKING_LIVE_ENABLED = (
+    os.getenv("FBO_BOOKING_LIVE_ENABLED", "0").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+FBO_CABINET_BASE_URL = os.getenv(
+    "FBO_CABINET_BASE_URL",
+    "https://api-seller.uzum.uz/api",
+).strip().rstrip("/")
+FBO_CABINET_ACCESS_TOKEN = os.getenv("FBO_CABINET_ACCESS_TOKEN", "").strip()
+FBO_CABINET_REFRESH_TOKEN = os.getenv("FBO_CABINET_REFRESH_TOKEN", "").strip()
+FBO_CABINET_SESSION_RESET = (
+    os.getenv("FBO_CABINET_SESSION_RESET", "0").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+FBO_SERVICE_PHONE = (
+    os.getenv("FBO_SERVICE_PHONE", "").strip()
+    or STAFF_PHONE
+)
+FBO_SLOT_CHECK_INTERVAL_SECONDS = max(
+    30,
+    int(os.getenv("FBO_SLOT_CHECK_INTERVAL_SECONDS", "60") or "60"),
+)
+FBO_SLOT_MAX_REQUESTS_PER_CYCLE = max(
+    1,
+    min(
+        100,
+        int(os.getenv("FBO_SLOT_MAX_REQUESTS_PER_CYCLE", "20") or "20"),
+    ),
+)
+FBO_SLOT_LOOKAHEAD_DAYS = max(
+    1,
+    min(30, int(os.getenv("FBO_SLOT_LOOKAHEAD_DAYS", "14") or "14")),
+)
+FBO_CABINET_TIMEOUT_SECONDS = max(
+    5,
+    min(60, int(os.getenv("FBO_CABINET_TIMEOUT_SECONDS", "25") or "25")),
+)
 FINANCE_REPORT_MAX_PAGES = max(
     10, min(500, int(os.getenv("FINANCE_REPORT_MAX_PAGES", "100") or "100"))
 )
@@ -3537,6 +3589,478 @@ def list_staff_shop_connections(limit: int = 30) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+# --- FBO-таймслоты через отдельную менеджерскую сессию Uzum Seller ---
+FBO_SLOT_ACTIVE_STATUSES = {
+    "searching",
+    "checking",
+    "awaiting_confirmation",
+    "booking",
+    "verification_required",
+    "paused",
+}
+FBO_SLOT_TERMINAL_STATUSES = {"booked", "cancelled", "expired", "failed"}
+FBO_SLOT_UPDATE_FIELDS = {
+    "status",
+    "selected_slot_json",
+    "attempts",
+    "consecutive_errors",
+    "next_check_at",
+    "found_notified_at",
+    "booked_at",
+    "cancelled_at",
+    "last_error",
+    "updated_at",
+}
+
+
+def init_fbo_booking_tables() -> None:
+    with db.connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fbo_cabinet_session (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                access_token_encrypted TEXT NOT NULL,
+                refresh_token_encrypted TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_refresh_at TEXT,
+                last_error TEXT,
+                auth_notice_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fbo_slot_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                shop_id INTEGER NOT NULL,
+                invoice_id INTEGER NOT NULL,
+                invoice_number TEXT NOT NULL,
+                stock_id INTEGER NOT NULL,
+                pool_source TEXT NOT NULL,
+                date_from TEXT NOT NULL,
+                date_to TEXT NOT NULL,
+                time_from TEXT NOT NULL,
+                time_to TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                selected_slot_json TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                next_check_at TEXT,
+                found_notified_at TEXT,
+                booked_at TEXT,
+                cancelled_at TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_fbo_slot_requests_due
+            ON fbo_slot_requests (status, next_check_at, id)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_fbo_slot_requests_user
+            ON fbo_slot_requests (telegram_id, updated_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fbo_slot_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id INTEGER,
+                telegram_id INTEGER,
+                action TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                details_json TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_fbo_slot_audit_request
+            ON fbo_slot_audit (request_id, created_at)
+            """
+        )
+        conn.commit()
+
+
+def _save_fbo_cabinet_tokens(access_token: str, refresh_token: str) -> None:
+    access_token = str(access_token or "").strip()
+    refresh_token = str(refresh_token or "").strip()
+    if not access_token or not refresh_token:
+        raise ValueError("Both manager session tokens are required")
+    now_text = _dt_to_db(_utc_now()) or ""
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO fbo_cabinet_session (
+                id, access_token_encrypted, refresh_token_encrypted,
+                updated_at, last_refresh_at, last_error
+            )
+            VALUES (1, ?, ?, ?, ?, NULL)
+            ON CONFLICT(id) DO UPDATE SET
+                access_token_encrypted = excluded.access_token_encrypted,
+                refresh_token_encrypted = excluded.refresh_token_encrypted,
+                updated_at = excluded.updated_at,
+                last_refresh_at = excluded.last_refresh_at,
+                last_error = NULL
+            """,
+            (
+                cipher.encrypt(access_token),
+                cipher.encrypt(refresh_token),
+                now_text,
+                now_text,
+            ),
+        )
+        conn.commit()
+
+
+def _import_fbo_cabinet_session_from_env(*, force: bool = False) -> bool:
+    if not FBO_CABINET_ACCESS_TOKEN or not FBO_CABINET_REFRESH_TOKEN:
+        return False
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM fbo_cabinet_session WHERE id = 1"
+        ).fetchone()
+    if exists and not force:
+        return False
+    _save_fbo_cabinet_tokens(
+        FBO_CABINET_ACCESS_TOKEN,
+        FBO_CABINET_REFRESH_TOKEN,
+    )
+    return True
+
+
+def _load_fbo_cabinet_tokens() -> tuple[str, str] | None:
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT access_token_encrypted, refresh_token_encrypted
+            FROM fbo_cabinet_session
+            WHERE id = 1
+            """
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        access_token = cipher.decrypt(row["access_token_encrypted"])
+        refresh_token = cipher.decrypt(row["refresh_token_encrypted"])
+    except Exception:
+        logging.exception("FBO cabinet session could not be decrypted")
+        return None
+    if not access_token or not refresh_token:
+        return None
+    return str(access_token), str(refresh_token)
+
+
+def _set_fbo_cabinet_error(error: str, *, clear_notice: bool = False) -> None:
+    init_fbo_booking_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE fbo_cabinet_session
+            SET last_error = ?, updated_at = ?,
+                auth_notice_at = CASE WHEN ? THEN NULL ELSE auth_notice_at END
+            WHERE id = 1
+            """,
+            (str(error or "")[:500], now_text, 1 if clear_notice else 0),
+        )
+        conn.commit()
+
+
+def fbo_cabinet_session_info() -> dict[str, Any]:
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT updated_at, last_refresh_at, last_error, auth_notice_at
+            FROM fbo_cabinet_session
+            WHERE id = 1
+            """
+        ).fetchone()
+    result = dict(row) if row else {}
+    result["configured"] = bool(row)
+    return result
+
+
+def _sanitize_fbo_audit_details(details: dict[str, Any] | None) -> str:
+    allowed = {
+        "shop_id",
+        "invoice_id",
+        "mode",
+        "status",
+        "time_from",
+        "time_to",
+        "reason",
+        "attempt",
+    }
+    safe = {
+        str(key): value
+        for key, value in (details or {}).items()
+        if str(key) in allowed
+    }
+    return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))[:2000]
+
+
+def audit_fbo_slot_action(
+    request_id: int | None,
+    telegram_id: int | None,
+    action: str,
+    outcome: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO fbo_slot_audit (
+                request_id, telegram_id, action, outcome, details_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(request_id) if request_id is not None else None,
+                int(telegram_id) if telegram_id is not None else None,
+                str(action)[:80],
+                str(outcome)[:80],
+                _sanitize_fbo_audit_details(details),
+                _dt_to_db(_utc_now()) or "",
+            ),
+        )
+        conn.commit()
+
+
+def get_fbo_slot_request(
+    request_id: int,
+    *,
+    telegram_id: int | None = None,
+) -> dict[str, Any] | None:
+    init_fbo_booking_tables()
+    query = "SELECT * FROM fbo_slot_requests WHERE id = ?"
+    params: tuple[Any, ...] = (int(request_id),)
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        params += (int(telegram_id),)
+    with db.connect() as conn:
+        row = conn.execute(query, params).fetchone()
+    return dict(row) if row else None
+
+
+def list_fbo_slot_requests(
+    telegram_id: int | None = None,
+    *,
+    active_only: bool = False,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    init_fbo_booking_tables()
+    clauses: list[str] = []
+    params: list[Any] = []
+    if telegram_id is not None:
+        clauses.append("telegram_id = ?")
+        params.append(int(telegram_id))
+    if active_only:
+        placeholders = ",".join("?" for _ in FBO_SLOT_ACTIVE_STATUSES)
+        clauses.append(f"status IN ({placeholders})")
+        params.extend(sorted(FBO_SLOT_ACTIVE_STATUSES))
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    params.append(max(1, min(200, int(limit))))
+    with db.connect() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT *
+            FROM fbo_slot_requests
+            {where}
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def create_fbo_slot_request(
+    *,
+    telegram_id: int,
+    shop_id: int,
+    invoice_id: int,
+    invoice_number: str,
+    stock_id: int,
+    pool_source: str,
+    date_from: str,
+    date_to: str,
+    time_from: str,
+    time_to: str,
+    mode: str,
+) -> tuple[dict[str, Any], bool]:
+    init_fbo_booking_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    active_placeholders = ",".join("?" for _ in FBO_SLOT_ACTIVE_STATUSES)
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            f"""
+            SELECT *
+            FROM fbo_slot_requests
+            WHERE telegram_id = ? AND shop_id = ? AND invoice_id = ?
+              AND status IN ({active_placeholders})
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                int(invoice_id),
+                *sorted(FBO_SLOT_ACTIVE_STATUSES),
+            ),
+        ).fetchone()
+        if existing:
+            conn.commit()
+            return dict(existing), False
+        cursor = conn.execute(
+            """
+            INSERT INTO fbo_slot_requests (
+                telegram_id, shop_id, invoice_id, invoice_number,
+                stock_id, pool_source, date_from, date_to,
+                time_from, time_to, mode, status,
+                attempts, consecutive_errors, next_check_at,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'searching', 0, 0, ?, ?, ?)
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                int(invoice_id),
+                str(invoice_number)[:160],
+                int(stock_id),
+                str(pool_source)[:120],
+                str(date_from),
+                str(date_to),
+                str(time_from),
+                str(time_to),
+                str(mode),
+                now_text,
+                now_text,
+                now_text,
+            ),
+        )
+        request_id = int(cursor.lastrowid)
+        row = conn.execute(
+            "SELECT * FROM fbo_slot_requests WHERE id = ?",
+            (request_id,),
+        ).fetchone()
+        conn.commit()
+    result = dict(row)
+    audit_fbo_slot_action(
+        request_id,
+        telegram_id,
+        "search_created",
+        "ok",
+        {
+            "shop_id": shop_id,
+            "invoice_id": invoice_id,
+            "mode": mode,
+        },
+    )
+    return result, True
+
+
+def update_fbo_slot_request(
+    request_id: int,
+    *,
+    expected_statuses: set[str] | None = None,
+    **fields: Any,
+) -> bool:
+    invalid = set(fields) - FBO_SLOT_UPDATE_FIELDS
+    if invalid:
+        raise ValueError(f"Unsupported FBO request fields: {sorted(invalid)}")
+    if not fields:
+        return False
+    fields["updated_at"] = _dt_to_db(_utc_now()) or ""
+    assignments = ", ".join(f"{key} = ?" for key in fields)
+    params: list[Any] = list(fields.values())
+    where = "id = ?"
+    params.append(int(request_id))
+    if expected_statuses:
+        placeholders = ",".join("?" for _ in expected_statuses)
+        where += f" AND status IN ({placeholders})"
+        params.extend(sorted(expected_statuses))
+    with db.connect() as conn:
+        changed = conn.execute(
+            f"UPDATE fbo_slot_requests SET {assignments} WHERE {where}",
+            tuple(params),
+        ).rowcount
+        conn.commit()
+    return bool(changed)
+
+
+def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
+    init_fbo_booking_tables()
+    now_text = _dt_to_db(_utc_now()) or ""
+    claimed: list[dict[str, Any]] = []
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            """
+            SELECT id
+            FROM fbo_slot_requests
+            WHERE status = 'searching'
+              AND (next_check_at IS NULL OR next_check_at <= ?)
+            ORDER BY COALESCE(next_check_at, created_at), id
+            LIMIT ?
+            """,
+            (now_text, max(1, min(100, int(limit)))),
+        ).fetchall()
+        for row in rows:
+            request_id = int(row["id"])
+            changed = conn.execute(
+                """
+                UPDATE fbo_slot_requests
+                SET status = 'checking', updated_at = ?
+                WHERE id = ? AND status = 'searching'
+                """,
+                (now_text, request_id),
+            ).rowcount
+            if changed:
+                current = conn.execute(
+                    "SELECT * FROM fbo_slot_requests WHERE id = ?",
+                    (request_id,),
+                ).fetchone()
+                if current:
+                    claimed.append(dict(current))
+        conn.commit()
+    return claimed
+
+
+def cancel_fbo_slot_request(request_id: int, telegram_id: int) -> bool:
+    changed = update_fbo_slot_request(
+        request_id,
+        expected_statuses=FBO_SLOT_ACTIVE_STATUSES - {"booking"},
+        status="cancelled",
+        cancelled_at=_dt_to_db(_utc_now()) or "",
+        next_check_at=None,
+    )
+    if changed:
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "search_cancelled",
+            "ok",
+        )
+    return changed
+
+
 # --- Персональные настройки и доказуемая бизнес-ценность ---
 PRODUCT_SETTING_FIELDS = {
     "notify_orders",
@@ -4762,6 +5286,12 @@ init_unit_economy_tables()
 init_staff_connect_tables()
 init_product_value_tables()
 init_claim_profile_tables()
+init_fbo_booking_tables()
+_fbo_session_imported = _import_fbo_cabinet_session_from_env(
+    force=FBO_CABINET_SESSION_RESET,
+)
+if _fbo_session_imported:
+    logging.info("FBO_CABINET_SESSION_IMPORTED: encrypted manager session stored")
 
 # --- Языки интерфейса ---
 # Основной код отчётов остаётся совместимым с русскими командами, но клиент может выбрать язык меню и основных экранов.
@@ -6366,6 +6896,11 @@ class DailyReportStates(StatesGroup):
 
 class ClaimProfileStates(StatesGroup):
     waiting_for_value = State()
+
+
+class FboSlotStates(StatesGroup):
+    waiting_for_date_range = State()
+    waiting_for_time_range = State()
 
 
 CLAIM_PROFILE_PROMPTS = {
@@ -8893,6 +9428,24 @@ def _epoch_ms(dt: datetime) -> int:
 
 
 UZT = timezone(timedelta(hours=5))
+_FBO_CABINET_CLIENT: UzumCabinetClient | None = None
+
+
+def get_fbo_cabinet_client() -> UzumCabinetClient | None:
+    global _FBO_CABINET_CLIENT
+    if _FBO_CABINET_CLIENT is not None:
+        return _FBO_CABINET_CLIENT
+    tokens = _load_fbo_cabinet_tokens()
+    if tokens is None:
+        return None
+    _FBO_CABINET_CLIENT = UzumCabinetClient(
+        tokens[0],
+        tokens[1],
+        base_url=FBO_CABINET_BASE_URL,
+        timeout_seconds=FBO_CABINET_TIMEOUT_SECONDS,
+        token_saver=_save_fbo_cabinet_tokens,
+    )
+    return _FBO_CABINET_CLIENT
 
 
 def _today_range_ms() -> tuple[int, int]:
@@ -10831,6 +11384,2112 @@ def _invoice_status(item: dict[str, Any]) -> str:
     return _status_text_any(
         _value_by_path(item, "invoiceStatus", "status", "state", "invoiceStatus.value")
     )
+
+
+def _fbo_cabinet_invoice_status(item: dict[str, Any]) -> str:
+    return _status_text_any(
+        _value_by_path(
+            item,
+            "invoiceStatus.value",
+            "invoiceStatus",
+            "status.value",
+            "status",
+            "state",
+        )
+    ).strip()
+
+
+def _fbo_cabinet_invoice_number(item: dict[str, Any]) -> str:
+    return str(
+        _value_by_path(
+            item,
+            "invoiceNumber",
+            "number",
+            "deliveryCertificate",
+            "id",
+        )
+        or "—"
+    )
+
+
+def _fbo_cabinet_reservation(item: dict[str, Any]) -> dict[str, Any] | None:
+    value = _value_by_path(item, "timeSlotReservation", "timeSlot", "reservation")
+    if not isinstance(value, dict) or value.get("timeFrom") in (None, ""):
+        return None
+    return {
+        "timeFrom": value.get("timeFrom"),
+        "timeTo": value.get("timeTo"),
+    }
+
+
+def _fbo_cabinet_stock_data(item: dict[str, Any]) -> tuple[int, str] | None:
+    stock_id = _value_by_path(item, "stock.id", "stockId")
+    pool_source = _value_by_path(item, "stock.poolSource", "poolSource")
+    try:
+        stock_id_int = int(stock_id)
+    except (TypeError, ValueError):
+        return None
+    pool_source_text = str(pool_source or "").strip()
+    if not pool_source_text:
+        return None
+    return stock_id_int, pool_source_text
+
+
+def _fbo_invoice_list_candidate(item: dict[str, Any]) -> bool:
+    if _value_by_path(item, "timeSlotReservation.timeFrom", "timeFrom") not in (None, ""):
+        return False
+    status = _invoice_status(item).strip().upper()
+    terminal_markers = (
+        "ACCEPT",
+        "CANCEL",
+        "REJECT",
+        "CLOSE",
+        "COMPLETE",
+        "ПРИНЯТ",
+        "ОТМЕН",
+        "ЗАВЕРШ",
+        "QABUL",
+        "BEKOR",
+        "YAKUN",
+    )
+    return not any(marker in status for marker in terminal_markers)
+
+
+def _fbo_slot_dates_from_state(data: dict[str, Any]) -> tuple[date, date] | None:
+    try:
+        return (
+            date.fromisoformat(str(data["date_from"])),
+            date.fromisoformat(str(data["date_to"])),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _fbo_slot_times_from_state(data: dict[str, Any]) -> tuple[dt_time, dt_time] | None:
+    try:
+        return (
+            datetime.strptime(str(data["time_from"]), "%H:%M").time(),
+            datetime.strptime(str(data["time_to"]), "%H:%M").time(),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _parse_fbo_date_range(text: str) -> tuple[date, date]:
+    import re
+
+    value = str(text or "").strip()
+    match = re.fullmatch(
+        r"(\d{2}\.\d{2}\.\d{4})(?:\s*[-–—]\s*(\d{2}\.\d{2}\.\d{4}))?",
+        value,
+    )
+    if not match:
+        raise ValueError("date_format")
+    start = datetime.strptime(match.group(1), "%d.%m.%Y").date()
+    end = datetime.strptime(match.group(2) or match.group(1), "%d.%m.%Y").date()
+    today = datetime.now(UZT).date()
+    last_allowed = today + timedelta(days=FBO_SLOT_LOOKAHEAD_DAYS)
+    if start < today or end < start or end > last_allowed:
+        raise ValueError("date_range")
+    return start, end
+
+
+def _parse_fbo_time_range(text: str) -> tuple[dt_time, dt_time]:
+    import re
+
+    value = str(text or "").strip()
+    match = re.fullmatch(
+        r"([01]\d|2[0-3]):([0-5]\d)\s*[-–—]\s*([01]\d|2[0-3]):([0-5]\d)",
+        value,
+    )
+    if not match:
+        raise ValueError("time_format")
+    start = datetime.strptime(f"{match.group(1)}:{match.group(2)}", "%H:%M").time()
+    end = datetime.strptime(f"{match.group(3)}:{match.group(4)}", "%H:%M").time()
+    if start >= end:
+        raise ValueError("time_range")
+    return start, end
+
+
+def _fbo_slot_display(slot: dict[str, Any], lang: str) -> str:
+    starts = parse_slot_datetime(slot.get("timeFrom"))
+    ends = parse_slot_datetime(slot.get("timeTo"))
+    if starts is None:
+        return "—"
+    starts_local = starts.astimezone(UZT)
+    if ends is None:
+        return starts_local.strftime("%d.%m.%Y %H:%M")
+    ends_local = ends.astimezone(UZT)
+    if starts_local.date() == ends_local.date():
+        return (
+            f"{starts_local.strftime('%d.%m.%Y')} · "
+            f"{starts_local.strftime('%H:%M')}–{ends_local.strftime('%H:%M')}"
+        )
+    return (
+        f"{starts_local.strftime('%d.%m.%Y %H:%M')} – "
+        f"{ends_local.strftime('%d.%m.%Y %H:%M')}"
+    )
+
+
+def _fbo_request_status_label(status: str, lang: str) -> str:
+    labels = {
+        "searching": ("🔎 поиск", "🔎 qidirilmoqda"),
+        "checking": ("🔄 проверка", "🔄 tekshirilmoqda"),
+        "awaiting_confirmation": ("✅ найден, ждёт подтверждения", "✅ topildi, tasdiq kutilmoqda"),
+        "booking": ("⏳ бронирование", "⏳ bron qilinmoqda"),
+        "verification_required": ("⚠️ проверьте в кабинете", "⚠️ kabinetda tekshiring"),
+        "paused": ("⏸ приостановлен", "⏸ to‘xtatilgan"),
+        "booked": ("✅ забронирован", "✅ bron qilindi"),
+        "cancelled": ("🚫 отменён", "🚫 bekor qilindi"),
+        "expired": ("⌛ период закончился", "⌛ muddat tugadi"),
+        "failed": ("❌ завершён с ошибкой", "❌ xato bilan yakunlandi"),
+    }
+    ru, uz = labels.get(status, (status, status))
+    return uz if normalize_lang(lang) == "uz" else ru
+
+
+def _fbo_request_text(row: dict[str, Any], lang: str) -> str:
+    uz = normalize_lang(lang) == "uz"
+    date_text = (
+        datetime.strptime(str(row["date_from"]), "%Y-%m-%d").strftime("%d.%m.%Y")
+        + (
+            ""
+            if row["date_from"] == row["date_to"]
+            else "–" + datetime.strptime(str(row["date_to"]), "%Y-%m-%d").strftime("%d.%m.%Y")
+        )
+    )
+    mode = (
+        ("avtobron" if uz else "автобронь")
+        if row.get("mode") == "auto"
+        else ("tasdiqlash bilan" if uz else "с подтверждением")
+    )
+    lines = [
+        "🗓 <b>FBO taymslot so‘rovi</b>" if uz else "🗓 <b>Запрос FBO-таймслота</b>",
+        f"ID: <code>{int(row['id'])}</code>",
+        (
+            f"🏪 Do‘kon: <code>{int(row['shop_id'])}</code>"
+            if uz
+            else f"🏪 Магазин: <code>{int(row['shop_id'])}</code>"
+        ),
+        (
+            f"📄 Yukxat: <b>№{escape(str(row['invoice_number']))}</b>"
+            if uz
+            else f"📄 Накладная: <b>№{escape(str(row['invoice_number']))}</b>"
+        ),
+        (
+            f"📅 Sana: <b>{date_text}</b>"
+            if uz
+            else f"📅 Даты: <b>{date_text}</b>"
+        ),
+        (
+            f"🕐 Vaqt: <b>{escape(str(row['time_from']))}–{escape(str(row['time_to']))}</b>"
+            if uz
+            else f"🕐 Время: <b>{escape(str(row['time_from']))}–{escape(str(row['time_to']))}</b>"
+        ),
+        (
+            f"⚙️ Rejim: <b>{mode}</b>"
+            if uz
+            else f"⚙️ Режим: <b>{mode}</b>"
+        ),
+        (
+            f"Holat: <b>{escape(_fbo_request_status_label(str(row['status']), lang))}</b>"
+            if uz
+            else f"Статус: <b>{escape(_fbo_request_status_label(str(row['status']), lang))}</b>"
+        ),
+    ]
+    selected_raw = row.get("selected_slot_json")
+    if selected_raw:
+        try:
+            selected = json.loads(str(selected_raw))
+        except (TypeError, json.JSONDecodeError):
+            selected = {}
+        if isinstance(selected, dict) and selected.get("timeFrom") not in (None, ""):
+            lines.append(
+                (
+                    f"Topilgan vaqt: <b>{escape(_fbo_slot_display(selected, lang))}</b>"
+                    if uz
+                    else f"Найденное окно: <b>{escape(_fbo_slot_display(selected, lang))}</b>"
+                )
+            )
+    if row.get("status") == "verification_required":
+        lines.extend(
+            [
+                "",
+                (
+                    "Uzum so‘rovni qabul qilgan bo‘lishi mumkin. Takroriy yozuv "
+                    "bajarilmaydi — avval Uzum Seller kabinetidagi yukxatni tekshiring."
+                    if uz
+                    else "Uzum мог принять запрос. Повторная запись не выполняется: "
+                    "сначала проверьте накладную в кабинете Uzum Seller."
+                ),
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _fbo_request_markup(row: dict[str, Any], lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    rows: list[list[InlineKeyboardButton]] = []
+    status = str(row.get("status") or "")
+    request_id = int(row["id"])
+    if status == "awaiting_confirmation" and FBO_BOOKING_LIVE_ENABLED:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✅ Bron qilish" if uz else "✅ Забронировать",
+                    callback_data=f"fboslot:book:{request_id}",
+                )
+            ]
+        )
+    if status == "verification_required":
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🔄 Uzum'da tekshirish" if uz else "🔄 Проверить в Uzum",
+                    callback_data=f"fboslot:verify:{request_id}",
+                )
+            ]
+        )
+    if status in FBO_SLOT_ACTIVE_STATUSES and status not in {"booking", "verification_required"}:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🚫 Qidiruvni bekor qilish" if uz else "🚫 Отменить поиск",
+                    callback_data=f"fboslot:cancel:{request_id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Ro‘yxat" if uz else "⬅️ К списку",
+                callback_data="fboslot:list",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _fbo_selection_text(
+    telegram_id: int,
+    shop_id: int,
+    invoices: list[dict[str, Any]],
+    active: list[dict[str, Any]],
+) -> str:
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    if uz:
+        lines = [
+            "🗓 <b>FBO omboriga taymslot</b>",
+            f"🏪 Do‘kon: <code>{shop_id}</code>",
+            "",
+            "Bot bo‘sh vaqtni kuzatadi. Tasdiqlash rejimida sizning "
+            "roziligingizsiz bron qilmaydi.",
+        ]
+        if not FBO_BOOKING_LIVE_ENABLED:
+            lines.extend(
+                [
+                    "",
+                    "🧪 <b>Sinov rejimi:</b> bo‘sh vaqt qidiriladi, lekin haqiqiy "
+                    "bron serverda yoqilmaguncha yuborilmaydi.",
+                ]
+            )
+        if active:
+            lines.extend(["", f"Faol so‘rovlar: <b>{len(active)}</b>"])
+        lines.extend(
+            [
+                "",
+                (
+                    "Yangi qidiruv uchun taymslotsiz yukxatni tanlang:"
+                    if invoices
+                    else "Bron qilish mumkin bo‘lgan taymslotsiz yukxat topilmadi."
+                ),
+            ]
+        )
+        return "\n".join(lines)
+    lines = [
+        "🗓 <b>Таймслот на склад FBO</b>",
+        f"🏪 Магазин: <code>{shop_id}</code>",
+        "",
+        "Бот отслеживает свободное окно. В режиме подтверждения он ничего "
+        "не бронирует без вашего согласия.",
+    ]
+    if not FBO_BOOKING_LIVE_ENABLED:
+        lines.extend(
+            [
+                "",
+                "🧪 <b>Тестовый режим:</b> свободные окна ищутся, но реальная "
+                "бронь не отправляется, пока запись не включена на сервере.",
+            ]
+        )
+    if active:
+        lines.extend(["", f"Активных запросов: <b>{len(active)}</b>"])
+    lines.extend(
+        [
+            "",
+            (
+                "Для нового поиска выберите накладную без таймслота:"
+                if invoices
+                else "Подходящих накладных без таймслота сейчас нет."
+            ),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _fbo_selection_markup(
+    telegram_id: int,
+    shop_id: int,
+    invoices: list[dict[str, Any]],
+    active: list[dict[str, Any]],
+) -> InlineKeyboardMarkup:
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    rows: list[list[InlineKeyboardButton]] = []
+    for request in active[:5]:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"🔎 So‘rov #{int(request['id'])} · №{str(request['invoice_number'])[:18]}"
+                        if uz
+                        else f"🔎 Запрос #{int(request['id'])} · №{str(request['invoice_number'])[:18]}"
+                    ),
+                    callback_data=f"fboslot:view:{int(request['id'])}",
+                )
+            ]
+        )
+    for invoice in invoices[:10]:
+        invoice_id = _invoice_id(invoice)
+        if invoice_id in (None, ""):
+            continue
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"📄 №{_invoice_number(invoice)[:24]}"
+                    ),
+                    callback_data=f"fboslot:invoice:{int(shop_id)}:{int(invoice_id)}",
+                )
+            ]
+        )
+    if active:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📋 Barcha so‘rovlar" if uz else "📋 Все запросы",
+                    callback_data="fboslot:list",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔄 Yangilash" if uz else "🔄 Обновить",
+                callback_data="fboslot:menu",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _render_fbo_slot_menu(
+    target: Message,
+    telegram_id: int,
+    *,
+    edit: bool = False,
+) -> None:
+    lang = get_user_language(telegram_id)
+    if not FBO_BOOKING_ENABLED:
+        phone_line = (
+            (
+                f"\n\nXizmat raqami: <code>{escape(FBO_SERVICE_PHONE)}</code>"
+                if normalize_lang(lang) == "uz"
+                else f"\n\nСлужебный номер: <code>{escape(FBO_SERVICE_PHONE)}</code>"
+            )
+            if FBO_SERVICE_PHONE
+            else ""
+        )
+        text = (
+            "🧪 <b>FBO taymslot bron qilish hali sinovda</b>\n\n"
+            "Funksiya serverda yoqilgandan keyin shu yerda ishlaydi."
+            if normalize_lang(lang) == "uz"
+            else "🧪 <b>Бронирование FBO-таймслотов пока в пилоте</b>\n\n"
+            "После включения на сервере функция появится в этом разделе."
+        ) + phone_line
+        if edit:
+            await target.edit_text(text)
+        else:
+            await target.answer(text, reply_markup=menu_for_message(target))
+        return
+    if get_fbo_cabinet_client() is None:
+        text = (
+            "⏸ <b>Menejer sessiyasi ulanmagan</b>\n\n"
+            "Administrator alohida Seller.pro.uz akkauntini Uzum Seller'da "
+            "menejer sifatida ulashi kerak."
+            if normalize_lang(lang) == "uz"
+            else "⏸ <b>Сессия служебного менеджера не подключена</b>\n\n"
+            "Администратору нужно подключить отдельный аккаунт Seller.pro.uz, "
+            "добавленный менеджером в Uzum Seller."
+        )
+        if FBO_SERVICE_PHONE:
+            text += (
+                f"\n\nXizmat raqami: <code>{escape(FBO_SERVICE_PHONE)}</code>"
+                if normalize_lang(lang) == "uz"
+                else f"\n\nСлужебный номер: <code>{escape(FBO_SERVICE_PHONE)}</code>"
+            )
+        if edit:
+            await target.edit_text(text)
+        else:
+            await target.answer(text, reply_markup=menu_for_message(target))
+        return
+    shop_id = db.get_default_shop_id(telegram_id)
+    client = get_uzum_for_user(telegram_id)
+    if shop_id is None or client is None:
+        text = (
+            "Avval API orqali do‘konni ulang."
+            if normalize_lang(lang) == "uz"
+            else "Сначала подключите магазин через API."
+        )
+        if edit:
+            await target.edit_text(text)
+        else:
+            await target.answer(text, reply_markup=menu_for_message(target))
+        return
+    try:
+        invoices, _ = await _load_fbo_invoices(
+            client,
+            int(shop_id),
+            max_pages=3,
+            page_size=20,
+        )
+    except Exception as error:
+        if edit:
+            await target.answer(
+                "Uzum yukxatlarini yuklab bo‘lmadi."
+                if normalize_lang(lang) == "uz"
+                else "Не удалось загрузить накладные Uzum."
+            )
+        else:
+            await send_api_error(target, error)
+        return
+    candidates = [item for item in invoices if _fbo_invoice_list_candidate(item)]
+    active = list_fbo_slot_requests(telegram_id, active_only=True, limit=10)
+    text = _fbo_selection_text(telegram_id, int(shop_id), candidates, active)
+    markup = _fbo_selection_markup(
+        telegram_id,
+        int(shop_id),
+        candidates,
+        active,
+    )
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=markup)
+        except Exception:
+            await target.answer(text, reply_markup=markup)
+    else:
+        await target.answer(text, reply_markup=markup)
+
+
+def _fbo_date_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📅 3 kun" if uz else "📅 Ближайшие 3 дня",
+                    callback_data="fboslot:date:3",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📅 7 kun" if uz else "📅 Ближайшие 7 дней",
+                    callback_data="fboslot:date:7",
+                ),
+                InlineKeyboardButton(
+                    text="📅 14 kun" if uz else "📅 14 дней",
+                    callback_data="fboslot:date:14",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✍️ Sanalarni kiritish" if uz else "✍️ Указать даты",
+                    callback_data="fboslot:date:custom",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Bekor qilish" if uz else "❌ Отмена",
+                    callback_data="fboslot:abort",
+                )
+            ],
+        ]
+    )
+
+
+def _fbo_time_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🌐 Kun bo‘yi" if uz else "🌐 Весь день",
+                    callback_data="fboslot:time:all",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌅 08:00–12:00",
+                    callback_data="fboslot:time:morning",
+                ),
+                InlineKeyboardButton(
+                    text="☀️ 12:00–17:00",
+                    callback_data="fboslot:time:day",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌆 17:00–21:00",
+                    callback_data="fboslot:time:evening",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✍️ Vaqtni kiritish" if uz else "✍️ Указать время",
+                    callback_data="fboslot:time:custom",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Bekor qilish" if uz else "❌ Отмена",
+                    callback_data="fboslot:abort",
+                )
+            ],
+        ]
+    )
+
+
+def _fbo_mode_text(data: dict[str, Any], lang: str) -> str:
+    uz = normalize_lang(lang) == "uz"
+    dates = _fbo_slot_dates_from_state(data)
+    times = _fbo_slot_times_from_state(data)
+    if dates is None or times is None:
+        return "—"
+    date_text = dates[0].strftime("%d.%m.%Y")
+    if dates[1] != dates[0]:
+        date_text += "–" + dates[1].strftime("%d.%m.%Y")
+    return (
+        "⚙️ <b>Qidiruv rejimini tanlang</b>\n\n"
+        if uz
+        else "⚙️ <b>Выберите режим поиска</b>\n\n"
+    ) + (
+        f"Yukxat: <b>№{escape(str(data.get('invoice_number') or data.get('invoice_id')))}</b>\n"
+        f"Sana: <b>{date_text}</b>\n"
+        f"Vaqt: <b>{times[0].strftime('%H:%M')}–{times[1].strftime('%H:%M')}</b>\n\n"
+        "🔔 <b>Topish va so‘rash</b> — bo‘sh vaqt topilganda bot tasdiq so‘raydi.\n"
+        "⚡ <b>Avtobron</b> — birinchi mos vaqtni darhol bron qiladi."
+        if uz
+        else f"Накладная: <b>№{escape(str(data.get('invoice_number') or data.get('invoice_id')))}</b>\n"
+        f"Даты: <b>{date_text}</b>\n"
+        f"Время: <b>{times[0].strftime('%H:%M')}–{times[1].strftime('%H:%M')}</b>\n\n"
+        "🔔 <b>Найти и спросить</b> — бот запросит подтверждение, когда найдёт окно.\n"
+        "⚡ <b>Автобронь</b> — сразу забронирует первое подходящее окно."
+    )
+
+
+def _fbo_mode_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    auto_suffix = "" if FBO_BOOKING_LIVE_ENABLED else (" · o‘chiq emas" if uz else " · выключено")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔔 Topish va so‘rash" if uz else "🔔 Найти и спросить",
+                    callback_data="fboslot:mode:notify",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=("⚡ Avtobron" if uz else "⚡ Автобронь") + auto_suffix,
+                    callback_data="fboslot:mode:auto",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Bekor qilish" if uz else "❌ Отмена",
+                    callback_data="fboslot:abort",
+                )
+            ],
+        ]
+    )
+
+
+def _fbo_confirm_text(data: dict[str, Any], lang: str) -> str:
+    uz = normalize_lang(lang) == "uz"
+    dates = _fbo_slot_dates_from_state(data)
+    times = _fbo_slot_times_from_state(data)
+    if dates is None or times is None:
+        return "—"
+    date_text = dates[0].strftime("%d.%m.%Y")
+    if dates[1] != dates[0]:
+        date_text += "–" + dates[1].strftime("%d.%m.%Y")
+    auto = data.get("mode") == "auto"
+    if uz:
+        warning = (
+            "⚠️ Birinchi mos vaqt qo‘shimcha tasdiqsiz bron qilinadi."
+            if auto
+            else "Bo‘sh vaqt topilganda bot alohida tasdiq so‘raydi."
+        )
+        return (
+            "✅ <b>Qidiruvni tekshiring</b>\n\n"
+            f"🏪 Do‘kon: <code>{int(data['shop_id'])}</code>\n"
+            f"📄 Yukxat: <b>№{escape(str(data['invoice_number']))}</b>\n"
+            f"📅 Sana: <b>{date_text}</b>\n"
+            f"🕐 Vaqt: <b>{times[0].strftime('%H:%M')}–{times[1].strftime('%H:%M')}</b>\n"
+            f"⚙️ Rejim: <b>{'avtobron' if auto else 'tasdiqlash bilan'}</b>\n\n"
+            f"{warning}"
+        )
+    warning = (
+        "⚠️ Первое подходящее окно будет забронировано без дополнительного подтверждения."
+        if auto
+        else "Когда окно появится, бот отдельно запросит подтверждение."
+    )
+    return (
+        "✅ <b>Проверьте параметры поиска</b>\n\n"
+        f"🏪 Магазин: <code>{int(data['shop_id'])}</code>\n"
+        f"📄 Накладная: <b>№{escape(str(data['invoice_number']))}</b>\n"
+        f"📅 Даты: <b>{date_text}</b>\n"
+        f"🕐 Время: <b>{times[0].strftime('%H:%M')}–{times[1].strftime('%H:%M')}</b>\n"
+        f"⚙️ Режим: <b>{'автобронь' if auto else 'с подтверждением'}</b>\n\n"
+        f"{warning}"
+    )
+
+
+def _fbo_confirm_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="▶️ Qidiruvni boshlash" if uz else "▶️ Начать поиск",
+                    callback_data="fboslot:start",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Bekor qilish" if uz else "❌ Отмена",
+                    callback_data="fboslot:abort",
+                )
+            ],
+        ]
+    )
+
+
+def _fbo_user_has_shop(telegram_id: int, shop_id: int) -> bool:
+    try:
+        return any(
+            int(row["shop_id"]) == int(shop_id)
+            for row in db.list_shops(int(telegram_id))
+        )
+    except Exception:
+        return int(db.get_default_shop_id(int(telegram_id)) or 0) == int(shop_id)
+
+
+def _fbo_seller_access_active(telegram_id: int, shop_id: int) -> bool:
+    if not has_paid_subscription(telegram_id):
+        return False
+    if not _fbo_user_has_shop(telegram_id, shop_id):
+        return False
+    try:
+        return get_uzum_for_user(telegram_id) is not None
+    except Exception:
+        return False
+
+
+def _fbo_selected_slot(row: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        value = json.loads(str(row.get("selected_slot_json") or ""))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _fbo_request_criteria(
+    row: dict[str, Any],
+) -> tuple[date, date, dt_time, dt_time]:
+    return (
+        date.fromisoformat(str(row["date_from"])),
+        date.fromisoformat(str(row["date_to"])),
+        datetime.strptime(str(row["time_from"]), "%H:%M").time(),
+        datetime.strptime(str(row["time_to"]), "%H:%M").time(),
+    )
+
+
+def _fbo_next_check(errors: int = 0) -> str:
+    multiplier = min(32, 2 ** max(0, int(errors)))
+    delay = min(3600, FBO_SLOT_CHECK_INTERVAL_SECONDS * multiplier)
+    return _dt_to_db(_utc_now() + timedelta(seconds=delay)) or ""
+
+
+async def _notify_fbo_user(
+    telegram_id: int,
+    text: str,
+    *,
+    markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    try:
+        await bot.send_message(int(telegram_id), text, reply_markup=markup)
+    except TelegramForbiddenError:
+        mark_telegram_delivery_blocked(int(telegram_id), "fbo_slot")
+    except Exception:
+        logging.exception("FBO slot notification failed user=%s", telegram_id)
+
+
+async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
+    now = _utc_now()
+    should_notify = False
+    error_key = f"status={error.status} code={error.code}"[:500]
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT auth_notice_at, last_error FROM fbo_cabinet_session WHERE id = 1"
+        ).fetchone()
+        last = _dt_from_db(row["auth_notice_at"]) if row else None
+        if row and (
+            last is None
+            or now - last >= timedelta(hours=6)
+            or str(row["last_error"] or "") != error_key
+        ):
+            conn.execute(
+                """
+                UPDATE fbo_cabinet_session
+                SET auth_notice_at = ?, last_error = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (
+                    _dt_to_db(now),
+                    error_key,
+                    _dt_to_db(now),
+                ),
+            )
+            conn.commit()
+            should_notify = True
+    if not should_notify:
+        return
+    if error.status == 403:
+        reason_text = (
+            "Uzum запретил служебному менеджеру доступ к магазину или операции. "
+            "Проверьте, что сотруднику назначена роль «Менеджер» и открыт нужный "
+            "магазин, затем выполните <code>/fbo_booking_resume</code>."
+        )
+    else:
+        reason_text = (
+            "Uzum отклонил сессию служебного менеджера. Обновите её на сервере, "
+            "не отправляя токены в Telegram, затем выполните "
+            "<code>/fbo_booking_resume</code>."
+        )
+    text = (
+        "🔐 <b>FBO-бронь приостановлена</b>\n\n"
+        f"{reason_text}\n\n"
+        f"Код: <code>{escape(error.code or str(error.status))}</code>"
+    )
+    for owner_id in sorted(OWNER_IDS):
+        try:
+            await bot.send_message(owner_id, text)
+        except Exception:
+            logging.warning(
+                "FBO auth alert could not be delivered owner=%s",
+                owner_id,
+            )
+
+
+async def _handle_fbo_search_error(
+    row: dict[str, Any],
+    error: Exception,
+) -> None:
+    request_id = int(row["id"])
+    telegram_id = int(row["telegram_id"])
+    errors = int(row.get("consecutive_errors") or 0) + 1
+    if isinstance(error, CabinetApiError) and error.status in {401, 403}:
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking", "booking"},
+            status="paused",
+            consecutive_errors=errors,
+            next_check_at=None,
+            last_error=f"status={error.status} code={error.code}"[:500],
+        )
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "search_paused",
+            "auth_error",
+            {
+                "shop_id": int(row["shop_id"]),
+                "invoice_id": int(row["invoice_id"]),
+                "reason": error.code or str(error.status),
+            },
+        )
+        await _notify_fbo_auth_problem_once(error)
+        lang = get_user_language(telegram_id)
+        await _notify_fbo_user(
+            telegram_id,
+            (
+                "⏸ FBO taymslot qidiruvi vaqtincha to‘xtatildi. "
+                "Xizmat menejerining Uzum kirishi administrator tomonidan tiklanadi."
+                if normalize_lang(lang) == "uz"
+                else "⏸ Поиск FBO-таймслота временно приостановлен. "
+                "Администратор восстановит доступ служебного менеджера к Uzum."
+            ),
+        )
+        return
+    update_fbo_slot_request(
+        request_id,
+        expected_statuses={"checking", "booking"},
+        status="searching",
+        consecutive_errors=errors,
+        next_check_at=_fbo_next_check(errors),
+        last_error=type(error).__name__[:120],
+    )
+    audit_fbo_slot_action(
+        request_id,
+        telegram_id,
+        "search_retry",
+        "temporary_error",
+        {
+            "shop_id": int(row["shop_id"]),
+            "invoice_id": int(row["invoice_id"]),
+            "attempt": int(row.get("attempts") or 0) + 1,
+            "reason": type(error).__name__,
+        },
+    )
+
+
+async def _finish_fbo_as_existing_booking(
+    row: dict[str, Any],
+    reservation: dict[str, Any],
+    *,
+    source: str,
+) -> None:
+    request_id = int(row["id"])
+    telegram_id = int(row["telegram_id"])
+    now_text = _dt_to_db(_utc_now()) or ""
+    update_fbo_slot_request(
+        request_id,
+        expected_statuses={"checking", "booking", "awaiting_confirmation"},
+        status="booked",
+        selected_slot_json=json.dumps(
+            {
+                "timeFrom": reservation.get("timeFrom"),
+                "timeTo": reservation.get("timeTo"),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        booked_at=now_text,
+        next_check_at=None,
+        consecutive_errors=0,
+        last_error=None,
+    )
+    audit_fbo_slot_action(
+        request_id,
+        telegram_id,
+        "booking_verified",
+        source,
+        {
+            "shop_id": int(row["shop_id"]),
+            "invoice_id": int(row["invoice_id"]),
+            "time_from": reservation.get("timeFrom"),
+            "time_to": reservation.get("timeTo"),
+        },
+    )
+    lang = get_user_language(telegram_id)
+    slot_text = _fbo_slot_display(reservation, lang)
+    await _notify_fbo_user(
+        telegram_id,
+        (
+            "✅ <b>FBO taymslot bron qilindi</b>\n\n"
+            f"Yukxat: <b>№{escape(str(row['invoice_number']))}</b>\n"
+            f"Vaqt: <b>{escape(slot_text)}</b>\n\n"
+            "Yukxat Uzum Seller kabinetida ham tekshirildi."
+            if normalize_lang(lang) == "uz"
+            else "✅ <b>FBO-таймслот забронирован</b>\n\n"
+            f"Накладная: <b>№{escape(str(row['invoice_number']))}</b>\n"
+            f"Время: <b>{escape(slot_text)}</b>\n\n"
+            "Запись дополнительно подтверждена в кабинете Uzum Seller."
+        ),
+    )
+
+
+async def _execute_fbo_booking(
+    row: dict[str, Any],
+    selected_slot: dict[str, Any],
+    *,
+    actor: str,
+) -> str:
+    request_id = int(row["id"])
+    telegram_id = int(row["telegram_id"])
+    if not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking", "awaiting_confirmation"},
+            status="failed",
+            next_check_at=None,
+            last_error="seller_access_inactive",
+        )
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "booking_blocked",
+            "seller_access_inactive",
+            {
+                "shop_id": int(row["shop_id"]),
+                "invoice_id": int(row["invoice_id"]),
+            },
+        )
+        return "seller_access_inactive"
+    if not FBO_BOOKING_LIVE_ENABLED:
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking", "booking"},
+            status="awaiting_confirmation",
+            selected_slot_json=json.dumps(
+                selected_slot,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            next_check_at=None,
+        )
+        return "live_disabled"
+    claimed = update_fbo_slot_request(
+        request_id,
+        expected_statuses={"checking", "awaiting_confirmation"},
+        status="booking",
+        next_check_at=None,
+    )
+    if not claimed:
+        return "not_claimed"
+    row = get_fbo_slot_request(request_id) or row
+    client = get_fbo_cabinet_client()
+    if client is None:
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"booking"},
+            status="paused",
+            last_error="manager_session_missing",
+        )
+        return "session_missing"
+    try:
+        invoice = await client.get_invoice(
+            int(row["shop_id"]),
+            int(row["invoice_id"]),
+        )
+        reservation = _fbo_cabinet_reservation(invoice)
+        if reservation is not None:
+            await _finish_fbo_as_existing_booking(
+                row,
+                reservation,
+                source="already_reserved",
+            )
+            return "booked"
+        if _fbo_cabinet_invoice_status(invoice).upper() != "CREATED":
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="failed",
+                next_check_at=None,
+                last_error="invoice_not_created",
+            )
+            return "invoice_not_created"
+        stock = _fbo_cabinet_stock_data(invoice)
+        if stock is None or stock != (
+            int(row["stock_id"]),
+            str(row["pool_source"]),
+        ):
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="failed",
+                next_check_at=None,
+                last_error="invoice_stock_changed",
+            )
+            return "invoice_changed"
+        slots = await client.get_time_slots(
+            int(row["shop_id"]),
+            [int(row["invoice_id"])],
+            str(row["pool_source"]),
+            int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
+        )
+        exact = next(
+            (
+                slot
+                for slot in slots
+                if same_slot_time(slot.get("timeFrom"), selected_slot.get("timeFrom"))
+            ),
+            None,
+        )
+        if exact is None:
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="searching",
+                selected_slot_json=None,
+                found_notified_at=None,
+                next_check_at=_fbo_next_check(),
+                last_error="slot_taken",
+            )
+            audit_fbo_slot_action(
+                request_id,
+                telegram_id,
+                "booking_conflict",
+                "slot_disappeared",
+                {
+                    "shop_id": int(row["shop_id"]),
+                    "invoice_id": int(row["invoice_id"]),
+                    "time_from": selected_slot.get("timeFrom"),
+                },
+            )
+            return "slot_taken"
+        try:
+            await client.set_time_slot(
+                int(row["shop_id"]),
+                int(row["invoice_id"]),
+                stock_id=int(row["stock_id"]),
+                pool_source=str(row["pool_source"]),
+                time_from=exact.get("timeFrom"),
+            )
+        except SlotUnavailableError:
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="searching",
+                selected_slot_json=None,
+                found_notified_at=None,
+                next_check_at=_fbo_next_check(),
+                last_error="slot_conflict",
+            )
+            audit_fbo_slot_action(
+                request_id,
+                telegram_id,
+                "booking_conflict",
+                "uzum_rejected_slot",
+                {
+                    "shop_id": int(row["shop_id"]),
+                    "invoice_id": int(row["invoice_id"]),
+                    "time_from": exact.get("timeFrom"),
+                },
+            )
+            return "slot_taken"
+        except Exception as error:
+            # A timeout or 5xx after POST is ambiguous: Uzum may have accepted
+            # the booking. Never repeat the write automatically.
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="verification_required",
+                selected_slot_json=json.dumps(
+                    exact,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                next_check_at=None,
+                last_error=f"write_unverified:{type(error).__name__}"[:500],
+            )
+            audit_fbo_slot_action(
+                request_id,
+                telegram_id,
+                "booking_write",
+                "verification_required",
+                {
+                    "shop_id": int(row["shop_id"]),
+                    "invoice_id": int(row["invoice_id"]),
+                    "reason": type(error).__name__,
+                    "time_from": exact.get("timeFrom"),
+                },
+            )
+            return "verification_required"
+        try:
+            verified_invoice = await client.get_invoice(
+                int(row["shop_id"]),
+                int(row["invoice_id"]),
+            )
+            verified = _fbo_cabinet_reservation(verified_invoice)
+        except Exception as error:
+            verified = None
+            verification_error = type(error).__name__
+        else:
+            verification_error = "reservation_missing"
+        if (
+            verified is None
+            or not same_slot_time(
+                verified.get("timeFrom"),
+                exact.get("timeFrom"),
+            )
+        ):
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"booking"},
+                status="verification_required",
+                selected_slot_json=json.dumps(
+                    exact,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                next_check_at=None,
+                last_error=f"write_unverified:{verification_error}"[:500],
+            )
+            audit_fbo_slot_action(
+                request_id,
+                telegram_id,
+                "booking_write",
+                "verification_required",
+                {
+                    "shop_id": int(row["shop_id"]),
+                    "invoice_id": int(row["invoice_id"]),
+                    "reason": verification_error,
+                    "time_from": exact.get("timeFrom"),
+                },
+            )
+            return "verification_required"
+        await _finish_fbo_as_existing_booking(
+            row,
+            verified,
+            source=f"booked_by_{actor}",
+        )
+        return "booked"
+    except SlotUnavailableError:
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"booking"},
+            status="searching",
+            selected_slot_json=None,
+            found_notified_at=None,
+            next_check_at=_fbo_next_check(),
+            last_error="slot_conflict",
+        )
+        return "slot_taken"
+    except Exception as error:
+        await _handle_fbo_search_error(
+            get_fbo_slot_request(request_id) or row,
+            error,
+        )
+        return "error"
+
+
+async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
+    request_id = int(row["id"])
+    telegram_id = int(row["telegram_id"])
+    if not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"searching", "checking"},
+            status="failed",
+            next_check_at=None,
+            last_error="seller_access_inactive",
+        )
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "search_stopped",
+            "seller_access_inactive",
+            {
+                "shop_id": int(row["shop_id"]),
+                "invoice_id": int(row["invoice_id"]),
+            },
+        )
+        return
+    if str(row.get("status")) == "searching":
+        if not update_fbo_slot_request(
+            request_id,
+            expected_statuses={"searching"},
+            status="checking",
+        ):
+            return
+        row = get_fbo_slot_request(request_id) or row
+    if str(row.get("status")) != "checking":
+        return
+    try:
+        date_from, date_to, time_from, time_to = _fbo_request_criteria(row)
+    except (KeyError, TypeError, ValueError):
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking"},
+            status="failed",
+            next_check_at=None,
+            last_error="invalid_criteria",
+        )
+        return
+    if date_to < datetime.now(UZT).date():
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking"},
+            status="expired",
+            next_check_at=None,
+            last_error=None,
+        )
+        lang = get_user_language(telegram_id)
+        await _notify_fbo_user(
+            telegram_id,
+            (
+                f"⌛ №{escape(str(row['invoice_number']))} yukxati uchun tanlangan "
+                "taymslot qidiruv muddati tugadi."
+                if normalize_lang(lang) == "uz"
+                else f"⌛ Период поиска таймслота для накладной "
+                f"№{escape(str(row['invoice_number']))} закончился."
+            ),
+        )
+        return
+    client = get_fbo_cabinet_client()
+    if client is None:
+        update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking"},
+            status="paused",
+            next_check_at=None,
+            last_error="manager_session_missing",
+        )
+        return
+    try:
+        invoice = await client.get_invoice(
+            int(row["shop_id"]),
+            int(row["invoice_id"]),
+        )
+        reservation = _fbo_cabinet_reservation(invoice)
+        if reservation is not None:
+            await _finish_fbo_as_existing_booking(
+                row,
+                reservation,
+                source="reserved_outside_bot",
+            )
+            return
+        if _fbo_cabinet_invoice_status(invoice).upper() != "CREATED":
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"checking"},
+                status="failed",
+                next_check_at=None,
+                last_error="invoice_not_created",
+            )
+            lang = get_user_language(telegram_id)
+            await _notify_fbo_user(
+                telegram_id,
+                (
+                    f"⛔ №{escape(str(row['invoice_number']))} yukxati endi bron uchun ochiq emas."
+                    if normalize_lang(lang) == "uz"
+                    else f"⛔ Накладная №{escape(str(row['invoice_number']))} "
+                    "больше недоступна для первичного бронирования."
+                ),
+            )
+            return
+        stock = _fbo_cabinet_stock_data(invoice)
+        if stock is None or stock != (
+            int(row["stock_id"]),
+            str(row["pool_source"]),
+        ):
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"checking"},
+                status="failed",
+                next_check_at=None,
+                last_error="invoice_stock_changed",
+            )
+            return
+        slots = await client.get_time_slots(
+            int(row["shop_id"]),
+            [int(row["invoice_id"])],
+            str(row["pool_source"]),
+            int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
+        )
+        matches = filter_time_slots(
+            slots,
+            date_from=date_from,
+            date_to=date_to,
+            time_from=time_from,
+            time_to=time_to,
+            local_tz=UZT,
+        )
+        attempts = int(row.get("attempts") or 0) + 1
+        if not matches:
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"checking"},
+                status="searching",
+                attempts=attempts,
+                consecutive_errors=0,
+                next_check_at=_fbo_next_check(),
+                last_error=None,
+            )
+            return
+        selected = {
+            "timeFrom": matches[0].get("timeFrom"),
+            "timeTo": matches[0].get("timeTo"),
+        }
+        if row.get("mode") == "auto":
+            update_fbo_slot_request(
+                request_id,
+                expected_statuses={"checking"},
+                attempts=attempts,
+                consecutive_errors=0,
+                selected_slot_json=json.dumps(
+                    selected,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                last_error=None,
+            )
+            latest = get_fbo_slot_request(request_id) or row
+            outcome = await _execute_fbo_booking(
+                latest,
+                selected,
+                actor="auto",
+            )
+            if outcome == "verification_required":
+                lang = get_user_language(telegram_id)
+                await _notify_fbo_user(
+                    telegram_id,
+                    (
+                        "⚠️ Bron so‘rovi Uzum'ga yuborildi, lekin javobni aniq "
+                        "tekshirib bo‘lmadi. Takroriy bron qilinmadi. Uzum Seller "
+                        "kabinetidagi yukxatni tekshiring."
+                        if normalize_lang(lang) == "uz"
+                        else "⚠️ Запрос брони отправлен в Uzum, но точный результат "
+                        "не удалось подтвердить. Повторная запись не выполнялась. "
+                        "Проверьте накладную в кабинете Uzum Seller."
+                    ),
+                )
+            return
+        now_text = _dt_to_db(_utc_now()) or ""
+        if not update_fbo_slot_request(
+            request_id,
+            expected_statuses={"checking"},
+            status="awaiting_confirmation",
+            selected_slot_json=json.dumps(
+                selected,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            attempts=attempts,
+            consecutive_errors=0,
+            found_notified_at=now_text,
+            next_check_at=None,
+            last_error=None,
+        ):
+            return
+        audit_fbo_slot_action(
+            request_id,
+            telegram_id,
+            "slot_found",
+            "awaiting_confirmation",
+            {
+                "shop_id": int(row["shop_id"]),
+                "invoice_id": int(row["invoice_id"]),
+                "time_from": selected.get("timeFrom"),
+                "time_to": selected.get("timeTo"),
+            },
+        )
+        latest = get_fbo_slot_request(request_id) or row
+        lang = get_user_language(telegram_id)
+        suffix = (
+            "\n\n🧪 Haqiqiy bron serverda hozircha o‘chiq."
+            if normalize_lang(lang) == "uz"
+            else "\n\n🧪 Реальная запись пока выключена на сервере."
+        ) if not FBO_BOOKING_LIVE_ENABLED else ""
+        await _notify_fbo_user(
+            telegram_id,
+            (
+                "🎯 <b>Bo‘sh FBO taymslot topildi</b>\n\n"
+                f"Yukxat: <b>№{escape(str(row['invoice_number']))}</b>\n"
+                f"Vaqt: <b>{escape(_fbo_slot_display(selected, lang))}</b>"
+                if normalize_lang(lang) == "uz"
+                else "🎯 <b>Найден свободный FBO-таймслот</b>\n\n"
+                f"Накладная: <b>№{escape(str(row['invoice_number']))}</b>\n"
+                f"Время: <b>{escape(_fbo_slot_display(selected, lang))}</b>"
+            )
+            + suffix,
+            markup=_fbo_request_markup(latest, lang),
+        )
+    except Exception as error:
+        await _handle_fbo_search_error(row, error)
+
+
+async def check_fbo_slot_requests_once() -> None:
+    if not FBO_BOOKING_ENABLED:
+        return
+    rows = claim_due_fbo_slot_requests(FBO_SLOT_MAX_REQUESTS_PER_CYCLE)
+    for row in rows:
+        await _process_fbo_slot_request(row)
+        await asyncio.sleep(0.15)
+
+
+async def fbo_slot_watch_loop() -> None:
+    await asyncio.sleep(45)
+    logging.info(
+        "FBO slot watcher started. Interval: %s seconds. Live booking: %s",
+        FBO_SLOT_CHECK_INTERVAL_SECONDS,
+        FBO_BOOKING_LIVE_ENABLED,
+    )
+    while True:
+        try:
+            await check_fbo_slot_requests_once()
+        except Exception:
+            logging.exception("FBO slot watcher loop error")
+        await asyncio.sleep(FBO_SLOT_CHECK_INTERVAL_SECONDS)
+
+
+@dp.message(Command("fbo_slot", "fbo_booking", "book_fbo"))
+@dp.message(F.text.in_({"🗓 Бронь таймслота", "🗓 Taymslot bron qilish"}))
+async def fbo_slot_screen(message: Message, state: FSMContext) -> None:
+    req = await require_connection(message)
+    if req is None:
+        return
+    telegram_id, _, _ = req
+    if not await require_premium_subscription(message, telegram_id):
+        return
+    await state.clear()
+    await _render_fbo_slot_menu(message, telegram_id)
+
+
+@dp.callback_query(F.data.startswith("fboslot:"))
+async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    if not has_paid_subscription(telegram_id):
+        await send_trial_premium_locked(callback, telegram_id)
+        return
+    parts = str(callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    if action == "abort":
+        await state.clear()
+        await callback.message.edit_text(
+            "Bekor qilindi." if uz else "Действие отменено."
+        )
+        await callback.answer()
+        return
+    if action == "menu":
+        await state.clear()
+        await _render_fbo_slot_menu(callback.message, telegram_id, edit=True)
+        await callback.answer()
+        return
+    if action == "list":
+        rows = list_fbo_slot_requests(telegram_id, limit=20)
+        if not rows:
+            await callback.message.edit_text(
+                "Taymslot so‘rovlari hali yo‘q."
+                if uz
+                else "Запросов таймслотов пока нет.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="⬅️ Menyu" if uz else "⬅️ К выбору",
+                                callback_data="fboslot:menu",
+                            )
+                        ]
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        lines = ["📋 <b>Taymslot so‘rovlari</b>" if uz else "📋 <b>Запросы таймслотов</b>"]
+        markup_rows: list[list[InlineKeyboardButton]] = []
+        for row in rows:
+            lines.append(
+                f"#{int(row['id'])} · №{escape(str(row['invoice_number']))} · "
+                f"{escape(_fbo_request_status_label(str(row['status']), lang))}"
+            )
+            markup_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"#{int(row['id'])} · №{str(row['invoice_number'])[:22]}",
+                        callback_data=f"fboslot:view:{int(row['id'])}",
+                    )
+                ]
+            )
+        markup_rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Menyu" if uz else "⬅️ К выбору",
+                    callback_data="fboslot:menu",
+                )
+            ]
+        )
+        await callback.message.edit_text(
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=markup_rows),
+        )
+        await callback.answer()
+        return
+    if action in {"view", "cancel", "book", "verify"}:
+        if len(parts) < 3 or not parts[2].isdigit():
+            await callback.answer(
+                "Noto‘g‘ri so‘rov" if uz else "Некорректный запрос",
+                show_alert=True,
+            )
+            return
+        request_id = int(parts[2])
+        row = get_fbo_slot_request(request_id, telegram_id=telegram_id)
+        if row is None:
+            await callback.answer(
+                "So‘rov topilmadi" if uz else "Запрос не найден",
+                show_alert=True,
+            )
+            return
+        if action == "view":
+            await callback.message.edit_text(
+                _fbo_request_text(row, lang),
+                reply_markup=_fbo_request_markup(row, lang),
+            )
+            await callback.answer()
+            return
+        if action == "cancel":
+            changed = cancel_fbo_slot_request(request_id, telegram_id)
+            latest = get_fbo_slot_request(request_id, telegram_id=telegram_id) or row
+            await callback.message.edit_text(
+                _fbo_request_text(latest, lang),
+                reply_markup=_fbo_request_markup(latest, lang),
+            )
+            await callback.answer(
+                ("Qidiruv bekor qilindi" if uz else "Поиск отменён")
+                if changed
+                else ("Holat allaqachon o‘zgargan" if uz else "Статус уже изменился"),
+                show_alert=not changed,
+            )
+            return
+        if action == "verify":
+            if row.get("status") != "verification_required":
+                await callback.answer(
+                    "Tekshirish talab qilinmaydi"
+                    if uz
+                    else "Проверка для этого запроса не требуется",
+                    show_alert=True,
+                )
+                return
+            cabinet = get_fbo_cabinet_client()
+            if cabinet is None:
+                await callback.answer(
+                    "Menejer sessiyasi ulanmagan"
+                    if uz
+                    else "Сессия менеджера не подключена",
+                    show_alert=True,
+                )
+                return
+            await callback.answer(
+                "Uzum tekshirilmoqda..." if uz else "Проверяю Uzum..."
+            )
+            try:
+                invoice = await cabinet.get_invoice(
+                    int(row["shop_id"]),
+                    int(row["invoice_id"]),
+                )
+            except CabinetApiError as error:
+                if error.status in {401, 403}:
+                    await _notify_fbo_auth_problem_once(error)
+                await callback.message.answer(
+                    "Uzum'dagi natijani hozir tekshirib bo‘lmadi."
+                    if uz
+                    else "Сейчас не удалось проверить результат в Uzum."
+                )
+                return
+            reservation = _fbo_cabinet_reservation(invoice)
+            if reservation is not None:
+                await _finish_fbo_as_existing_booking(
+                    row,
+                    reservation,
+                    source="manual_recheck",
+                )
+            else:
+                update_fbo_slot_request(
+                    request_id,
+                    expected_statuses={"verification_required"},
+                    status="failed",
+                    next_check_at=None,
+                    last_error="manual_recheck_no_reservation",
+                )
+                audit_fbo_slot_action(
+                    request_id,
+                    telegram_id,
+                    "booking_rechecked",
+                    "reservation_absent",
+                    {
+                        "shop_id": int(row["shop_id"]),
+                        "invoice_id": int(row["invoice_id"]),
+                    },
+                )
+            latest = get_fbo_slot_request(
+                request_id,
+                telegram_id=telegram_id,
+            ) or row
+            await callback.message.edit_text(
+                (
+                    (
+                        "Uzum'da bron topilmadi. So‘rov xavfsiz tarzda yopildi.\n\n"
+                        if uz
+                        else "Бронь в Uzum не найдена. Запрос безопасно закрыт.\n\n"
+                    )
+                    if reservation is None
+                    else ""
+                )
+                + _fbo_request_text(latest, lang),
+                reply_markup=_fbo_request_markup(latest, lang),
+            )
+            return
+        if not FBO_BOOKING_LIVE_ENABLED:
+            await callback.answer(
+                "Haqiqiy bron sinov tugaguncha o‘chiq"
+                if uz
+                else "Реальная бронь выключена до завершения теста",
+                show_alert=True,
+            )
+            return
+        if row.get("status") != "awaiting_confirmation":
+            await callback.answer(
+                "Bu slot endi tasdiqlashni kutmayapti"
+                if uz
+                else "Этот слот уже не ожидает подтверждения",
+                show_alert=True,
+            )
+            return
+        selected = _fbo_selected_slot(row)
+        if selected is None:
+            await callback.answer(
+                "Slot ma’lumoti topilmadi" if uz else "Данные слота не найдены",
+                show_alert=True,
+            )
+            return
+        await callback.answer(
+            "Bron tekshirilmoqda..." if uz else "Проверяю и бронирую..."
+        )
+        outcome = await _execute_fbo_booking(
+            row,
+            selected,
+            actor="user_confirmation",
+        )
+        latest = get_fbo_slot_request(request_id, telegram_id=telegram_id) or row
+        if outcome == "slot_taken":
+            text = (
+                "Другой продавец успел занять окно. Поиск автоматически продолжен."
+                if not uz
+                else "Boshqa sotuvchi vaqtni egalladi. Qidiruv avtomatik davom etadi."
+            )
+            await callback.message.edit_text(
+                text + "\n\n" + _fbo_request_text(latest, lang),
+                reply_markup=_fbo_request_markup(latest, lang),
+            )
+        elif outcome == "verification_required":
+            await callback.message.edit_text(
+                _fbo_request_text(latest, lang),
+                reply_markup=_fbo_request_markup(latest, lang),
+            )
+        else:
+            await callback.message.edit_text(
+                _fbo_request_text(latest, lang),
+                reply_markup=_fbo_request_markup(latest, lang),
+            )
+        return
+    if action == "invoice":
+        if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
+            await callback.answer(
+                "Noto‘g‘ri yukxat" if uz else "Некорректная накладная",
+                show_alert=True,
+            )
+            return
+        if not FBO_BOOKING_ENABLED:
+            await callback.answer(
+                "Funksiya hali yoqilmagan" if uz else "Функция ещё не включена",
+                show_alert=True,
+            )
+            return
+        shop_id, invoice_id = int(parts[2]), int(parts[3])
+        if not _fbo_user_has_shop(telegram_id, shop_id):
+            await callback.answer(
+                "Do‘kon mavjud emas" if uz else "Магазин недоступен",
+                show_alert=True,
+            )
+            return
+        cabinet = get_fbo_cabinet_client()
+        if cabinet is None:
+            await callback.answer(
+                "Menejer sessiyasi ulanmagan"
+                if uz
+                else "Сессия менеджера не подключена",
+                show_alert=True,
+            )
+            return
+        await callback.answer(
+            "Yukxat tekshirilmoqda..." if uz else "Проверяю накладную..."
+        )
+        try:
+            invoice = await cabinet.get_invoice(shop_id, invoice_id)
+        except CabinetApiError as error:
+            if error.status in {401, 403}:
+                await _notify_fbo_auth_problem_once(error)
+            await callback.message.answer(
+                (
+                    "⛔ Xizmat menejeri bu do‘konga kira olmaydi. Uzum Seller'da "
+                    f"<code>{escape(FBO_SERVICE_PHONE or 'Seller.pro.uz')}</code> "
+                    "menejeriga aynan shu do‘kon uchun kirish bering."
+                    if uz
+                    else "⛔ Служебный менеджер не видит этот магазин. В Uzum Seller "
+                    f"дайте менеджеру <code>{escape(FBO_SERVICE_PHONE or 'Seller.pro.uz')}</code> "
+                    "доступ именно к этому магазину."
+                )
+            )
+            return
+        if _fbo_cabinet_reservation(invoice) is not None:
+            await callback.message.answer(
+                "Bu yukxatda taymslot allaqachon bor. r27 mavjud bronni o‘zgartirmaydi."
+                if uz
+                else "У этой накладной уже есть таймслот. r27 не изменяет существующую бронь."
+            )
+            return
+        if _fbo_cabinet_invoice_status(invoice).upper() != "CREATED":
+            await callback.message.answer(
+                "Yukxat holati birlamchi bron uchun mos emas."
+                if uz
+                else "Статус накладной не подходит для первичного бронирования."
+            )
+            return
+        stock = _fbo_cabinet_stock_data(invoice)
+        if stock is None:
+            await callback.message.answer(
+                "Uzum yukxatda ombor ma’lumotini bermadi."
+                if uz
+                else "Uzum не вернул склад для этой накладной."
+            )
+            return
+        await state.clear()
+        await state.update_data(
+            shop_id=shop_id,
+            invoice_id=invoice_id,
+            invoice_number=_fbo_cabinet_invoice_number(invoice),
+            stock_id=stock[0],
+            pool_source=stock[1],
+        )
+        await callback.message.edit_text(
+            (
+                "📅 <b>Qaysi sanalarda vaqt qidirilsin?</b>\n\n"
+                f"Yukxat: <b>№{escape(_fbo_cabinet_invoice_number(invoice))}</b>"
+                if uz
+                else "📅 <b>На какие даты искать свободное окно?</b>\n\n"
+                f"Накладная: <b>№{escape(_fbo_cabinet_invoice_number(invoice))}</b>"
+            ),
+            reply_markup=_fbo_date_markup(lang),
+        )
+        return
+    if action == "date":
+        data = await state.get_data()
+        if "invoice_id" not in data:
+            await callback.answer(
+                "Qidiruvni qayta boshlang" if uz else "Начните поиск заново",
+                show_alert=True,
+            )
+            return
+        value = parts[2] if len(parts) > 2 else ""
+        if value == "custom":
+            await state.set_state(FboSlotStates.waiting_for_date_range)
+            await callback.message.answer(
+                (
+                    "Sanani <code>KK.OO.YYYY</code> yoki davrni "
+                    "<code>KK.OO.YYYY-KK.OO.YYYY</code> shaklida yuboring.\n"
+                    f"Ko‘pi bilan {FBO_SLOT_LOOKAHEAD_DAYS} kun oldinga."
+                    if uz
+                    else "Отправьте дату <code>ДД.ММ.ГГГГ</code> или период "
+                    "<code>ДД.ММ.ГГГГ-ДД.ММ.ГГГГ</code>.\n"
+                    f"Не дальше чем на {FBO_SLOT_LOOKAHEAD_DAYS} дней."
+                ),
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="❌ Bekor qilish" if uz else "❌ Отмена",
+                                callback_data="fboslot:abort",
+                            )
+                        ]
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        if value not in {"3", "7", "14"}:
+            await callback.answer("Noto‘g‘ri davr" if uz else "Неизвестный период", show_alert=True)
+            return
+        days = min(int(value), FBO_SLOT_LOOKAHEAD_DAYS)
+        start = datetime.now(UZT).date()
+        end = start + timedelta(days=days - 1)
+        await state.update_data(
+            date_from=start.isoformat(),
+            date_to=end.isoformat(),
+        )
+        await callback.message.edit_text(
+            "🕐 <b>Qaysi vaqtda qidirilsin?</b>"
+            if uz
+            else "🕐 <b>В какое время искать окно?</b>",
+            reply_markup=_fbo_time_markup(lang),
+        )
+        await callback.answer()
+        return
+    if action == "time":
+        data = await state.get_data()
+        if _fbo_slot_dates_from_state(data) is None:
+            await callback.answer(
+                "Avval sanani tanlang" if uz else "Сначала выберите даты",
+                show_alert=True,
+            )
+            return
+        value = parts[2] if len(parts) > 2 else ""
+        if value == "custom":
+            await state.set_state(FboSlotStates.waiting_for_time_range)
+            await callback.message.answer(
+                "Vaqtni <code>SS:DD-SS:DD</code> shaklida yuboring. Masalan: <code>09:00-16:00</code>."
+                if uz
+                else "Отправьте диапазон <code>ЧЧ:ММ-ЧЧ:ММ</code>. Например: <code>09:00-16:00</code>.",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="❌ Bekor qilish" if uz else "❌ Отмена",
+                                callback_data="fboslot:abort",
+                            )
+                        ]
+                    ]
+                ),
+            )
+            await callback.answer()
+            return
+        presets = {
+            "all": ("00:00", "23:59"),
+            "morning": ("08:00", "12:00"),
+            "day": ("12:00", "17:00"),
+            "evening": ("17:00", "21:00"),
+        }
+        if value not in presets:
+            await callback.answer("Noto‘g‘ri vaqt" if uz else "Неизвестное время", show_alert=True)
+            return
+        await state.update_data(
+            time_from=presets[value][0],
+            time_to=presets[value][1],
+        )
+        data = await state.get_data()
+        await callback.message.edit_text(
+            _fbo_mode_text(data, lang),
+            reply_markup=_fbo_mode_markup(lang),
+        )
+        await callback.answer()
+        return
+    if action == "mode":
+        value = parts[2] if len(parts) > 2 else ""
+        if value not in {"notify", "auto"}:
+            await callback.answer("Noto‘g‘ri rejim" if uz else "Неизвестный режим", show_alert=True)
+            return
+        if value == "auto" and not FBO_BOOKING_LIVE_ENABLED:
+            await callback.answer(
+                "Avtobron serverdagi sinovdan keyin yoqiladi"
+                if uz
+                else "Автобронь включится после серверного теста",
+                show_alert=True,
+            )
+            return
+        data = await state.get_data()
+        if _fbo_slot_dates_from_state(data) is None or _fbo_slot_times_from_state(data) is None:
+            await callback.answer(
+                "Qidiruvni qayta boshlang" if uz else "Начните поиск заново",
+                show_alert=True,
+            )
+            return
+        await state.update_data(mode=value)
+        data = await state.get_data()
+        await callback.message.edit_text(
+            _fbo_confirm_text(data, lang),
+            reply_markup=_fbo_confirm_markup(lang),
+        )
+        await callback.answer()
+        return
+    if action == "start":
+        data = await state.get_data()
+        required = {
+            "shop_id",
+            "invoice_id",
+            "invoice_number",
+            "stock_id",
+            "pool_source",
+            "date_from",
+            "date_to",
+            "time_from",
+            "time_to",
+            "mode",
+        }
+        if not required.issubset(data):
+            await callback.answer(
+                "Qidiruvni qayta boshlang" if uz else "Начните поиск заново",
+                show_alert=True,
+            )
+            return
+        if not _fbo_user_has_shop(telegram_id, int(data["shop_id"])):
+            await callback.answer(
+                "Do‘kon mavjud emas" if uz else "Магазин недоступен",
+                show_alert=True,
+            )
+            return
+        row, created = create_fbo_slot_request(
+            telegram_id=telegram_id,
+            shop_id=int(data["shop_id"]),
+            invoice_id=int(data["invoice_id"]),
+            invoice_number=str(data["invoice_number"]),
+            stock_id=int(data["stock_id"]),
+            pool_source=str(data["pool_source"]),
+            date_from=str(data["date_from"]),
+            date_to=str(data["date_to"]),
+            time_from=str(data["time_from"]),
+            time_to=str(data["time_to"]),
+            mode=str(data["mode"]),
+        )
+        await state.clear()
+        await callback.answer(
+            ("Qidiruv boshlandi" if uz else "Поиск запущен")
+            if created
+            else ("Bu yukxat allaqachon kuzatilmoqda" if uz else "Эта накладная уже отслеживается"),
+            show_alert=not created,
+        )
+        if created:
+            await _process_fbo_slot_request(row)
+            row = get_fbo_slot_request(int(row["id"]), telegram_id=telegram_id) or row
+        await callback.message.edit_text(
+            _fbo_request_text(row, lang),
+            reply_markup=_fbo_request_markup(row, lang),
+        )
+        return
+    await callback.answer(
+        "Noma’lum amal" if uz else "Неизвестное действие",
+        show_alert=True,
+    )
+
+
+@dp.message(FboSlotStates.waiting_for_date_range)
+async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    try:
+        start, end = _parse_fbo_date_range(str(message.text or ""))
+    except ValueError:
+        await message.answer(
+            (
+                f"Sanani tekshiring. Bugundan boshlab {FBO_SLOT_LOOKAHEAD_DAYS} kun ichida "
+                "<code>KK.OO.YYYY-KK.OO.YYYY</code> shaklida yuboring."
+                if uz
+                else f"Проверьте даты. Отправьте период в пределах {FBO_SLOT_LOOKAHEAD_DAYS} "
+                "дней в формате <code>ДД.ММ.ГГГГ-ДД.ММ.ГГГГ</code>."
+            )
+        )
+        return
+    await state.update_data(
+        date_from=start.isoformat(),
+        date_to=end.isoformat(),
+    )
+    await state.set_state(None)
+    await message.answer(
+        "🕐 <b>Qaysi vaqtda qidirilsin?</b>"
+        if uz
+        else "🕐 <b>В какое время искать окно?</b>",
+        reply_markup=_fbo_time_markup(lang),
+    )
+
+
+@dp.message(FboSlotStates.waiting_for_time_range)
+async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    try:
+        start, end = _parse_fbo_time_range(str(message.text or ""))
+    except ValueError:
+        await message.answer(
+            "Vaqtni tekshiring. Masalan: <code>09:00-16:00</code>."
+            if uz
+            else "Проверьте время. Например: <code>09:00-16:00</code>."
+        )
+        return
+    await state.update_data(
+        time_from=start.strftime("%H:%M"),
+        time_to=end.strftime("%H:%M"),
+    )
+    await state.set_state(None)
+    data = await state.get_data()
+    await message.answer(
+        _fbo_mode_text(data, lang),
+        reply_markup=_fbo_mode_markup(lang),
+    )
+
+
+@dp.message(Command("fbo_booking_status"))
+async def fbo_booking_admin_status(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    if not owner_only(telegram_id):
+        await message.answer("⛔ Команда доступна только владельцу.")
+        return
+    session = fbo_cabinet_session_info()
+    with db.connect() as conn:
+        count_rows = conn.execute(
+            """
+            SELECT status, COUNT(*) AS amount
+            FROM fbo_slot_requests
+            GROUP BY status
+            ORDER BY status
+            """
+        ).fetchall()
+    counts = {
+        str(row["status"] or "unknown"): int(row["amount"] or 0)
+        for row in count_rows
+    }
+    counts_text = "\n".join(
+        f"• {escape(status)}: <b>{count}</b>"
+        for status, count in sorted(counts.items())
+    ) or "• запросов нет"
+    await message.answer(
+        "🛡 <b>FBO booking — состояние</b>\n\n"
+        f"Функция: <b>{'включена' if FBO_BOOKING_ENABLED else 'выключена'}</b>\n"
+        f"Реальная запись: <b>{'включена' if FBO_BOOKING_LIVE_ENABLED else 'выключена'}</b>\n"
+        f"Сессия менеджера: <b>{'есть' if session.get('configured') else 'нет'}</b>\n"
+        f"Служебный номер: <code>{escape(FBO_SERVICE_PHONE or 'не задан')}</code>\n"
+        f"Последнее обновление сессии: <b>{_fmt_dt(session.get('updated_at'))}</b>\n"
+        f"Последняя ошибка: <code>{escape(str(session.get('last_error') or '—'))}</code>\n\n"
+        f"<b>Запросы:</b>\n{counts_text}\n\n"
+        "Токены в Telegram не показываются и не принимаются."
+    )
+
+
+@dp.message(Command("fbo_booking_resume"))
+async def fbo_booking_admin_resume(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    if not owner_only(telegram_id):
+        await message.answer("⛔ Команда доступна только владельцу.")
+        return
+    if get_fbo_cabinet_client() is None:
+        await message.answer("⛔ Сессия менеджера не настроена.")
+        return
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        changed = conn.execute(
+            """
+            UPDATE fbo_slot_requests
+            SET status = 'searching', next_check_at = ?,
+                consecutive_errors = 0, last_error = NULL, updated_at = ?
+            WHERE status = 'paused'
+            """,
+            (now_text, now_text),
+        ).rowcount
+        conn.execute(
+            """
+            UPDATE fbo_cabinet_session
+            SET last_error = NULL, auth_notice_at = NULL, updated_at = ?
+            WHERE id = 1
+            """,
+            (now_text,),
+        )
+        conn.commit()
+    await message.answer(f"▶️ Возобновлено запросов: <b>{int(changed)}</b>.")
 
 
 def _format_invoice_line(item: dict[str, Any], idx: int) -> str:
@@ -21450,6 +24109,7 @@ def supply_settings_markup(telegram_id: int) -> InlineKeyboardMarkup:
     lang = get_user_language(telegram_id)
     uz = lang == "uz"
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("🗓 Taymslot bron qilish" if uz else "🗓 Бронь таймслота"), callback_data="fboslot:menu")],
         [InlineKeyboardButton(text=("🚚 Yetkazish kuni" if uz else "🚚 Срок поставки"), callback_data="autoedit:lead_time_days")],
         [InlineKeyboardButton(text=("🛡 Xavfsizlik zaxirasi" if uz else "🛡 Страховой запас"), callback_data="autoedit:safety_days")],
         [InlineKeyboardButton(text=("📦 Maqsadli zaxira" if uz else "📦 Целевой запас"), callback_data="autoedit:target_cover_days")],
@@ -28284,7 +30944,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.25-premium-r26-detail-pdf"
+PREMIUM_RELEASE_VERSION = "2026.07.27-premium-r27-fbo-slot-booking"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -29142,6 +31802,13 @@ async def main() -> None:
     logging.info(
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
+    logging.info(
+        "FBO_SLOT_BOOKING_R27_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
+        FBO_BOOKING_ENABLED,
+        FBO_BOOKING_LIVE_ENABLED,
+        bool(fbo_cabinet_session_info().get("configured")),
+        FBO_SLOT_CHECK_INTERVAL_SECONDS,
+    )
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
     logging.info("LOGISTICS_REMINDERS_LOADED: FBO slots + return paid-storage deadlines")
@@ -29163,6 +31830,7 @@ async def main() -> None:
 
     init_language_tables()
     init_product_value_tables()
+    init_fbo_booking_tables()
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING_UPDATES)
 
     # Loops have staggered initial sleeps inside their implementations.
@@ -29175,6 +31843,8 @@ async def main() -> None:
     _spawn_background_task(loss_defect_watch_loop(), "loss_defect_watch")
     _spawn_background_task(fbo_acceptance_watch_loop(), "fbo_acceptance_watch")
     _spawn_background_task(logistics_reminder_watch_loop(), "logistics_reminder_watch")
+    if FBO_BOOKING_ENABLED:
+        _spawn_background_task(fbo_slot_watch_loop(), "fbo_slot_watch")
     _spawn_background_task(daily_report_loop(), "daily_report")
     _spawn_background_task(trial_lifecycle_loop(), "demo_lifecycle")
     if SUBSCRIPTION_REMINDERS:
