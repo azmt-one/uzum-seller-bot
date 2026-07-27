@@ -4,6 +4,17 @@ from typing import Any
 from urllib.parse import urlencode
 
 
+OFFICIAL_REVIEW_LIST_PATH = "/seller/product-reviews"
+OFFICIAL_REVIEW_REPLY_PATH = "/seller/product-reviews/reply/create"
+OFFICIAL_REVIEW_FILTERS = {
+    "ALL",
+    "NEW",
+    "NO_REPLY",
+    "WITH_REPLY",
+    "PINNED",
+}
+
+
 REVIEW_ID_KEYS = (
     "id",
     "reviewId",
@@ -84,45 +95,27 @@ def review_list_candidates(
 
     query = urlencode(
         {
-            "rating": str(rating or "ALL"),
             "page": max(0, int(page)),
             "size": max(1, int(size)),
         }
     )
-    seller_value = str(seller_id if seller_id not in (None, "") else shop_id)
-    raw = [
-        f"/seller/{seller_value}/reviews?{query}",
-        f"/seller/{seller_value}/review?{query}",
-        f"/seller/shop/{int(shop_id)}/reviews?{query}",
-        f"/seller/shop/{int(shop_id)}/review?{query}",
-        (
-            "/seller/reviews?"
-            + urlencode(
-                {
-                    "sellerId": seller_value,
-                    "shopId": int(shop_id),
-                    "rating": str(rating or "ALL"),
-                    "page": max(0, int(page)),
-                    "size": max(1, int(size)),
-                }
-            )
-        ),
-        (
-            "/seller/review?"
-            + urlencode(
-                {
-                    "sellerId": seller_value,
-                    "shopId": int(shop_id),
-                    "rating": str(rating or "ALL"),
-                    "page": max(0, int(page)),
-                    "size": max(1, int(size)),
-                }
-            )
-        ),
-        f"/seller/shop/{int(shop_id)}/feedbacks?{query}",
-        f"/seller/shop/{int(shop_id)}/feedback?{query}",
-    ]
-    return list(dict.fromkeys(raw))
+    return [f"{OFFICIAL_REVIEW_LIST_PATH}?{query}"]
+
+
+def build_review_list_payload(
+    *,
+    shop_id: int,
+    review_filter: str = "ALL",
+) -> dict[str, Any]:
+    """Build the request body used by the current Uzum Seller cabinet."""
+
+    normalized_filter = str(review_filter or "ALL").strip().upper()
+    if normalized_filter not in OFFICIAL_REVIEW_FILTERS:
+        normalized_filter = "ALL"
+    return {
+        "shopIds": [int(shop_id)],
+        "filter": normalized_filter,
+    }
 
 
 def review_reply_candidates(
@@ -141,16 +134,7 @@ def review_reply_candidates(
                 review_id=review_id,
             )
         ]
-    seller_value = str(seller_id if seller_id not in (None, "") else shop_id)
-    raw = [
-        f"/seller/{seller_value}/reviews/{review_id}/reply",
-        f"/seller/{seller_value}/reviews/{review_id}/answer",
-        f"/seller/{seller_value}/review/{review_id}/reply",
-        f"/seller/{seller_value}/review/{review_id}/answer",
-        f"/seller/shop/{int(shop_id)}/reviews/{review_id}/reply",
-        f"/seller/shop/{int(shop_id)}/reviews/{review_id}/answer",
-    ]
-    return list(dict.fromkeys(raw))
+    return [OFFICIAL_REVIEW_REPLY_PATH]
 
 
 def _looks_like_review(value: Any) -> bool:
@@ -213,7 +197,22 @@ def build_review_reply_payload(
     shop_id: int | None = None,
     seller_id: int | str | None = None,
     include_ids: bool = False,
-) -> dict[str, Any]:
+    official: bool = True,
+) -> list[dict[str, Any]] | dict[str, Any]:
+    if official:
+        review_value: int | str
+        normalized_review_id = str(review_id or "").strip()
+        if normalized_review_id.isdigit():
+            review_value = int(normalized_review_id)
+        else:
+            review_value = normalized_review_id
+        return [
+            {
+                "reviewId": review_value,
+                "content": str(text),
+            }
+        ]
+
     payload: dict[str, Any] = {str(field or "text"): str(text)}
     if include_ids:
         if review_id:

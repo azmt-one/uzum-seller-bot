@@ -88,6 +88,7 @@ from uzum_finance import (
     supply_reminder_bucket,
 )
 from uzum_reviews import (
+    build_review_list_payload,
     build_review_reply_payload,
     extract_review_items,
     review_list_candidates,
@@ -15436,10 +15437,10 @@ async def dashboard(message: Message) -> None:
 
 
 # --- Отзывы покупателей ---
-# Официальный Seller OpenAPI не содержит методы отзывов. r28 читает и
-# публикует их через уже зашифрованную сессию служебного менеджера. Внутренние
-# пути кабинета можно переопределить переменными CABINET_REVIEWS_* без
-# изменения API-ключей магазинов.
+# Официальный Seller OpenAPI не содержит методы отзывов. Бот читает и
+# публикует их через уже зашифрованную сессию служебного менеджера, используя
+# те же запросы, что и текущий кабинет Uzum Seller. Переопределения ниже
+# оставлены только как аварийная совместимость, если кабинет снова изменится.
 CABINET_REVIEWS_ENABLED = (
     os.getenv("CABINET_REVIEWS_ENABLED", "1").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -15448,6 +15449,9 @@ CABINET_REVIEWS_LIST_PATH = os.getenv(
     "CABINET_REVIEWS_LIST_PATH",
     "",
 ).strip()
+CABINET_REVIEWS_LIST_METHOD = (
+    os.getenv("CABINET_REVIEWS_LIST_METHOD", "").strip().upper()
+)
 CABINET_REVIEWS_REPLY_PATH = os.getenv(
     "CABINET_REVIEWS_REPLY_PATH",
     "",
@@ -15473,7 +15477,6 @@ REVIEW_CHECK_INTERVAL_SECONDS = max(
     int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "600") or "600"),
 )
 
-_CABINET_REVIEW_PATH_CACHE: dict[int, str] = {}
 _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 
 
@@ -15916,40 +15919,33 @@ async def get_reviews_from_cabinet(
         rating=rating,
         configured_path=CABINET_REVIEWS_LIST_PATH,
     )
-    cached = _CABINET_REVIEW_PATH_CACHE.get(int(shop_id))
-    if cached:
-        formatted_cached = review_list_candidates(
+    request_method = CABINET_REVIEWS_LIST_METHOD or (
+        "GET" if CABINET_REVIEWS_LIST_PATH else "POST"
+    )
+    request_payload = None
+    if request_method not in {"GET", "HEAD"}:
+        request_payload = build_review_list_payload(
             shop_id=int(shop_id),
-            seller_id=seller_id,
-            page=page,
-            size=size,
-            rating=rating,
-            configured_path=cached,
-        )[0]
-        paths = [formatted_cached] + [
-            path for path in paths if path != formatted_cached
-        ]
+            review_filter=rating,
+        )
 
     last_error: str | None = None
     last_path: str | None = None
     for path in paths:
         last_path = path
         try:
-            payload = await cabinet.request("GET", path)
+            payload = await cabinet.request(
+                request_method,
+                path,
+                request_payload,
+            )
         except CabinetApiError as error:
             last_error = str(error)
-            if error.status in {404, 405}:
-                if cached and path == cached:
-                    _CABINET_REVIEW_PATH_CACHE.pop(int(shop_id), None)
-                continue
-            if error.status == 400 and not CABINET_REVIEWS_LIST_PATH:
-                continue
             return [], path, last_error, seller_id
         items, recognized = extract_review_items(payload)
         if not recognized:
             last_error = "review_response_unrecognized"
             continue
-        _CABINET_REVIEW_PATH_CACHE[int(shop_id)] = path
         return items, path, None, seller_id
     return [], last_path, last_error or "review_endpoint_not_found", seller_id
 
@@ -15997,6 +15993,7 @@ async def _send_cabinet_review_reply(
         shop_id=shop_id,
         seller_id=seller_id,
         include_ids=CABINET_REVIEWS_REPLY_INCLUDE_IDS,
+        official=not bool(CABINET_REVIEWS_REPLY_PATH),
     )
     paths = review_reply_candidates(
         shop_id=shop_id,
@@ -16006,11 +16003,16 @@ async def _send_cabinet_review_reply(
     )
     last_error: str | None = None
     last_path: str | None = None
+    request_method = (
+        CABINET_REVIEWS_REPLY_METHOD
+        if CABINET_REVIEWS_REPLY_PATH
+        else "POST"
+    )
     for path in paths:
         last_path = path
         try:
             await cabinet.request(
-                CABINET_REVIEWS_REPLY_METHOD,
+                request_method,
                 path,
                 payload,
             )
@@ -33978,7 +33980,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r31-shop-upsert-fix"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r32-reviews-api-fix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -34838,21 +34840,21 @@ async def main() -> None:
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
     logging.info(
-        "CONNECTION_CHOICE_R31_LOADED: api=True full_requires_personal_api=True "
+        "CONNECTION_CHOICE_R32_LOADED: api=True full_requires_personal_api=True "
         "manager_enabled=%s service_phone=%s manager_session=%s approval_required=True",
         STAFF_CONNECT_ENABLED,
         bool(FBO_SERVICE_PHONE),
         bool(fbo_cabinet_session_info().get("configured")),
     )
     logging.info(
-        "FBO_SLOT_BOOKING_R31_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
+        "FBO_SLOT_BOOKING_R32_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
         FBO_BOOKING_ENABLED,
         FBO_BOOKING_LIVE_ENABLED,
         bool(fbo_cabinet_session_info().get("configured")),
         FBO_SLOT_CHECK_INTERVAL_SECONDS,
     )
     logging.info(
-        "CABINET_REVIEWS_R31_LOADED: enabled=%s notifications=%s "
+        "CABINET_REVIEWS_R32_LOADED: enabled=%s notifications=%s "
         "manager_session=%s confirmation_required=True interval=%ss",
         CABINET_REVIEWS_ENABLED,
         REVIEW_NOTIFICATIONS,
