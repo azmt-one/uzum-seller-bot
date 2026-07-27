@@ -8176,16 +8176,47 @@ def _upsert_connected_shop(
     if shop_id is None:
         raise ValueError("Shop ID is missing")
     title = _shop_title_from_obj(shop_obj, shop_id)
+    updated_at = _dt_to_db(_utc_now()) or ""
+    raw_json = json.dumps(shop_obj, ensure_ascii=False, default=str)
     with db.connect() as conn:
-        conn.execute(
+        existing = conn.execute(
             """
-            INSERT INTO shops (telegram_id, shop_id, title)
-            VALUES (?, ?, ?)
-            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
-                title = excluded.title
+            SELECT 1
+            FROM shops
+            WHERE telegram_id = ? AND shop_id = ?
             """,
-            (int(telegram_id), int(shop_id), title),
-        )
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+        if existing is not None:
+            conn.execute(
+                """
+                UPDATE shops
+                SET title = ?, updated_at = ?
+                WHERE telegram_id = ? AND shop_id = ?
+                """,
+                (
+                    title,
+                    updated_at,
+                    int(telegram_id),
+                    int(shop_id),
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO shops (
+                    telegram_id, shop_id, title, raw_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    int(telegram_id),
+                    int(shop_id),
+                    title,
+                    raw_json,
+                    updated_at,
+                ),
+            )
         conn.execute(
             """
             UPDATE users
@@ -8195,7 +8226,7 @@ def _upsert_connected_shop(
             """,
             (
                 int(shop_id),
-                _dt_to_db(_utc_now()) or "",
+                updated_at,
                 int(telegram_id),
             ),
         )
@@ -8465,6 +8496,21 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                     f"2. Дайте номеру <code>{escape(FBO_SERVICE_PHONE)}</code> роль «Менеджер».\n"
                     "3. После этого отправьте Shop ID ещё раз."
                 )
+            await message.answer(text, reply_markup=menu_for_message(message))
+            return
+        if isinstance(e, sqlite3.Error):
+            logging.exception(
+                "Full connection storage failed user=%s shop=%s",
+                telegram_id,
+                shop_id,
+            )
+            text = (
+                "⚠️ Ulanishni saqlab bo‘lmadi. Ma’lumotlaringiz va API-kalitingiz "
+                "o‘zgarmadi. Administrator xatoni loglarda ko‘radi."
+                if lang == "uz"
+                else "⚠️ Не удалось сохранить полное подключение. Ваши данные "
+                "и API-ключ не изменены. Администратор увидит ошибку в логах."
+            )
             await message.answer(text, reply_markup=menu_for_message(message))
             return
         await send_api_error(message, e)
@@ -33932,7 +33978,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r30-full-connection"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r31-shop-upsert-fix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -34792,21 +34838,21 @@ async def main() -> None:
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
     logging.info(
-        "CONNECTION_CHOICE_R30_LOADED: api=True full_requires_personal_api=True "
+        "CONNECTION_CHOICE_R31_LOADED: api=True full_requires_personal_api=True "
         "manager_enabled=%s service_phone=%s manager_session=%s approval_required=True",
         STAFF_CONNECT_ENABLED,
         bool(FBO_SERVICE_PHONE),
         bool(fbo_cabinet_session_info().get("configured")),
     )
     logging.info(
-        "FBO_SLOT_BOOKING_R30_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
+        "FBO_SLOT_BOOKING_R31_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
         FBO_BOOKING_ENABLED,
         FBO_BOOKING_LIVE_ENABLED,
         bool(fbo_cabinet_session_info().get("configured")),
         FBO_SLOT_CHECK_INTERVAL_SECONDS,
     )
     logging.info(
-        "CABINET_REVIEWS_R30_LOADED: enabled=%s notifications=%s "
+        "CABINET_REVIEWS_R31_LOADED: enabled=%s notifications=%s "
         "manager_session=%s confirmation_required=True interval=%ss",
         CABINET_REVIEWS_ENABLED,
         REVIEW_NOTIFICATIONS,
