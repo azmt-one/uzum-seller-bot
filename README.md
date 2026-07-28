@@ -1,4 +1,4 @@
-# Seller.pro.uz r36
+# Seller.pro.uz r37
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -20,6 +20,13 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r37 FBS order watcher
+
+- the background FBS order request now uses the documented safe page size of 50;
+- pagination stops against the same limit, preventing repeated
+  `illegal-argument-001` responses for every connected shop;
+- a release regression test prevents the watcher from returning to size 100.
 
 ## r36 menu categories
 
@@ -71,7 +78,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R36.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R37.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:
