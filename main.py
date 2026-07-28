@@ -8,15 +8,16 @@ import json
 import logging
 import math
 import os
+import random
 import sqlite3
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
-import zipfile
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from html import escape
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -29,7 +30,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message, ReplyKeyboardMarkup
 from dotenv import load_dotenv
-from openpyxl import Workbook, load_workbook
+from openpyxl import Workbook
 from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.formatting.rule import CellIsRule, ColorScaleRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -94,6 +95,31 @@ from uzum_reviews import (
     review_list_candidates,
     review_reply_candidates,
 )
+from app.access_control import AccessControl
+from app.analytics import product_metrics_snapshot, record_event
+from app.artifacts import (
+    artifact_path,
+    enforce_private_file,
+    private_artifact_workspace,
+)
+from app.metrics import ApiMetrics
+from app.observability import BackgroundSupervisor, persist_worker_state
+from app.release_r34 import (
+    apply_release_migrations,
+    consume_confirmation,
+    create_web_nonce,
+    durable_fbs_snapshot,
+    issue_confirmation,
+    loss_event_revision_key,
+)
+from app.request_scheduler import PriorityRequestScheduler, request_priority
+from app.security import (
+    classify_client_error,
+    excel_safe_data,
+    excel_safe_text,
+    log_exception_with_id,
+    redact_sensitive,
+)
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
 NAVY = "17365D"
@@ -108,6 +134,28 @@ LIGHT_RED = "FCE4D6"
 GRAY = "F2F2F2"
 WHITE = "FFFFFF"
 THIN_GRAY = Side(style="thin", color="D9E1F2")
+
+
+def schema_once(function: Any) -> Any:
+    """Run one schema initializer once per process, retrying after failure."""
+
+    completed = False
+    lock = threading.Lock()
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        nonlocal completed
+        if completed:
+            return None
+        with lock:
+            if completed:
+                return None
+            result = function(*args, **kwargs)
+            completed = True
+            return result
+
+    wrapper.__name__ = getattr(function, "__name__", "schema_initializer")
+    wrapper.__doc__ = getattr(function, "__doc__", None)
+    return wrapper
 
 
 def _t(lang: str, ru: str, uz: str) -> str:
@@ -730,6 +778,10 @@ def build_premium_workbook(
 ) -> Path:
     """Build a plain management workbook without decorative charts or cards."""
 
+    # Keep the builder safe when it is reused as a standalone report function.
+    from app.security import excel_safe_data
+
+    payload = excel_safe_data(payload)
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)
     uz = normalize_lang(lang) == "uz"
@@ -1155,7 +1207,28 @@ DB_PATH = (
     or "bot.db"
 )
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "").strip()
+ENCRYPTION_KEYS = os.getenv("ENCRYPTION_KEYS", "").strip() or ENCRYPTION_KEY
+SELLER_ENCRYPTION_KEYS = (
+    os.getenv("SELLER_ENCRYPTION_KEYS", "").strip() or ENCRYPTION_KEYS
+)
+MANAGER_ENCRYPTION_KEYS = (
+    os.getenv("MANAGER_ENCRYPTION_KEYS", "").strip() or ENCRYPTION_KEYS
+)
+PROFILE_ENCRYPTION_KEYS = (
+    os.getenv("PROFILE_ENCRYPTION_KEYS", "").strip() or ENCRYPTION_KEYS
+)
 ORDER_CHECK_INTERVAL_SECONDS = int(os.getenv("ORDER_CHECK_INTERVAL_SECONDS", "900") or "900")
+FBS_ORDER_WATCH_PAGES = max(
+    1,
+    min(10, int(os.getenv("FBS_ORDER_WATCH_PAGES", "3") or "3")),
+)
+FBS_INITIAL_LOOKBACK_MINUTES = max(
+    0,
+    min(
+        1440,
+        int(os.getenv("FBS_INITIAL_LOOKBACK_MINUTES", "60") or "60"),
+    ),
+)
 NEW_ORDER_NOTIFICATIONS = (
     os.getenv("NEW_ORDER_NOTIFICATIONS", "0").strip().lower()
     not in {"0", "false", "no", "off"}
@@ -1267,15 +1340,31 @@ FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS = max(
     ),
 )
 
-# Uzum периодически отвечает 429, если несколько фоновых задач одновременно
-# листают продажи, остатки и поставки. Этот ограничитель действует на все
-# экземпляры UzumClient внутри main.py: запросы стартуют с безопасным интервалом,
-# а после 429 весь бот выдерживает общий cooldown и повторяет запрос.
-_ORIGINAL_UZUM_REQUEST = UzumClient._request
-_UZUM_API_GATE_LOCK: asyncio.Lock | None = None
-_UZUM_API_GATE_LOOP: Any = None
-_UZUM_API_LAST_REQUEST_AT = 0.0
-_UZUM_API_COOLDOWN_UNTIL = 0.0
+# Узум периодически отвечает 429. В r34 запросы распределяются по отпечатку
+# API-ключа и приоритету: действие пользователя не стоит за глубоким фоновым
+# отчётом другого магазина.
+_UZUM_API_SCHEDULER = PriorityRequestScheduler(
+    min_interval=UZUM_API_MIN_INTERVAL_SECONDS,
+    max_concurrent=max(
+        1,
+        min(32, int(os.getenv("UZUM_API_MAX_CONCURRENT", "8") or "8")),
+    ),
+)
+_UZUM_API_METRICS = ApiMetrics(
+    max_samples=max(
+        1000,
+        int(os.getenv("UZUM_API_METRICS_MAX_SAMPLES", "20000") or "20000"),
+    )
+)
+_USER_OPERATION_METRICS = ApiMetrics(
+    max_samples=max(
+        1000,
+        int(
+            os.getenv("USER_OPERATION_METRICS_MAX_SAMPLES", "20000")
+            or "20000"
+        ),
+    )
+)
 
 
 def _is_uzum_rate_limit_error(error: BaseException) -> bool:
@@ -1308,35 +1397,10 @@ WATCHER_ACCESS_ERROR_LOG_INTERVAL_SECONDS = max(
 )
 
 
-def _uzum_api_gate_lock() -> asyncio.Lock:
-    global _UZUM_API_GATE_LOCK, _UZUM_API_GATE_LOOP
-    loop = asyncio.get_running_loop()
-    if _UZUM_API_GATE_LOCK is None or _UZUM_API_GATE_LOOP is not loop:
-        _UZUM_API_GATE_LOCK = asyncio.Lock()
-        _UZUM_API_GATE_LOOP = loop
-    return _UZUM_API_GATE_LOCK
-
-
-async def _wait_for_uzum_api_slot() -> None:
-    global _UZUM_API_LAST_REQUEST_AT
-    async with _uzum_api_gate_lock():
-        now = time.monotonic()
-        wait_for = max(
-            0.0,
-            _UZUM_API_COOLDOWN_UNTIL - now,
-            UZUM_API_MIN_INTERVAL_SECONDS - (now - _UZUM_API_LAST_REQUEST_AT),
-        )
-        if wait_for > 0:
-            await asyncio.sleep(wait_for)
-        _UZUM_API_LAST_REQUEST_AT = time.monotonic()
-
-
-def _set_uzum_api_cooldown(delay_seconds: float) -> None:
-    global _UZUM_API_COOLDOWN_UNTIL
-    _UZUM_API_COOLDOWN_UNTIL = max(
-        _UZUM_API_COOLDOWN_UNTIL,
-        time.monotonic() + max(0.0, float(delay_seconds)),
-    )
+def _uzum_request_token_key(client: UzumClient) -> str:
+    headers = getattr(client, "headers", {}) or {}
+    authorization = str(headers.get("Authorization") or "")
+    return _UZUM_API_SCHEDULER.token_key(authorization)
 
 
 async def _rate_limited_uzum_request(
@@ -1345,30 +1409,59 @@ async def _rate_limited_uzum_request(
     path: str,
     **kwargs: Any,
 ) -> Any:
+    token_key = _uzum_request_token_key(client)
+    priority = request_priority(path)
     for attempt in range(UZUM_API_429_RETRIES + 1):
-        await _wait_for_uzum_api_slot()
+        queued_at = time.monotonic()
+        await _UZUM_API_SCHEDULER.wait(token_key, priority=priority)
+        queue_wait_ms = (time.monotonic() - queued_at) * 1000
+        started_at = time.monotonic()
         try:
-            return await _ORIGINAL_UZUM_REQUEST(client, method, path, **kwargs)
+            async with _UZUM_API_SCHEDULER.semaphore():
+                result = await client._request_transport(method, path, **kwargs)
+            _UZUM_API_METRICS.record(
+                path=path,
+                status=200,
+                duration_ms=(time.monotonic() - started_at) * 1000,
+                queue_wait_ms=queue_wait_ms,
+                priority=priority,
+            )
+            return result
         except Exception as error:
+            _UZUM_API_METRICS.record(
+                path=path,
+                status=int(getattr(error, "status", 0) or 0),
+                duration_ms=(time.monotonic() - started_at) * 1000,
+                queue_wait_ms=queue_wait_ms,
+                priority=priority,
+            )
             if not _is_uzum_rate_limit_error(error):
                 raise
-            delay = min(
+            retry_after = float(getattr(error, "retry_after", 0) or 0)
+            delay = max(
+                retry_after,
+                min(
                 UZUM_API_429_MAX_DELAY_SECONDS,
                 UZUM_API_429_BASE_DELAY_SECONDS * (2 ** attempt),
+                ),
             )
-            _set_uzum_api_cooldown(delay)
+            delay = min(
+                UZUM_API_429_MAX_DELAY_SECONDS,
+                delay + random.uniform(0.0, min(2.0, delay * 0.15)),
+            )
+            _UZUM_API_SCHEDULER.cooldown(token_key, delay)
             safe_path = str(path).split("?", 1)[0][:120]
             if attempt >= UZUM_API_429_RETRIES:
                 logging.warning(
                     "Uzum API 429: retries exhausted method=%s path=%s; "
-                    "global cooldown %.0fs remains active",
+                    "token cooldown %.1fs remains active",
                     method,
                     safe_path,
                     delay,
                 )
                 raise
             logging.warning(
-                "Uzum API 429: retry %s/%s in %.0fs method=%s path=%s",
+                "Uzum API 429: retry %s/%s in %.1fs method=%s path=%s",
                 attempt + 1,
                 UZUM_API_429_RETRIES,
                 delay,
@@ -1378,7 +1471,7 @@ async def _rate_limited_uzum_request(
     raise RuntimeError("Unreachable Uzum API retry state")
 
 
-UzumClient._request = _rate_limited_uzum_request
+UzumClient.configure_request_policy(_rate_limited_uzum_request)
 
 
 def _log_watcher_api_failure(
@@ -1458,6 +1551,11 @@ VIDEO_INSTRUCTION_URL = os.getenv("VIDEO_INSTRUCTION_URL", "https://t.me/uzum_as
 # WEB_SYNC_SECRET должен полностью совпадать с BOT_SYNC_SECRET на сайте.
 WEB_APP_URL = os.getenv("WEB_APP_URL", "").strip().rstrip("/")
 WEB_SYNC_SECRET = os.getenv("WEB_SYNC_SECRET", "").strip()
+WEB_ALLOWED_ORIGINS = {
+    value.strip().rstrip("/")
+    for value in os.getenv("WEB_ALLOWED_ORIGINS", WEB_APP_URL).split(",")
+    if value.strip()
+}
 WEB_SYNC_TIMEOUT_SECONDS = max(5, min(60, int(os.getenv("WEB_SYNC_TIMEOUT_SECONDS", "25") or "25")))
 
 # Два уровня подключения магазина:
@@ -1487,10 +1585,19 @@ FBO_BOOKING_ENABLED = (
     os.getenv("FBO_BOOKING_ENABLED", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
 )
-FBO_BOOKING_LIVE_ENABLED = (
+_FBO_BOOKING_LIVE_REQUESTED = (
     os.getenv("FBO_BOOKING_LIVE_ENABLED", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
 )
+FBO_BOOKING_LIVE_ENABLED = (
+    _FBO_BOOKING_LIVE_REQUESTED
+    and os.getenv("FBO_BOOKING_LIVE_ACK", "").strip()
+    == "R34-I-ACCEPT-LIVE-BOOKING-RISK"
+)
+if _FBO_BOOKING_LIVE_REQUESTED and not FBO_BOOKING_LIVE_ENABLED:
+    logging.warning(
+        "FBO live booking request ignored: R34 safety acknowledgement is absent"
+    )
 FBO_CABINET_BASE_URL = os.getenv(
     "FBO_CABINET_BASE_URL",
     "https://api-seller.uzum.uz/api",
@@ -1556,33 +1663,6 @@ BARCODE_MAX_SKUS = min(100, max(1, int(os.getenv("BARCODE_MAX_SKUS", "100") or "
 BARCODE_MAX_AMOUNT_PER_SKU = 100
 # Дополнительный безопасный лимит, чтобы PDF не получился слишком большим для Telegram.
 BARCODE_MAX_TOTAL_LABELS = min(5000, max(1, int(os.getenv("BARCODE_MAX_TOTAL_LABELS", "1000") or "1000")))
-COST_IMPORT_MAX_FILE_BYTES = max(
-    1_048_576,
-    min(
-        20 * 1_048_576,
-        int(
-            os.getenv("COST_IMPORT_MAX_FILE_BYTES", str(5 * 1_048_576))
-            or str(5 * 1_048_576)
-        ),
-    ),
-)
-COST_IMPORT_MAX_UNCOMPRESSED_BYTES = max(
-    COST_IMPORT_MAX_FILE_BYTES,
-    min(
-        100 * 1_048_576,
-        int(
-            os.getenv(
-                "COST_IMPORT_MAX_UNCOMPRESSED_BYTES",
-                str(50 * 1_048_576),
-            )
-            or str(50 * 1_048_576)
-        ),
-    ),
-)
-COST_IMPORT_MAX_ROWS = max(
-    100,
-    min(50_000, int(os.getenv("COST_IMPORT_MAX_ROWS", "10000") or "10000")),
-)
 MAX_CONCURRENT_USER_HANDLERS = max(
     5,
     min(
@@ -1590,16 +1670,6 @@ MAX_CONCURRENT_USER_HANDLERS = max(
         int(os.getenv("MAX_CONCURRENT_USER_HANDLERS", "40") or "40"),
     ),
 )
-
-# Администраторы. Владельцы имеют полный доступ, менеджеры — без выгрузки базы.
-BUILTIN_OWNER_IDS: set[int] = {
-    445354240,
-    938965878,
-}
-BUILTIN_MANAGER_IDS: set[int] = {
-    8046815224,
-}
-
 
 def _parse_telegram_ids(*keys: str) -> set[int]:
     """Read Telegram IDs from BotHost variables despite spaces/quotes/newlines."""
@@ -1616,21 +1686,34 @@ def _parse_telegram_ids(*keys: str) -> set[int]:
     return ids
 
 
-OWNER_IDS = BUILTIN_OWNER_IDS | _parse_telegram_ids(
+OWNER_IDS = _parse_telegram_ids(
     "OWNER_IDS",
     "OWNER_TELEGRAM_ID",
     "OWNER_ID",
 )
+SECURITY_IDS = _parse_telegram_ids("SECURITY_IDS")
+BILLING_IDS = _parse_telegram_ids("BILLING_IDS")
+OPERATIONS_IDS = _parse_telegram_ids(
+    "OPERATIONS_IDS",
+    "MANAGER_IDS",
+    "ADMIN_IDS",
+)
+SUPPORT_IDS = _parse_telegram_ids("SUPPORT_IDS")
 ADMIN_IDS = (
     OWNER_IDS
-    | BUILTIN_MANAGER_IDS
-    | _parse_telegram_ids("ADMIN_IDS", "MANAGER_IDS")
+    | SECURITY_IDS
+    | BILLING_IDS
+    | OPERATIONS_IDS
+    | SUPPORT_IDS
 )
 MANAGER_IDS = ADMIN_IDS - OWNER_IDS
 logging.info(
-    "ADMIN_ROLES_LOADED owners=%s managers=%s",
+    "ADMIN_ROLES_LOADED owners=%s security=%s billing=%s operations=%s support=%s",
     sorted(OWNER_IDS),
-    sorted(MANAGER_IDS),
+    sorted(SECURITY_IDS),
+    sorted(BILLING_IDS),
+    sorted(OPERATIONS_IDS),
+    sorted(SUPPORT_IDS),
 )
 
 if not TELEGRAM_BOT_TOKEN:
@@ -1647,19 +1730,6 @@ SQLITE_WAL = (
     os.getenv("SQLITE_WAL", "1").strip().lower()
     not in {"0", "false", "no", "off"}
 )
-_ORIGINAL_DB_CONNECT = db.connect
-
-
-def _db_connect_release_safe():
-    conn = _ORIGINAL_DB_CONNECT()
-    try:
-        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-    except Exception:
-        pass
-    return conn
-
-
-db.connect = _db_connect_release_safe  # type: ignore[method-assign]
 if SQLITE_WAL:
     try:
         with db.connect() as _conn:
@@ -1667,7 +1737,50 @@ if SQLITE_WAL:
             _conn.execute("PRAGMA synchronous=NORMAL")
     except Exception:
         logging.exception("SQLite WAL could not be enabled; continuing with default mode")
-cipher = TokenCipher(ENCRYPTION_KEY)
+cipher = TokenCipher(SELLER_ENCRYPTION_KEYS)
+manager_cipher = TokenCipher(MANAGER_ENCRYPTION_KEYS)
+profile_cipher = TokenCipher(PROFILE_ENCRYPTION_KEYS)
+_applied_release_migrations = apply_release_migrations(db.connect)
+access_control = AccessControl(db.connect)
+if _applied_release_migrations:
+    logging.info(
+        "DATABASE_MIGRATIONS_APPLIED versions=%s",
+        _applied_release_migrations,
+    )
+
+
+def track_product_event(
+    telegram_id: int,
+    event_name: str,
+    *,
+    shop_id: int | None = None,
+    properties: dict[str, Any] | None = None,
+    first_value: bool = False,
+) -> None:
+    """Analytics must never block the client action it describes."""
+
+    try:
+        event_properties = dict(properties or {})
+        event_properties.setdefault(
+            "access_level",
+            subscription_access_level(int(telegram_id)),
+        )
+        record_event(
+            db.connect,
+            telegram_id=int(telegram_id),
+            shop_id=shop_id,
+            event_name=event_name,
+            properties=event_properties,
+            first_value=first_value,
+        )
+    except Exception:
+        logging.exception(
+            "Product analytics write failed event=%s user=%s shop=%s",
+            event_name,
+            telegram_id,
+            shop_id,
+        )
+
 
 bot = Bot(
     TELEGRAM_BOT_TOKEN,
@@ -1707,17 +1820,36 @@ def _fmt_dt(value: Any) -> str:
 
 
 def is_admin(telegram_id: int | None) -> bool:
-    if telegram_id is None:
-        return False
-    return int(telegram_id) in ADMIN_IDS
+    return bool(
+        telegram_id is not None
+        and access_control.has(int(telegram_id), "users.view")
+    )
 
 
 def is_owner(telegram_id: int | None) -> bool:
-    if telegram_id is None:
-        return False
-    return int(telegram_id) in OWNER_IDS
+    return access_control.is_owner(telegram_id)
 
 
+def has_admin_permission(
+    telegram_id: int | None,
+    permission: str,
+) -> bool:
+    return access_control.has(telegram_id, permission)
+
+
+def all_admin_ids() -> set[int]:
+    return access_control.all_staff_ids()
+
+
+def all_owner_ids() -> set[int]:
+    return {
+        telegram_id
+        for telegram_id in all_admin_ids()
+        if access_control.is_owner(telegram_id)
+    }
+
+
+@schema_once
 def init_subscription_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -2300,58 +2432,8 @@ def mark_trial_notice_sent(telegram_id: int, notice: str) -> None:
         conn.commit()
 
 
-def subscription_status_text(telegram_id: int) -> str:
-    row = ensure_subscription(telegram_id)
-    if is_admin(telegram_id):
-        return "👑 Админ-доступ: без ограничений"
-    if int(row.get("blocked") or 0) == 1:
-        return "⛔ Пользователь заблокирован"
-    now = _utc_now()
-    trial_until = _dt_from_db(row.get("trial_until"))
-    paid_until = _dt_from_db(row.get("subscription_until"))
-    until = subscription_active_until(row)
-    if until and until > now:
-        if paid_until and paid_until == until:
-            return f"✅ Подписка активна до {_fmt_dt(paid_until)}"
-        return f"🎁 Бесплатный демо-доступ активен до {_fmt_dt(trial_until)}"
-    return "⛔ Подписка закончилась"
 
 
-def subscription_full_text(telegram_id: int) -> str:
-    row = ensure_subscription(telegram_id)
-    status = subscription_status_text(telegram_id)
-
-    if is_admin(telegram_id):
-        return (
-            "💎 <b>Моя подписка</b>\n\n"
-            f"Telegram ID: <code>{telegram_id}</code>\n"
-            f"Статус: {status}\n\n"
-            "Демо и дата оплаты для администратора не важны — доступ всегда открыт.\n\n"
-            "Команды администратора:\n"
-            "• <code>/users</code> — пользователи\n"
-            "• <code>/renewals</code> — очередь продлений и черновики\n"
-            "• <code>/extend ID 30</code> — продлить доступ\n"
-            "• <code>/block ID</code> — заблокировать\n"
-            "• <code>/unblock ID</code> — разблокировать\n"
-            "• <code>/paid ID сумма дни</code> — записать оплату\n"
-            "• <code>/payments</code> — история оплат\n"
-            "• <code>/backup_db</code> — скачать базу"
-        )
-
-    return (
-        "💎 <b>Моя подписка</b>\n\n"
-        f"Telegram ID: <code>{telegram_id}</code>\n"
-        f"Статус: {status}\n"
-        f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
-        f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
-        "Тарифы:\n"
-        f"<b>{escape(SUBSCRIPTION_PLANS_TEXT)}</b>\n\n"
-        f"{escape(PAYMENT_TEXT)}\n\n"
-        "История оплат: <code>/my_payments</code>\n"
-        "Поддержка: <code>/support</code>\n"
-        "Заменить API-ключ: <code>/reconnect</code>\n"
-        "Удалить API-ключ: <code>/disconnect</code>"
-    )
 
 
 async def require_active_subscription(message: Message, telegram_id: int | None = None) -> bool:
@@ -2360,7 +2442,7 @@ async def require_active_subscription(message: Message, telegram_id: int | None 
     ensure_subscription(int(telegram_id))
     if has_active_subscription(int(telegram_id)):
         return True
-    await message.answer(
+    await answer_message(message, 
         tr_user(int(telegram_id), "access_limited"),
         reply_markup=menu_for_message(message),
     )
@@ -2386,7 +2468,7 @@ async def require_premium_subscription(
     if level == "trial":
         await send_trial_premium_locked(message, telegram_id)
         return False
-    await message.answer(
+    await answer_message(message, 
         tr_user(telegram_id, "access_limited"),
         reply_markup=menu_for_message(message),
     )
@@ -2503,6 +2585,7 @@ def set_blocked(telegram_id: int, blocked: bool) -> None:
 
 
 
+@schema_once
 def init_business_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -2521,6 +2604,7 @@ def init_business_tables() -> None:
         conn.commit()
 
 
+@schema_once
 def init_subscription_automation_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -2562,6 +2646,7 @@ def init_subscription_automation_tables() -> None:
         conn.commit()
 
 
+@schema_once
 def init_payment_request_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -2945,6 +3030,7 @@ def payment_request_caption(row: dict[str, Any]) -> str:
 
 
 # --- Юнит-экономика / себестоимость SKU ---
+@schema_once
 def init_unit_economy_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -3565,6 +3651,7 @@ def list_blocked_users(limit: int = 50) -> list[dict[str, Any]]:
 
 
 
+@schema_once
 def init_staff_connect_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -3622,6 +3709,7 @@ CONNECTION_MODE_MANAGER = "manager"
 CONNECTION_MODES = {CONNECTION_MODE_API, CONNECTION_MODE_MANAGER}
 
 
+@schema_once
 def init_connection_mode_tables() -> None:
     """Create durable connection-mode and manager-approval tables.
 
@@ -3790,8 +3878,8 @@ def get_shop_connection_mode(telegram_id: int, shop_id: int | None) -> str | Non
             for item in (db.list_shops(int(telegram_id)) or [])
         ):
             return CONNECTION_MODE_API
-    except Exception:
-        pass
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     return None
 
 
@@ -3990,6 +4078,7 @@ FBO_SLOT_UPDATE_FIELDS = {
 }
 
 
+@schema_once
 def init_fbo_booking_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -4091,8 +4180,8 @@ def _save_fbo_cabinet_tokens(access_token: str, refresh_token: str) -> None:
                 last_error = NULL
             """,
             (
-                cipher.encrypt(access_token),
-                cipher.encrypt(refresh_token),
+                manager_cipher.encrypt(access_token),
+                manager_cipher.encrypt(refresh_token),
                 now_text,
                 now_text,
             ),
@@ -4130,8 +4219,8 @@ def _load_fbo_cabinet_tokens() -> tuple[str, str] | None:
     if not row:
         return None
     try:
-        access_token = cipher.decrypt(row["access_token_encrypted"])
-        refresh_token = cipher.decrypt(row["refresh_token_encrypted"])
+        access_token = manager_cipher.decrypt(row["access_token_encrypted"])
+        refresh_token = manager_cipher.decrypt(row["refresh_token_encrypted"])
     except Exception:
         logging.exception("FBO cabinet session could not be decrypted")
         return None
@@ -4474,6 +4563,7 @@ FINANCE_SETTING_FIELDS = {
 }
 
 
+@schema_once
 def init_product_value_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -5300,17 +5390,24 @@ def record_loss_defect_events(
         return
     init_product_value_tables()
     detected_at = _dt_to_db(_utc_now()) or ""
+    versioned: list[tuple[str, dict[str, Any]]] = []
+    for item in changes:
+        sku_key = str(item.get("sku_key") or "unknown")
+        event_key = loss_event_revision_key(
+            db.connect,
+            telegram_id=telegram_id,
+            shop_id=shop_id,
+            sku_key=sku_key,
+            missing_qty=max(0, int(item.get("missing_qty") or 0)),
+            defected_qty=max(0, int(item.get("defected_qty") or 0)),
+        )
+        if event_key is not None:
+            versioned.append((event_key, item))
+    if not versioned:
+        return
     with db.connect() as conn:
-        for item in changes:
+        for event_key, item in versioned:
             sku_key = str(item.get("sku_key") or "unknown")
-            event_source = "|".join(
-                (
-                    sku_key,
-                    str(max(0, int(item.get("missing_qty") or 0))),
-                    str(max(0, int(item.get("defected_qty") or 0))),
-                )
-            )
-            event_key = hashlib.sha256(event_source.encode("utf-8")).hexdigest()
             conn.execute(
                 """
                 INSERT OR IGNORE INTO loss_defect_events (
@@ -5573,6 +5670,7 @@ CLAIM_PROFILE_FIELDS = (
 )
 
 
+@schema_once
 def init_claim_profile_tables() -> None:
     """Create encrypted seller-details storage without exposing fields in SQLite."""
     with db.connect() as conn:
@@ -5603,7 +5701,7 @@ def get_claim_profile(telegram_id: int) -> dict[str, str]:
         return {}
     try:
         encrypted = row["data_encrypted"] if hasattr(row, "keys") else row[0]
-        decoded = json.loads(cipher.decrypt(str(encrypted)))
+        decoded = json.loads(profile_cipher.decrypt(str(encrypted)))
     except Exception:
         logging.warning(
             "Claim profile could not be decrypted user=%s; profile must be entered again",
@@ -5630,7 +5728,9 @@ def save_claim_profile(telegram_id: int, profile: dict[str, Any]) -> None:
     }
     if not claim_profile_complete(normalized):
         raise ValueError("claim profile is incomplete")
-    encrypted = cipher.encrypt(json.dumps(normalized, ensure_ascii=False))
+    encrypted = profile_cipher.encrypt(
+        json.dumps(normalized, ensure_ascii=False)
+    )
     now_text = _dt_to_db(_utc_now()) or ""
     init_claim_profile_tables()
     with db.connect() as conn:
@@ -5670,12 +5770,25 @@ _fbo_session_imported = _import_fbo_cabinet_session_from_env(
 )
 if _fbo_session_imported:
     logging.info("FBO_CABINET_SESSION_IMPORTED: encrypted manager session stored")
+if FBO_CABINET_ACCESS_TOKEN or FBO_CABINET_REFRESH_TOKEN:
+    # The encrypted database copy is the runtime source after bootstrap.
+    # BotHost must still remove these variables from its saved configuration;
+    # clearing the process environment prevents accidental child-process use.
+    os.environ.pop("FBO_CABINET_ACCESS_TOKEN", None)
+    os.environ.pop("FBO_CABINET_REFRESH_TOKEN", None)
+    FBO_CABINET_ACCESS_TOKEN = ""
+    FBO_CABINET_REFRESH_TOKEN = ""
+    logging.warning(
+        "FBO_CABINET_BOOTSTRAP_CLEARED_FROM_PROCESS: remove plaintext "
+        "bootstrap token variables from BotHost after verifying the session"
+    )
 
 # --- Языки интерфейса ---
 # Основной код отчётов остаётся совместимым с русскими командами, но клиент может выбрать язык меню и основных экранов.
 SUPPORTED_LANGUAGES = {"ru", "uz"}
 
 
+@schema_once
 def init_language_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -5747,9 +5860,9 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_ru": "🇷🇺 Русский",
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Админ-панель доступна только владельцу бота.",
-        "access_limited": "⛔ <b>Доступ ограничен</b>\n\nБесплатный демо-доступ или подписка закончились.\nВаше подключение Uzum и настройки сохранены — после оплаты всё снова заработает.\n\nПроверить подписку: <code>/my_subscription</code>\nВыбрать тариф: <code>/subscribe</code>",
-        "connect_first": "Сначала подключите магазин и выберите способ: <code>/connect</code>",
-        "connection_deleted": "✅ Подключение Uzum удалено. Можно подключить заново через <code>/connect</code>.",
+        "access_limited": "⛔ <b>Доступ ограничен</b>\n\nБесплатный демо-доступ или подписка закончились.\nВаше подключение Uzum и настройки сохранены — после оплаты всё снова заработает.\n\nВыберите тариф кнопкой ниже. Статус и историю можно открыть через <b>☰ Ещё → 💎 Подписка</b>.",
+        "connect_first": "Сначала откройте <b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b> и выберите способ подключения.",
+        "connection_deleted": "✅ Подключение Uzum удалено. Подключить его заново можно через <b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
         "token_instruction_title": "🔑 <b>Где взять Uzum Seller API-ключ</b>",
         "support_title": "🆘 <b>Поддержка</b>",
         "security_title": "🔐 <b>Безопасность API-ключа</b>",
@@ -5765,9 +5878,9 @@ I18N: dict[str, dict[str, str]] = {
         "language_button_ru": "🇷🇺 Русский",
         "language_button_uz": "🇺🇿 O‘zbekcha",
         "admin_only": "⛔ Admin panel faqat bot egasi uchun.",
-        "access_limited": "⛔ <b>Kirish cheklangan</b>\n\nBepul demo-kirish yoki obuna muddati tugagan.\nUzum ulanishi va sozlamalaringiz saqlangan — to‘lovdan keyin hammasi yana ishlaydi.\n\nObunani tekshirish: <code>/my_subscription</code>\nTarifni tanlash: <code>/subscribe</code>",
-        "connect_first": "Avval do‘konni ulang va usulni tanlang: <code>/connect</code>",
-        "connection_deleted": "✅ Uzum ulanishi o‘chirildi. Qayta ulash uchun <code>/connect</code> buyrug‘idan foydalaning.",
+        "access_limited": "⛔ <b>Kirish cheklangan</b>\n\nBepul demo-kirish yoki obuna muddati tugagan.\nUzum ulanishi va sozlamalaringiz saqlangan — to‘lovdan keyin hammasi yana ishlaydi.\n\nQuyidagi tugma orqali tarifni tanlang. Holat va tarix: <b>☰ Yana → 💎 Obuna</b>.",
+        "connect_first": "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> bo‘limini ochib, ulanish usulini tanlang.",
+        "connection_deleted": "✅ Uzum ulanishi o‘chirildi. Qayta ulash: <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b>.",
         "token_instruction_title": "🔑 <b>Uzum Seller API-kalitini qayerdan olish mumkin</b>",
         "support_title": "🆘 <b>Yordam</b>",
         "security_title": "🔐 <b>API-kalit xavfsizligi</b>",
@@ -5786,7 +5899,7 @@ def tr_user(telegram_id: int | None, key: str) -> str:
 
 
 # --- Автоперевод сообщений с данными на узбекский ---
-def translate_runtime_text_to_uz(text: str) -> str:
+def _translate_runtime_text_to_uz_base(text: str) -> str:
     """Лёгкий пост-процессор: переводит основные русские ответы и отчёты на узбекский.
 
     Меню уже переключается отдельными клавиатурами. Этот слой нужен для старых
@@ -5931,29 +6044,47 @@ def translate_runtime_text_to_uz(text: str) -> str:
     return text
 
 
-_ORIGINAL_MESSAGE_ANSWER = Message.answer
-_ORIGINAL_BOT_SEND_MESSAGE = Bot.send_message
-_ORIGINAL_BOT_SEND_DOCUMENT = Bot.send_document
-
-
-async def _answer_with_runtime_translation(self: Message, text: Any = None, *args: Any, **kwargs: Any) -> Any:
+async def answer_message(
+    message: Message,
+    text: Any = None,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
     try:
-        telegram_id = self.from_user.id if self.from_user else None
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        telegram_id = (
+            int(chat_id)
+            if chat_id is not None and int(chat_id) > 0
+            else message.from_user.id
+            if message.from_user
+            else None
+        )
         if isinstance(text, str) and get_user_language(telegram_id) == "uz":
             text = translate_runtime_text_to_uz(text)
-    except Exception:
-        pass
-    return await _ORIGINAL_MESSAGE_ANSWER(self, text, *args, **kwargs)
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+    return await message.answer(text, *args, **kwargs)
 
 
-async def _send_message_with_runtime_translation(self: Bot, chat_id: Any, text: Any, *args: Any, **kwargs: Any) -> Any:
+async def send_bot_message(
+    chat_id: Any,
+    text: Any,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
     try:
         if isinstance(text, str) and get_user_language(int(chat_id)) == "uz":
             text = translate_runtime_text_to_uz(text)
-    except Exception:
-        pass
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     try:
-        return await _ORIGINAL_BOT_SEND_MESSAGE(self, chat_id, text, *args, **kwargs)
+        return await bot.send_message(
+            chat_id,
+            text,
+            *args,
+            **kwargs,
+        )
     except TelegramForbiddenError as error:
         try:
             mark_telegram_delivery_blocked(int(chat_id), error)
@@ -5962,16 +6093,14 @@ async def _send_message_with_runtime_translation(self: Bot, chat_id: Any, text: 
         raise
 
 
-async def _send_document_with_delivery_guard(
-    self: Bot,
+async def send_bot_document(
     chat_id: Any,
     document: Any,
     *args: Any,
     **kwargs: Any,
 ) -> Any:
     try:
-        return await _ORIGINAL_BOT_SEND_DOCUMENT(
-            self,
+        return await bot.send_document(
             chat_id,
             document,
             *args,
@@ -5984,19 +6113,13 @@ async def _send_document_with_delivery_guard(
             logging.exception("Telegram delivery state update failed user=%s", chat_id)
         raise
 
-
-Message.answer = _answer_with_runtime_translation
-
-Bot.send_message = _send_message_with_runtime_translation
-Bot.send_document = _send_document_with_delivery_guard
-
 # --- Чистка узбекского текста ---
 # Первый переводчик выше специально не трогает бизнес-логику, а делает замену текста на лету.
 # Здесь финальный слой: убирает смешанные русско-узбекские фразы вроде "Продажи за 30 kun".
-_LEGACY_TRANSLATE_RUNTIME_TEXT_TO_UZ = translate_runtime_text_to_uz
+_LEGACY_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_base
 
 
-def translate_runtime_text_to_uz(text: str) -> str:
+def _translate_runtime_text_to_uz_legacy(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     text = _LEGACY_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
@@ -6116,10 +6239,10 @@ def translate_runtime_text_to_uz(text: str) -> str:
 
 
 # --- Дополнительная чистка узбекского перевода: магазины и уведомления ---
-_CLEAN3_TRANSLATE_RUNTIME_TEXT_TO_UZ = translate_runtime_text_to_uz
+_CLEAN3_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_legacy
 
 
-def translate_runtime_text_to_uz(text: str) -> str:
+def _translate_runtime_text_to_uz_clean3(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     text = _CLEAN3_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
@@ -6219,103 +6342,81 @@ MAIN_MENU_UZ_ADMIN = ReplyKeyboardMarkup(
     input_field_placeholder="Avval do‘konni ulang",
 )
 
-# Главное меню после подключения API: простая структура по разделам.
+# Главное меню после подключения: только ежедневные действия.
+# Редкие функции находятся внутри «Ещё», поэтому ни одна сводка не выглядит
+# обязательной стартовой кнопкой.
 MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Обзор магазина")],
-        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
-        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🗓 Бронь таймслота"), KeyboardButton(text="⭐ Отзывы")],
-        [KeyboardButton(text="⚙️ Настройки")],
+        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
+        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Выберите раздел",
+    input_field_placeholder="Что хотите сделать?",
 )
 
 MAIN_MENU_RU_CONNECTED_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Обзор магазина")],
-        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
-        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🗓 Бронь таймслота"), KeyboardButton(text="⭐ Отзывы")],
-        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="👑 Админ")],
+        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
+        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Выберите раздел",
+    input_field_placeholder="Что хотите сделать?",
 )
 
 MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Do‘kon holati")],
-        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
-        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🗓 Taymslot bron qilish"), KeyboardButton(text="⭐ Sharhlar")],
-        [KeyboardButton(text="⚙️ Sozlamalar")],
+        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
+        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Bo‘limni tanlang",
+    input_field_placeholder="Nima qilmoqchisiz?",
 )
 
 MAIN_MENU_UZ_CONNECTED_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Do‘kon holati")],
-        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
-        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🗓 Taymslot bron qilish"), KeyboardButton(text="⭐ Sharhlar")],
-        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="👑 Admin")],
+        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
+        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Bo‘limni tanlang",
+    input_field_placeholder="Nima qilmoqchisiz?",
 )
 
 # API-only connection: keep the missing cabinet capabilities visible as one
 # explicit upgrade entry instead of showing buttons that will fail at runtime.
 MAIN_MENU_RU_CONNECTED_API = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Обзор магазина")],
-        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
-        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🔒 Отзывы и таймслоты")],
-        [KeyboardButton(text="⚙️ Настройки")],
+        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
+        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Подключено через API",
+    input_field_placeholder="Что хотите сделать?",
 )
 
 MAIN_MENU_RU_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Обзор магазина")],
-        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
-        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🔒 Отзывы и таймслоты")],
-        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="👑 Админ")],
+        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
+        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Подключено через API",
+    input_field_placeholder="Что хотите сделать?",
 )
 
 MAIN_MENU_UZ_CONNECTED_API = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Do‘kon holati")],
-        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
-        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🔒 Sharhlar va taymslotlar")],
-        [KeyboardButton(text="⚙️ Sozlamalar")],
+        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
+        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="API orqali ulangan",
+    input_field_placeholder="Nima qilmoqchisiz?",
 )
 
 MAIN_MENU_UZ_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🏠 Do‘kon holati")],
-        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
-        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🔒 Sharhlar va taymslotlar")],
-        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="👑 Admin")],
+        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
+        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="API orqali ulangan",
+    input_field_placeholder="Nima qilmoqchisiz?",
 )
 
 # Бесплатное демо показывает три доступные функции и отдельно объясняет,
@@ -6386,6 +6487,26 @@ TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
     input_field_placeholder="Demo-kirish sozlamalari",
 )
 
+TODAY_MENU_RU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📊 Обновить продажи"), KeyboardButton(text="🛒 Заказы")],
+        [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📆 Вчера")],
+        [KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Оперативная картина на сегодня",
+)
+
+TODAY_MENU_UZ = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📊 Savdoni yangilash"), KeyboardButton(text="🛒 Buyurtmalar")],
+        [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📆 Kecha")],
+        [KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Bugungi tezkor holat",
+)
+
 LIMITED_MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="💳 Выбрать тариф")],
@@ -6412,7 +6533,7 @@ SALES_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📆 Вчера")],
         [KeyboardButton(text="🗓 Продажи 7 дней"), KeyboardButton(text="📅 Продажи 30 дней")],
-        [KeyboardButton(text="💰 Прибыль 30 дней"), KeyboardButton(text="🏆 Топ товаров")],
+        [KeyboardButton(text="💰 Прибыль 30 дней"), KeyboardButton(text="✨ Ещё по продажам")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
@@ -6423,7 +6544,7 @@ SALES_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Bugun"), KeyboardButton(text="📆 Kecha")],
         [KeyboardButton(text="🗓 7 kunlik savdo"), KeyboardButton(text="📅 30 kunlik savdo")],
-        [KeyboardButton(text="💰 30 kunlik foyda"), KeyboardButton(text="🏆 Top tovarlar")],
+        [KeyboardButton(text="💰 30 kunlik foyda"), KeyboardButton(text="✨ Yana savdo tahlili")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
@@ -6432,9 +6553,10 @@ SALES_MENU_UZ = ReplyKeyboardMarkup(
 
 SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Бизнес-сводка"), KeyboardButton(text="🌐 Все магазины")],
-        [KeyboardButton(text="🐢 Не продаётся"), KeyboardButton(text="🧾 Юнит-экономика")],
-        [KeyboardButton(text="🔄 Себестоимость Uzum"), KeyboardButton(text="🧮 Расходы и налоги")],
+        [KeyboardButton(text="🏆 Топ товаров"), KeyboardButton(text="🐢 Не продаётся")],
+        [KeyboardButton(text="🌐 Все магазины")],
+        [KeyboardButton(text="🧾 Юнит-экономика"), KeyboardButton(text="🧮 Расходы и налоги")],
+        [KeyboardButton(text="🔄 Себестоимость Uzum")],
         [KeyboardButton(text="⬅️ Продажи"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
@@ -6443,9 +6565,10 @@ SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
 
 SALES_MORE_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Biznes xulosa"), KeyboardButton(text="🌐 Barcha do‘konlar")],
-        [KeyboardButton(text="🐢 Sotilmayapti"), KeyboardButton(text="🧾 Unit iqtisodiyot")],
-        [KeyboardButton(text="🔄 Uzum tannarxi"), KeyboardButton(text="🧮 Xarajat va soliq")],
+        [KeyboardButton(text="🏆 Top tovarlar"), KeyboardButton(text="🐢 Sotilmayapti")],
+        [KeyboardButton(text="🌐 Barcha do‘konlar")],
+        [KeyboardButton(text="🧾 Unit iqtisodiyot"), KeyboardButton(text="🧮 Xarajat va soliq")],
+        [KeyboardButton(text="🔄 Uzum tannarxi")],
         [KeyboardButton(text="⬅️ Savdo"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
@@ -6516,6 +6639,76 @@ REPORT_MENU_UZ = ReplyKeyboardMarkup(
     input_field_placeholder="Hisobotlar",
 )
 
+MORE_MENU_RU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🧮 Финансы"), KeyboardButton(text="⚙️ Настройки")],
+        [KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="💎 Подписка")],
+        [KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Дополнительные разделы",
+)
+
+MORE_MENU_RU_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="📊 Отчёты")],
+        [KeyboardButton(text="🧮 Финансы"), KeyboardButton(text="⚙️ Настройки")],
+        [KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="💎 Подписка"), KeyboardButton(text="👑 Админ")],
+        [KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Дополнительные разделы",
+)
+
+MORE_MENU_UZ = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🧮 Moliya"), KeyboardButton(text="⚙️ Sozlamalar")],
+        [KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="💎 Obuna")],
+        [KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Qo‘shimcha bo‘limlar",
+)
+
+MORE_MENU_UZ_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="📊 Hisobotlar")],
+        [KeyboardButton(text="🧮 Moliya"), KeyboardButton(text="⚙️ Sozlamalar")],
+        [KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="💎 Obuna"), KeyboardButton(text="👑 Admin")],
+        [KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Qo‘shimcha bo‘limlar",
+)
+
+SUPPLIES_MENU_RU = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🗓 Таймслоты")],
+        [KeyboardButton(text="📄 Накладные FBO"), KeyboardButton(text="🚚 Контроль приёмки")],
+        [KeyboardButton(text="⚙️ Параметры поставки")],
+        [KeyboardButton(text="⬅️ Ещё"), KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Поставки и приёмка",
+)
+
+SUPPLIES_MENU_UZ = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🗓 Taymslotlar")],
+        [KeyboardButton(text="📄 FBO yuk xatlari"), KeyboardButton(text="🚚 Qabul nazorati")],
+        [KeyboardButton(text="⚙️ Yetkazish sozlamasi")],
+        [KeyboardButton(text="⬅️ Yana"), KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Yetkazib berish va qabul",
+)
+
 SETTINGS_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🔔 Уведомления")],
@@ -6570,6 +6763,7 @@ CONNECTION_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="✅ Проверить подключение")],
         [KeyboardButton(text="🌟 Полное подключение")],
+        [KeyboardButton(text="🔑 Инструкция API-ключа")],
         [KeyboardButton(text="🔌 Обновить API-ключ"), KeyboardButton(text="🔐 Безопасность")],
         [KeyboardButton(text="⬅️ Настройки"), KeyboardButton(text="🏠 Главное")],
     ],
@@ -6581,11 +6775,36 @@ CONNECTION_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="✅ Ulanishni tekshirish")],
         [KeyboardButton(text="🌟 To‘liq ulanish")],
+        [KeyboardButton(text="🔑 API-kalit yo‘riqnomasi")],
         [KeyboardButton(text="🔌 API-kalitni yangilash"), KeyboardButton(text="🔐 Xavfsizlik")],
         [KeyboardButton(text="⬅️ Sozlamalar"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Uzum ulanishi",
+)
+
+CONNECTION_MENU_RU_MANAGER = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="✅ Проверить подключение")],
+        [KeyboardButton(text="🔓 Отключить полный доступ")],
+        [KeyboardButton(text="🔑 Инструкция API-ключа")],
+        [KeyboardButton(text="🔌 Обновить API-ключ"), KeyboardButton(text="🔐 Безопасность")],
+        [KeyboardButton(text="⬅️ Настройки"), KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Полное подключение Uzum",
+)
+
+CONNECTION_MENU_UZ_MANAGER = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="✅ Ulanishni tekshirish")],
+        [KeyboardButton(text="🔓 To‘liq kirishni o‘chirish")],
+        [KeyboardButton(text="🔑 API-kalit yo‘riqnomasi")],
+        [KeyboardButton(text="🔌 API-kalitni yangilash"), KeyboardButton(text="🔐 Xavfsizlik")],
+        [KeyboardButton(text="⬅️ Sozlamalar"), KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Uzum to‘liq ulanishi",
 )
 
 CONNECT_INPUT_MENU_RU = ReplyKeyboardMarkup(
@@ -6598,6 +6817,18 @@ CONNECT_INPUT_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text="❌ Bekor qilish")]],
     resize_keyboard=True,
     input_field_placeholder="API-kalitni shu yerga kiriting",
+)
+
+CANCEL_INPUT_MENU_RU = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="❌ Отмена")]],
+    resize_keyboard=True,
+    input_field_placeholder="Введите данные или отмените действие",
+)
+
+CANCEL_INPUT_MENU_UZ = ReplyKeyboardMarkup(
+    keyboard=[[KeyboardButton(text="❌ Bekor qilish")]],
+    resize_keyboard=True,
+    input_field_placeholder="Ma’lumot kiriting yoki bekor qiling",
 )
 
 CLAIM_PROFILE_INPUT_MENU_RU = ReplyKeyboardMarkup(
@@ -6756,6 +6987,14 @@ def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
 
 
+def today_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
+    return TODAY_MENU_UZ if get_user_language(telegram_id) == "uz" else TODAY_MENU_RU
+
+
+def supplies_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
+    return SUPPLIES_MENU_UZ if get_user_language(telegram_id) == "uz" else SUPPLIES_MENU_RU
+
+
 def sales_more_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     return SALES_MORE_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MORE_MENU_RU
 
@@ -6770,6 +7009,14 @@ def notify_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 def report_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     return REPORT_MENU_UZ if get_user_language(telegram_id) == "uz" else REPORT_MENU_RU
+
+
+def more_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
+    lang = get_user_language(telegram_id)
+    admin = is_admin(telegram_id)
+    if lang == "uz":
+        return MORE_MENU_UZ_ADMIN if admin else MORE_MENU_UZ
+    return MORE_MENU_RU_ADMIN if admin else MORE_MENU_RU
 
 
 def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
@@ -6787,7 +7034,24 @@ def finance_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def connection_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
-    return CONNECTION_MENU_UZ if get_user_language(telegram_id) == "uz" else CONNECTION_MENU_RU
+    lang = get_user_language(telegram_id)
+    manager_mode = False
+    if telegram_id is not None:
+        try:
+            manager_mode = bool(manager_shop_ids_for_user(int(telegram_id)))
+        except Exception:
+            manager_mode = False
+    if lang == "uz":
+        return CONNECTION_MENU_UZ_MANAGER if manager_mode else CONNECTION_MENU_UZ
+    return CONNECTION_MENU_RU_MANAGER if manager_mode else CONNECTION_MENU_RU
+
+
+def cancel_input_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
+    return (
+        CANCEL_INPUT_MENU_UZ
+        if get_user_language(telegram_id) == "uz"
+        else CANCEL_INPUT_MENU_RU
+    )
 
 
 def attention_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
@@ -6805,6 +7069,14 @@ def sales_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
     return sales_menu_for_user(_message_user_id(message))
 
 
+def today_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
+    return today_menu_for_user(_message_user_id(message))
+
+
+def supplies_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
+    return supplies_menu_for_user(_message_user_id(message))
+
+
 def sales_more_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
     return sales_more_menu_for_user(_message_user_id(message))
 
@@ -6819,6 +7091,10 @@ def notify_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
 
 def report_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
     return report_menu_for_user(_message_user_id(message))
+
+
+def more_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
+    return more_menu_for_user(_message_user_id(message))
 
 
 def settings_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
@@ -7060,7 +7336,7 @@ async def send_paginated_list(
     user_id = message.from_user.id if message.from_user else 0
     lang = get_user_language(user_id)
     if not items:
-        await message.answer(
+        await answer_message(message, 
             empty_text
             or ("Ma’lumot topilmadi." if lang == "uz" else "Данные не найдены."),
             reply_markup=reply_markup or menu_for_message(message),
@@ -7084,7 +7360,7 @@ async def send_paginated_list(
         1,
         (len(items) + int(session["page_size"]) - 1) // int(session["page_size"]),
     )
-    await message.answer(
+    await answer_message(message, 
         _paged_text(session, 0),
         reply_markup=_paged_markup(
             safe_kind,
@@ -7107,7 +7383,7 @@ async def paged_main_callback(callback: CallbackQuery) -> None:
     lang = get_user_language(user_id)
     text, markup = _section_text_and_markup("main", user_id, lang)
     if callback.message:
-        await callback.message.answer(text, reply_markup=markup)
+        await answer_message(callback.message, text, reply_markup=markup)
     await callback.answer()
 
 
@@ -7118,7 +7394,7 @@ async def paged_section_callback(callback: CallbackQuery) -> None:
     section = str(callback.data or "").split(":", 1)[-1]
     text, markup = _section_text_and_markup(section, user_id, lang)
     if callback.message:
-        await callback.message.answer(text, reply_markup=markup)
+        await answer_message(callback.message, text, reply_markup=markup)
     await callback.answer()
 
 
@@ -7288,11 +7564,10 @@ def subscription_full_text(telegram_id: int) -> str:
             "qo‘shimcha ravishda xizmat menejeri ham kerak.\n\n"
             "Tariflar:\n"
             f"<b>{escape(SUBSCRIPTION_PLANS_TEXT_UZ)}</b>\n\n"
-            "Tarifni tanlash va chek yuborish: <code>/subscribe</code>\n\n"
-            "To‘lovlar tarixi: <code>/my_payments</code>\n"
-            "Yordam: <code>/support</code>\n"
-            "API-kalitni almashtirish: <code>/reconnect</code>\n"
-            "Ulanishni o‘chirish: <code>/disconnect</code>"
+            "Tarif, chek va to‘lovlar tarixi: <b>☰ Yana → 💎 Obuna</b>\n"
+            "Yordam: <b>☰ Yana → 🆘 Yordam</b>\n"
+            "API-kalitni almashtirish yoki ulanishni o‘chirish: "
+            "<b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b>"
         )
     demo_line = (
         f"Демо до: <b>{_fmt_dt(row.get('trial_until'))}</b>\n"
@@ -7317,20 +7592,15 @@ def subscription_full_text(telegram_id: int) -> str:
         "нужен служебный менеджер.\n\n"
         "Тарифы:\n"
         f"<b>{escape(SUBSCRIPTION_PLANS_TEXT)}</b>\n\n"
-        "Выбрать тариф и отправить чек: <code>/subscribe</code>\n\n"
-        "История оплат: <code>/my_payments</code>\n"
-        "Поддержка: <code>/support</code>\n"
-        "Заменить API-ключ: <code>/reconnect</code>\n"
-        "Удалить подключение: <code>/disconnect</code>"
+        "Тариф, чек и история оплат: <b>☰ Ещё → 💎 Подписка</b>\n"
+        "Поддержка: <b>☰ Ещё → 🆘 Помощь</b>\n"
+        "Заменить API-ключ или удалить подключение: "
+        "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>"
     )
 
 class ConnectStates(StatesGroup):
     waiting_for_token = State()
     waiting_for_shop_id = State()
-
-
-class CostImportStates(StatesGroup):
-    waiting_for_file = State()
 
 
 class BarcodePrintStates(StatesGroup):
@@ -7360,6 +7630,11 @@ class FboSlotStates(StatesGroup):
 
 class ReviewReplyStates(StatesGroup):
     waiting_for_text = State()
+
+
+class BroadcastStates(StatesGroup):
+    waiting_for_ru = State()
+    waiting_for_uz = State()
 
 
 CLAIM_PROFILE_PROMPTS = {
@@ -7479,7 +7754,7 @@ async def start_claim_profile_flow(
         else "🧾 Заполните реквизиты один раз. Следующие претензии будут заполняться автоматически."
     )
     first_field = CLAIM_PROFILE_FIELDS[0]
-    await message.answer(
+    await answer_message(message, 
         status + "\n\n1/5. " + _claim_profile_prompt(first_field, lang, profile.get(first_field, "")),
         reply_markup=_claim_profile_input_menu(lang),
     )
@@ -7498,7 +7773,7 @@ async def claim_profile_value(message: Message, state: FSMContext) -> None:
     text = str(message.text or "").strip()
     if text in {"❌ Отмена", "❌ Bekor qilish", "/cancel"}:
         await state.clear()
-        await message.answer(
+        await answer_message(message, 
             "Bekor qilindi." if lang == "uz" else "Заполнение отменено.",
             reply_markup=settings_menu_for_message(message),
         )
@@ -7514,7 +7789,7 @@ async def claim_profile_value(message: Message, state: FSMContext) -> None:
     else:
         normalized, error = _validate_claim_profile_value(field, text, lang=lang)
     if error:
-        await message.answer(
+        await answer_message(message, 
             "⚠️ " + error + "\n\n" + _claim_profile_prompt(field, lang, profile.get(field, "")),
             reply_markup=_claim_profile_input_menu(lang),
         )
@@ -7527,7 +7802,7 @@ async def claim_profile_value(message: Message, state: FSMContext) -> None:
             claim_profile=profile,
         )
         next_field = CLAIM_PROFILE_FIELDS[index]
-        await message.answer(
+        await answer_message(message, 
             f"{index + 1}/5. "
             + _claim_profile_prompt(next_field, lang, profile.get(next_field, "")),
             reply_markup=_claim_profile_input_menu(lang),
@@ -7537,7 +7812,7 @@ async def claim_profile_value(message: Message, state: FSMContext) -> None:
     return_to_claims = bool(data.get("claim_return_to_claims"))
     save_claim_profile(telegram_id, profile)
     await state.clear()
-    await message.answer(
+    await answer_message(message, 
         (
             "✅ Ma’lumotlar shifrlangan holda saqlandi. Endi pretenziyalar avtomatik to‘ldiriladi."
             if lang == "uz"
@@ -7656,6 +7931,8 @@ LIMITED_ALLOWED_BUTTONS = frozenset(
         "👤 Barcha imkoniyatlarni ulash",
         "🔒 Отзывы и таймслоты",
         "🔒 Sharhlar va taymslotlar",
+        "🔒 Отзывы",
+        "🔒 Sharhlar",
         "✅ Проверить подключение",
         "✅ Ulanishni tekshirish",
         "🎥 Видеоинструкция",
@@ -7852,9 +8129,13 @@ async def send_trial_premium_locked(
     if isinstance(event, CallbackQuery):
         await event.answer(alert, show_alert=True)
         if event.message:
-            await event.message.answer(text, reply_markup=demo_capabilities_markup(lang))
+            await answer_message(event.message, text, reply_markup=demo_capabilities_markup(lang))
         return
-    await event.answer(text, reply_markup=demo_capabilities_markup(lang))
+    await answer_message(
+        event,
+        text,
+        reply_markup=demo_capabilities_markup(lang),
+    )
 
 
 async def send_limited_access_screen(
@@ -7876,14 +8157,16 @@ async def send_limited_access_screen(
         markup: Any = main_menu_for_user(telegram_id)
     elif level == "blocked":
         text = (
-            "⛔ Kirish administrator tomonidan bloklangan. Yordamga yozing: /support"
+            "⛔ Kirish administrator tomonidan bloklangan. "
+            "<b>☰ Yana → 🆘 Yordam</b> orqali yozing."
             if lang == "uz"
-            else "⛔ Доступ заблокирован администратором. Напишите в поддержку: /support"
+            else "⛔ Доступ заблокирован администратором. Напишите через "
+            "<b>☰ Ещё → 🆘 Помощь</b>."
         )
         markup = main_menu_for_user(telegram_id)
     else:
         text = tr_user(telegram_id, "access_limited")
-        markup = payment_plan_markup(lang)
+        markup = payment_plan_markup(lang, feedback=True)
 
     if isinstance(event, CallbackQuery):
         await event.answer(
@@ -7891,9 +8174,9 @@ async def send_limited_access_screen(
             show_alert=True,
         )
         if event.message:
-            await event.message.answer(text, reply_markup=markup)
+            await answer_message(event.message, text, reply_markup=markup)
         return
-    await event.answer(text, reply_markup=markup)
+    await answer_message(event, text, reply_markup=markup)
 
 
 class TrialFeatureMiddleware(BaseMiddleware):
@@ -7965,10 +8248,28 @@ class TrialFeatureMiddleware(BaseMiddleware):
 
 
 _ACTIVE_USER_HANDLERS: set[int] = set()
+_ACTIVE_USER_OPERATIONS: dict[int, str] = {}
+_ACTIVE_USER_TASKS: dict[int, asyncio.Task[Any]] = {}
+
+
+def _lightweight_navigation(event: Any) -> bool:
+    if isinstance(event, CallbackQuery):
+        return str(event.data or "") == "userop:cancel"
+    if not isinstance(event, Message):
+        return False
+    text = str(event.text or "").strip()
+    return text in {
+        "🏠 Главное",
+        "🏠 Основное меню",
+        "🏠 Asosiy",
+        "🏠 Asosiy menyu",
+        "❌ Отмена",
+        "❌ Bekor qilish",
+    } or text.split(maxsplit=1)[0].lower() in {"/start", "/cancel"}
 
 
 class UserConcurrencyMiddleware(BaseMiddleware):
-    """Drop duplicate in-flight work and cap global user-handler concurrency."""
+    """Keep expensive requests bounded without silently discarding input."""
 
     async def __call__(self, handler: Any, event: Any, data: dict[str, Any]) -> Any:
         user = getattr(event, "from_user", None)
@@ -7979,28 +8280,128 @@ class UserConcurrencyMiddleware(BaseMiddleware):
             telegram_id in _ACTIVE_USER_HANDLERS
             or len(_ACTIVE_USER_HANDLERS) >= MAX_CONCURRENT_USER_HANDLERS
         )
-        if overloaded:
+        if overloaded and _lightweight_navigation(event):
+            return await handler(event, data)
+        if overloaded and not _lightweight_navigation(event):
             if isinstance(event, CallbackQuery):
                 try:
                     await event.answer(
                         "⏳ Дождитесь завершения предыдущего запроса",
                         show_alert=False,
                     )
-                except Exception:
-                    pass
+                except Exception as suppressed_error:
+                    logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+            elif isinstance(event, Message):
+                lang = get_user_language(telegram_id)
+                operation = _ACTIVE_USER_OPERATIONS.get(telegram_id)
+                detail = (
+                    f"\nТекущая операция: <b>{escape(operation)}</b>."
+                    if operation and lang != "uz"
+                    else f"\nJoriy amal: <b>{escape(operation)}</b>."
+                    if operation
+                    else ""
+                )
+                await answer_message(
+                    event,
+                    (
+                        "⏳ <b>Oldingi so‘rov hali bajarilmoqda</b>"
+                        f"{detail}\nNatija tayyor bo‘lganda shu chatga keladi. "
+                        "Asosiy menyuga qaytish yoki bekor qilish mumkin."
+                        if lang == "uz"
+                        else "⏳ <b>Предыдущий запрос ещё выполняется</b>"
+                        f"{detail}\nРезультат придёт в этот чат. Можно вернуться "
+                        "в главное меню или отменить ввод."
+                    ),
+                    reply_markup=(
+                        InlineKeyboardMarkup(
+                            inline_keyboard=[
+                                [
+                                    InlineKeyboardButton(
+                                        text=(
+                                            "⛔ Amalni bekor qilish"
+                                            if lang == "uz"
+                                            else "⛔ Отменить операцию"
+                                        ),
+                                        callback_data="userop:cancel",
+                                    )
+                                ]
+                            ]
+                        )
+                        if telegram_id in _ACTIVE_USER_TASKS
+                        else main_menu_for_user(telegram_id)
+                    ),
+                )
             return None
 
         _ACTIVE_USER_HANDLERS.add(telegram_id)
+        operation = getattr(handler, "__name__", "request").replace("_", " ")
+        _ACTIVE_USER_OPERATIONS[telegram_id] = operation[:80]
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            _ACTIVE_USER_TASKS[telegram_id] = current_task
+        started_at = time.monotonic()
+        operation_status = 200
         try:
             return await handler(event, data)
+        except asyncio.CancelledError:
+            operation_status = 499
+            raise
+        except Exception:
+            operation_status = 500
+            raise
         finally:
+            _USER_OPERATION_METRICS.record(
+                path=f"/handler/{operation}",
+                status=operation_status,
+                duration_ms=(time.monotonic() - started_at) * 1000,
+                priority=0,
+            )
             _ACTIVE_USER_HANDLERS.discard(telegram_id)
+            _ACTIVE_USER_OPERATIONS.pop(telegram_id, None)
+            if _ACTIVE_USER_TASKS.get(telegram_id) is current_task:
+                _ACTIVE_USER_TASKS.pop(telegram_id, None)
 
 
 dp.message.outer_middleware(UserConcurrencyMiddleware())
 dp.callback_query.outer_middleware(UserConcurrencyMiddleware())
 dp.message.outer_middleware(TrialFeatureMiddleware())
 dp.callback_query.outer_middleware(TrialFeatureMiddleware())
+
+
+@dp.callback_query(F.data == "userop:cancel")
+async def cancel_active_user_operation(callback: CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    telegram_id = int(callback.from_user.id)
+    task = _ACTIVE_USER_TASKS.get(telegram_id)
+    current_task = asyncio.current_task()
+    if task is None or task.done() or task is current_task:
+        await callback.answer(
+            "Faol amal topilmadi"
+            if get_user_language(telegram_id) == "uz"
+            else "Активная операция уже завершена",
+            show_alert=True,
+        )
+        return
+    operation = _ACTIVE_USER_OPERATIONS.get(telegram_id, "")
+    task.cancel()
+    await callback.answer(
+        "Bekor qilish so‘raldi"
+        if get_user_language(telegram_id) == "uz"
+        else "Отмена запрошена"
+    )
+    if callback.message:
+        await answer_message(callback.message, 
+            (
+                "⛔ <b>Amal bekor qilindi</b>\n\n"
+                "Vaqtinchalik fayllar o‘chirildi. Asosiy menyudan davom etishingiz mumkin."
+                if get_user_language(telegram_id) == "uz"
+                else "⛔ <b>Операция отменена</b>\n\n"
+                f"{'Операция: ' + escape(operation) + '. ' if operation else ''}"
+                "Временные файлы удалены. Можно продолжить из главного меню."
+            ),
+            reply_markup=main_menu_for_user(telegram_id),
+        )
 
 
 def get_tg_id(message: Message) -> int:
@@ -8040,8 +8441,8 @@ def _shop_id_from_obj(shop: Any) -> int | None:
         if value is not None:
             try:
                 return int(value)
-            except Exception:
-                pass
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     return None
 
 
@@ -8107,9 +8508,9 @@ async def notify_admins_manager_connection_request(
         "Подтвердите только после сверки клиента и Shop ID. До подтверждения "
         "данные магазина пользователю не выдаются."
     )
-    for admin_id in ADMIN_IDS:
+    for admin_id in all_admin_ids():
         try:
-            await bot.send_message(
+            await send_bot_message(
                 int(admin_id),
                 text,
                 reply_markup=manager_connection_review_markup(
@@ -8294,8 +8695,8 @@ async def finalize_manager_connection(
     save_staff_shop_status(telegram_id, shop_id, "connected")
     try:
         db.set_default_shop_id(telegram_id, shop_id)
-    except Exception:
-        pass
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     return {
         "telegram_id": telegram_id,
         "shop_id": shop_id,
@@ -8311,12 +8712,12 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
     shop_id_text = (shop_id_text or "").strip()
     if not shop_id_text.isdigit():
         if lang == "uz":
-            await message.answer(
+            await answer_message(message, 
                 "Shop ID faqat raqamlardan iborat bo‘lishi kerak.\nMasalan: <code>113982</code>",
                 reply_markup=menu_for_message(message),
             )
         else:
-            await message.answer(
+            await answer_message(message, 
                 "ID магазина должен состоять только из цифр.\nНапример: <code>113982</code>",
                 reply_markup=menu_for_message(message),
             )
@@ -8331,7 +8732,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
         or not FBO_SERVICE_PHONE
         or get_fbo_cabinet_client() is None
     ):
-        await message.answer(
+        await answer_message(message, 
             (
                 "⚠️ To‘liq API + menejer ulanishi hozircha serverda sozlanmagan.\n\n"
                 "Hozircha API orqali ulanishni tanlang yoki administratorga yozing."
@@ -8407,11 +8808,13 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
             elif demo_activation["status"] in {"already_used", "expired"}:
                 text_ok += (
-                    "\n\n⛔ Demo qayta berilmaydi. Tarifni tanlang: /subscribe"
+                    "\n\n⛔ Demo qayta berilmaydi. "
+                    "<b>💳 Tarifni tanlash</b> tugmasini bosing."
                     if lang == "uz"
-                    else "\n\n⛔ Демо повторно не выдаётся. Выберите тариф: /subscribe"
+                    else "\n\n⛔ Демо повторно не выдаётся. "
+                    "Нажмите <b>💳 Выбрать тариф</b>."
                 )
-            await message.answer(text_ok, reply_markup=menu_for_message(message))
+            await answer_message(message, text_ok, reply_markup=menu_for_message(message))
             return
 
         await notify_admins_manager_connection_request(message, request_row)
@@ -8432,7 +8835,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 "Для безопасности администратор сверит Shop ID.\n\n"
                 "После подтверждения бот пришлёт сообщение и откроет все функции."
             )
-        await message.answer(text_ok, reply_markup=menu_for_message(message))
+        await answer_message(message, text_ok, reply_markup=menu_for_message(message))
 
     except Exception as e:
         save_staff_shop_status(telegram_id, shop_id, "no_access", str(e))
@@ -8455,7 +8858,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 "Uzum не разрешает сотруднику-менеджеру создавать API-ключ "
                 "магазина, поэтому одна менеджерская сессия не заменяет API."
             )
-            await message.answer(
+            await answer_message(message, 
                 text,
                 reply_markup=connection_choice_markup(lang),
             )
@@ -8470,7 +8873,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 "Создайте или обновите API-ключ именно для этого магазина в "
                 "аккаунте владельца, подключите его к боту и повторите попытку."
             )
-            await message.answer(text, reply_markup=menu_for_message(message))
+            await answer_message(message, text, reply_markup=menu_for_message(message))
             return
         if (
             "manager_shop_not_visible" in low
@@ -8497,7 +8900,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                     f"2. Дайте номеру <code>{escape(FBO_SERVICE_PHONE)}</code> роль «Менеджер».\n"
                     "3. После этого отправьте Shop ID ещё раз."
                 )
-            await message.answer(text, reply_markup=menu_for_message(message))
+            await answer_message(message, text, reply_markup=menu_for_message(message))
             return
         if isinstance(e, sqlite3.Error):
             logging.exception(
@@ -8512,7 +8915,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 else "⚠️ Не удалось сохранить полное подключение. Ваши данные "
                 "и API-ключ не изменены. Администратор увидит ошибку в логах."
             )
-            await message.answer(text, reply_markup=menu_for_message(message))
+            await answer_message(message, text, reply_markup=menu_for_message(message))
             return
         await send_api_error(message, e)
 
@@ -8538,12 +8941,12 @@ async def require_connection(message: Message) -> tuple[int, UzumClient, int] | 
                 "Посмотрите <b>🎥 Как подключить</b>, затем нажмите "
                 "<b>🔌 Подключить магазин</b>."
             )
-        await message.answer(text, reply_markup=menu_for_message(message))
+        await answer_message(message, text, reply_markup=menu_for_message(message))
         return None
 
     if shop_id is None:
         lang = get_user_language(telegram_id)
-        await message.answer(
+        await answer_message(message, 
             (
                 "API-kalit ulangan, lekin faol do‘kon tanlanmagan.\n"
                 "<b>⚙️ Sozlamalar → 🏪 Do‘konlar</b> bo‘limidan do‘konni tanlang."
@@ -8603,7 +9006,7 @@ async def require_manager_features(
     if manager_features_enabled_for_shop(telegram_id, shop_id):
         return True
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         manager_features_locked_text(lang),
         reply_markup=manager_upgrade_markup(lang),
     )
@@ -8611,50 +9014,63 @@ async def require_manager_features(
 
 
 async def send_api_error(message: Message, error: Exception) -> None:
-    raw = str(error)
-    low = raw.lower()
     telegram_id = int(message.from_user.id) if message.from_user else 0
     lang = get_user_language(telegram_id) if telegram_id else "ru"
-    if "token inactive" in low:
-        user_text = (
-            "🔐 <b>API-ключ Uzum больше не активен</b>\n\n"
-            "Создайте новый API-ключ в кабинете Uzum Seller и откройте "
-            "<b>⚙️ Настройки → 🔐 API и подключение → 🔌 Обновить API-ключ</b>."
-        )
-    elif "shop is not available" in low:
-        user_text = (
-            "🏪 <b>Магазин недоступен для этого API-ключа</b>\n\n"
-            "Ключ не имеет доступа к выбранному Shop ID. Обновите API-ключ либо выберите "
-            "магазин, который доступен этому ключу: <b>⚙️ Настройки → 🏪 Магазины</b>."
-        )
-    elif "401" in raw or "unauthorized" in low:
-        user_text = (
-            "🔐 <b>Uzum API-ключ не принят</b>\n\n"
-            "Возможно, ключ неверный, удалён или истёк.\n"
-            "Создайте новый ключ и откройте <b>⚙️ Настройки → 🔐 API и подключение → "
-            "🔌 Обновить API-ключ</b>."
-        )
-    elif "403" in raw or "rbac" in low or "forbidden" in low:
-        user_text = (
-            "⛔ <b>Uzum запретил доступ</b>\n\n"
-            "Проверьте права API-ключа и доступ ключа к выбранному магазину."
-        )
-    elif "429" in raw or "too many" in low:
-        user_text = (
-            "⏳ <b>Uzum временно ограничил запросы</b>\n\n"
-            "Слишком много запросов к Uzum API. Подождите несколько минут и попробуйте снова."
-        )
-    elif "500" in raw or "502" in raw or "503" in raw or "504" in raw:
-        user_text = (
-            "⚠️ <b>Uzum API временно недоступен</b>\n\n"
-            "Это похоже на ошибку на стороне Uzum. Попробуйте позже."
-        )
+    known = classify_client_error(error)
+    if known is not None:
+        title = known.title_uz if lang == "uz" else known.title_ru
+        body = known.body_uz if lang == "uz" else known.body_ru
+        user_text = f"⚠️ <b>{escape(title)}</b>\n\n{escape(body)}"
     else:
-        text = escape(raw)
-        if len(text) > 1200:
-            text = text[:1200] + "\n..."
-        user_text = f"⚠️ <b>Ошибка API</b>\n<code>{text}</code>"
-    await message.answer(user_text, reply_markup=menu_for_message(message))
+        incident = log_exception_with_id(
+            logging.getLogger("sellerpro"),
+            error,
+            action="telegram_request",
+            user_id=telegram_id,
+        )
+        if lang == "uz":
+            user_text = (
+                "⚠️ <b>So‘rovni bajarib bo‘lmadi</b>\n\n"
+                "Hech qanday maxfiy ma’lumot ko‘rsatilmadi. Keyinroq qayta "
+                f"urinib ko‘ring.\nXato ID: <code>{incident}</code>"
+            )
+        else:
+            user_text = (
+                "⚠️ <b>Не удалось выполнить запрос</b>\n\n"
+                "Данные не потеряны, технические подробности скрыты. "
+                f"Попробуйте позже.\nID ошибки: <code>{incident}</code>"
+            )
+    await answer_message(message, user_text, reply_markup=menu_for_message(message))
+
+
+def client_error_summary(
+    error: BaseException | Any,
+    *,
+    action: str,
+    user_id: int | None = None,
+    shop_id: int | None = None,
+    lang: str = "ru",
+) -> str:
+    exception = (
+        error
+        if isinstance(error, BaseException)
+        else RuntimeError(str(error or "unknown_error"))
+    )
+    known = classify_client_error(exception)
+    if known is not None:
+        return known.title_uz if normalize_lang(lang) == "uz" else known.title_ru
+    incident = log_exception_with_id(
+        logging.getLogger("sellerpro"),
+        exception,
+        action=action,
+        user_id=user_id,
+        shop_id=shop_id,
+    )
+    return (
+        f"texnik xato, ID {incident}"
+        if normalize_lang(lang) == "uz"
+        else f"техническая ошибка, ID {incident}"
+    )
 
 
 def parse_args(text: str) -> str:
@@ -9053,7 +9469,7 @@ async def connect_token(
     token = token.strip()
     if not token or len(token) < 20:
         lang = get_user_language(telegram_id)
-        await message.answer(
+        await answer_message(message, 
             (
                 "Bu API-kalitga o‘xshamaydi. To‘liq kalitni bitta xabar qilib yuboring."
                 if lang == "uz"
@@ -9073,7 +9489,7 @@ async def connect_token(
         shops = extract_items(data)
         if not shops:
             lang = get_user_language(telegram_id)
-            await message.answer(
+            await answer_message(message, 
                 (
                     "Kalit qabul qilindi, lekin unga bog‘langan do‘kon topilmadi. "
                     "Kalit huquqlarini tekshiring yoki boshqa kalit yuboring."
@@ -9091,7 +9507,7 @@ async def connect_token(
         if missing_manager_shops:
             lang = get_user_language(telegram_id)
             missing_text = ", ".join(str(value) for value in missing_manager_shops)
-            await message.answer(
+            await answer_message(message, 
                 (
                     "⛔ Yangi API-kalit to‘liq rejim yoqilgan barcha do‘konlarni "
                     "qamramaydi.\n\n"
@@ -9118,11 +9534,27 @@ async def connect_token(
             token,
             shops,
         )
+        track_product_event(
+            telegram_id,
+            "shop.api_connected",
+            shop_id=default_shop_id,
+            properties={
+                "shop_count": len(shops),
+                "demo_status": str(demo_activation.get("status") or ""),
+                "demo_started": bool(demo_activation.get("started")),
+            },
+        )
+        if demo_activation.get("started"):
+            track_product_event(
+                telegram_id,
+                "trial.started",
+                shop_id=default_shop_id,
+            )
 
         try:
             await message.delete()
-        except Exception:
-            pass
+        except Exception as suppressed_error:
+            logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
 
         lang = get_user_language(telegram_id)
         if demo_activation["status"] == "active":
@@ -9219,7 +9651,7 @@ async def connect_token(
                 "Чтобы открыть их, используйте кнопку "
                 "<b>🌟 Полное подключение</b>."
             )
-        await message.answer(text_ok, reply_markup=menu_for_message(message))
+        await answer_message(message, text_ok, reply_markup=menu_for_message(message))
         if demo_activation.get("started"):
             mark_trial_notice_sent(telegram_id, "connected")
         elif demo_activation["status"] in {"already_used", "expired"}:
@@ -9227,7 +9659,7 @@ async def connect_token(
         if state:
             await state.clear()
         if continue_full_connection:
-            await message.answer(
+            await answer_message(message, 
                 manager_connection_text(lang),
                 reply_markup=manager_connection_markup(lang),
             )
@@ -9235,7 +9667,7 @@ async def connect_token(
         await send_api_error(message, e)
         if state:
             lang = get_user_language(telegram_id)
-            await message.answer(
+            await answer_message(message, 
                 "Boshqa kalit yuboring yoki bekor qiling."
                 if lang == "uz"
                 else "Отправьте другой ключ или отмените подключение.",
@@ -9247,7 +9679,7 @@ async def connect_token(
 async def language_command(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         f"{tr(lang, 'language_title')}\n\n{tr(lang, 'language_body')}",
         reply_markup=language_markup(),
     )
@@ -9267,9 +9699,14 @@ async def set_language_callback(callback: CallbackQuery) -> None:
     db.upsert_user(telegram_id, callback.from_user.username, callback.from_user.first_name)
     lang = normalize_lang((callback.data or "").split(":", 1)[-1])
     set_user_language(telegram_id, lang)
+    track_product_event(
+        telegram_id,
+        "language.selected",
+        properties={"language": lang},
+    )
     await callback.answer("OK")
     if callback.message:
-        await callback.message.answer(tr(lang, "language_set"), reply_markup=main_menu_for_user(telegram_id))
+        await answer_message(callback.message, tr(lang, "language_set"), reply_markup=main_menu_for_user(telegram_id))
 
 
 
@@ -9392,33 +9829,54 @@ def _web_payload_for(message: Message, *, sensitive: bool) -> dict[str, Any]:
         "iat": int(time.time()),
     }
 
-    if sensitive:
-        encrypted_token = _web_row_value(user, "uzum_token_encrypted", "") or _web_row_value(user, "encrypted_token", "")
-        # Fallback for Database implementations that expose a dedicated getter.
-        if not encrypted_token and hasattr(db, "get_encrypted_token"):
-            try:
-                encrypted_token = db.get_encrypted_token(telegram_id) or ""
-            except Exception:
-                logging.exception("WEB_BRIDGE: не удалось прочитать зашифрованный Uzum-токен")
-        payload["encrypted_token"] = str(encrypted_token or "")
-        payload["costs"] = _web_cost_rows(telegram_id, default_shop_id)
-
+    # `sensitive` is retained only for call-site compatibility. Seller API
+    # keys, ciphertext and bulk cost data never leave the bot process.
     return payload
 
 
 def _web_validate_settings() -> None:
     if not WEB_APP_URL:
         raise RuntimeError("добавьте WEB_APP_URL в переменные BotHost бота")
-    if not WEB_APP_URL.startswith("https://"):
-        raise RuntimeError("WEB_APP_URL должен начинаться с https://")
+    parsed = urlparse(WEB_APP_URL)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise RuntimeError(
+            "WEB_APP_URL должен быть точным HTTPS-origin без пути, "
+            "query, fragment или userinfo"
+        )
+    origin = f"https://{parsed.hostname}"
+    if parsed.port and parsed.port != 443:
+        origin += f":{parsed.port}"
+    if origin not in WEB_ALLOWED_ORIGINS:
+        raise RuntimeError("WEB_APP_URL отсутствует в WEB_ALLOWED_ORIGINS")
     if len(WEB_SYNC_SECRET) < 32:
         raise RuntimeError("WEB_SYNC_SECRET должен содержать не менее 32 символов")
 
 
 def _web_signed_url(message: Message) -> str:
     _web_validate_settings()
+    payload_data = _web_payload_for(message, sensitive=False)
+    now = int(time.time())
+    payload_data.update(
+        {
+            "iat": now,
+            "exp": now + 60,
+            "nonce": create_web_nonce(
+                db.connect,
+                telegram_id=int(payload_data["telegram_id"]),
+                ttl_seconds=60,
+            ),
+        }
+    )
     raw = json.dumps(
-        _web_payload_for(message, sensitive=False),
+        payload_data,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -9447,21 +9905,19 @@ def _web_sync_request(payload: dict[str, Any]) -> None:
     )
     try:
         with urllib.request.urlopen(request, timeout=WEB_SYNC_TIMEOUT_SECONDS) as response:
-            body = response.read()
+            response.read()
             if response.status >= 300:
-                raise RuntimeError(f"сайт вернул HTTP {response.status}: {body[:300].decode('utf-8', 'replace')}")
+                raise RuntimeError(f"сайт вернул HTTP {response.status}")
     except urllib.error.HTTPError as exc:
-        try:
-            detail = exc.read(500).decode("utf-8", "replace")
-        except Exception:
-            detail = ""
-        raise RuntimeError(f"сайт вернул HTTP {exc.code}: {detail or exc.reason}") from exc
+        exc.read(500)
+        raise RuntimeError(f"сайт вернул HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"сайт недоступен: {exc.reason}") from exc
 
 
 async def sync_to_web_cabinet(message: Message) -> None:
     _web_validate_settings()
+    # Only identity, subscription and selected Shop ID are synchronized.
     await asyncio.to_thread(_web_sync_request, _web_payload_for(message, sensitive=True))
 
 
@@ -9482,35 +9938,41 @@ async def open_web_cabinet_command(message: Message) -> None:
         return
     locale = get_user_language(telegram_id)
     try:
-        # Сначала передаём сайт-сайту зашифрованный Uzum-токен, подписку,
-        # выбранный магазин и себестоимость. В URL секретные данные не попадают.
+        # Передаём только несекретный профиль, подписку и выбранный Shop ID.
         await sync_to_web_cabinet(message)
         markup = web_cabinet_markup(message)
     except Exception as exc:
-        logging.exception("WEB_BRIDGE: ошибка синхронизации")
+        incident = log_exception_with_id(
+            logging.getLogger("sellerpro"),
+            exc,
+            action="web_bridge",
+            user_id=telegram_id,
+        )
         if locale == "uz":
-            await message.answer(
-                f"⚠️ Veb-kabinet hozircha sozlanmagan:\n<code>{escape(str(exc))}</code>"
+            await answer_message(message, 
+                "⚠️ Veb-kabinet hozircha mavjud emas.\n"
+                f"Xato ID: <code>{incident}</code>"
             )
         else:
-            await message.answer(
-                f"⚠️ Веб-кабинет пока не настроен:\n<code>{escape(str(exc))}</code>"
+            await answer_message(message, 
+                "⚠️ Веб-кабинет пока недоступен.\n"
+                f"ID ошибки: <code>{incident}</code>"
             )
         return
 
     if locale == "uz":
         text = (
             "🌐 <b>Seller Assistant veb-kabineti</b>\n\n"
-            "Bot va sayt bitta akkauntda ishlaydi. Til, obuna, do‘kon, "
-            "Uzum ulanishi va tannarxlar sinxronlandi."
+            "Bot va sayt bitta akkauntda ishlaydi. Til, obuna va tanlangan "
+            "do‘kon sinxronlandi. API-kalit saytga berilmaydi."
         )
     else:
         text = (
             "🌐 <b>Веб-кабинет Seller Assistant</b>\n\n"
-            "Бот и сайт работают под одним аккаунтом. Язык, подписка, магазин, "
-            "подключение Uzum и себестоимость синхронизированы."
+            "Бот и сайт работают под одним аккаунтом. Язык, подписка и выбранный "
+            "магазин синхронизированы. API-ключ никогда не передаётся сайту."
         )
-    await message.answer(text, reply_markup=markup)
+    await answer_message(message, text, reply_markup=markup)
 
 
 @dp.message(F.text.in_({"🌐 Веб-кабинет", "🌐 Открыть сайт", "🌐 Veb-kabinet"}))
@@ -9522,6 +9984,7 @@ async def open_web_cabinet_button(message: Message) -> None:
 async def start(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     ensure_subscription(telegram_id)
+    track_product_event(telegram_id, "bot.started")
     lang = get_user_language(telegram_id)
     is_connected = db.has_uzum_connection(telegram_id)
     demo_started_on_saved_connection = False
@@ -9574,11 +10037,15 @@ async def start(message: Message) -> None:
                     f"Do‘kon: {connected}\n"
                     f"Ulanish: <b>{'To‘liq — API + menejer' if manager_mode else 'API — sharhlar va taymslotlarsiz'}</b>\n"
                     f"Kirish: {sub_line}\n\n"
-                    "<b>Nimadan boshlash kerak?</b>\n"
-                    "🏠 <b>Do‘kon holati</b> — asosiy raqamlarni bir joyda ko‘rish\n"
-                    "🚨 <b>Hozir muhim</b> — nimaga e’tibor berish va nima qilish\n"
-                    "💰 <b>Savdo</b> va 📦 <b>Ombor</b> — kundalik ishlar\n\n"
-                    "Kerakli tugmani pastdan bosing 👇"
+                    "Bot savdo va muhim o‘zgarishlarni o‘zi yuboradi.\n\n"
+                    "<b>Asosiy bo‘limlar:</b>\n"
+                    "💰 Savdo · 📦 Ombor\n"
+                    + (
+                        "⭐ Sharhlar · 🗓 Taymslotlar\n"
+                        if manager_mode
+                        else "🔒 Sharhlar va taymslotlar — to‘liq ulanishdan keyin\n"
+                    )
+                    + "Hisobotlar va sozlamalar — <b>☰ Yana</b> ichida."
                 )
             else:
                 text = (
@@ -9620,11 +10087,15 @@ async def start(message: Message) -> None:
                     f"Магазин: {connected}\n"
                     f"Подключение: <b>{'полное — API + менеджер' if manager_mode else 'API — без отзывов и таймслотов'}</b>\n"
                     f"Доступ: {sub_line}\n\n"
-                    "<b>С чего начать?</b>\n"
-                    "🏠 <b>Обзор магазина</b> — главные цифры на одном экране\n"
-                    "🚨 <b>Важно сейчас</b> — что требует внимания и что сделать\n"
-                    "💰 <b>Продажи</b> и 📦 <b>Склад</b> — ежедневная работа\n\n"
-                    "Нажмите нужную кнопку внизу 👇"
+                    "Бот сам присылает продажи и важные изменения.\n\n"
+                    "<b>Основные разделы:</b>\n"
+                    "💰 Продажи · 📦 Склад\n"
+                    + (
+                        "⭐ Отзывы · 🗓 Таймслоты\n"
+                        if manager_mode
+                        else "🔒 Отзывы и таймслоты — после полного подключения\n"
+                    )
+                    + "Отчёты и настройки находятся внутри <b>☰ Ещё</b>."
                 )
             else:
                 text = (
@@ -9649,7 +10120,9 @@ async def start(message: Message) -> None:
                     else "Бесплатное демо уже использовалось. После подключения выберите тариф для полного доступа."
                 )
             )
-    await message.answer(text, reply_markup=menu_for_message(message))
+    if is_connected and access_level in {"admin", "paid"}:
+        text = _today_dashboard_text(telegram_id)
+    await answer_message(message, text, reply_markup=menu_for_message(message))
     if demo_started_on_saved_connection:
         mark_trial_notice_sent(telegram_id, "connected")
 
@@ -9660,10 +10133,11 @@ async def menu(message: Message) -> None:
     text = tr_user(telegram_id, "choose_section")
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id) + "\n\n" + text
-    await message.answer(text, reply_markup=menu_for_message(message))
+    await answer_message(message, text, reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("cancel"))
+@dp.message(F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 async def cancel(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
     current_state = await state.get_state()
@@ -9673,7 +10147,7 @@ async def cancel(message: Message, state: FSMContext) -> None:
         if request_id:
             cancel_payment_request(request_id, telegram_id)
     await state.clear()
-    await message.answer(tr_user(telegram_id, "cancelled"), reply_markup=menu_for_message(message))
+    await answer_message(message, tr_user(telegram_id, "cancelled"), reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("status"))
@@ -9709,7 +10183,7 @@ async def status(message: Message) -> None:
             f"Таймслоты: {'✅ доступны' if manager_mode else '❌ недоступны через API'}\n"
             f"Подписка: {subscription_status_text(telegram_id)}\n"
         )
-    await message.answer(text, reply_markup=menu_for_message(message))
+    await answer_message(message, text, reply_markup=menu_for_message(message))
 
 
 def api_already_connected_text(lang: str) -> str:
@@ -9763,7 +10237,7 @@ def connection_choice_text(lang: str) -> str:
             "<b>🌟 To‘liq ulanish: API + menejer</b>\n"
             "✅ API usulidagi barcha funksiyalar\n"
             "✅ Yangi sharhlar, javob tayyorlash va tasdiqlab yuborish\n"
-            "✅ Bo‘sh taymslotlarni izlash va tasdiqlab bron qilish\n\n"
+            "✅ Bo‘sh taymslotlarni izlash; avtomatik bronlash hozir o‘chiq\n\n"
             "To‘liq ulanishda 2 qadam bor:\n"
             "1. O‘zingizning API-kalitingizni botga ulaysiz.\n"
             "2. Seller.pro.uz xizmat raqamini tanlangan do‘konga «Menejer» "
@@ -9773,7 +10247,9 @@ def connection_choice_text(lang: str) -> str:
             "Parol, SMS-kod va shaxsiy sessiya tokenlarini botga yubormaysiz.\n\n"
             "ℹ️ Uzumdagi «Menejer» roli pul yechishdan tashqari do‘konni "
             "boshqarish huquqlarini beradi. Kirishni istalgan vaqtda "
-            "«Xodimlar» bo‘limidan olib tashlashingiz mumkin."
+            "«Xodimlar» bo‘limidan olib tashlashingiz mumkin.\n"
+            '<a href="https://seller.uzum.uz/manual/11.employee/">'
+            "Uzum xodim huquqlari bo‘yicha yo‘riqnomasi</a>"
         )
     return (
         "🔌 <b>Выберите способ подключения</b>\n\n"
@@ -9783,7 +10259,7 @@ def connection_choice_text(lang: str) -> str:
         "<b>🌟 Полное подключение: API + менеджер</b>\n"
         "✅ Всё, что доступно через API\n"
         "✅ Новые отзывы, подготовка ответа и публикация после подтверждения\n"
-        "✅ Поиск свободного таймслота и бронь после подтверждения\n\n"
+        "✅ Поиск свободного таймслота; автоматическая бронь сейчас выключена\n\n"
         "Полное подключение состоит из 2 шагов:\n"
         "1. Вы подключаете к боту свой API-ключ.\n"
         "2. Добавляете служебный номер Seller.pro.uz менеджером выбранного "
@@ -9792,7 +10268,9 @@ def connection_choice_text(lang: str) -> str:
         "поэтому для полного режима нужны оба доступа.\n\n"
         "Пароль, SMS-код и личные токены сессии отправлять боту не нужно.\n\n"
         "ℹ️ Роль «Менеджер» в Uzum даёт права управления магазином, кроме "
-        "вывода денег. Доступ можно в любой момент удалить в разделе «Сотрудники»."
+        "вывода денег. Доступ можно в любой момент удалить в разделе «Сотрудники».\n"
+        '<a href="https://seller.uzum.uz/manual/11.employee/">'
+        "Инструкция Uzum о правах сотрудников</a>"
     )
 
 
@@ -9831,7 +10309,20 @@ def manager_connection_text(lang: str) -> str:
             f"2. Xizmat raqamini kiriting: <code>{phone}</code>\n"
             "3. <b>Menejer</b> rolini tanlang.\n"
             "4. Bot ishlashi kerak bo‘lgan do‘konni belgilang va saqlang.\n"
-            "5. Pastdagi <b>✅ Menejer qo‘shildi</b> tugmasini bosing.\n\n"
+            "5. Pastdagi tasdiqlash tugmasini bosing.\n\n"
+            "<b>Nimaga ruxsat berasiz</b>\n"
+            "• bot yangi sharhlarni o‘qiydi va faqat siz tasdiqlagan javobni yuboradi;\n"
+            "• bo‘sh taymslotlarni qidiradi; avtomatik bronlash hozir o‘chiq "
+            "va faqat alohida xavfsiz pilotdan keyin yoqiladi;\n"
+            "• texnik holat va tasdiqlangan amallar jurnali takrorlarni oldini "
+            "olish va xavfsizlik uchun saqlanadi.\n\n"
+            "Bot parol, SMS-kod yoki shaxsiy sessiyangizni olmaydi. To‘liq "
+            "kirishni bot sozlamalarida o‘chirish mumkin — API ulanishi qoladi, "
+            "sharhlarning mahalliy nusxasi o‘chiriladi. Uzumdagi huquqni ham "
+            "butunlay bekor qilish uchun xizmat raqamini <b>Xodimlar</b> "
+            "bo‘limidan olib tashlang.\n"
+            '<a href="https://seller.uzum.uz/manual/11.employee/">'
+            "Uzum xodim huquqlari bo‘yicha yo‘riqnomasi</a>\n\n"
             "Keyin bot Shop ID ni so‘raydi va ulanishni tekshiradi. "
             "Administrator tasdiqlamaguncha do‘kon ma’lumotlari ochilmaydi."
         )
@@ -9842,7 +10333,19 @@ def manager_connection_text(lang: str) -> str:
         f"2. Укажите служебный номер: <code>{phone}</code>\n"
         "3. Выберите роль <b>Менеджер</b>.\n"
         "4. Отметьте магазин, с которым должен работать бот, и сохраните.\n"
-        "5. Нажмите ниже <b>✅ Менеджер добавлен</b>.\n\n"
+        "5. Нажмите кнопку подтверждения ниже.\n\n"
+        "<b>На что вы соглашаетесь</b>\n"
+        "• бот читает новые отзывы и отправляет только подтверждённые вами ответы;\n"
+        "• ищет свободные таймслоты; автоматическая бронь сейчас выключена "
+        "и включается только после отдельного безопасного пилота;\n"
+        "• технический статус и журнал подтверждённых действий хранятся для "
+        "защиты от повторов и разбора инцидентов.\n\n"
+        "Бот не получает пароль, SMS-код или вашу личную сессию. Полный доступ "
+        "можно отключить в настройках бота: API останется подключённым, а "
+        "локальная копия отзывов будет удалена. Чтобы полностью отозвать права "
+        "в Uzum, удалите служебный номер в разделе <b>Сотрудники</b>.\n"
+        '<a href="https://seller.uzum.uz/manual/11.employee/">'
+        "Инструкция Uzum о правах сотрудников</a>\n\n"
         "Затем бот попросит Shop ID и проверит доступ. До подтверждения "
         "администратором данные магазина не открываются."
     )
@@ -9856,9 +10359,9 @@ def manager_connection_markup(lang: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text=(
-                        "✅ Menejer qo‘shildi"
+                        "✅ Huquqlarni tushundim, menejer qo‘shildi"
                         if uz
-                        else "✅ Менеджер добавлен"
+                        else "✅ Права понятны, менеджер добавлен"
                     ),
                     callback_data="conn:manager_ready",
                 )
@@ -9878,7 +10381,7 @@ def manager_connection_markup(lang: str) -> InlineKeyboardMarkup:
 async def send_connection_choice(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         connection_choice_text(lang),
         reply_markup=connection_choice_markup(lang),
     )
@@ -9902,12 +10405,14 @@ async def connect_shop_button(message: Message, state: FSMContext) -> None:
     "🌟 To‘liq ulanish",
     "🔒 Отзывы и таймслоты",
     "🔒 Sharhlar va taymslotlar",
+    "🔒 Отзывы",
+    "🔒 Sharhlar",
 }))
 async def manager_connection_button(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     await state.clear()
-    await message.answer(
+    await answer_message(message, 
         connection_choice_text(lang),
         reply_markup=connection_choice_markup(lang),
     )
@@ -9924,6 +10429,55 @@ async def connection_method_callback(
     lang = get_user_language(telegram_id)
     action = str(callback.data or "").split(":", 1)[-1]
 
+    if action == "revoke_cancel":
+        await callback.message.edit_text(
+            (
+                "Bekor qilindi. To‘liq kirish o‘zgarishsiz qoldi."
+                if normalize_lang(lang) == "uz"
+                else "Отменено. Полный доступ остался без изменений."
+            )
+        )
+        await callback.answer()
+        return
+
+    if action == "revoke_confirm":
+        shop_ids = revoke_manager_access_for_user(telegram_id)
+        track_product_event(
+            telegram_id,
+            "manager_access.revoked",
+            shop_id=shop_ids[0] if len(shop_ids) == 1 else None,
+            properties={"shop_count": len(shop_ids)},
+        )
+        shops_text = ", ".join(str(value) for value in shop_ids)
+        await state.clear()
+        await callback.message.edit_text(
+            (
+                "✅ <b>To‘liq kirish o‘chirildi</b>\n\n"
+                f"Do‘konlar: <code>{escape(shops_text or '—')}</code>\n"
+                "API-kalit saqlandi: savdo, qoldiq, moliya va hisobotlar "
+                "ishlashda davom etadi.\n\n"
+                "Uzumdagi huquqni ham bekor qilish uchun xizmat raqamini "
+                "<b>Profil → Xodimlar</b> bo‘limidan olib tashlang."
+                if normalize_lang(lang) == "uz"
+                else "✅ <b>Полный доступ отключён</b>\n\n"
+                f"Магазины: <code>{escape(shops_text or '—')}</code>\n"
+                "API-ключ сохранён: продажи, остатки, финансы и отчёты "
+                "продолжат работать.\n\n"
+                "Чтобы отозвать права и на стороне Uzum, удалите служебный "
+                "номер в разделе <b>Профиль → Сотрудники</b>."
+            )
+        )
+        await answer_message(callback.message, 
+            (
+                "Ulanish sozlamalari yangilandi."
+                if normalize_lang(lang) == "uz"
+                else "Настройки подключения обновлены."
+            ),
+            reply_markup=connection_menu_for_user(telegram_id),
+        )
+        await callback.answer()
+        return
+
     if action == "back":
         await state.clear()
         await callback.message.edit_text(
@@ -9934,6 +10488,11 @@ async def connection_method_callback(
         return
 
     if action == "manager":
+        track_product_event(
+            telegram_id,
+            "connection_method.selected",
+            properties={"method": "full"},
+        )
         await state.clear()
         if not _user_has_uzum_connection(telegram_id):
             await state.set_state(ConnectStates.waiting_for_token)
@@ -9945,7 +10504,8 @@ async def connection_method_callback(
                 "Bu kalit savdo, qoldiq, moliya, hisobot va xabarnomalar uchun "
                 "ishlatiladi. Tekshiruvdan keyin bot avtomatik ravishda "
                 "menejerni qo‘shish bo‘yicha 2-qadamni ko‘rsatadi.\n\n"
-                "Kalitni qayerdan olish: <code>/api_token</code>"
+                "Kalitni olish bo‘yicha yo‘riqnoma: "
+                "<b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → 🔑 API-kalit yo‘riqnomasi</b>"
                 if normalize_lang(lang) == "uz"
                 else "🌟 <b>Полное подключение · шаг 1 из 2</b>\n\n"
                 "Сначала отправьте личный API-ключ, созданный в аккаунте "
@@ -9953,7 +10513,8 @@ async def connection_method_callback(
                 "Он нужен для продаж, остатков, финансов, отчётов и "
                 "уведомлений. После проверки бот автоматически покажет шаг 2 — "
                 "добавление менеджера.\n\n"
-                "Где взять ключ: <code>/api_token</code>"
+                "Инструкция по получению ключа: "
+                "<b>⚙️ Настройки → 🔐 Подключение Uzum → 🔑 Инструкция API-ключа</b>"
             )
             await callback.message.edit_text(text)
             await callback.answer()
@@ -10010,6 +10571,11 @@ async def connection_method_callback(
         return
 
     if action == "api":
+        track_product_event(
+            telegram_id,
+            "connection_method.selected",
+            properties={"method": "api"},
+        )
         if _user_has_uzum_connection(telegram_id):
             await state.clear()
             await callback.message.edit_text(
@@ -10045,13 +10611,15 @@ async def connection_method_callback(
             "Uzum Seller kabinetidagi API-kalitni keyingi xabarda yuboring.\n\n"
             "✅ Savdo, qoldiq, moliya, hisobot va xabarnomalar ishlaydi.\n"
             "❌ Sharhlar va taymslotlar bu usulda bo‘lmaydi.\n\n"
-            "Yordam: <code>/api_token</code>"
+            "Yo‘riqnoma: <b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → "
+            "🔑 API-kalit yo‘riqnomasi</b>"
             if normalize_lang(lang) == "uz"
             else "🔑 <b>Подключение через API</b>\n\n"
             "Отправьте следующим сообщением API-ключ из кабинета Uzum Seller.\n\n"
             "✅ Будут работать продажи, остатки, финансы, отчёты и уведомления.\n"
             "❌ Отзывы и таймслоты при этом способе недоступны.\n\n"
-            "Где взять ключ: <code>/api_token</code>"
+            "Инструкция: <b>⚙️ Настройки → 🔐 Подключение Uzum → "
+            "🔑 Инструкция API-ключа</b>"
         )
         await callback.message.edit_text(text)
         await callback.answer()
@@ -10079,7 +10647,7 @@ async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
             "Отправьте новый API-ключ следующим сообщением. Старое подключение заменится "
             "только после успешной проверки нового ключа."
         )
-    await message.answer(
+    await answer_message(message, 
         text,
         reply_markup=CONNECT_INPUT_MENU_UZ if lang == "uz" else CONNECT_INPUT_MENU_RU,
     )
@@ -10090,7 +10658,7 @@ async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
 async def cancel_connect_button(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
     await state.clear()
-    await message.answer(
+    await answer_message(message, 
         "Bekor qilindi." if get_user_language(telegram_id) == "uz" else "Подключение отменено.",
         reply_markup=menu_for_message(message),
     )
@@ -10114,7 +10682,7 @@ async def connect(message: Message, state: FSMContext) -> None:
     # Замена разрешена только через явную команду /reconnect или если пользователь сразу передал токен в /reconnect <token>.
     if db.has_uzum_connection(telegram_id) and not is_reconnect:
         await state.clear()
-        await message.answer(
+        await answer_message(message, 
             connected_method_text(telegram_id, lang),
             reply_markup=menu_for_message(message),
         )
@@ -10139,26 +10707,26 @@ async def connect(message: Message, state: FSMContext) -> None:
         text_connect = (
             f"{title}\n\n"
             "Uzum Seller kabinetidan olingan API-kalitni keyingi xabarda yuboring.\n\n"
-            "Kalitni qayerdan olish: <code>/api_token</code>\n\n"
+            "Kalit yo‘riqnomasi ulanish sozlamalarida mavjud.\n\n"
             "Muhim:\n"
             "• API-kalit kabinet paroli emas;\n"
             "• eski kalit faqat yangi kalit muvaffaqiyatli tekshirilgandan keyin almashtiriladi;\n"
             "• tekshiruvdan so‘ng bot kalit yuborilgan xabarni o‘chirishga harakat qiladi;\n"
-            "• bekor qilish: <code>/cancel</code>."
+            "• bekor qilish uchun pastdagi <b>❌ Bekor qilish</b> tugmasini bosing."
         )
     else:
         title = "🔁 <b>Замена API-ключа</b>" if is_reconnect else "🔑 <b>Подключение API-ключа</b>"
         text_connect = (
             f"{title}\n\n"
             "Отправьте следующим сообщением API-ключ из кабинета Uzum Seller.\n\n"
-            "Где взять ключ: <code>/api_token</code>\n\n"
+            "Инструкция по ключу доступна в настройках подключения.\n\n"
             "Важно:\n"
             "• API-ключ — это не пароль от кабинета;\n"
             "• старый ключ заменится только после успешной проверки нового;\n"
             "• после проверки бот постарается удалить сообщение с ключом;\n"
-            "• отменить: <code>/cancel</code>."
+            "• для отмены нажмите кнопку <b>❌ Отмена</b> ниже."
         )
-    await message.answer(text_connect, reply_markup=menu_for_message(message))
+    await answer_message(message, text_connect, reply_markup=menu_for_message(message))
 
 
 @dp.message(ConnectStates.waiting_for_token, F.text)
@@ -10189,17 +10757,17 @@ async def connect_waiting_token(message: Message, state: FSMContext) -> None:
         telegram_id = upsert_from_message(message)
         lang = get_user_language(telegram_id)
         if lang == "uz":
-            await message.answer(
+            await answer_message(message, 
                 "Hozir bot API-kalitni kutyapti.\n\n"
-                "API-kalitni yuboring yoki bekor qilish uchun <code>/cancel</code> bosing.\n"
-                "Yordam: <code>/video</code> yoki <code>/api_token</code>",
+                "API-kalitni yuboring yoki pastdagi <b>❌ Bekor qilish</b> "
+                "tugmasini bosing. Yo‘riqnoma ulanish sozlamalarida mavjud.",
                 reply_markup=menu_for_message(message),
             )
         else:
-            await message.answer(
+            await answer_message(message, 
                 "Сейчас бот ждёт API-ключ.\n\n"
-                "Отправьте API-ключ или нажмите <code>/cancel</code>, чтобы отменить подключение.\n"
-                "Помощь: <code>/video</code> или <code>/api_token</code>",
+                "Отправьте API-ключ или нажмите кнопку <b>❌ Отмена</b> "
+                "ниже. Инструкция доступна в настройках подключения.",
                 reply_markup=menu_for_message(message),
             )
         return
@@ -10218,8 +10786,8 @@ def disconnect_uzum_for_user(telegram_id: int) -> None:
             )
             try:
                 conn.execute("DELETE FROM shops WHERE telegram_id = ?", (int(telegram_id),))
-            except Exception:
-                pass
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
             conn.commit()
     init_connection_mode_tables()
     now_text = _dt_to_db(_utc_now()) or ""
@@ -10256,13 +10824,148 @@ def disconnect_uzum_for_user(telegram_id: int) -> None:
         conn.commit()
 
 
+def revoke_manager_access_for_user(telegram_id: int) -> list[int]:
+    """Downgrade manager shops to API-only and erase manager-derived content."""
+
+    shop_ids = manager_shop_ids_for_user(int(telegram_id))
+    if not shop_ids:
+        return []
+    now_text = _dt_to_db(_utc_now()) or ""
+    placeholders = ",".join("?" for _ in shop_ids)
+    shop_params = (int(telegram_id), *shop_ids)
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE shop_connection_modes
+            SET mode = 'api', verified_at = NULL, verified_by = NULL,
+                updated_at = ?
+            WHERE telegram_id = ? AND mode = 'manager'
+            """,
+            (now_text, int(telegram_id)),
+        )
+        conn.execute(
+            """
+            UPDATE manager_connection_requests
+            SET status = 'rejected', reviewed_at = ?, last_error = ?,
+                updated_at = ?
+            WHERE telegram_id = ? AND status = 'pending'
+            """,
+            (
+                now_text,
+                "manager_access_revoked_by_user",
+                now_text,
+                int(telegram_id),
+            ),
+        )
+        conn.execute(
+            f"""
+            UPDATE fbo_slot_requests
+            SET status = 'cancelled', cancelled_at = ?, next_check_at = NULL,
+                last_error = 'manager_access_revoked_by_user', updated_at = ?
+            WHERE telegram_id = ? AND shop_id IN ({placeholders})
+              AND status IN ('searching', 'checking', 'awaiting_confirmation',
+                             'booking', 'verification_required', 'paused')
+            """,
+            (now_text, now_text, *shop_params),
+        )
+        existing_tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        for table in (
+            "cabinet_review_items",
+            "cabinet_review_scopes",
+            "review_reply_preferences",
+            "review_reply_templates",
+        ):
+            if table in existing_tables:
+                conn.execute(
+                    f"""
+                    DELETE FROM {table}
+                    WHERE telegram_id = ? AND shop_id IN ({placeholders})
+                    """,
+                    shop_params,
+                )
+        conn.commit()
+    access_control.audit(
+        actor_id=int(telegram_id),
+        action="manager_access.revoke_self",
+        target_type="user",
+        target_id=str(int(telegram_id)),
+        details={"shop_ids": shop_ids, "api_connection_preserved": True},
+    )
+    return shop_ids
+
+
+@dp.message(F.text.in_({"🔓 Отключить полный доступ", "🔓 To‘liq kirishni o‘chirish"}))
+async def revoke_manager_access_button(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    shop_ids = manager_shop_ids_for_user(telegram_id)
+    if not shop_ids:
+        await answer_message(message, 
+            (
+                "To‘liq kirish faol emas."
+                if lang == "uz"
+                else "Полный доступ уже не активен."
+            ),
+            reply_markup=connection_menu_for_message(message),
+        )
+        return
+    shops_text = ", ".join(str(value) for value in shop_ids)
+    await answer_message(message, 
+        (
+            "🔓 <b>To‘liq kirishni o‘chirasizmi?</b>\n\n"
+            f"Do‘konlar: <code>{escape(shops_text)}</code>\n"
+            "• API-kalit va savdo hisobotlari ishlashda davom etadi;\n"
+            "• sharh va taymslot funksiyalari o‘chadi;\n"
+            "• kutilayotgan bronlar bekor qilinadi;\n"
+            "• botdagi sharhlarning mahalliy nusxasi o‘chiriladi.\n\n"
+            "Uzumdagi huquqni ham bekor qilish uchun xizmat raqamini "
+            "<b>Profil → Xodimlar</b> bo‘limidan olib tashlang."
+            if lang == "uz"
+            else "🔓 <b>Отключить полный доступ?</b>\n\n"
+            f"Магазины: <code>{escape(shops_text)}</code>\n"
+            "• API-ключ и отчёты о продажах продолжат работать;\n"
+            "• отзывы и таймслоты будут отключены;\n"
+            "• незавершённые бронирования отменятся;\n"
+            "• локальная копия отзывов в боте будет удалена.\n\n"
+            "Чтобы отозвать права и на стороне Uzum, удалите служебный номер "
+            "в разделе <b>Профиль → Сотрудники</b>."
+        ),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=(
+                            "🔓 Ha, o‘chirish"
+                            if lang == "uz"
+                            else "🔓 Да, отключить"
+                        ),
+                        callback_data="conn:revoke_confirm",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="❌ Bekor qilish" if lang == "uz" else "❌ Отмена",
+                        callback_data="conn:revoke_cancel",
+                    )
+                ],
+            ]
+        ),
+    )
+
+
 @dp.message(Command("disconnect"))
 async def disconnect(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     had_manager_access = bool(manager_shop_ids_for_user(telegram_id))
     lang = get_user_language(telegram_id)
     disconnect_uzum_for_user(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         (
             "✅ Uzum ulanishi o‘chirildi.\n\n"
             + (
@@ -10271,7 +10974,7 @@ async def disconnect(message: Message) -> None:
                 if had_manager_access
                 else ""
             )
-            + "Qayta ulash: <code>/connect</code>"
+            + "Qayta ulash uchun <b>🔌 Uzum’ni ulash</b> tugmasini bosing."
             if lang == "uz"
             else "✅ Подключение Uzum удалено.\n\n"
             + (
@@ -10280,7 +10983,7 @@ async def disconnect(message: Message) -> None:
                 if had_manager_access
                 else ""
             )
-            + "Подключить заново: <code>/connect</code>"
+            + "Чтобы подключить заново, нажмите <b>🔌 Подключить Uzum</b>."
         ),
         reply_markup=menu_for_message(message),
     )
@@ -10291,15 +10994,16 @@ async def ping_uzum(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer(
-            "Сначала подключите Uzum API-токен: <code>/connect</code>",
+        await answer_message(message, 
+            "Сначала подключите Uzum в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=menu_for_message(message),
         )
         return
     try:
         data = await client.get_shops()
         shops = extract_items(data)
-        await message.answer(
+        await answer_message(message, 
             (
                 f"✅ Uzum отвечает. Подтверждено магазинов: {len(shops)}"
                 if get_user_language(telegram_id) == "ru"
@@ -10403,7 +11107,7 @@ async def select_shop_callback(callback: CallbackQuery) -> None:
             if lang == "uz"
             else f"✅ Основной магазин выбран: <code>{shop_id}</code>"
         )
-        await callback.message.answer(
+        await answer_message(callback.message, 
             confirmation,
             reply_markup=main_menu_for_user(user.id),
         )
@@ -10416,11 +11120,13 @@ async def shops(message: Message) -> None:
     client = get_uzum_for_user(telegram_id)
     if client is None:
         text_no_api = (
-            "Avval Uzum API-kalitini ulang: <code>/connect</code>"
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if lang == "uz"
-            else "Сначала подключите Uzum API-ключ: <code>/connect</code>"
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>."
         )
-        await message.answer(text_no_api, reply_markup=menu_for_message(message))
+        await answer_message(message, text_no_api, reply_markup=menu_for_message(message))
         return
 
     try:
@@ -10432,7 +11138,7 @@ async def shops(message: Message) -> None:
                 if lang == "uz"
                 else "API ответил, но магазины не найдены."
             )
-            await message.answer(no_shops_text, reply_markup=menu_for_message(message))
+            await answer_message(message, no_shops_text, reply_markup=menu_for_message(message))
             return
 
         encrypted = db.get_encrypted_token(telegram_id)
@@ -10468,7 +11174,7 @@ async def shops(message: Message) -> None:
                 "✅ отмечен текущий основной магазин."
             )
 
-        await message.answer(screen_text, reply_markup=markup)
+        await answer_message(message, screen_text, reply_markup=markup)
     except Exception as e:
         await send_api_error(message, e)
 
@@ -10478,7 +11184,7 @@ async def setshop(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     arg = parse_args(message.text or "")
     if not arg.isdigit():
-        await message.answer(
+        await answer_message(message, 
             "Напишите так: <code>/setshop SHOP_ID</code>\nНапример: <code>/setshop 12345</code>",
             reply_markup=menu_for_message(message),
         )
@@ -10487,10 +11193,10 @@ async def setshop(message: Message) -> None:
     shop_id = int(arg)
     ok = db.set_default_shop_id(telegram_id, shop_id)
     if not ok:
-        await message.answer("Этот магазин не найден среди подключённых. Сначала обновите список: <code>/shops</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Этот магазин не найден среди подключённых. Сначала обновите список: <code>/shops</code>", reply_markup=menu_for_message(message))
         return
 
-    await message.answer(f"✅ Основной магазин выбран: <code>{shop_id}</code>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Основной магазин выбран: <code>{shop_id}</code>", reply_markup=menu_for_message(message))
 
 
 async def send_stock_list(message: Message, *, mode: str = "all") -> None:
@@ -10504,7 +11210,7 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
     pdf_path: Path | None = None
 
     try:
-        await message.answer(
+        await answer_message(message, 
             "⌛ Qoldiqni tovarlar bo'yicha PDFga tayyorlayapman..."
             if lang == "uz"
             else "⌛ Формирую PDF с остатками по товарам...",
@@ -10541,14 +11247,15 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
                     if safe_mode == "fbs"
                     else "Остатки товаров не найдены."
                 )
-            await message.answer(empty_text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, empty_text, reply_markup=stock_menu_for_message(message))
             return
 
         product_rows = prepare_stock_product_rows(visible_rows)
         total_fbo = sum(max(0.0, float(row.get("fbo") or 0)) for row in visible_rows)
         total_fbs = sum(max(0.0, float(row.get("fbs") or 0)) for row in visible_rows)
         total_units = sum(max(0.0, float(row.get("total") or 0)) for row in visible_rows)
-        pdf_path = build_stock_products_pdf(
+        pdf_path = await asyncio.to_thread(
+            build_stock_products_pdf,
             product_rows,
             shop_id=shop_id,
             sku_count=len(visible_rows),
@@ -10635,13 +11342,13 @@ async def lowstock(message: Message) -> None:
     try:
         rows = await load_sku_rows(client, shop_id, max_pages=50)
         if not rows:
-            await message.answer("SKU qoldiqlari topilmadi." if lang == "uz" else "SKU-остатки не найдены.", reply_markup=stock_menu_for_message(message))
+            await answer_message(message, "SKU qoldiqlari topilmadi." if lang == "uz" else "SKU-остатки не найдены.", reply_markup=stock_menu_for_message(message))
             return
 
         low = [r for r in rows if r.get("total") is not None and r["total"] <= threshold]
         if not low:
             text = f"✅ Umumiy qoldiq ≤ {threshold} bo‘lgan SKU topilmadi." if lang == "uz" else f"✅ Товаров с общим остатком ≤ {threshold} не найдено."
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
         items = [format_sku_stock_line(row, mode="all") for row in low]
@@ -10667,11 +11374,11 @@ async def orders(message: Message) -> None:
         data = await client.get_fbs_orders(shop_id, status=status, page=0, size=10)
         items = extract_items(data)
         if not items:
-            await message.answer(f"Заказы со статусом <code>{escape(status)}</code> не найдены.", reply_markup=menu_for_message(message))
+            await answer_message(message, f"Заказы со статусом <code>{escape(status)}</code> не найдены.", reply_markup=menu_for_message(message))
             return
 
         lines = [format_order_line(item) for item in items[:10]]
-        await message.answer(
+        await answer_message(message, 
             f"🛒 <b>Заказы {escape(status)} для магазина</b> <code>{shop_id}</code>:\n\n"
             + "\n".join(lines),
             reply_markup=menu_for_message(message),
@@ -10693,6 +11400,38 @@ UZT = timezone(timedelta(hours=5))
 _FBO_CABINET_CLIENT: UzumCabinetClient | None = None
 
 
+def _save_cabinet_request_audit(
+    *,
+    shop_id: int | None,
+    method: str,
+    endpoint: str,
+    operation_class: str,
+    outcome: str,
+    status_code: int,
+    duration_ms: float,
+) -> None:
+    with db.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO cabinet_api_audit (
+                shop_id, method, endpoint, operation_class, outcome,
+                status_code, duration_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(shop_id) if shop_id is not None else None,
+                str(method)[:12],
+                str(endpoint)[:240],
+                str(operation_class)[:20],
+                str(outcome)[:20],
+                int(status_code),
+                max(0.0, float(duration_ms)),
+                _dt_to_db(_utc_now()) or "",
+            ),
+        )
+        connection.commit()
+
+
 def get_fbo_cabinet_client() -> UzumCabinetClient | None:
     global _FBO_CABINET_CLIENT
     if _FBO_CABINET_CLIENT is not None:
@@ -10706,6 +11445,7 @@ def get_fbo_cabinet_client() -> UzumCabinetClient | None:
         base_url=FBO_CABINET_BASE_URL,
         timeout_seconds=FBO_CABINET_TIMEOUT_SECONDS,
         token_saver=_save_fbo_cabinet_tokens,
+        audit_saver=_save_cabinet_request_audit,
     )
     return _FBO_CABINET_CLIENT
 
@@ -10891,54 +11631,10 @@ def _distinct_sku_for_display(title: Any, sku: Any) -> str:
     return sku_text
 
 
-def _finance_qty(item: dict[str, Any]) -> float:
-    return _pick_number(
-        item,
-        (
-            "quantity",
-            "amount",
-            "count",
-            "qty",
-            "skuAmount",
-            "productAmount",
-            "quantityPurchased",
-        ),
-    ) or 1.0
 
 
-def _finance_revenue(item: dict[str, Any]) -> float:
-    # Пробуем готовые суммы.
-    direct = _pick_number(
-        item,
-        (
-            "totalPrice",
-            "totalAmount",
-            "totalSum",
-            "sellerAmount",
-            "sellerPrice",
-            "totalSellerPrice",
-            "purchasePrice",
-            "priceWithDiscount",
-            "orderItemPrice",
-            "orderPrice",
-            "amountToWithdraw",
-            "accrual",
-            "sum",
-        ),
-    )
-    if direct is not None:
-        return max(0.0, direct)
-
-    # Если есть только цена за штуку — умножаем на количество.
-    price = _pick_number(item, ("price", "itemPrice", "skuPrice", "sellPrice"))
-    if price is not None:
-        return max(0.0, price * _finance_qty(item))
-    return 0.0
 
 
-def _is_cancelled_status(status: str) -> bool:
-    s = status.upper()
-    return "CANCEL" in s or "ОТМЕН" in s
 
 
 def _format_money(value: float) -> str:
@@ -11020,44 +11716,6 @@ async def _load_finance_orders(
     return _localized_finance_rows(rows, client), first_response
 
 
-def _build_sales_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    total_rows = len(rows)
-    cancelled_rows = 0
-    revenue = 0.0
-    units = 0.0
-    statuses: dict[str, int] = {}
-    products: dict[str, dict[str, float | str]] = {}
-
-    for item in rows:
-        status = _finance_status(item)
-        statuses[status] = statuses.get(status, 0) + 1
-        qty = _finance_qty(item)
-        amount = _finance_revenue(item)
-        if _is_cancelled_status(status):
-            cancelled_rows += 1
-            continue
-        revenue += amount
-        units += qty
-        title = _finance_title(item)
-        if title not in products:
-            products[title] = {"title": title, "qty": 0.0, "revenue": 0.0}
-        products[title]["qty"] = float(products[title]["qty"]) + qty
-        products[title]["revenue"] = float(products[title]["revenue"]) + amount
-
-    top_products = sorted(
-        products.values(), key=lambda x: float(x.get("revenue") or 0), reverse=True
-    )[:5]
-    avg = revenue / max(1, (total_rows - cancelled_rows))
-    return {
-        "rows": total_rows,
-        "cancelled": cancelled_rows,
-        "active_rows": max(0, total_rows - cancelled_rows),
-        "revenue": revenue,
-        "units": units,
-        "avg": avg,
-        "statuses": statuses,
-        "top_products": top_products,
-    }
 
 
 def _short_period_title(days: int) -> str:
@@ -11118,9 +11776,10 @@ def _format_sales_details(days: int, shop_id: int, stats: dict[str, Any], first_
 
     if stats.get("rows") == 0 and first_response is not None:
         lines.append("")
-        lines.append("Ответ Finance API пришёл, но строки продаж не найдены.")
-        lines.append("Фрагмент ответа:")
-        lines.append("<code>" + escape(compact_json_preview(first_response)) + "</code>")
+        lines.append(
+            "Uzum ответил, но за выбранный период не вернул строк продаж. "
+            "Попробуйте другой период или повторите позже."
+        )
 
     return "\n".join(lines)
 
@@ -11148,29 +11807,6 @@ def _deep_pick_number(obj: Any, names: tuple[str, ...]) -> float | None:
     return None
 
 
-def _finance_gross_revenue(item: dict[str, Any]) -> float:
-    # В Finance API Uzum поле sellPrice обычно является ценой за 1 штуку.
-    # Поэтому для выручки умножаем sellPrice на amount, как в рабочем Noorza Bot.
-    direct_total = _deep_pick_number(
-        item,
-        (
-            "totalPrice", "totalAmount", "totalSum", "totalSellerPrice",
-            "orderItemPrice", "orderPrice", "sellerPrice", "sellerAmount",
-        ),
-    )
-    if direct_total is not None:
-        return max(0.0, direct_total)
-
-    unit_price = _deep_pick_number(
-        item,
-        (
-            "sellPrice", "soldPrice", "productPrice", "skuPrice",
-            "priceWithDiscount", "purchasePrice", "price",
-        ),
-    )
-    if unit_price is not None:
-        return max(0.0, unit_price * _finance_qty(item))
-    return _finance_revenue(item)
 
 
 def _finance_commission(item: dict[str, Any]) -> float:
@@ -11607,128 +12243,10 @@ def _finance_order_key_for_stats(item: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
-def _finance_sku_key_for_stats(item: dict[str, Any]) -> str:
-    value = pick(
-        item,
-        "skuId",
-        "sellerSku",
-        "offerId",
-        "barcode",
-        "skuTitle",
-        "skuName",
-    )
-    if isinstance(value, dict):
-        value = pick(value, "id", "value", "title", "name")
-    return str(value or _finance_title(item) or "—")
 
 
-def _finance_return_qty(item: dict[str, Any], status: str | None = None) -> float:
-    explicit = abs(
-        _deep_pick_number(
-            item,
-            (
-                "amountReturns",
-                "returnAmount",
-                "returnedAmount",
-                "quantityReturns",
-                "returnedQuantity",
-            ),
-        )
-        or 0.0
-    )
-    if explicit > 0:
-        return explicit
-    if _is_returned_status(status or _finance_status(item)):
-        return abs(_finance_qty(item))
-    return 0.0
 
 
-def _build_noorza_today_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    # Логика максимально приближена к рабочему Noorza Bot:
-    # sellPrice * amount, commission, logisticDeliveryFee, sellerProfit, withdrawnProfit.
-    active_rows = 0
-    cancelled_rows = 0
-    returned_rows = 0
-    returns = 0.0
-    units = 0.0
-    revenue = 0.0
-    commission = 0.0
-    logistics = 0.0
-    payout_total = 0.0
-    withdrawn = 0.0
-    statuses: dict[str, int] = {}
-    order_keys: set[str] = set()
-    products: dict[str, dict[str, Any]] = {}
-    for item in rows:
-        status = _finance_status(item)
-        qty = _finance_qty(item)
-        statuses[status] = statuses.get(status, 0) + 1
-        if _is_cancelled_status(status):
-            cancelled_rows += 1
-            continue
-        returned_qty = _finance_return_qty(item, status)
-        returns += returned_qty
-        if _is_returned_status(status):
-            returned_rows += 1
-            continue
-
-        active_rows += 1
-        order_keys.add(_finance_order_key_for_stats(item))
-        units += qty
-
-        gross = _finance_gross_revenue(item)
-        comm = _finance_commission(item)
-        logi = _finance_logistics(item)
-        payout_direct = _finance_payout_direct(item)
-        payout = payout_direct if payout_direct is not None else max(0.0, gross - comm - logi)
-
-        revenue += gross
-        commission += comm
-        logistics += logi
-        payout_total += max(0.0, payout)
-        withdrawn += _finance_withdrawn(item)
-        sku = _finance_sku_key_for_stats(item)
-        product = products.setdefault(
-            sku,
-            {
-                "title": _finance_title(item),
-                "sku": sku,
-                "qty": 0.0,
-                "revenue": 0.0,
-                "payout": 0.0,
-            },
-        )
-        product["qty"] = float(product["qty"]) + qty
-        product["revenue"] = float(product["revenue"]) + gross
-        product["payout"] = float(product["payout"]) + max(0.0, payout)
-    orders = len(order_keys)
-    top_products = sorted(
-        products.values(),
-        key=lambda value: float(value.get("revenue") or 0),
-        reverse=True,
-    )[:5]
-    return {
-        "source_rows": len(rows),
-        "rows": active_rows,
-        "orders": orders,
-        "cancelled": cancelled_rows,
-        "returned_rows": returned_rows,
-        "units": units,
-        "returns": returns,
-        "revenue": revenue,
-        "commission": commission,
-        "logistics": logistics,
-        "payout_total": payout_total,
-        "withdrawn": withdrawn,
-        "left_to_withdraw": max(0.0, payout_total - withdrawn),
-        "average_order": revenue / max(1, orders),
-        "average_unit": revenue / max(1.0, units),
-        "commission_rate": commission / revenue if revenue > 0 else 0.0,
-        "logistics_rate": logistics / revenue if revenue > 0 else 0.0,
-        "cancellation_rate": cancelled_rows / max(1, active_rows + cancelled_rows + returned_rows),
-        "statuses": statuses,
-        "top_products": top_products,
-    }
 
 
 def _format_noorza_today(shop_id: int, stats: dict[str, Any], rows: list[dict[str, Any]]) -> str:
@@ -11881,7 +12399,7 @@ async def _send_premium_period_report(
         wait_text = "⌛ Bugungi savdolar yuklanmoqda..." if lang == "uz" else "⌛ Загружаю продажи за сегодня..."
     else:
         wait_text = wait_uz if lang == "uz" else wait_ru
-    await message.answer(wait_text, reply_markup=sales_menu_for_message(message))
+    await answer_message(message, wait_text, reply_markup=sales_menu_for_message(message))
     try:
         rows, _, source_info = await _load_finance_range_flexible(
             client,
@@ -11890,11 +12408,14 @@ async def _send_premium_period_report(
             date_to,
         )
         stats = _build_noorza_today_stats(rows)
+        today_from, today_to = _today_range_ms()
+        if int(date_from) == int(today_from) and int(date_to) == int(today_to):
+            _save_dashboard_sales_cache(telegram_id, shop_id, rows)
         if trial:
             # Trial demonstrates the core sales picture without exposing the
             # paid profit, comparison and top-product analytics.
             text = _format_noorza_today(shop_id, stats, rows)
-            await message.answer(text, reply_markup=sales_menu_for_message(message))
+            await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
 
         shift_ms = max(1, int(comparison_shift_days)) * 24 * 60 * 60 * 1000
@@ -11921,7 +12442,7 @@ async def _send_premium_period_report(
                 else "\n\n⚠️ <i>Qatorlar texnik limitiga yetildi. Davrni qisqartiring yoki FINANCE_REPORT_MAX_PAGES ni oshiring.</i>"
             )
             text += warning
-        await message.answer(text, reply_markup=sales_menu_for_message(message))
+        await answer_message(message, text, reply_markup=sales_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
 
@@ -12182,7 +12703,7 @@ async def _lost_goods_legacy(message: Message) -> None:
     telegram_id = message.from_user.id if message.from_user else 0
     lang = get_user_language(telegram_id)
 
-    await message.answer(
+    await answer_message(message, 
         "⌛ Barcha davr uchun yo‘qolgan va yaroqsiz tovarlar tekshirilmoqda..."
         if lang == "uz"
         else "⌛ Проверяю потерянные товары и брак за весь период...",
@@ -12212,7 +12733,7 @@ async def _lost_goods_legacy(message: Message) -> None:
                     else f"\n\n⚠️ Часть фильтров временно недоступна: <code>{escape(filters_text)}</code>. "
                     "Нельзя достоверно утверждать, что потерь нет."
                 )
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
         total_missing = sum(_loss_qty(row, "missing") for row in rows)
@@ -12268,13 +12789,12 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
         if kind == "loss"
         else "брак"
     )
-    await message.answer(
+    await answer_message(message, 
         f"⌛ {label.capitalize()} hisoboti tayyorlanmoqda..."
         if uz
         else f"⌛ Готовлю простой Excel-отчёт: {label}...",
         reply_markup=stock_menu_for_message(message),
     )
-    output: Path | None = None
     try:
         stock_rows, unavailable_filters = await _load_all_time_loss_rows(
             client,
@@ -12294,48 +12814,52 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                     if uz
                     else " Часть фильтров временно недоступна; повторите проверку позже."
                 )
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
         stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
         prefix = "Poteriannye_tovary" if kind == "loss" else "Otchet_braki"
-        output = Path(tempfile.gettempdir()) / f"{prefix}_{shop_id}_{stamp}.xlsx"
-        await asyncio.to_thread(
-            build_compensation_workbook,
-            rows,
-            output,
-            kind=kind,
-            lang=lang,
-        )
-        caption = (
-            f"✅ {label.capitalize()}: {summary['quantity']} dona. "
-            "Birinchi qatorda ustun nomlari, oxirida jami."
-            if uz
-            else f"✅ {label.capitalize()}: {summary['quantity']} шт. "
-            "В первой строке названия столбцов, внизу итог."
-        )
-        if unavailable_filters:
-            caption += (
-                "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
-                if uz
-                else "\n⚠️ Часть фильтров Uzum временно недоступна; отчёт может быть неполным."
+        public_name = f"{prefix}_{shop_id}_{stamp}.xlsx"
+        with private_artifact_workspace(
+            telegram_id=telegram_id,
+            shop_id=shop_id,
+            purpose=f"compensation_{kind}",
+        ) as workspace:
+            output = artifact_path(workspace, public_name)
+            await asyncio.to_thread(
+                build_compensation_workbook,
+                rows,
+                output,
+                kind=kind,
+                lang=lang,
             )
-        missing_values = int(summary.get("missing_compensation") or 0)
-        if missing_values:
-            caption += (
-                f"\n⚠️ {missing_values} qator bo‘yicha aniq narx yoki komissiya yo‘q; summa bo‘sh."
+            enforce_private_file(output)
+            caption = (
+                f"✅ {label.capitalize()}: {summary['quantity']} dona. "
+                "Birinchi qatorda ustun nomlari, oxirida jami."
                 if uz
-                else f"\n⚠️ В {missing_values} строках нет точной цены или комиссии; сумма оставлена пустой."
+                else f"✅ {label.capitalize()}: {summary['quantity']} шт. "
+                "В первой строке названия столбцов, внизу итог."
             )
-        await message.answer_document(
-            FSInputFile(str(output), filename=output.name),
-            caption=caption,
-            reply_markup=stock_menu_for_message(message),
-        )
+            if unavailable_filters:
+                caption += (
+                    "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
+                    if uz
+                    else "\n⚠️ Часть фильтров Uzum временно недоступна; отчёт может быть неполным."
+                )
+            missing_values = int(summary.get("missing_compensation") or 0)
+            if missing_values:
+                caption += (
+                    f"\n⚠️ {missing_values} qator bo‘yicha aniq narx yoki komissiya yo‘q; summa bo‘sh."
+                    if uz
+                    else f"\n⚠️ В {missing_values} строках нет точной цены или комиссии; сумма оставлена пустой."
+                )
+            await message.answer_document(
+                FSInputFile(str(output), filename=public_name),
+                caption=caption,
+                reply_markup=stock_menu_for_message(message),
+            )
     except Exception as error:
         await send_api_error(message, error)
-    finally:
-        if output is not None:
-            output.unlink(missing_ok=True)
 
 
 @dp.message(Command("lost", "missing"))
@@ -12367,7 +12891,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
     lang = get_user_language(telegram_id)
     seller_details = get_claim_profile(telegram_id)
     if not claim_profile_complete(seller_details):
-        await message.answer(
+        await answer_message(message, 
             (
                 "🧾 Pretenziya uchun sotuvchi rekvizitlari hali to‘ldirilmagan. "
                 "Ularni bir marta kiriting — hujjatlar avtomatik tayyorlanadi."
@@ -12379,13 +12903,19 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
         )
         await start_claim_profile_flow(message, state, return_to_claims=True)
         return
-    await message.answer(
+    await answer_message(message, 
         "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda tayyor PDF pretenziyalar yaratilmoqda..."
         if lang == "uz"
         else "⌛ Готовлю простые Excel-реестры и готовые PDF-претензии по потерям и браку...",
         reply_markup=stock_menu_for_message(message),
     )
     paths: list[Path] = []
+    workspace_context = private_artifact_workspace(
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        purpose="claim_documents",
+    )
+    workspace = workspace_context.__enter__()
     try:
         stock_rows, unavailable_filters = await _load_all_time_loss_rows(
             client,
@@ -12393,7 +12923,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             force_refresh=True,
         )
         if unavailable_filters:
-            await message.answer(
+            await answer_message(message, 
                 (
                     "⚠️ Uzum barcha kerakli filtrlarni qaytarmadi. Noto‘liq pretenziya "
                     "yaratilmadi. Keyinroq qayta urinib ko‘ring."
@@ -12418,7 +12948,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                     if lang == "uz"
                     else " Часть фильтров недоступна, поэтому результат может быть неполным."
                 )
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
         stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
@@ -12447,7 +12977,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 filename = f"Otchet_braki_{shop_id}_{stamp}.xlsx"
             else:
                 filename = f"Pretenziya_brak_{shop_id}_{stamp}.pdf"
-            output = Path(tempfile.gettempdir()) / filename
+            output = artifact_path(workspace, filename)
             if extension == "xlsx":
                 path = await asyncio.to_thread(
                     builder,
@@ -12467,6 +12997,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                     lang=lang,
                 )
             paths.append(Path(path))
+            enforce_private_file(path)
 
         summary_parts: list[str] = []
         if loss_rows:
@@ -12489,7 +13020,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 if lang == "uz"
                 else f"\n⚠️ По {missing_values} SKU Uzum не передал точную комиссию или цену; сумма оставлена пустой."
             )
-        await message.answer(caption, reply_markup=stock_menu_for_message(message))
+        await answer_message(message, caption, reply_markup=stock_menu_for_message(message))
         for path in paths:
             await message.answer_document(
                 FSInputFile(str(path), filename=path.name),
@@ -12498,11 +13029,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
     except Exception as error:
         await send_api_error(message, error)
     finally:
-        for path in paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        workspace_context.__exit__(None, None, None)
 
 
 # --- FBO Invoice / накладные поставки ---
@@ -12514,8 +13041,8 @@ def _extract_list_any(data: Any) -> list[Any]:
         items = extract_items(data)
         if isinstance(items, list) and items:
             return items
-    except Exception:
-        pass
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     if isinstance(data, dict):
         for key in (
             "payload", "content", "items", "data", "result", "results", "list", "records",
@@ -13082,7 +13609,7 @@ async def _render_fbo_slot_menu(
         if edit:
             await target.edit_text(text)
         else:
-            await target.answer(text, reply_markup=menu_for_message(target))
+            await answer_message(target, text, reply_markup=menu_for_message(target))
         return
     if get_fbo_cabinet_client() is None:
         text = (
@@ -13103,7 +13630,7 @@ async def _render_fbo_slot_menu(
         if edit:
             await target.edit_text(text)
         else:
-            await target.answer(text, reply_markup=menu_for_message(target))
+            await answer_message(target, text, reply_markup=menu_for_message(target))
         return
     shop_id = db.get_default_shop_id(telegram_id)
     client = get_uzum_for_user(telegram_id)
@@ -13116,7 +13643,7 @@ async def _render_fbo_slot_menu(
         if edit:
             await target.edit_text(text)
         else:
-            await target.answer(text, reply_markup=menu_for_message(target))
+            await answer_message(target, text, reply_markup=menu_for_message(target))
         return
     try:
         invoices, _ = await _load_fbo_invoices(
@@ -13127,7 +13654,7 @@ async def _render_fbo_slot_menu(
         )
     except Exception as error:
         if edit:
-            await target.answer(
+            await answer_message(target, 
                 "Uzum yukxatlarini yuklab bo‘lmadi."
                 if normalize_lang(lang) == "uz"
                 else "Не удалось загрузить накладные Uzum."
@@ -13152,9 +13679,9 @@ async def _render_fbo_slot_menu(
                 return
             raise
         except Exception:
-            await target.answer(text, reply_markup=markup)
+            await answer_message(target, text, reply_markup=markup)
     else:
-        await target.answer(text, reply_markup=markup)
+        await answer_message(target, text, reply_markup=markup)
 
 
 def _fbo_date_markup(lang: str) -> InlineKeyboardMarkup:
@@ -13410,7 +13937,7 @@ async def _notify_fbo_user(
     markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     try:
-        await bot.send_message(int(telegram_id), text, reply_markup=markup)
+        await send_bot_message(int(telegram_id), text, reply_markup=markup)
     except TelegramForbiddenError:
         mark_telegram_delivery_blocked(int(telegram_id), "fbo_slot")
     except Exception:
@@ -13464,9 +13991,9 @@ async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
         f"{reason_text}\n\n"
         f"Код: <code>{escape(error.code or str(error.status))}</code>"
     )
-    for owner_id in sorted(OWNER_IDS):
+    for owner_id in sorted(all_owner_ids()):
         try:
-            await bot.send_message(owner_id, text)
+            await send_bot_message(owner_id, text)
         except Exception:
             logging.warning(
                 "FBO auth alert could not be delivered owner=%s",
@@ -14128,7 +14655,16 @@ async def fbo_slot_watch_loop() -> None:
 
 
 @dp.message(Command("fbo_slot", "fbo_booking", "book_fbo"))
-@dp.message(F.text.in_({"🗓 Бронь таймслота", "🗓 Taymslot bron qilish"}))
+@dp.message(
+    F.text.in_(
+        {
+            "🗓 Таймслоты",
+            "🗓 Taymslotlar",
+            "🗓 Бронь таймслота",
+            "🗓 Taymslot bron qilish",
+        }
+    )
+)
 async def fbo_slot_screen(message: Message, state: FSMContext) -> None:
     req = await require_connection(message)
     if req is None:
@@ -14162,7 +14698,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             ),
             show_alert=True,
         )
-        await callback.message.answer(
+        await answer_message(callback.message, 
             manager_features_locked_text(lang),
             reply_markup=manager_upgrade_markup(lang),
         )
@@ -14295,7 +14831,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             except CabinetApiError as error:
                 if error.status in {401, 403}:
                     await _notify_fbo_auth_problem_once(error)
-                await callback.message.answer(
+                await answer_message(callback.message, 
                     "Uzum'dagi natijani hozir tekshirib bo‘lmadi."
                     if uz
                     else "Сейчас не удалось проверить результат в Uzum."
@@ -14434,7 +14970,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
         except CabinetApiError as error:
             if error.status in {401, 403}:
                 await _notify_fbo_auth_problem_once(error)
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 (
                     "⛔ Xizmat menejeri bu do‘konga kira olmaydi. Uzum Seller'da "
                     f"<code>{escape(FBO_SERVICE_PHONE or 'Seller.pro.uz')}</code> "
@@ -14447,14 +14983,14 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             )
             return
         if _fbo_cabinet_reservation(invoice) is not None:
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 "Bu yukxatda taymslot allaqachon bor. Bot mavjud bronni o‘zgartirmaydi."
                 if uz
                 else "У этой накладной уже есть таймслот. Бот не изменяет существующую бронь."
             )
             return
         if _fbo_cabinet_invoice_status(invoice).upper() != "CREATED":
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 "Yukxat holati birlamchi bron uchun mos emas."
                 if uz
                 else "Статус накладной не подходит для первичного бронирования."
@@ -14462,7 +14998,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             return
         stock = _fbo_cabinet_stock_data(invoice)
         if stock is None:
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 "Uzum yukxatda ombor ma’lumotini bermadi."
                 if uz
                 else "Uzum не вернул склад для этой накладной."
@@ -14498,7 +15034,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
         value = parts[2] if len(parts) > 2 else ""
         if value == "custom":
             await state.set_state(FboSlotStates.waiting_for_date_range)
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 (
                     "Sanani <code>KK.OO.YYYY</code> yoki davrni "
                     "<code>KK.OO.YYYY-KK.OO.YYYY</code> shaklida yuboring.\n"
@@ -14550,7 +15086,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
         value = parts[2] if len(parts) > 2 else ""
         if value == "custom":
             await state.set_state(FboSlotStates.waiting_for_time_range)
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 "Vaqtni <code>SS:DD-SS:DD</code> shaklida yuboring. Masalan: <code>09:00-16:00</code>."
                 if uz
                 else "Отправьте диапазон <code>ЧЧ:ММ-ЧЧ:ММ</code>. Например: <code>09:00-16:00</code>.",
@@ -14683,7 +15219,7 @@ async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
     try:
         start, end = _parse_fbo_date_range(str(message.text or ""))
     except ValueError:
-        await message.answer(
+        await answer_message(message, 
             (
                 f"Sanani tekshiring. Bugundan boshlab {FBO_SLOT_LOOKAHEAD_DAYS} kun ichida "
                 "<code>KK.OO.YYYY-KK.OO.YYYY</code> shaklida yuboring."
@@ -14698,7 +15234,7 @@ async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
         date_to=end.isoformat(),
     )
     await state.set_state(None)
-    await message.answer(
+    await answer_message(message, 
         "🕐 <b>Qaysi vaqtda qidirilsin?</b>"
         if uz
         else "🕐 <b>В какое время искать окно?</b>",
@@ -14714,7 +15250,7 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
     try:
         start, end = _parse_fbo_time_range(str(message.text or ""))
     except ValueError:
-        await message.answer(
+        await answer_message(message, 
             "Vaqtni tekshiring. Masalan: <code>09:00-16:00</code>."
             if uz
             else "Проверьте время. Например: <code>09:00-16:00</code>."
@@ -14726,7 +15262,7 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
     )
     await state.set_state(None)
     data = await state.get_data()
-    await message.answer(
+    await answer_message(message, 
         _fbo_mode_text(data, lang),
         reply_markup=_fbo_mode_markup(lang),
     )
@@ -14736,7 +15272,7 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
 async def fbo_booking_admin_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not owner_only(telegram_id):
-        await message.answer("⛔ Команда доступна только владельцу.")
+        await answer_message(message, "⛔ Команда доступна только владельцу.")
         return
     session = fbo_cabinet_session_info()
     with db.connect() as conn:
@@ -14756,7 +15292,7 @@ async def fbo_booking_admin_status(message: Message) -> None:
         f"• {escape(status)}: <b>{count}</b>"
         for status, count in sorted(counts.items())
     ) or "• запросов нет"
-    await message.answer(
+    await answer_message(message, 
         "🛡 <b>FBO booking — состояние</b>\n\n"
         f"Функция: <b>{'включена' if FBO_BOOKING_ENABLED else 'выключена'}</b>\n"
         f"Реальная запись: <b>{'включена' if FBO_BOOKING_LIVE_ENABLED else 'выключена'}</b>\n"
@@ -14773,10 +15309,10 @@ async def fbo_booking_admin_status(message: Message) -> None:
 async def fbo_booking_admin_resume(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not owner_only(telegram_id):
-        await message.answer("⛔ Команда доступна только владельцу.")
+        await answer_message(message, "⛔ Команда доступна только владельцу.")
         return
     if get_fbo_cabinet_client() is None:
-        await message.answer("⛔ Сессия менеджера не настроена.")
+        await answer_message(message, "⛔ Сессия менеджера не настроена.")
         return
     now_text = _dt_to_db(_utc_now()) or ""
     with db.connect() as conn:
@@ -14798,10 +15334,16 @@ async def fbo_booking_admin_resume(message: Message) -> None:
             (now_text,),
         )
         conn.commit()
-    await message.answer(f"▶️ Возобновлено запросов: <b>{int(changed)}</b>.")
+    await answer_message(message, f"▶️ Возобновлено запросов: <b>{int(changed)}</b>.")
 
 
-def _format_invoice_line(item: dict[str, Any], idx: int) -> str:
+def _format_invoice_line(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    lang: str = "ru",
+) -> str:
+    uz = normalize_lang(lang) == "uz"
     invoice_id = _invoice_id(item)
     number = escape(_short_text(_invoice_number(item), 80))
     status = escape(_short_text(_invoice_status(item), 60))
@@ -14813,59 +15355,143 @@ def _format_invoice_line(item: dict[str, Any], idx: int) -> str:
     total_accepted = _value_by_path(item, "totalAccepted", "quantityAccepted", "acceptedQuantity")
     full_price = _value_by_path(item, "fullPrice", "totalPrice", "price")
 
-    lines = [f"{idx}. <b>Накладная №{number}</b>"]
+    lines = [
+        f"{idx}. <b>{'Yukxat' if uz else 'Накладная'} №{number}</b>"
+    ]
     if invoice_id not in (None, ""):
         lines.append(f"ID: <code>{escape(str(invoice_id))}</code>")
-    lines.append(f"Статус: <b>{status}</b>")
+    lines.append(f"{'Holat' if uz else 'Статус'}: <b>{status}</b>")
     if created != "—":
-        lines.append(f"Создана: {escape(created)}")
+        lines.append(f"{'Yaratilgan' if uz else 'Создана'}: {escape(created)}")
     if time_from != "—" or time_to != "—":
-        lines.append(f"Окно поставки: {escape(time_from)} — {escape(time_to)}")
+        lines.append(
+            f"{'Yetkazish vaqti' if uz else 'Окно поставки'}: "
+            f"{escape(time_from)} — {escape(time_to)}"
+        )
     if accepted_date != "—":
-        lines.append(f"Принята: {escape(accepted_date)}")
+        lines.append(
+            f"{'Qabul qilingan' if uz else 'Принята'}: {escape(accepted_date)}"
+        )
     if total_to_stock not in (None, "") or total_accepted not in (None, ""):
-        lines.append(f"К поставке: <b>{_fmt_qty(total_to_stock)}</b> шт. | Принято: <b>{_fmt_qty(total_accepted)}</b> шт.")
+        lines.append(
+            (
+                f"Yetkaziladi: <b>{_fmt_qty(total_to_stock)}</b> dona | "
+                f"Qabul qilindi: <b>{_fmt_qty(total_accepted)}</b> dona"
+                if uz
+                else f"К поставке: <b>{_fmt_qty(total_to_stock)}</b> шт. | "
+                f"Принято: <b>{_fmt_qty(total_accepted)}</b> шт."
+            )
+        )
     if _num_any(full_price):
-        lines.append(f"Сумма: <b>{_format_money(_num_any(full_price))}</b>")
-    if invoice_id not in (None, ""):
-        lines.append(f"Состав: <code>/invoice {escape(str(invoice_id))}</code>")
+        lines.append(
+            f"{'Summa' if uz else 'Сумма'}: "
+            f"<b>{_format_money(_num_any(full_price))}</b>"
+        )
     return "\n".join(lines)
+
+
+def _invoice_list_markup(
+    invoices: list[dict[str, Any]],
+    lang: str,
+) -> InlineKeyboardMarkup | None:
+    uz = normalize_lang(lang) == "uz"
+    rows: list[list[InlineKeyboardButton]] = []
+    for item in invoices[:20]:
+        invoice_id = _invoice_id(item)
+        if invoice_id in (None, "") or not str(invoice_id).isdigit():
+            continue
+        number = _short_text(_invoice_number(item), 28)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"📦 №{number} tarkibi"
+                        if uz
+                        else f"📦 Состав №{number}"
+                    ),
+                    callback_data=f"invoice:view:{int(invoice_id)}",
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 async def fbo_invoices(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
 
-    await message.answer("⌛ Загружаю FBO-накладные поставки...", reply_markup=menu_for_message(message))
+    await answer_message(message, 
+        "⌛ FBO yuk xatlari yuklanmoqda..."
+        if uz
+        else "⌛ Загружаю FBO-накладные поставки...",
+        reply_markup=supplies_menu_for_user(telegram_id),
+    )
     try:
         invoices, first_response = await _load_fbo_invoices(client, shop_id, max_pages=3, page_size=20)
-        title = "📄 <b>FBO-накладные поставки</b>"
+        title = (
+            "📄 <b>FBO yuk xatlari</b>"
+            if uz
+            else "📄 <b>FBO-накладные поставки</b>"
+        )
         if not invoices:
             text = (
                 f"{title}\n"
-                f"Магазин: <code>{shop_id}</code>\n\n"
-                "Накладные не найдены или Uzum API вернул пустой список."
+                f"{'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>\n\n"
+                + (
+                    "Yuk xatlari topilmadi yoki Uzum bo‘sh ro‘yxat qaytardi."
+                    if uz
+                    else "Накладные не найдены или Uzum API вернул пустой список."
+                )
             )
             if first_response is not None:
-                text += "\n\nПервые данные API:\n<code>" + escape(compact_json_preview(first_response)) + "</code>"
-            await message.answer(text, reply_markup=menu_for_message(message))
+                text += (
+                    "\n\nUzum yuk xatlari ro‘yxatini qaytarmadi. Keyinroq yangilang."
+                    if uz
+                    else "\n\nUzum ответил без списка накладных. "
+                    "Попробуйте обновить данные позже."
+                )
+            await answer_message(message, 
+                text,
+                reply_markup=supplies_menu_for_user(telegram_id),
+            )
             return
 
         lines = [
             title,
-            f"Магазин: <code>{shop_id}</code>",
-            f"Найдено: <b>{len(invoices)}</b>",
-            "Чтобы посмотреть состав, отправьте <code>/invoice ID</code>. Например: <code>/invoice 123456</code>",
+            f"{'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
+            f"{'Topildi' if uz else 'Найдено'}: <b>{len(invoices)}</b>",
+            (
+                "Tarkibini ko‘rish uchun pastdagi yuk xati tugmasini bosing."
+                if uz
+                else "Чтобы посмотреть состав, нажмите кнопку нужной накладной ниже."
+            ),
         ]
         for idx, item in enumerate(invoices[:50], start=1):
-            lines.append(_format_invoice_line(item, idx))
+            lines.append(_format_invoice_line(item, idx, lang=lang))
         if len(invoices) > 50:
-            lines.append(f"Показаны первые 50 накладных из {len(invoices)}.")
+            lines.append(
+                (
+                    f"{len(invoices)} ta yuk xatidan dastlabki 50 tasi ko‘rsatildi."
+                    if uz
+                    else f"Показаны первые 50 накладных из {len(invoices)}."
+                )
+            )
 
-        for part in _split_long_message("\n\n".join(lines)):
-            await message.answer(part, reply_markup=menu_for_message(message))
+        parts = _split_long_message("\n\n".join(lines))
+        invoice_markup = _invoice_list_markup(invoices, lang)
+        for index, part in enumerate(parts):
+            await answer_message(message, 
+                part,
+                reply_markup=(
+                    invoice_markup
+                    if index == len(parts) - 1 and invoice_markup is not None
+                    else supplies_menu_for_user(telegram_id)
+                ),
+            )
     except Exception as e:
         await send_api_error(message, e)
 
@@ -14889,17 +15515,32 @@ def _format_invoice_product_line(
     purchase_price = _value_by_path(item, "purchasePrice")
     diff = _num_any(to_stock) - _num_any(accepted)
 
+    uz = normalize_lang(lang) == "uz"
     lines = [f"{idx}. <b>{title}</b>"]
     if item_id not in (None, ""):
         lines.append(f"ID/SKU: <code>{escape(str(item_id))}</code>")
     if sku_text:
         lines.append(f"SKU: {sku_text}")
-    lines.append(f"По накладной: <b>{_fmt_qty(to_stock)}</b> шт. | Принято: <b>{_fmt_qty(accepted)}</b> шт.")
+    lines.append(
+        (
+            f"Yuk xatida: <b>{_fmt_qty(to_stock)}</b> dona | "
+            f"Qabul qilindi: <b>{_fmt_qty(accepted)}</b> dona"
+            if uz
+            else f"По накладной: <b>{_fmt_qty(to_stock)}</b> шт. | "
+            f"Принято: <b>{_fmt_qty(accepted)}</b> шт."
+        )
+    )
     if abs(diff) > 0.00001:
         sign = "−" if diff > 0 else "+"
-        lines.append(f"Расхождение: <b>{sign}{_fmt_qty(abs(diff))}</b> шт.")
+        lines.append(
+            f"{'Farq' if uz else 'Расхождение'}: "
+            f"<b>{sign}{_fmt_qty(abs(diff))}</b> {'dona' if uz else 'шт.'}"
+        )
     if _num_any(purchase_price):
-        lines.append(f"Закупочная цена: <b>{_format_money(_num_any(purchase_price))}</b>")
+        lines.append(
+            f"{'Xarid narxi' if uz else 'Закупочная цена'}: "
+            f"<b>{_format_money(_num_any(purchase_price))}</b>"
+        )
 
     sku_list = _value_by_path(item, "skuForInvoiceDtoList", "skuList", "skus")
     if isinstance(sku_list, list) and sku_list:
@@ -14915,80 +15556,235 @@ def _format_invoice_product_line(
             )
             sku_to = _value_by_path(sku, "quantityToStock", "quantity", "toStock")
             sku_acc = _value_by_path(sku, "quantityAccepted", "accepted", "acceptedQuantity")
-            sku_lines.append(f"• {sku_name}: {_fmt_qty(sku_to)} / принято {_fmt_qty(sku_acc)}")
+            sku_lines.append(
+                f"• {sku_name}: {_fmt_qty(sku_to)} / "
+                f"{'qabul qilindi' if uz else 'принято'} {_fmt_qty(sku_acc)}"
+            )
         if sku_lines:
             if len(sku_list) > 3:
-                sku_lines.append(f"• ещё {len(sku_list) - 3} SKU")
-            lines.append("Внутри:\n" + "\n".join(sku_lines))
+                sku_lines.append(
+                    f"• {'yana' if uz else 'ещё'} {len(sku_list) - 3} SKU"
+                )
+            lines.append(
+                ("Ichida:\n" if uz else "Внутри:\n") + "\n".join(sku_lines)
+            )
     return "\n".join(lines)
 
 
-async def fbo_invoice_products(message: Message) -> None:
-    req = await require_connection(message)
-    if req is None:
-        return
-    telegram_id, client, shop_id = req
+async def _send_fbo_invoice_products(
+    message: Message,
+    *,
+    telegram_id: int,
+    invoice_id: int,
+) -> None:
     lang = get_user_language(telegram_id)
-    arg = parse_args(message.text or "")
-    if not arg or not arg.split()[0].isdigit():
-        await message.answer(
-            "📄 <b>Состав FBO-накладной</b>\n\n"
-            "Сначала откройте список накладных: <code>/invoices</code>\n"
-            "Потом отправьте команду с ID накладной. Например:\n"
-            "<code>/invoice 123456</code>",
-            reply_markup=menu_for_message(message),
+    uz = normalize_lang(lang) == "uz"
+    if not has_active_subscription(telegram_id):
+        await answer_message(message, 
+            tr_user(telegram_id, "access_limited"),
+            reply_markup=main_menu_for_user(telegram_id),
         )
         return
-    invoice_id = int(arg.split()[0])
+    client = get_uzum_for_user(telegram_id)
+    shop_id = db.get_default_shop_id(telegram_id)
+    if client is None or shop_id is None:
+        await answer_message(message, 
+            (
+                "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+                "bo‘limida do‘konni ulang."
+                if uz
+                else "Сначала подключите магазин в разделе "
+                "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>."
+            ),
+            reply_markup=main_menu_for_user(telegram_id),
+        )
+        return
 
-    await message.answer(f"⌛ Загружаю состав накладной <code>{invoice_id}</code>...", reply_markup=menu_for_message(message))
+    await answer_message(message, 
+        (
+            f"⌛ <code>{invoice_id}</code> yuk xati tarkibi yuklanmoqda..."
+            if uz
+            else f"⌛ Загружаю состав накладной <code>{invoice_id}</code>..."
+        ),
+        reply_markup=supplies_menu_for_user(telegram_id),
+    )
     try:
         data = await _request_fbo_invoice_products(client, shop_id, invoice_id)
         products = [x for x in _extract_list_any(data) if isinstance(x, dict)]
-        title = "📦 <b>Состав FBO-накладной</b>"
+        title = (
+            "📦 <b>FBO yuk xati tarkibi</b>"
+            if uz
+            else "📦 <b>Состав FBO-накладной</b>"
+        )
         if not products:
-            await message.answer(
+            await answer_message(message, 
                 f"{title}\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                f"Накладная ID: <code>{invoice_id}</code>\n\n"
-                "Товары не найдены или API вернул пустой состав.\n\n"
-                "Ответ API:\n<code>" + escape(compact_json_preview(data)) + "</code>",
-                reply_markup=menu_for_message(message),
+                f"{'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>\n"
+                f"{'Yuk xati ID' if uz else 'Накладная ID'}: "
+                f"<code>{invoice_id}</code>\n\n"
+                + (
+                    "Tovarlar topilmadi. Ma’lumotni keyinroq yangilang."
+                    if uz
+                    else "Товары не найдены. Попробуйте обновить данные позже."
+                ),
+                reply_markup=supplies_menu_for_user(telegram_id),
             )
             return
 
-        total_to_stock = sum(_num_any(_value_by_path(x, "quantityToStock", "toStock", "quantity")) for x in products)
-        total_accepted = sum(_num_any(_value_by_path(x, "quantityAccepted", "accepted", "acceptedQuantity")) for x in products)
+        total_to_stock = sum(
+            _num_any(
+                _value_by_path(
+                    item,
+                    "quantityToStock",
+                    "toStock",
+                    "quantity",
+                )
+            )
+            for item in products
+        )
+        total_accepted = sum(
+            _num_any(
+                _value_by_path(
+                    item,
+                    "quantityAccepted",
+                    "accepted",
+                    "acceptedQuantity",
+                )
+            )
+            for item in products
+        )
         diff = total_to_stock - total_accepted
         total_purchase = sum(
-            _num_any(_value_by_path(x, "purchasePrice"))
-            * _num_any(_value_by_path(x, "quantityToStock", "toStock", "quantity"))
-            for x in products
+            _num_any(_value_by_path(item, "purchasePrice"))
+            * _num_any(
+                _value_by_path(
+                    item,
+                    "quantityToStock",
+                    "toStock",
+                    "quantity",
+                )
+            )
+            for item in products
         )
 
         lines = [
             title,
-            f"Магазин: <code>{shop_id}</code>",
-            f"Накладная ID: <code>{invoice_id}</code>",
-            f"Позиций: <b>{len(products)}</b>",
-            f"По накладной: <b>{_fmt_qty(total_to_stock)}</b> шт.",
-            f"Принято: <b>{_fmt_qty(total_accepted)}</b> шт.",
+            f"{'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
+            f"{'Yuk xati ID' if uz else 'Накладная ID'}: "
+            f"<code>{invoice_id}</code>",
+            f"{'Pozitsiyalar' if uz else 'Позиций'}: <b>{len(products)}</b>",
+            (
+                f"Yuk xatida: <b>{_fmt_qty(total_to_stock)}</b> dona"
+                if uz
+                else f"По накладной: <b>{_fmt_qty(total_to_stock)}</b> шт."
+            ),
+            (
+                f"Qabul qilindi: <b>{_fmt_qty(total_accepted)}</b> dona"
+                if uz
+                else f"Принято: <b>{_fmt_qty(total_accepted)}</b> шт."
+            ),
         ]
         if abs(diff) > 0.00001:
             sign = "−" if diff > 0 else "+"
-            lines.append(f"Расхождение: <b>{sign}{_fmt_qty(abs(diff))}</b> шт.")
+            lines.append(
+                f"{'Farq' if uz else 'Расхождение'}: "
+                f"<b>{sign}{_fmt_qty(abs(diff))}</b> "
+                f"{'dona' if uz else 'шт.'}"
+            )
         if total_purchase:
-            lines.append(f"Сумма по закупочной цене: <b>{_format_money(total_purchase)}</b>")
+            lines.append(
+                (
+                    "Xarid narxi bo‘yicha summa"
+                    if uz
+                    else "Сумма по закупочной цене"
+                )
+                + f": <b>{_format_money(total_purchase)}</b>"
+            )
 
         for idx, item in enumerate(products[:80], start=1):
             lines.append(_format_invoice_product_line(item, idx, lang=lang))
         if len(products) > 80:
-            lines.append(f"Показаны первые 80 позиций из {len(products)}.")
+            lines.append(
+                (
+                    f"{len(products)} ta pozitsiyadan dastlabki 80 tasi ko‘rsatildi."
+                    if uz
+                    else f"Показаны первые 80 позиций из {len(products)}."
+                )
+            )
 
         for part in _split_long_message("\n\n".join(lines)):
-            await message.answer(part, reply_markup=menu_for_message(message))
-    except Exception as e:
-        await send_api_error(message, e)
+            await answer_message(message, 
+                part,
+                reply_markup=supplies_menu_for_user(telegram_id),
+            )
+    except Exception as error:
+        summary = client_error_summary(
+            error,
+            action="fbo_invoice_products",
+            user_id=telegram_id,
+            shop_id=int(shop_id),
+            lang=lang,
+        )
+        await answer_message(message, 
+            (
+                f"⚠️ Yuk xati tarkibini yuklab bo‘lmadi: {escape(summary)}."
+                if uz
+                else f"⚠️ Не удалось загрузить состав накладной: "
+                f"{escape(summary)}."
+            ),
+            reply_markup=supplies_menu_for_user(telegram_id),
+        )
+
+
+@dp.message(Command("invoice"))
+async def fbo_invoice_products(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
+    arg = parse_args(message.text or "")
+    if not arg or not arg.split()[0].isdigit():
+        await answer_message(message, 
+            (
+                "📄 <b>FBO yuk xati tarkibi</b>\n\n"
+                "Kerakli yuk xatini <b>☰ Yana → 🚚 Yetkazib berish → "
+                "📄 FBO yuk xatlari</b> bo‘limidagi tugma orqali tanlang."
+                if normalize_lang(lang) == "uz"
+                else "📄 <b>Состав FBO-накладной</b>\n\n"
+                "Выберите нужную накладную кнопкой в разделе "
+                "<b>☰ Ещё → 🚚 Поставки → 📄 Накладные FBO</b>."
+            ),
+            reply_markup=supplies_menu_for_user(telegram_id),
+        )
+        return
+    invoice_id = int(arg.split()[0])
+    await _send_fbo_invoice_products(
+        message,
+        telegram_id=telegram_id,
+        invoice_id=invoice_id,
+    )
+
+
+@dp.callback_query(F.data.startswith("invoice:view:"))
+async def fbo_invoice_products_callback(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id) if callback.from_user else 0
+    raw_id = str(callback.data or "").rsplit(":", 1)[-1]
+    if not telegram_id or not raw_id.isdigit() or callback.message is None:
+        await callback.answer(
+            "Неверная накладная",
+            show_alert=True,
+        )
+        return
+    await callback.answer(
+        "Yuklanmoqda"
+        if normalize_lang(get_user_language(telegram_id)) == "uz"
+        else "Загружаю",
+    )
+    await _send_fbo_invoice_products(
+        callback.message,
+        telegram_id=telegram_id,
+        invoice_id=int(raw_id),
+    )
+
+
 
 
 @dp.message(Command("sales"))
@@ -14997,12 +15793,12 @@ async def sales(message: Message) -> None:
     if req is None:
         return
     _, client, shop_id = req
-    await message.answer("⏳ Считаю продажи за сегодня, 7 и 30 дней...", reply_markup=menu_for_message(message))
+    await answer_message(message, "⏳ Считаю продажи за сегодня, 7 и 30 дней...", reply_markup=menu_for_message(message))
     try:
         today, _ = await _sales_period_stats(client, shop_id, 1)
         week, _ = await _sales_period_stats(client, shop_id, 7)
         month, _ = await _sales_period_stats(client, shop_id, 30)
-        await message.answer(
+        await answer_message(message, 
             "💰 <b>Сводка продаж</b>\n"
             f"Магазин: <code>{shop_id}</code>\n\n"
             + _format_sales_summary_line("Сегодня", today)
@@ -15010,8 +15806,8 @@ async def sales(message: Message) -> None:
             + _format_sales_summary_line("7 дней", week)
             + "\n\n"
             + _format_sales_summary_line("30 дней", month)
-            + "\n\nПодробно: <code>/sales_today</code>, <code>/sales_7</code>, <code>/sales_30</code>",
-            reply_markup=menu_for_message(message),
+            + "\n\nВыберите период кнопкой ниже.",
+            reply_markup=sales_menu_for_message(message),
         )
     except Exception as e:
         await send_api_error(message, e)
@@ -15024,7 +15820,7 @@ async def _send_sales_details(message: Message, days: int) -> None:
     _, client, shop_id = req
     try:
         stats, first = await _sales_period_stats(client, shop_id, days)
-        await message.answer(
+        await answer_message(message, 
             _format_sales_details(days, shop_id, stats, first), reply_markup=menu_for_message(message)
         )
     except Exception as e:
@@ -15090,7 +15886,7 @@ async def cancellations_report(message: Message) -> None:
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ Bekor qilish va qaytarishlar tekshirilmoqda..."
         if lang == "uz"
         else "⌛ Проверяю отмены и возвраты за 30 дней...",
@@ -15115,7 +15911,7 @@ async def cancellations_report(message: Message) -> None:
                 if lang == "uz"
                 else "✅ За последние 30 дней отмен и возвратов не найдено."
             )
-            await message.answer(
+            await answer_message(message, 
                 title + "\n\n" + "\n".join(summary) + "\n\n" + empty_text,
                 reply_markup=attention_menu_for_message(message),
             )
@@ -15156,7 +15952,7 @@ async def cancellations_report(message: Message) -> None:
         )
         if sent:
             return
-        await message.answer(
+        await answer_message(message, 
             (
                 "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
                 if lang == "uz"
@@ -15370,12 +16166,12 @@ async def orders_summary(message: Message) -> None:
     if req is None:
         return
     _, client, shop_id = req
-    await message.answer("⏳ Считаю заказы по статусам...", reply_markup=menu_for_message(message))
+    await answer_message(message, "⏳ Считаю заказы по статусам...", reply_markup=menu_for_message(message))
     try:
         today = await _orders_counts_for_days(client, shop_id, 1)
         week = await _orders_counts_for_days(client, shop_id, 7)
         month = await _orders_counts_for_days(client, shop_id, 30)
-        await message.answer(
+        await answer_message(message, 
             f"📊 <b>Сводка заказов</b>\nМагазин: <code>{shop_id}</code>\n\n"
             + _format_orders_counts("Сегодня", today)
             + "\n\n"
@@ -15394,7 +16190,7 @@ async def dashboard(message: Message) -> None:
     if req is None:
         return
     _, client, shop_id = req
-    await message.answer("⏳ Собираю общую сводку магазина...", reply_markup=menu_for_message(message))
+    await answer_message(message, "⏳ Собираю общую сводку магазина...", reply_markup=menu_for_message(message))
     try:
         sales_7, _ = await _sales_period_stats(client, shop_id, 7)
         sales_30, _ = await _sales_period_stats(client, shop_id, 30)
@@ -15407,7 +16203,7 @@ async def dashboard(message: Message) -> None:
         canceled_7 = counts_7.get("CANCELED", 0)
         returned_7 = counts_7.get("RETURNED", 0)
 
-        await message.answer(
+        await answer_message(message, 
             f"📈 <b>Сводка магазина</b>\n"
             f"Магазин: <code>{shop_id}</code>\n\n"
             f"💰 <b>Продажи Finance API</b>\n"
@@ -15480,6 +16276,7 @@ REVIEW_CHECK_INTERVAL_SECONDS = max(
 _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 
 
+@schema_once
 def init_cabinet_review_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -15516,6 +16313,17 @@ def init_cabinet_review_tables() -> None:
             )
             """
         )
+        review_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(cabinet_review_items)"
+            ).fetchall()
+        }
+        if "draft_source" not in review_columns:
+            conn.execute(
+                "ALTER TABLE cabinet_review_items "
+                "ADD COLUMN draft_source TEXT"
+            )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_cabinet_review_pending
@@ -15752,6 +16560,7 @@ def _update_cabinet_review_reply(
     record_id: int,
     *,
     draft_text: str | None = None,
+    draft_source: str | None = None,
     reply_status: str | None = None,
     replied: bool = False,
     last_error: str | None = None,
@@ -15762,6 +16571,9 @@ def _update_cabinet_review_reply(
     if draft_text is not None:
         assignments.append("draft_text = ?")
         values.append(str(draft_text)[:1000])
+    if draft_source is not None:
+        assignments.append("draft_source = ?")
+        values.append(str(draft_source)[:40] or None)
     if reply_status is not None:
         assignments.append("reply_status = ?")
         values.append(str(reply_status)[:80])
@@ -15938,6 +16750,7 @@ async def get_reviews_from_cabinet(
                 request_method,
                 path,
                 request_payload,
+                audit_shop_id=int(shop_id),
             )
         except CabinetApiError as error:
             last_error = str(error)
@@ -16015,6 +16828,7 @@ async def _send_cabinet_review_reply(
                 request_method,
                 path,
                 payload,
+                audit_shop_id=shop_id,
             )
             return "sent", None, path
         except CabinetApiError as error:
@@ -16062,63 +16876,182 @@ def _review_short_line(review: dict[str, Any], number: int, lang: str) -> str:
     )
 
 
+def _review_rating_value(review: dict[str, Any]) -> int:
+    try:
+        return int(
+            float(
+                pick(
+                    review,
+                    "rating",
+                    "stars",
+                    "mark",
+                    "grade",
+                    "score",
+                    default=0,
+                )
+                or 0
+            )
+        )
+    except (TypeError, ValueError):
+        return 0
+
+
+def _review_records_for_shop(
+    telegram_id: int,
+    shop_id: int,
+    *,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    init_cabinet_review_tables()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                max(1, min(500, int(limit))),
+            ),
+        ).fetchall()
+    records = [dict(row) for row in rows]
+
+    def sort_key(row: dict[str, Any]) -> tuple[str, int]:
+        review = _cabinet_review_payload(row)
+        created = str(
+            pick(
+                review,
+                "createdAt",
+                "date",
+                "createdDate",
+                "publishedAt",
+                default="",
+            )
+            or ""
+        )
+        return created, int(row.get("id") or 0)
+
+    return sorted(records, key=sort_key, reverse=True)
+
+
+def _review_queue_records(
+    records: list[dict[str, Any]],
+    queue: str,
+) -> list[dict[str, Any]]:
+    normalized = str(queue or "pending").strip().lower()
+    unanswered = [
+        row
+        for row in records
+        if not _review_record_is_answered(row)
+    ]
+
+    def priority(row: dict[str, Any]) -> tuple[int, int]:
+        rating = _review_rating_value(_cabinet_review_payload(row))
+        bucket = (
+            0
+            if rating in {1, 2}
+            else 1
+            if rating == 3
+            else 2
+            if rating in {4, 5}
+            else 3
+        )
+        return bucket, -int(row.get("id") or 0)
+
+    if normalized == "critical":
+        return sorted([
+            row
+            for row in unanswered
+            if 0 < _review_rating_value(_cabinet_review_payload(row)) <= 3
+        ], key=priority)
+    if normalized == "answered":
+        return [row for row in records if _review_record_is_answered(row)]
+    if normalized == "all":
+        return list(records)
+    return sorted(unanswered, key=priority)
+
+
+def _review_queue_label(queue: str, lang: str) -> str:
+    uz = normalize_lang(lang) == "uz"
+    normalized = str(queue or "pending").strip().lower()
+    labels = {
+        "pending": ("Javob kutilmoqda", "Без ответа"),
+        "critical": ("1–3 yulduz", "Оценка 1–3"),
+        "answered": ("Javob berilgan", "С ответом"),
+        "all": ("Barcha sharhlar", "Все отзывы"),
+    }
+    uz_label, ru_label = labels.get(normalized, labels["pending"])
+    return uz_label if uz else ru_label
+
+
 def _reviews_menu_markup(
     telegram_id: int,
     records: list[dict[str, Any]],
 ) -> InlineKeyboardMarkup:
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
-    rows: list[list[InlineKeyboardButton]] = []
-    for number, row in enumerate(records[:8], start=1):
-        review = _cabinet_review_payload(row)
-        rating = str(
-            pick(
-                review,
-                "rating",
-                "stars",
-                "mark",
-                "grade",
-                "score",
-                default="—",
-            )
-        )
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=(
-                        f"{number}. ⭐{rating} · Ko‘rish"
-                        if uz
-                        else f"{number}. ⭐{rating} · Открыть"
-                    ),
-                    callback_data=f"review:open:{int(row['id'])}",
-                )
-            ]
-        )
+    pending_count = len(_review_queue_records(records, "pending"))
+    critical_count = len(_review_queue_records(records, "critical"))
+    answered_count = len(_review_queue_records(records, "answered"))
     enabled = product_setting_enabled(telegram_id, "notify_reviews")
-    rows.extend(
+    rows = [
         [
-            [
-                InlineKeyboardButton(
-                    text=(
-                        ("🔕 Xabarnomani o‘chirish" if enabled else "🔔 Xabarnomani yoqish")
-                        if uz
-                        else (
-                            "🔕 Выключить уведомления"
-                            if enabled
-                            else "🔔 Включить уведомления"
-                        )
-                    ),
-                    callback_data="review:toggle",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="🔄 Yangilash" if uz else "🔄 Обновить",
-                    callback_data="review:refresh",
-                )
-            ],
-        ]
-    )
+            InlineKeyboardButton(
+                text=(
+                    f"🟠 Javob berish · {pending_count}"
+                    if uz
+                    else f"🟠 Ответить · {pending_count}"
+                ),
+                callback_data="review:queue:pending",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"⚠️ 1–3⭐ · {critical_count}"
+                    if uz
+                    else f"⚠️ 1–3⭐ · {critical_count}"
+                ),
+                callback_data="review:queue:critical",
+            ),
+            InlineKeyboardButton(
+                text=(
+                    f"✅ Javobli · {answered_count}"
+                    if uz
+                    else f"✅ С ответом · {answered_count}"
+                ),
+                callback_data="review:queue:answered",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    ("🔔 Xabarlar: yoqilgan" if enabled else "🔕 Xabarlar: o‘chiq")
+                    if uz
+                    else (
+                        "🔔 Уведомления: вкл."
+                        if enabled
+                        else "🔕 Уведомления: выкл."
+                    )
+                ),
+                callback_data="review:toggle",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text="🔄 Yangilash" if uz else "🔄 Обновить",
+                callback_data="review:refresh",
+            ),
+            InlineKeyboardButton(
+                text="⚙️ Javob uslubi" if uz else "⚙️ Стиль ответов",
+                callback_data="review:style",
+            ),
+        ],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -16198,41 +17131,60 @@ async def _render_reviews_menu(
                 if uz
                 else "⚠️ <b>Сейчас не удалось загрузить отзывы</b>\n\n"
                 "Возможно, Uzum изменил внутренний запрос кабинета. "
-                "Владелец может проверить его командой /reviews_check."
+                "Владелец увидит ID ошибки в диагностике."
             )
         if edit:
             await target.edit_text(text)
         else:
-            await target.answer(text, reply_markup=menu_for_message(target))
+            await answer_message(target, text, reply_markup=menu_for_message(target))
         return
-    if not records:
+    stored_records = _review_records_for_shop(
+        telegram_id,
+        int(shop_id),
+        limit=200,
+    )
+    pending_records = _review_queue_records(stored_records, "pending")
+    if not edit and pending_records:
+        placeholder = await answer_message(target, 
+            (
+                "⭐ Eng muhim javobsiz sharh ochilmoqda..."
+                if uz
+                else "⭐ Открываю самый важный отзыв без ответа..."
+            )
+        )
+        await _render_review_queue(
+            placeholder,
+            telegram_id,
+            int(shop_id),
+            "pending",
+        )
+        return
+    if not stored_records:
         text = (
             "⭐ <b>Sharhlar</b>\n\nHozir sharhlar topilmadi."
             if uz
             else "⭐ <b>Отзывы</b>\n\nОтзывы пока не найдены."
         )
     else:
-        lines = [
-            "⭐ <b>Sharhlar</b>" if uz else "⭐ <b>Отзывы</b>",
-            (
-                f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
-                "🟠 — javob kutilmoqda, ✅ — javob berilgan"
-                if uz
-                else f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
-                "🟠 — без ответа, ✅ — ответ опубликован"
-            ),
-            "",
-        ]
-        for number, row in enumerate(records[:8], start=1):
-            lines.append(
-                _review_short_line(
-                    _cabinet_review_payload(row),
-                    number,
-                    lang,
-                )
-            )
-        text = "\n\n".join(lines)
-    markup = _reviews_menu_markup(telegram_id, records)
+        pending_count = len(pending_records)
+        critical_count = len(_review_queue_records(stored_records, "critical"))
+        answered_count = len(_review_queue_records(stored_records, "answered"))
+        text = (
+            "⭐ <b>Sharhlar</b>\n\n"
+            f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
+            f"🟠 Javob kutilmoqda: <b>{pending_count}</b>\n"
+            f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
+            f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
+            "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
+            if uz
+            else "⭐ <b>Отзывы</b>\n\n"
+            f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
+            f"🟠 Ждут ответа: <b>{pending_count}</b>\n"
+            f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
+            f"✅ С ответом: <b>{answered_count}</b>\n\n"
+            "Отзывы без ответа закончились. Выберите историю или фильтр."
+        )
+    markup = _reviews_menu_markup(telegram_id, stored_records)
     if edit:
         try:
             await target.edit_text(text, reply_markup=markup)
@@ -16241,7 +17193,7 @@ async def _render_reviews_menu(
                 return
             raise
     else:
-        await target.answer(text, reply_markup=markup)
+        await answer_message(target, text, reply_markup=markup)
 
 
 @dp.message(Command("reviews"))
@@ -16254,6 +17206,12 @@ async def reviews(message: Message) -> None:
         return
     if not await require_manager_features(message, telegram_id, shop_id):
         return
+    track_product_event(
+        telegram_id,
+        "review.queue.opened",
+        shop_id=int(shop_id),
+        first_value=True,
+    )
     await _render_reviews_menu(message, telegram_id, int(shop_id))
 
 
@@ -16277,53 +17235,559 @@ def _cabinet_review_record_by_external_id(
     return dict(row) if row else None
 
 
-def _review_reply_suggestion(review: dict[str, Any], lang: str) -> str:
-    try:
-        rating = int(
-            float(
-                pick(
-                    review,
-                    "rating",
-                    "stars",
-                    "mark",
-                    "grade",
-                    "score",
-                    default=0,
-                )
-                or 0
+def _review_text_value(review: dict[str, Any]) -> str:
+    return str(
+        pick(
+            review,
+            "text",
+            "comment",
+            "review",
+            "content",
+            "message",
+            "description",
+            default="",
+        )
+        or ""
+    ).strip()
+
+
+def _review_reply_topic(review: dict[str, Any]) -> str:
+    text = _review_text_value(review).casefold().replace("’", "'").replace("‘", "'")
+    topics = (
+        (
+            "size",
+            (
+                "размер",
+                "маломер",
+                "большемер",
+                "подош",
+                "сидит",
+                "o'lcham",
+                "olcham",
+                "razmer",
+                "mos keldi",
+                "tor ekan",
+                "keng ekan",
+            ),
+        ),
+        (
+            "quality",
+            (
+                "качест",
+                "материал",
+                "ткан",
+                "шов",
+                "брак",
+                "слом",
+                "sifat",
+                "material",
+                "mato",
+                "tikuv",
+                "yirtil",
+                "buzil",
+            ),
+        ),
+        (
+            "packaging",
+            (
+                "упаков",
+                "короб",
+                "помят",
+                "поврежд",
+                "qadoq",
+                "quti",
+                "ezil",
+                "shikast",
+            ),
+        ),
+        (
+            "delivery",
+            (
+                "достав",
+                "курьер",
+                "быстр",
+                "задерж",
+                "yetkaz",
+                "kuryer",
+                "tez keldi",
+                "kechik",
+            ),
+        ),
+        (
+            "appearance",
+            (
+                "цвет",
+                "вид",
+                "фото",
+                "красив",
+                "rang",
+                "ko'rin",
+                "rasm",
+                "chiroy",
+            ),
+        ),
+        (
+            "use",
+            (
+                "работ",
+                "эффект",
+                "помог",
+                "удоб",
+                "ishla",
+                "natija",
+                "yordam",
+                "qulay",
+            ),
+        ),
+    )
+    for topic, keywords in topics:
+        if any(keyword in text for keyword in keywords):
+            return topic
+    return "general"
+
+
+def _review_has_negative_cue(review: dict[str, Any]) -> bool:
+    text = _review_text_value(review).casefold().replace("’", "'").replace("‘", "'")
+    negative_cues = (
+        "не подош",
+        "не понрав",
+        "не работает",
+        "не помог",
+        "не соответствует",
+        "не такой",
+        "плох",
+        "ужас",
+        "разочар",
+        "маломер",
+        "большемер",
+        "слом",
+        "брак",
+        "поврежд",
+        "помят",
+        "неудоб",
+        "mos kelmadi",
+        "yoqmadi",
+        "ishlamaydi",
+        "yordam bermadi",
+        "boshqacha",
+        "yomon",
+        "hafsalam",
+        "buzil",
+        "brak",
+        "shikast",
+        "ezil",
+        "noqulay",
+    )
+    return any(cue in text for cue in negative_cues)
+
+
+def _review_reply_suggestions(
+    review: dict[str, Any],
+    lang: str,
+) -> list[str]:
+    rating = _review_rating_value(review)
+    topic = _review_reply_topic(review)
+    uz = normalize_lang(lang) == "uz"
+    positive = rating >= 4 and not _review_has_negative_cue(review)
+    product = " ".join(
+        str(localized_product_title(review, lang, default="") or "").split()
+    )[:70]
+    if product in {"", "—"}:
+        product = ""
+
+    if uz and positive:
+        context = {
+            "size": "O‘lcham mos kelgani va xaridingiz sizga yoqqanidan xursandmiz. ",
+            "quality": "Tovarning sifati sizga manzur bo‘lganidan xursandmiz. ",
+            "packaging": "Buyurtma yaxshi qadoqlangan holda yetib borganidan xursandmiz. ",
+            "delivery": "Buyurtma tez yetib borganidan xursandmiz. ",
+            "appearance": "Tovarning rangi va ko‘rinishi sizga yoqqanidan xursandmiz. ",
+            "use": "Tovar foydalanishda qulay bo‘lganidan va kutilgan natijani berganidan xursandmiz. ",
+            "general": "Xaridingiz sizga manzur bo‘lganidan xursandmiz. ",
+        }[topic]
+        openings = (
+            [
+                f"«{product}» uchun yuqori bahongizga rahmat! ",
+                f"«{product}» haqidagi sharhingiz uchun katta rahmat! ",
+                f"«{product}» haqida fikr bildirganingiz uchun rahmat! ",
+            ]
+            if product
+            else [
+                "Yuqori bahongiz uchun rahmat! ",
+                "Sharhingiz va yuqori bahongiz uchun katta rahmat! ",
+                "Fikringizni bo‘lishib, yuqori baho berganingiz uchun rahmat! ",
+            ]
+        )
+        endings = [
+            "Sizni yana kutib qolamiz!",
+            "Yaxshi kayfiyatda foydalaning!",
+            "Do‘konimizni tanlaganingiz uchun rahmat!",
+        ]
+        return [
+            openings[index] + context + endings[index]
+            for index in range(len(openings))
+        ]
+
+    if uz:
+        context = {
+            "size": "o‘lcham sizga mos kelmaganidan afsusdamiz. O‘lcham haqidagi aniq fikringiz boshqa xaridorlarga tanlashda yordam beradi. ",
+            "quality": "tovar sifati sizni xafa qilganidan afsusdamiz. Kamchilikni aniq yozganingiz uchun rahmat. ",
+            "packaging": "buyurtma qadoqlanishi siz kutgandek bo‘lmaganidan afsusdamiz. Qadoq holati haqida yozganingiz uchun rahmat. ",
+            "delivery": "yetkazib berish sizda noqulay taassurot qoldirganidan afsusdamiz. Bu holat haqida yozganingiz uchun rahmat. ",
+            "appearance": "tovarning rangi yoki ko‘rinishi kutilganidek bo‘lmaganidan afsusdamiz. Farqni ko‘rsatganingiz uchun rahmat. ",
+            "use": "tovar foydalanishda qulay bo‘lmaganidan yoki kutilgan natijani bermaganidan afsusdamiz. Tajribangizni batafsil yozganingiz uchun rahmat. ",
+            "general": "xaridingiz kutganingizdek bo‘lmaganidan afsusdamiz. Halol fikringiz uchun rahmat. ",
+        }[topic]
+        openings = (
+            [
+                f"«{product}» haqidagi halol sharhingiz uchun rahmat. ",
+                f"«{product}» haqida fikr bildirganingiz uchun rahmat. ",
+                f"«{product}» bilan bog‘liq holatni yozganingiz uchun rahmat. ",
+            ]
+            if product
+            else [
+                "Halol sharhingiz uchun rahmat. ",
+                "Fikr bildirganingiz uchun rahmat. ",
+                "Bu holat haqida yozganingiz uchun rahmat. ",
+            ]
+        )
+        endings = [
+            "Sharhingiz boshqa xaridorlar uchun ham foydali.",
+            "Sizning fikringiz biz uchun muhim.",
+            "Noqulay holat uchun uzr so‘raymiz.",
+        ]
+        return [
+            openings[index] + context + endings[index]
+            for index in range(len(openings))
+        ]
+
+    if positive:
+        context = {
+            "size": "Очень рады, что размер подошёл и покупка вам понравилась. ",
+            "quality": "Рады, что вы отметили качество товара. ",
+            "packaging": "Рады, что заказ пришёл аккуратно упакованным. ",
+            "delivery": "Рады, что заказ был доставлен быстро. ",
+            "appearance": "Рады, что цвет и внешний вид товара вам понравились. ",
+            "use": "Рады, что товар оказался удобным и дал ожидаемый результат. ",
+            "general": "Рады, что покупка вам понравилась. ",
+        }[topic]
+        openings = (
+            [
+                f"Спасибо за высокую оценку товара «{product}»! ",
+                f"Благодарим за отзыв и высокую оценку товара «{product}»! ",
+                f"Спасибо, что поделились впечатлением и поставили высокую оценку товару «{product}»! ",
+            ]
+            if product
+            else [
+                "Спасибо за высокую оценку! ",
+                "Благодарим за отзыв и высокую оценку! ",
+                "Спасибо, что поделились впечатлением и поставили высокую оценку! ",
+            ]
+        )
+        endings = [
+            "Будем рады видеть вас снова!",
+            "Пользуйтесь с удовольствием!",
+            "Спасибо, что выбрали наш магазин!",
+        ]
+        return [
+            openings[index] + context + endings[index]
+            for index in range(len(openings))
+        ]
+
+    context = {
+        "size": "Нам жаль, что размер вам не подошёл. Спасибо, что точно описали посадку — это поможет другим покупателям с выбором. ",
+        "quality": "Нам жаль, что качество товара вас разочаровало. Спасибо, что конкретно описали недостаток. ",
+        "packaging": "Нам жаль, что заказ пришёл в неподходящей упаковке. Спасибо, что сообщили о состоянии упаковки. ",
+        "delivery": "Нам жаль, что доставка оставила неприятное впечатление. Спасибо, что сообщили об этом. ",
+        "appearance": "Нам жаль, что цвет или внешний вид товара не совпали с ожиданиями. Спасибо, что указали на это различие. ",
+        "use": "Нам жаль, что товар оказался неудобным или не дал ожидаемого результата. Спасибо, что описали свой опыт. ",
+        "general": "Нам жаль, что покупка не оправдала ожиданий. Спасибо за честную обратную связь. ",
+    }[topic]
+    openings = (
+        [
+            f"Спасибо за честный отзыв о товаре «{product}». ",
+            f"Спасибо, что поделились впечатлением о товаре «{product}». ",
+            f"Благодарим за обратную связь о товаре «{product}». ",
+        ]
+        if product
+        else [
+            "Спасибо за честный отзыв. ",
+            "Спасибо, что поделились впечатлением. ",
+            "Благодарим, что написали нам. ",
+        ]
+    )
+    endings = [
+        "Ваш отзыв будет полезен и другим покупателям.",
+        "Ваше мнение для нас важно.",
+        "Приносим извинения за неприятное впечатление.",
+    ]
+    return [
+        openings[index] + context + endings[index]
+        for index in range(len(openings))
+    ]
+
+
+def _review_reply_preferences(
+    telegram_id: int | None,
+    shop_id: int | None,
+) -> dict[str, Any]:
+    if telegram_id is None or shop_id is None:
+        return {"tone": "warm", "signature": ""}
+    with db.connect() as connection:
+        row = connection.execute(
+            """
+            SELECT tone, signature, ai_personalization_enabled
+            FROM review_reply_preferences
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+    return dict(row) if row else {
+        "tone": "warm",
+        "signature": "",
+        "ai_personalization_enabled": 0,
+    }
+
+
+def _set_review_reply_tone(
+    telegram_id: int,
+    shop_id: int,
+    tone: str,
+) -> None:
+    normalized = str(tone or "").strip().lower()
+    if normalized not in {"warm", "brief", "formal"}:
+        raise ValueError("Unknown review reply tone")
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO review_reply_preferences (
+                telegram_id, shop_id, tone, signature,
+                ai_personalization_enabled, updated_at
+            ) VALUES (?, ?, ?, '', 0, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                tone = excluded.tone,
+                updated_at = excluded.updated_at
+            """,
+            (int(telegram_id), int(shop_id), normalized, now_text),
+        )
+        connection.commit()
+
+
+def _recent_review_replies(
+    telegram_id: int | None,
+    shop_id: int | None,
+    *,
+    limit: int = 12,
+) -> set[str]:
+    if telegram_id is None or shop_id is None:
+        return set()
+    with db.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT draft_text
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ?
+              AND reply_status = 'sent'
+              AND draft_text IS NOT NULL
+            ORDER BY replied_at DESC, id DESC
+            LIMIT ?
+            """,
+            (int(telegram_id), int(shop_id), max(1, int(limit))),
+        ).fetchall()
+    return {
+        " ".join(str(row["draft_text"] or "").casefold().split())
+        for row in rows
+        if str(row["draft_text"] or "").strip()
+    }
+
+
+def _manual_review_reply_templates(
+    telegram_id: int | None,
+    shop_id: int | None,
+    *,
+    lang: str,
+    topic: str,
+    limit: int = 5,
+) -> list[str]:
+    if telegram_id is None or shop_id is None:
+        return []
+    language = normalize_lang(lang)
+    titles = (f"manual:{language}:{topic}", f"manual:{language}:general")
+    with db.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT content
+            FROM review_reply_templates
+            WHERE telegram_id = ? AND shop_id = ? AND enabled = 1
+              AND title IN (?, ?)
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                titles[0],
+                titles[1],
+                max(1, min(20, int(limit))),
+            ),
+        ).fetchall()
+    return [
+        str(row["content"]).strip()
+        for row in rows
+        if str(row["content"] or "").strip()
+    ]
+
+
+def _remember_manual_review_reply(
+    row: dict[str, Any],
+    *,
+    lang: str,
+    content: str,
+) -> None:
+    if str(row.get("draft_source") or "") != "manual":
+        return
+    cleaned = " ".join(str(content or "").split())[:1000]
+    if not cleaned:
+        return
+    telegram_id = int(row["telegram_id"])
+    shop_id = int(row["shop_id"])
+    topic = _review_reply_topic(_cabinet_review_payload(row))
+    title = f"manual:{normalize_lang(lang)}:{topic}"
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as connection:
+        exists = connection.execute(
+            """
+            SELECT 1
+            FROM review_reply_templates
+            WHERE telegram_id = ? AND shop_id = ?
+              AND title = ? AND content = ?
+            """,
+            (telegram_id, shop_id, title, cleaned),
+        ).fetchone()
+        if not exists:
+            connection.execute(
+                """
+                INSERT INTO review_reply_templates (
+                    telegram_id, shop_id, title, content, enabled,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    telegram_id,
+                    shop_id,
+                    title,
+                    cleaned,
+                    now_text,
+                    now_text,
+                ),
             )
+            connection.commit()
+
+
+def _apply_review_reply_tone(
+    text: str,
+    *,
+    lang: str,
+    tone: str,
+    signature: str = "",
+) -> str:
+    normalized = str(tone or "warm").lower()
+    result = str(text or "").strip()
+    if normalized == "brief":
+        sentences = [
+            part.strip()
+            for part in result.replace("!", ".").split(".")
+            if part.strip()
+        ]
+        result = ". ".join(sentences[:2]).strip()
+        if result and not result.endswith((".", "!", "?")):
+            result += "."
+    elif normalized == "formal":
+        if normalize_lang(lang) == "uz":
+            result = "Hurmatli xaridor, " + result[:1].lower() + result[1:]
+        else:
+            result = "Уважаемый покупатель, " + result[:1].lower() + result[1:]
+        result = result.replace("!", ".")
+    clean_signature = " ".join(str(signature or "").split())[:80]
+    if clean_signature:
+        result = f"{result}\n\n{clean_signature}"
+    return result
+
+
+def _review_reply_suggestion(
+    review: dict[str, Any],
+    lang: str,
+    *,
+    variant_offset: int = 0,
+    telegram_id: int | None = None,
+    shop_id: int | None = None,
+) -> str:
+    suggestions = _review_reply_suggestions(review, lang)
+    personal_templates = _manual_review_reply_templates(
+        telegram_id,
+        shop_id,
+        lang=lang,
+        topic=_review_reply_topic(review),
+    )
+    suggestions = list(
+        dict.fromkeys([*personal_templates, *suggestions])
+    )
+    preferences = _review_reply_preferences(telegram_id, shop_id)
+    tone = str(preferences.get("tone") or "warm")
+    signature = str(preferences.get("signature") or "")
+    suggestions = [
+        _apply_review_reply_tone(
+            suggestion,
+            lang=lang,
+            tone=tone,
+            signature=signature,
         )
-    except (TypeError, ValueError):
-        rating = 0
-    if normalize_lang(lang) == "uz":
-        if rating >= 5:
-            return (
-                "Yuqori bahongiz uchun rahmat! Xaridingiz sizga manzur "
-                "bo‘lganidan xursandmiz. Sizni yana kutib qolamiz!"
-            )
-        if rating >= 4:
-            return (
-                "Sharhingiz va yuqori bahongiz uchun rahmat! Fikringiz biz "
-                "uchun juda muhim. Sizni yana kutib qolamiz!"
-            )
-        return (
-            "Fikr bildirganingiz uchun rahmat. Xaridingiz kutganingizdek "
-            "bo‘lmaganidan afsusdamiz. Kamchiliklarni hisobga olib, xizmat "
-            "sifatini yaxshilaymiz."
+        for suggestion in suggestions
+    ]
+    fingerprint = (
+        f"{_review_id(review)}|{_review_text_value(review)}|"
+        f"{_review_rating_value(review)}|{normalize_lang(lang)}"
+    )
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).digest()
+    start_index = int.from_bytes(digest[:4], "big") % len(suggestions)
+    recent = _recent_review_replies(telegram_id, shop_id)
+    for step in range(len(suggestions)):
+        candidate = suggestions[
+            (start_index + int(variant_offset) + step) % len(suggestions)
+        ]
+        normalized = " ".join(candidate.casefold().split())
+        if normalized not in recent:
+            return candidate
+    return suggestions[(start_index + int(variant_offset)) % len(suggestions)]
+
+
+def _next_review_reply_suggestion(
+    review: dict[str, Any],
+    lang: str,
+    current: str,
+    *,
+    telegram_id: int | None = None,
+    shop_id: int | None = None,
+) -> str:
+    suggestions = [
+        _review_reply_suggestion(
+            review,
+            lang,
+            variant_offset=offset,
+            telegram_id=telegram_id,
+            shop_id=shop_id,
         )
-    if rating >= 5:
-        return (
-            "Спасибо за высокую оценку! Мы рады, что покупка вам понравилась. "
-            "Будем ждать вас снова!"
-        )
-    if rating >= 4:
-        return (
-            "Спасибо за отзыв и высокую оценку! Ваше мнение очень важно для "
-            "нас. Будем рады видеть вас снова!"
-        )
-    return (
-        "Спасибо, что поделились впечатлением. Нам жаль, что покупка не "
-        "полностью оправдала ожидания. Мы учтём замечания и постараемся стать лучше."
+        for offset in range(3)
+    ]
+    current_text = str(current or "").strip()
+    if current_text in suggestions:
+        return suggestions[(suggestions.index(current_text) + 1) % len(suggestions)]
+    return _review_reply_suggestion(
+        review,
+        lang,
+        telegram_id=telegram_id,
+        shop_id=shop_id,
     )
 
 
@@ -16339,6 +17803,9 @@ def _review_record_text(
     lang: str,
     *,
     confirmation: bool = False,
+    position: int | None = None,
+    total: int | None = None,
+    queue: str | None = None,
 ) -> str:
     review = _cabinet_review_payload(row)
     uz = normalize_lang(lang) == "uz"
@@ -16410,9 +17877,17 @@ def _review_record_text(
             f"{escape(draft)}\n\n"
             "Ответ уйдёт в Uzum только после нажатия «Опубликовать»."
         )
-    header = (
-        "⭐ <b>Sharh</b>" if uz else "⭐ <b>Отзыв покупателя</b>"
-    )
+    if position is not None and total is not None:
+        queue_label = _review_queue_label(queue or "all", lang)
+        header = (
+            f"⭐ <b>Sharh {int(position)}/{int(total)}</b> · {escape(queue_label)}"
+            if uz
+            else f"⭐ <b>Отзыв {int(position)}/{int(total)}</b> · {escape(queue_label)}"
+        )
+    else:
+        header = (
+            "⭐ <b>Sharh</b>" if uz else "⭐ <b>Отзыв покупателя</b>"
+        )
     details = (
         f"🏪 Do‘kon: <code>{int(row['shop_id'])}</code>\n"
         f"📦 Tovar: <b>{product}</b>\n"
@@ -16437,6 +17912,7 @@ def _review_record_markup(
     *,
     confirmation: bool = False,
     verification: bool = False,
+    navigation: tuple[int | None, int | None, str] | None = None,
 ) -> InlineKeyboardMarkup:
     uz = normalize_lang(lang) == "uz"
     record_id = int(row["id"])
@@ -16465,6 +17941,12 @@ def _review_record_markup(
                         callback_data=f"review:write:{record_id}",
                     ),
                     InlineKeyboardButton(
+                        text="🔄 Boshqa variant" if uz else "🔄 Другой вариант",
+                        callback_data=f"review:variant:{record_id}",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
                         text="❌ Bekor qilish" if uz else "❌ Отмена",
                         callback_data=f"review:cancel:{record_id}",
                     ),
@@ -16476,7 +17958,11 @@ def _review_record_markup(
             [
                 [
                     InlineKeyboardButton(
-                        text="✨ Tayyor javob" if uz else "✨ Готовый ответ",
+                        text=(
+                            "✨ Javob tayyorlash"
+                            if uz
+                            else "✨ Подготовить ответ"
+                        ),
                         callback_data=f"review:draft:{record_id}",
                     )
                 ],
@@ -16488,10 +17974,51 @@ def _review_record_markup(
                 ],
             ]
         )
+    if navigation is not None:
+        previous_id, next_id, queue = navigation
+        nav_row: list[InlineKeyboardButton] = []
+        if previous_id is not None:
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Oldingi" if uz else "⬅️ Предыдущий",
+                    callback_data=(
+                        f"review:nav:{int(previous_id)}:{queue}"
+                    ),
+                )
+            )
+        if next_id is not None:
+            next_label = (
+                "O‘tkazib yuborish ➡️"
+                if uz
+                else "Пропустить ➡️"
+            ) if not _review_record_is_answered(row) else (
+                "Keyingi ➡️" if uz else "Следующий ➡️"
+            )
+            nav_row.append(
+                InlineKeyboardButton(
+                    text=next_label,
+                    callback_data=f"review:nav:{int(next_id)}:{queue}",
+                )
+            )
+        if nav_row:
+            rows.append(nav_row)
+    elif _review_record_is_answered(row):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "➡️ Keyingi javobsiz sharh"
+                        if uz
+                        else "➡️ Следующий без ответа"
+                    ),
+                    callback_data="review:queue:pending",
+                )
+            ]
+        )
     rows.append(
         [
             InlineKeyboardButton(
-                text="⬅️ Sharhlar" if uz else "⬅️ К отзывам",
+                text="📋 Sharhlar menyusi" if uz else "📋 Меню отзывов",
                 callback_data="review:back",
             )
         ]
@@ -16526,15 +18053,85 @@ async def _show_review_record(
     *,
     confirmation: bool = False,
     verification: bool = False,
+    position: int | None = None,
+    total: int | None = None,
+    queue: str | None = None,
+    navigation: tuple[int | None, int | None, str] | None = None,
 ) -> None:
     await message.edit_text(
-        _review_record_text(row, lang, confirmation=confirmation),
+        _review_record_text(
+            row,
+            lang,
+            confirmation=confirmation,
+            position=position,
+            total=total,
+            queue=queue,
+        ),
         reply_markup=_review_record_markup(
             row,
             lang,
             confirmation=confirmation,
             verification=verification,
+            navigation=navigation,
         ),
+    )
+
+
+async def _render_review_queue(
+    message: Message,
+    telegram_id: int,
+    shop_id: int,
+    queue: str,
+    *,
+    record_id: int | None = None,
+) -> None:
+    lang = get_user_language(telegram_id)
+    uz = normalize_lang(lang) == "uz"
+    normalized_queue = str(queue or "pending").strip().lower()
+    if normalized_queue not in {"pending", "critical", "answered", "all"}:
+        normalized_queue = "pending"
+    records = _review_queue_records(
+        _review_records_for_shop(telegram_id, int(shop_id), limit=200),
+        normalized_queue,
+    )
+    if not records:
+        await message.edit_text(
+            (
+                f"⭐ <b>{escape(_review_queue_label(normalized_queue, lang))}</b>\n\n"
+                "Bu guruhda sharhlar yo‘q."
+                if uz
+                else f"⭐ <b>{escape(_review_queue_label(normalized_queue, lang))}</b>\n\n"
+                "В этой группе отзывов нет."
+            ),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="📋 Sharhlar menyusi" if uz else "📋 Меню отзывов",
+                            callback_data="review:back",
+                        )
+                    ]
+                ]
+            ),
+        )
+        return
+    index = 0
+    if record_id is not None:
+        for candidate_index, candidate in enumerate(records):
+            if int(candidate["id"]) == int(record_id):
+                index = candidate_index
+                break
+    row = records[index]
+    previous_id = int(records[index - 1]["id"]) if index > 0 else None
+    next_id = int(records[index + 1]["id"]) if index + 1 < len(records) else None
+    await _show_review_record(
+        message,
+        row,
+        lang,
+        position=index + 1,
+        total=len(records),
+        queue=normalized_queue,
+        navigation=(previous_id, next_id, normalized_queue),
     )
 
 
@@ -16567,10 +18164,62 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             ),
             show_alert=True,
         )
-        await callback.message.answer(
+        await answer_message(callback.message, 
             manager_features_locked_text(lang),
             reply_markup=manager_upgrade_markup(lang),
         )
+        return
+    if action == "queue":
+        if len(parts) != 3:
+            await callback.answer(
+                "Noto‘g‘ri guruh" if uz else "Некорректная группа",
+                show_alert=True,
+            )
+            return
+        shop_id = db.get_default_shop_id(telegram_id)
+        if shop_id is None:
+            await callback.answer(
+                "Faol do‘kon tanlanmagan"
+                if uz
+                else "Активный магазин не выбран",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+        await _render_review_queue(
+            callback.message,
+            telegram_id,
+            int(shop_id),
+            parts[2],
+        )
+        await callback.answer()
+        return
+    if action == "nav":
+        if len(parts) != 4 or not parts[2].isdigit():
+            await callback.answer(
+                "Noto‘g‘ri sharh" if uz else "Некорректный отзыв",
+                show_alert=True,
+            )
+            return
+        row = _cabinet_review_record(
+            int(parts[2]),
+            telegram_id=telegram_id,
+        )
+        if row is None:
+            await callback.answer(
+                "Sharh topilmadi" if uz else "Отзыв не найден",
+                show_alert=True,
+            )
+            return
+        await state.clear()
+        await _render_review_queue(
+            callback.message,
+            telegram_id,
+            int(row["shop_id"]),
+            parts[3],
+            record_id=int(row["id"]),
+        )
+        await callback.answer()
         return
     if action in {"back", "refresh", "toggle"}:
         shop_id = db.get_default_shop_id(telegram_id)
@@ -16621,6 +18270,78 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             else None
         )
         return
+    if action == "style":
+        shop_id = db.get_default_shop_id(telegram_id)
+        if shop_id is None:
+            await callback.answer("Магазин не выбран", show_alert=True)
+            return
+        tone = str(
+            _review_reply_preferences(telegram_id, int(shop_id)).get("tone")
+            or "warm"
+        )
+        labels = {
+            "warm": "тёплый",
+            "brief": "краткий",
+            "formal": "официальный",
+        }
+        await callback.message.edit_text(
+            (
+                "⚙️ <b>Javob uslubi</b>\n\n"
+                f"Hozirgi uslub: <b>{escape(tone)}</b>\n"
+                "Tayyor javob baho, sharh mavzusi va yaqindagi javoblarni "
+                "hisobga oladi. Matn tashqi AI xizmatiga yuborilmaydi. "
+                "Hech narsa tasdiqsiz nashr qilinmaydi."
+                if uz
+                else "⚙️ <b>Стиль готовых ответов</b>\n\n"
+                f"Сейчас: <b>{labels.get(tone, tone)}</b>\n"
+                "Ответ учитывает оценку, тему отзыва и недавние ответы. "
+                "Текст не передаётся внешнему AI-сервису. "
+                "Публикация всегда требует подтверждения."
+            ),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="😊 Iliq" if uz else "😊 Тёплый",
+                            callback_data="review:tone:warm",
+                        ),
+                        InlineKeyboardButton(
+                            text="⚡ Qisqa" if uz else "⚡ Краткий",
+                            callback_data="review:tone:brief",
+                        ),
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="👔 Rasmiy" if uz else "👔 Официальный",
+                            callback_data="review:tone:formal",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="⬅️ Sharhlar" if uz else "⬅️ К отзывам",
+                            callback_data="review:back",
+                        )
+                    ],
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+    if action == "tone":
+        shop_id = db.get_default_shop_id(telegram_id)
+        tone = parts[2] if len(parts) == 3 else ""
+        if shop_id is None or tone not in {"warm", "brief", "formal"}:
+            await callback.answer("Некорректный стиль", show_alert=True)
+            return
+        _set_review_reply_tone(telegram_id, int(shop_id), tone)
+        await callback.answer("Saqlandi" if uz else "Сохранено")
+        await _render_reviews_menu(
+            callback.message,
+            telegram_id,
+            int(shop_id),
+            edit=True,
+        )
+        return
     if len(parts) != 3 or not parts[2].isdigit():
         await callback.answer(
             "Noto‘g‘ri sharh" if uz else "Некорректный отзыв",
@@ -16656,7 +18377,10 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             draft_text=_review_reply_suggestion(
                 _cabinet_review_payload(row),
                 lang,
+                telegram_id=telegram_id,
+                shop_id=int(row["shop_id"]),
             ),
+            draft_source="generated",
             reply_status="draft",
         )
         latest = _cabinet_review_record(
@@ -16671,6 +18395,42 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
         )
         await callback.answer()
         return
+    if action == "variant":
+        if _review_record_is_answered(row):
+            await callback.answer(
+                "Bu sharhga javob berilgan"
+                if uz
+                else "На этот отзыв уже ответили",
+                show_alert=True,
+            )
+            return
+        next_draft = _next_review_reply_suggestion(
+            _cabinet_review_payload(row),
+            lang,
+            str(row.get("draft_text") or ""),
+            telegram_id=telegram_id,
+            shop_id=int(row["shop_id"]),
+        )
+        _update_cabinet_review_reply(
+            record_id,
+            draft_text=next_draft,
+            draft_source="generated",
+            reply_status="draft",
+        )
+        latest = _cabinet_review_record(
+            record_id,
+            telegram_id=telegram_id,
+        ) or row
+        await _show_review_record(
+            callback.message,
+            latest,
+            lang,
+            confirmation=True,
+        )
+        await callback.answer(
+            "Boshqa variant tayyor" if uz else "Подготовлен другой вариант"
+        )
+        return
     if action == "write":
         if _review_record_is_answered(row):
             await callback.answer(
@@ -16683,7 +18443,7 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         await state.update_data(review_record_id=record_id)
         await state.set_state(ReviewReplyStates.waiting_for_text)
-        await callback.message.answer(
+        await answer_message(callback.message, 
             (
                 "✍️ Javob matnini bitta xabar bilan yuboring.\n"
                 "Ko‘pi bilan 1000 ta belgi. Hozircha Uzum'ga hech narsa yuborilmaydi."
@@ -16748,6 +18508,11 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 reply_status="sent",
                 replied=True,
             )
+            _remember_manual_review_reply(
+                row,
+                lang=lang,
+                content=draft,
+            )
             latest = _cabinet_review_record(
                 record_id,
                 telegram_id=telegram_id,
@@ -16768,6 +18533,12 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 int(row["shop_id"]),
                 str(row.get("review_id") or "")[:80],
                 str(path or "")[:300],
+            )
+            track_product_event(
+                telegram_id,
+                "review.reply.published",
+                shop_id=int(row["shop_id"]),
+                first_value=True,
             )
             return
         if outcome == "verification_required":
@@ -16841,6 +18612,11 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 reply_status="sent",
                 replied=True,
             )
+            _remember_manual_review_reply(
+                row,
+                lang=lang,
+                content=str(row.get("draft_text") or ""),
+            )
             latest = _cabinet_review_record(
                 record_id,
                 telegram_id=telegram_id,
@@ -16887,7 +18663,7 @@ async def review_reply_text(message: Message, state: FSMContext) -> None:
     )
     if row is None:
         await state.clear()
-        await message.answer(
+        await answer_message(message, 
             "Sharh topilmadi. Sharhlar bo‘limini qayta oching."
             if uz
             else "Отзыв не найден. Откройте раздел отзывов заново.",
@@ -16896,14 +18672,14 @@ async def review_reply_text(message: Message, state: FSMContext) -> None:
         return
     answer_text = str(message.text or "").strip()
     if not answer_text:
-        await message.answer(
+        await answer_message(message, 
             "Javob matnini yuboring."
             if uz
             else "Отправьте текст ответа."
         )
         return
     if len(answer_text) > 1000:
-        await message.answer(
+        await answer_message(message, 
             f"Javob juda uzun: {len(answer_text)} belgi. Ko‘pi bilan 1000."
             if uz
             else f"Ответ слишком длинный: {len(answer_text)} символов. Максимум 1000."
@@ -16912,6 +18688,7 @@ async def review_reply_text(message: Message, state: FSMContext) -> None:
     _update_cabinet_review_reply(
         int(row["id"]),
         draft_text=answer_text,
+        draft_source="manual",
         reply_status="draft",
     )
     await state.clear()
@@ -16919,7 +18696,7 @@ async def review_reply_text(message: Message, state: FSMContext) -> None:
         int(row["id"]),
         telegram_id=telegram_id,
     ) or row
-    await message.answer(
+    await answer_message(message, 
         _review_record_text(latest, lang, confirmation=True),
         reply_markup=_review_record_markup(
             latest,
@@ -16942,7 +18719,7 @@ async def reply_review(message: Message) -> None:
 
     arg = parse_args(message.text or "")
     if not arg or " " not in arg:
-        await message.answer(
+        await answer_message(message, 
             (
                 "Shunday yuboring:\n"
                 "<code>/reply SHARH_ID Javob matni</code>\n\n"
@@ -16960,7 +18737,7 @@ async def reply_review(message: Message) -> None:
     review_id = review_id.strip()
     answer_text = answer_text.strip()
     if not review_id or not answer_text:
-        await message.answer(
+        await answer_message(message, 
             "Sharh ID yoki javob matni topilmadi."
             if uz
             else "Не вижу ID отзыва или текст ответа.",
@@ -16968,7 +18745,7 @@ async def reply_review(message: Message) -> None:
         )
         return
     if len(answer_text) > 1000:
-        await message.answer(
+        await answer_message(message, 
             "Javob juda uzun. 1000 belgigacha qisqartiring."
             if uz
             else "Ответ слишком длинный. Сократите до 1000 символов.",
@@ -16994,7 +18771,7 @@ async def reply_review(message: Message) -> None:
             review_id,
         )
     if row is None:
-        await message.answer(
+        await answer_message(message, 
             (
                 "Sharh topilmadi. Avval «⭐ Sharhlar» bo‘limini oching."
                 if uz
@@ -17004,7 +18781,7 @@ async def reply_review(message: Message) -> None:
         )
         return
     if _review_record_is_answered(row):
-        await message.answer(
+        await answer_message(message, 
             "Bu sharhga allaqachon javob berilgan."
             if uz
             else "На этот отзыв уже опубликован ответ.",
@@ -17014,13 +18791,14 @@ async def reply_review(message: Message) -> None:
     _update_cabinet_review_reply(
         int(row["id"]),
         draft_text=answer_text,
+        draft_source="manual",
         reply_status="draft",
     )
     latest = _cabinet_review_record(
         int(row["id"]),
         telegram_id=telegram_id,
     ) or row
-    await message.answer(
+    await answer_message(message, 
         _review_record_text(latest, lang, confirmation=True),
         reply_markup=_review_record_markup(
             latest,
@@ -17053,7 +18831,7 @@ async def reviews_check(message: Message) -> None:
             size=20,
         )
         if lang == "uz":
-            await message.answer(
+            await answer_message(message, 
                 "✅ <b>Sharhlarga kirish ishlayapti</b>\n\n"
                 f"Do‘kon: <code>{shop_id}</code>\n"
                 "Manba: <b>xizmat menejeri sessiyasi</b>\n"
@@ -17062,7 +18840,7 @@ async def reviews_check(message: Message) -> None:
                 reply_markup=menu_for_message(message),
             )
         else:
-            await message.answer(
+            await answer_message(message, 
                 "✅ <b>Доступ к отзывам работает</b>\n\n"
                 f"Магазин: <code>{shop_id}</code>\n"
                 "Источник: <b>сессия служебного менеджера</b>\n"
@@ -17079,22 +18857,29 @@ async def reviews_check(message: Message) -> None:
         )
         return
 
+    error_summary = client_error_summary(
+        error,
+        action="reviews_check",
+        user_id=telegram_id,
+        shop_id=int(shop_id),
+        lang=lang,
+    )
     if lang == "uz":
-        await message.answer(
+        await answer_message(message, 
             "⚠️ <b>Sharhlarni olishning iloji bo‘lmadi</b>\n\n"
             "Xizmat menejeriga aynan shu do‘kon uchun «Menejer» huquqi "
             "berilganini tekshiring. Agar huquq mavjud bo‘lsa, Uzum kabinetining "
             "ichki so‘rovi o‘zgargan bo‘lishi mumkin.\n\n"
-            f"Xatolik: <code>{escape(str(error)[:1000])}</code>",
+            f"Natija: <code>{escape(error_summary)}</code>",
             reply_markup=menu_for_message(message),
         )
     else:
-        await message.answer(
+        await answer_message(message, 
             "⚠️ <b>Не удалось получить отзывы</b>\n\n"
             "Проверьте, что служебному номеру дана роль «Менеджер» именно "
             "для этого магазина. Если доступ уже есть, возможно, Uzum изменил "
             "внутренний запрос кабинета.\n\n"
-            f"Ошибка: <code>{escape(str(error)[:1000])}</code>",
+            f"Результат: <code>{escape(error_summary)}</code>",
             reply_markup=menu_for_message(message),
         )
     logging.warning(
@@ -17112,7 +18897,7 @@ async def reviews_notify_status(message: Message) -> None:
     lang = get_user_language(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id)
     if not manager_features_enabled_for_shop(telegram_id, shop_id):
-        await message.answer(
+        await answer_message(message, 
             manager_features_locked_text(lang),
             reply_markup=manager_upgrade_markup(lang),
         )
@@ -17137,7 +18922,7 @@ async def reviews_notify_status(message: Message) -> None:
             "Первая проверка запоминает существующие отзывы; затем бот "
             "уведомляет только о новых."
         )
-    await message.answer(text, reply_markup=menu_for_message(message))
+    await answer_message(message, text, reply_markup=menu_for_message(message))
 
 
 def _review_seen_key(review: Any) -> str:
@@ -17253,7 +19038,7 @@ async def check_new_reviews_once() -> None:
             )
             for row in pending:
                 try:
-                    await bot.send_message(
+                    await send_bot_message(
                         telegram_id,
                         build_review_notification(
                             _cabinet_review_payload(row),
@@ -17287,12 +19072,14 @@ async def reviews_watch_loop() -> None:
         logging.info(
             "Reviews watcher disabled globally; no Uzum cabinet review requests will be made"
         )
-        return
+        while True:
+            await asyncio.sleep(3600)
     if not CABINET_REVIEWS_ENABLED:
         logging.info(
             "Cabinet reviews disabled; no Uzum cabinet review requests will be made"
         )
-        return
+        while True:
+            await asyncio.sleep(3600)
     while True:
         try:
             await check_new_reviews_once()
@@ -17301,7 +19088,11 @@ async def reviews_watch_loop() -> None:
         await asyncio.sleep(max(60, REVIEW_CHECK_INTERVAL_SECONDS))
 
 
-def payment_plan_markup(lang: str) -> InlineKeyboardMarkup:
+def payment_plan_markup(
+    lang: str,
+    *,
+    feedback: bool = False,
+) -> InlineKeyboardMarkup:
     is_uz = normalize_lang(lang) == "uz"
     rows = []
     for months in (1, 3, 6):
@@ -17314,7 +19105,103 @@ def payment_plan_markup(lang: str) -> InlineKeyboardMarkup:
                 callback_data=f"payplan:{months}",
             )
         ])
+    if feedback:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "💬 Nega hozir uzaytirmayapman"
+                        if is_uz
+                        else "💬 Почему пока не продлеваю"
+                    ),
+                    callback_data="nonrenewal:open",
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def nonrenewal_reason_markup(lang: str) -> InlineKeyboardMarkup:
+    uz = normalize_lang(lang) == "uz"
+    labels = {
+        "price": ("Narxi", "Цена"),
+        "not_useful": ("Foyda ko‘rmadim", "Не вижу пользы"),
+        "technical": ("Texnik muammolar", "Технические проблемы"),
+        "temporary": ("Vaqtincha kerak emas", "Временно не нужно"),
+        "other": ("Boshqa sabab", "Другая причина"),
+    }
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=value[0] if uz else value[1],
+                    callback_data=f"nonrenewal:{key}",
+                )
+            ]
+            for key, value in labels.items()
+        ]
+    )
+
+
+@dp.callback_query(F.data == "nonrenewal:open")
+async def nonrenewal_open(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    await callback.answer()
+    if callback.message:
+        await answer_message(callback.message, 
+            (
+                "💬 Nega hozir obunani uzaytirmayapsiz? "
+                "Javob xizmatni yaxshilash uchun faqat umumiy statistikada ishlatiladi."
+                if lang == "uz"
+                else "💬 Почему вы пока не продлеваете подписку? "
+                "Ответ используется только в агрегированной продуктовой статистике."
+            ),
+            reply_markup=nonrenewal_reason_markup(lang),
+        )
+
+
+@dp.callback_query(F.data.startswith("nonrenewal:"))
+async def nonrenewal_reason_selected(callback: CallbackQuery) -> None:
+    telegram_id = int(callback.from_user.id)
+    lang = get_user_language(telegram_id)
+    reason = str(callback.data or "").split(":", 1)[-1]
+    allowed = {"price", "not_useful", "technical", "temporary", "other"}
+    if reason not in allowed:
+        await callback.answer(
+            "Noto‘g‘ri sabab" if lang == "uz" else "Некорректная причина",
+            show_alert=True,
+        )
+        return
+    with db.connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO subscription_feedback (
+                telegram_id, reason, updated_at
+            ) VALUES (?, ?, ?)
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                reason = excluded.reason,
+                updated_at = excluded.updated_at
+            """,
+            (telegram_id, reason, _dt_to_db(_utc_now()) or ""),
+        )
+        connection.commit()
+    track_product_event(
+        telegram_id,
+        "subscription.nonrenewal_reason",
+        properties={"reason": reason},
+    )
+    await callback.answer(
+        "Rahmat, javob saqlandi"
+        if lang == "uz"
+        else "Спасибо, ответ сохранён"
+    )
+    if callback.message:
+        await callback.message.edit_text(
+            "Rahmat! Bu fikr xizmatni yaxshilashga yordam beradi."
+            if lang == "uz"
+            else "Спасибо! Это поможет улучшить сервис."
+        )
 
 
 @dp.callback_query(F.data == "demo:plans")
@@ -17323,7 +19210,7 @@ async def demo_plans_callback(callback: CallbackQuery) -> None:
     lang = get_user_language(telegram_id)
     await callback.answer()
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             "Tarifni tanlang 👇" if lang == "uz" else "Выберите тариф 👇",
             reply_markup=payment_plan_markup(lang),
         )
@@ -17335,7 +19222,7 @@ async def demo_full_subscription_callback(callback: CallbackQuery) -> None:
     lang = get_user_language(telegram_id)
     await callback.answer()
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             demo_capabilities_text(telegram_id),
             reply_markup=payment_plan_markup(lang),
         )
@@ -17352,7 +19239,7 @@ async def demo_back_callback(callback: CallbackQuery) -> None:
             if subscription_access_level(telegram_id) == "trial"
             else subscription_status_text(telegram_id)
         )
-        await callback.message.answer(
+        await answer_message(callback.message, 
             text,
             reply_markup=main_menu_for_user(telegram_id),
         )
@@ -17396,11 +19283,11 @@ async def send_payment_request_to_admins(row: dict[str, Any]) -> int:
     caption = payment_request_caption(row)
     request_id = int(row.get("id") or 0)
     only_admin = int(row.get("_only_admin") or 0)
-    admin_ids = [only_admin] if only_admin else sorted(ADMIN_IDS)
+    admin_ids = [only_admin] if only_admin else sorted(all_admin_ids())
     for admin_id in admin_ids:
         try:
             if row.get("receipt_type") == "document":
-                await bot.send_document(
+                await send_bot_document(
                     admin_id,
                     str(row.get("receipt_file_id") or ""),
                     caption=caption,
@@ -17425,6 +19312,7 @@ async def subscribe(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     ensure_subscription(telegram_id)
     lang = get_user_language(telegram_id)
+    track_product_event(telegram_id, "subscription.opened")
     pending = latest_payment_request_by_status(telegram_id, "pending_review")
     if pending:
         text = (
@@ -17441,7 +19329,7 @@ async def subscribe(message: Message) -> None:
             f"Сумма: <b>{_payment_amount_text(int(pending['amount']))} сум</b>\n\n"
             "После проверки администратором вы получите уведомление."
         )
-        await message.answer(text, reply_markup=menu_for_message(message))
+        await answer_message(message, text, reply_markup=menu_for_message(message))
         return
     if lang == "uz":
         text = (
@@ -17474,7 +19362,13 @@ async def subscribe(message: Message) -> None:
             "💰 <b>Выберите тариф</b>\n\n"
             "На следующем шаге появятся реквизиты. После оплаты вы отправите чек прямо сюда."
         )
-    await message.answer(text, reply_markup=payment_plan_markup(lang))
+    await answer_message(message, 
+        text,
+        reply_markup=payment_plan_markup(
+            lang,
+            feedback=subscription_access_level(telegram_id) == "expired",
+        ),
+    )
 
 
 @dp.callback_query(F.data.startswith("payplan:"))
@@ -17496,7 +19390,7 @@ async def payment_plan_selected(callback: CallbackQuery, state: FSMContext) -> N
             show_alert=True,
         )
         if callback.message:
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 ("Administratorga yozing: " if lang == "uz" else "Напишите администратору: ")
                 + f"<b>{admin_contact_text()}</b>",
                 reply_markup=admin_contact_markup() or main_menu_for_user(telegram_id),
@@ -17504,6 +19398,14 @@ async def payment_plan_selected(callback: CallbackQuery, state: FSMContext) -> N
         return
 
     row, created = create_payment_request(telegram_id, int(plan["months"]))
+    track_product_event(
+        telegram_id,
+        "payment.plan_selected",
+        properties={
+            "months": int(plan["months"]),
+            "amount": int(plan["amount"]),
+        },
+    )
     if not created and row.get("status") == "pending_review":
         await callback.answer(
             "Chekingiz allaqachon tekshirilmoqda" if lang == "uz" else "Ваш чек уже проверяется",
@@ -17534,7 +19436,7 @@ async def payment_plan_selected(callback: CallbackQuery, state: FSMContext) -> N
             f"<b>Реквизиты:</b>\n{escape(PAYMENT_REQUISITES)}\n\n"
             "После оплаты отправьте в этот чат скриншот чека или PDF-файл."
         )
-    await callback.message.answer(text, reply_markup=payment_cancel_markup(request_id, lang))
+    await answer_message(callback.message, text, reply_markup=payment_cancel_markup(request_id, lang))
 
 
 @dp.callback_query(F.data.startswith("paycancel:"))
@@ -17549,8 +19451,14 @@ async def payment_cancel_callback(callback: CallbackQuery, state: FSMContext) ->
     lang = get_user_language(int(user.id))
     await callback.answer("Bekor qilindi" if lang == "uz" else "Оплата отменена")
     if callback.message:
-        await callback.message.answer(
-            "To‘lov bekor qilindi." if lang == "uz" else "Оплата отменена. Вы можете выбрать тариф заново: /subscribe",
+        await answer_message(callback.message, 
+            (
+                "To‘lov bekor qilindi. Tarifni <b>💎 Obuna</b> "
+                "bo‘limida qayta tanlashingiz mumkin."
+                if lang == "uz"
+                else "Оплата отменена. Тариф можно выбрать заново в "
+                "разделе <b>💎 Подписка</b>."
+            ),
             reply_markup=main_menu_for_user(int(user.id)),
         )
     if not cancelled:
@@ -17572,7 +19480,7 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
     elif message.document:
         mime = str(message.document.mime_type or "").lower()
         if not (mime.startswith("image/") or mime == "application/pdf"):
-            await message.answer(
+            await answer_message(message, 
                 "Rasm yoki PDF chek yuboring." if lang == "uz" else "Отправьте чек как изображение или PDF-файл."
             )
             return
@@ -17587,8 +19495,13 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
         request_id = int(latest["id"]) if latest else 0
     if not request_id or not file_id:
         await state.clear()
-        await message.answer(
-            "Avval tarifni tanlang: /subscribe" if lang == "uz" else "Сначала выберите тариф: /subscribe",
+        await answer_message(message, 
+            (
+                "Avval <b>☰ Yana → 💎 Obuna</b> bo‘limida tarifni tanlang."
+                if lang == "uz"
+                else "Сначала выберите тариф в разделе "
+                "<b>☰ Ещё → 💎 Подписка</b>."
+            ),
             reply_markup=main_menu_for_user(telegram_id),
         )
         return
@@ -17601,16 +19514,17 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
         receipt_type=receipt_type,
     )
     if error == "duplicate":
-        await message.answer(
+        await answer_message(message, 
             "Bu chek avval yuborilgan." if lang == "uz" else "Этот чек уже использовался в другой заявке."
         )
         return
     if not row:
         await state.clear()
-        await message.answer(
-            "Ariza topilmadi. Qaytadan boshlang: /subscribe"
+        await answer_message(message, 
+            "Ariza topilmadi. <b>☰ Yana → 💎 Obuna</b> orqali qayta boshlang."
             if lang == "uz"
-            else "Заявка не найдена. Начните заново: /subscribe",
+            else "Заявка не найдена. Начните заново через "
+            "<b>☰ Ещё → 💎 Подписка</b>.",
             reply_markup=main_menu_for_user(telegram_id),
         )
         return
@@ -17628,7 +19542,15 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
             f"Заявка: <b>#{int(row['id'])}</b>\n"
             "Администратор проверит чек. Результат придёт в этот чат."
         )
-    await message.answer(client_text, reply_markup=main_menu_for_user(telegram_id))
+    await answer_message(message, client_text, reply_markup=main_menu_for_user(telegram_id))
+    track_product_event(
+        telegram_id,
+        "payment.receipt_submitted",
+        properties={
+            "request_id": int(row["id"]),
+            "receipt_type": receipt_type,
+        },
+    )
     sent = await send_payment_request_to_admins(row)
     if not sent:
         logging.error("Payment request saved but no admin notification sent: request=%s", row["id"])
@@ -17638,7 +19560,7 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
 async def payment_receipt_wrong_format(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "Chekni rasm yoki PDF shaklida yuboring."
         if lang == "uz"
         else "Отправьте чек фотографией, скриншотом или PDF-файлом."
@@ -17648,7 +19570,7 @@ async def payment_receipt_wrong_format(message: Message) -> None:
 @dp.callback_query(F.data.startswith("payview:"))
 async def payment_request_view_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.view"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -17663,7 +19585,7 @@ async def payment_request_view_callback(callback: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("payapprove:"))
 async def payment_request_approve_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -17671,6 +19593,80 @@ async def payment_request_approve_callback(callback: CallbackQuery) -> None:
         await callback.answer("Некорректная заявка", show_alert=True)
         return
     request_id = int(raw_id)
+    row = get_payment_request(request_id)
+    if not row or row.get("status") != "pending_review":
+        await callback.answer("Заявка уже обработана", show_alert=True)
+        return
+    token = issue_confirmation(
+        db.connect,
+        actor_id=admin_id,
+        action="payment.approve",
+        target_id=str(request_id),
+        details={
+            "telegram_id": int(row["telegram_id"]),
+            "amount": int(row["amount"]),
+            "plan_months": int(row["plan_months"]),
+        },
+    )
+    access_control.audit(
+        actor_id=admin_id,
+        action="payment.approve.requested",
+        target_type="payment_request",
+        target_id=str(request_id),
+    )
+    await callback.answer()
+    if callback.message:
+        await answer_message(callback.message, 
+            "⚠️ <b>Подтвердите финансовое действие</b>\n\n"
+            f"Заявка: <b>#{request_id}</b>\n"
+            f"Пользователь: <code>{int(row['telegram_id'])}</code>\n"
+            f"Сумма: <b>{_payment_amount_text(int(row['amount']))} сум</b>\n\n"
+            "Кнопка действует 5 минут.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Да, подтвердить оплату",
+                            callback_data=f"payconfirm:{request_id}:{token}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="❌ Отмена",
+                            callback_data=f"payview:{request_id}",
+                        )
+                    ],
+                ]
+            ),
+        )
+    return
+
+
+@dp.callback_query(F.data.startswith("payconfirm:"))
+async def payment_request_approve_confirm_callback(
+    callback: CallbackQuery,
+) -> None:
+    admin_id = int(callback.from_user.id) if callback.from_user else 0
+    if not has_admin_permission(admin_id, "payments.decide"):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    parts = str(callback.data or "").split(":", 2)
+    if len(parts) != 3 or not parts[1].isdigit():
+        await callback.answer("Некорректное подтверждение", show_alert=True)
+        return
+    request_id = int(parts[1])
+    if not consume_confirmation(
+        db.connect,
+        actor_id=admin_id,
+        action="payment.approve",
+        target_id=str(request_id),
+        token=parts[2],
+    ):
+        await callback.answer(
+            "Подтверждение истекло или уже использовано",
+            show_alert=True,
+        )
+        return
     result = approve_payment_request(request_id, admin_id)
     if not result:
         await callback.answer("Заявка уже обработана", show_alert=True)
@@ -17696,18 +19692,20 @@ async def payment_request_approve_callback(callback: CallbackQuery) -> None:
             f"Подписка активна до: <b>{new_until}</b>\n\n"
             "Спасибо! Все функции бота доступны."
         )
-    try:
-        await bot.send_message(target, client_text, reply_markup=main_menu_for_user(target))
-    except Exception:
-        logging.exception("Approved payment client notification failed: request=%s user=%s", request_id, target)
+    await send_critical_client_message(
+        target,
+        client_text,
+        event_key=f"payment_request:{request_id}:approved",
+        reply_markup=main_menu_for_user(target),
+    )
 
     await callback.answer("Оплата подтверждена")
     if callback.message:
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await callback.message.answer(
+        except Exception as suppressed_error:
+            logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+        await answer_message(callback.message, 
             "✅ <b>Оплата подтверждена</b>\n\n"
             f"Заявка: <b>#{request_id}</b>\n"
             f"Пользователь: <code>{target}</code>\n"
@@ -17715,12 +19713,27 @@ async def payment_request_approve_callback(callback: CallbackQuery) -> None:
             f"Запись оплаты: <b>#{int(result['payment_history_id'])}</b>",
             reply_markup=admin_menu_for_user(admin_id),
         )
+    access_control.audit(
+        actor_id=admin_id,
+        action="payment.approved",
+        target_type="payment_request",
+        target_id=str(request_id),
+        details={"telegram_id": target},
+    )
+    track_product_event(
+        target,
+        "subscription.payment_approved",
+        properties={
+            "request_id": request_id,
+            "months": int(result["plan_months"]),
+        },
+    )
 
 
 @dp.callback_query(F.data.startswith("payreject_menu:"))
 async def payment_request_reject_menu_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -17730,7 +19743,7 @@ async def payment_request_reject_menu_callback(callback: CallbackQuery) -> None:
         return
     await callback.answer()
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             f"Почему отклонить чек <b>#{int(raw_id)}</b>?",
             reply_markup=payment_rejection_markup(int(raw_id)),
         )
@@ -17739,7 +19752,7 @@ async def payment_request_reject_menu_callback(callback: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("payreject:"))
 async def payment_request_reject_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     parts = str(callback.data or "").split(":", 2)
@@ -17772,26 +19785,30 @@ async def payment_request_reject_callback(callback: CallbackQuery) -> None:
         client_text = (
             "❌ <b>Chek tasdiqlanmadi</b>\n\n"
             f"Sabab: <b>{reason_uz}</b>\n\n"
-            "Ma’lumotlarni tekshirib, yangi chek yuboring: /subscribe"
+            "Ma’lumotlarni tekshiring va <b>💳 Tarifni tanlash</b> "
+            "tugmasi orqali yangi chek yuboring."
         )
     else:
         client_text = (
             "❌ <b>Чек не подтверждён</b>\n\n"
             f"Причина: <b>{escape(reason)}</b>\n\n"
-            "Проверьте данные и отправьте новый чек: /subscribe"
+            "Проверьте данные и отправьте новый чек через кнопку "
+            "<b>💳 Выбрать тариф</b>."
         )
-    try:
-        await bot.send_message(target, client_text, reply_markup=main_menu_for_user(target))
-    except Exception:
-        logging.exception("Rejected payment client notification failed: request=%s user=%s", request_id, target)
+    await send_critical_client_message(
+        target,
+        client_text,
+        event_key=f"payment_request:{request_id}:rejected",
+        reply_markup=main_menu_for_user(target),
+    )
 
     await callback.answer("Чек отклонён")
     if callback.message:
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
-        await callback.message.answer(
+        except Exception as suppressed_error:
+            logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+        await answer_message(callback.message, 
             f"❌ Чек <b>#{request_id}</b> отклонён. Причина: <b>{escape(reason)}</b>",
             reply_markup=admin_menu_for_user(admin_id),
         )
@@ -17829,10 +19846,11 @@ async def video_instruction(message: Message) -> None:
             "🌟 Полное: API + менеджер</b>. Бот сначала подключит API-ключ, "
             "затем покажет добавление служебного менеджера."
         )
-    await message.answer(text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
+    await answer_message(message, text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
 
 
 @dp.message(Command("api_token", "token_help", "how_token"))
+@dp.message(F.text.in_({"🔑 Инструкция API-ключа", "🔑 API-kalit yo‘riqnomasi"}))
 async def api_token_help(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
@@ -17876,7 +19894,7 @@ async def api_token_help(message: Message) -> None:
             "В полном режиме ваш API-ключ также обязателен.\n\n"
             "⚠️ Не отправляйте ключ посторонним. Бот хранит его защищённо и старается удалить сообщение с ключом после проверки."
         )
-    await message.answer(text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
+    await answer_message(message, text, reply_markup=video_instruction_markup(lang) or menu_for_message(message))
 
 
 @dp.message(Command("security", "privacy"))
@@ -17929,7 +19947,7 @@ async def security(message: Message) -> None:
                 "Чтобы заменить ключ, откройте <b>⚙️ Настройки → 🔐 Подключение Uzum → "
                 "🔌 Обновить API-ключ</b>."
             )
-    await message.answer(text, reply_markup=connection_menu_for_message(message))
+    await answer_message(message, text, reply_markup=connection_menu_for_message(message))
 
 
 @dp.message(Command("support"))
@@ -17958,7 +19976,9 @@ async def support(message: Message) -> None:
             "1. API-kalit Uzum Seller kabinetida faol.\n"
             "2. Kalit kerakli do‘konga ruxsatga ega.\n"
             "3. Tanlangan davr bo‘yicha Uzum kabinetida savdolar bor.\n"
-            "4. API-kalitni o‘zgartirgan bo‘lsangiz — <code>/reconnect</code> ni bosing."
+            "4. API-kalitni o‘zgartirgan bo‘lsangiz — "
+            "<b>⚙️ Sozlamalar → 🔐 Uzum ulanishi → "
+            "🔌 API-kalitni yangilash</b> bo‘limini oching."
         )
         text = (
             "🛟 <b>Uzum Seller Assistant yordami</b>\n\n"
@@ -17988,7 +20008,9 @@ async def support(message: Message) -> None:
             "1. API-ключ активен в кабинете Uzum Seller.\n"
             "2. У ключа есть доступ к нужному магазину.\n"
             "3. В кабинете Uzum есть продажи за выбранный период.\n"
-            "4. Если меняли API-ключ — нажмите <code>/reconnect</code>."
+            "4. Если меняли API-ключ — откройте "
+            "<b>⚙️ Настройки → 🔐 Подключение Uzum → "
+            "🔌 Обновить API-ключ</b>."
         )
         text = (
             "🛟 <b>Поддержка Uzum Seller Assistant</b>\n\n"
@@ -18001,7 +20023,7 @@ async def support(message: Message) -> None:
             f"{checks}\n\n"
             f"Связаться с администратором: <b>{admin_contact_text()}</b>"
         )
-    await message.answer(text, reply_markup=admin_contact_markup() or menu_for_message(message))
+    await answer_message(message, text, reply_markup=admin_contact_markup() or menu_for_message(message))
 
 
 @dp.message(Command("my_payments"))
@@ -18011,7 +20033,7 @@ async def my_payments(message: Message) -> None:
     pending = latest_payment_request_by_status(telegram_id, "pending_review")
     rows = list_payments(telegram_id, 10)
     if not rows and not pending:
-        await message.answer(
+        await answer_message(message, 
             "💳 To‘lovlar tarixi hozircha bo‘sh." if lang == "uz" else "💳 История оплат пока пустая.",
             reply_markup=menu_for_message(message),
         )
@@ -18026,20 +20048,29 @@ async def my_payments(message: Message) -> None:
         parts.append(status_text)
     if rows:
         parts.append("\n".join(payment_line(row) for row in rows))
-    await message.answer("\n\n".join(parts), reply_markup=menu_for_message(message))
+    await answer_message(message, "\n\n".join(parts), reply_markup=menu_for_message(message))
 
 @dp.message(Command("my_subscription", "subscription"))
 @dp.message(F.text.in_({"💎 Моя подписка", "💎 Mening obunam"}))
 async def my_subscription(message: Message) -> None:
     telegram_id = upsert_from_message(message)
-    await message.answer(subscription_full_text(telegram_id), reply_markup=menu_for_message(message))
+    lang = get_user_language(telegram_id)
+    markup: Any = (
+        payment_plan_markup(lang, feedback=True)
+        if subscription_access_level(telegram_id) in {"pending", "expired"}
+        else menu_for_message(message)
+    )
+    await answer_message(message, 
+        subscription_full_text(telegram_id),
+        reply_markup=markup,
+    )
 
 
 @dp.message(Command("admin"))
 async def admin_panel(message: Message) -> None:
     admin_id = upsert_from_message(message)
     if not admin_only(admin_id):
-        await message.answer("⛔ Админ-панель доступна только владельцу бота.", reply_markup=menu_for_message(message))
+        await answer_message(message, "⛔ Админ-панель доступна только владельцу бота.", reply_markup=menu_for_message(message))
         return
     init_business_tables()
     stats = get_admin_stats()
@@ -18050,7 +20081,7 @@ async def admin_panel(message: Message) -> None:
         if owner_only(admin_id)
         else ""
     )
-    await message.answer(
+    await answer_message(message, 
         "👑 <b>Админ-панель</b>\n\n"
         f"👥 Пользователей всего: <b>{stats['total_users']}</b>\n"
         f"🔌 Подключили Uzum: <b>{stats['connected']}</b>\n"
@@ -18094,8 +20125,11 @@ async def check_connection(message: Message) -> None:
         f"Отзывы и таймслоты: {'✅ доступны' if manager_mode else '❌ недоступны через API'}",
     ]
     if client is None:
-        lines.append("\nЧто делать: нажмите <code>/connect</code> и выберите способ подключения.")
-        await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
+        lines.append(
+            "\nЧто делать: откройте <b>⚙️ Настройки → "
+            "🔐 Подключение Uzum</b> и выберите способ подключения."
+        )
+        await answer_message(message, "\n".join(lines), reply_markup=menu_for_message(message))
         return
     try:
         data = await client.get_shops()
@@ -18119,8 +20153,20 @@ async def check_connection(message: Message) -> None:
         lines.append(f"Магазинов найдено: <b>{len(shops)}</b>")
     except Exception as e:
         lines.append("Магазины: ❌ ошибка")
-        lines.append(f"Причина: <code>{escape(str(e))[:500]}</code>")
-        await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
+        lines.append(
+            "Причина: <code>"
+            + escape(
+                client_error_summary(
+                    e,
+                    action="connection_check_shops",
+                    user_id=telegram_id,
+                    shop_id=shop_id,
+                    lang=get_user_language(telegram_id),
+                )
+            )
+            + "</code>"
+        )
+        await answer_message(message, "\n".join(lines), reply_markup=menu_for_message(message))
         return
     if shop_id:
         try:
@@ -18128,14 +20174,38 @@ async def check_connection(message: Message) -> None:
             lines.append(f"Остатки/товары: ✅ доступно, SKU строк: <b>{len(rows)}</b>")
         except Exception as e:
             lines.append("Остатки/товары: ❌ ошибка")
-            lines.append(f"Причина: <code>{escape(str(e))[:500]}</code>")
+            lines.append(
+                "Причина: <code>"
+                + escape(
+                    client_error_summary(
+                        e,
+                        action="connection_check_stock",
+                        user_id=telegram_id,
+                        shop_id=shop_id,
+                        lang=get_user_language(telegram_id),
+                    )
+                )
+                + "</code>"
+            )
         try:
             date_from, date_to = _today_range_ms()
             sales_rows, _ = await _load_finance_orders(client, int(shop_id), date_from_ms=date_from, date_to_ms=date_to, max_pages=1, page_size=20)
             lines.append(f"Finance API: ✅ доступно, продаж сегодня: <b>{len(sales_rows)}</b>")
         except Exception as e:
             lines.append("Finance API: ❌ ошибка")
-            lines.append(f"Причина: <code>{escape(str(e))[:500]}</code>")
+            lines.append(
+                "Причина: <code>"
+                + escape(
+                    client_error_summary(
+                        e,
+                        action="connection_check_finance",
+                        user_id=telegram_id,
+                        shop_id=shop_id,
+                        lang=get_user_language(telegram_id),
+                    )
+                )
+                + "</code>"
+            )
         if manager_mode:
             try:
                 cabinet_shop = await _cabinet_shop_visible(int(shop_id))
@@ -18147,10 +20217,20 @@ async def check_connection(message: Message) -> None:
             except Exception as error:
                 lines.append("Менеджерский доступ: ❌ ошибка")
                 lines.append(
-                    f"Причина: <code>{escape(str(error))[:500]}</code>"
+                    "Причина: <code>"
+                    + escape(
+                        client_error_summary(
+                            error,
+                            action="connection_check_manager",
+                            user_id=telegram_id,
+                            shop_id=shop_id,
+                            lang=get_user_language(telegram_id),
+                        )
+                    )
+                    + "</code>"
                 )
     lines.append("\nЕсли здесь всё ✅ — бот готов к работе.")
-    await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
+    await answer_message(message, "\n".join(lines), reply_markup=menu_for_message(message))
 
 
 def subscription_queue_markup(
@@ -18238,11 +20318,11 @@ def subscription_reminder_preview_text(row: dict[str, Any]) -> str:
 @dp.message(Command("expiring", "renewals"))
 async def admin_expiring(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     summary = refresh_subscription_reminder_queue()
     rows = list_pending_subscription_reminders(500)
-    await message.answer(
+    await answer_message(message, 
         build_subscription_action_digest(rows, int(summary.get("created") or 0)),
         reply_markup=subscription_queue_markup(rows) or admin_menu_for_message(message),
     )
@@ -18251,7 +20331,7 @@ async def admin_expiring(message: Message) -> None:
 @dp.callback_query(F.data.startswith("renewal_page:"))
 async def subscription_queue_page_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_page = str(callback.data or "").split(":", 1)[-1]
@@ -18274,23 +20354,23 @@ async def subscription_queue_page_callback(callback: CallbackQuery) -> None:
 @dp.message(Command("reminder"))
 async def admin_subscription_reminder_preview(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "renewals.send"):
         return
     args = parse_args(message.text or "").split()
     if not args or not args[0].isdigit():
-        await message.answer(
+        await answer_message(message, 
             "Откройте список <code>/renewals</code>, затем напишите <code>/reminder НОМЕР</code>.",
             reply_markup=admin_menu_for_message(message),
         )
         return
     row = get_subscription_reminder(int(args[0]), pending_only=True)
     if not row:
-        await message.answer(
+        await answer_message(message, 
             "Этот черновик уже обработан или не найден. Обновите список: <code>/renewals</code>.",
             reply_markup=admin_menu_for_message(message),
         )
         return
-    await message.answer(
+    await answer_message(message, 
         subscription_reminder_preview_text(row),
         reply_markup=subscription_reminder_review_markup(int(row["id"])),
     )
@@ -18299,7 +20379,7 @@ async def admin_subscription_reminder_preview(message: Message) -> None:
 @dp.callback_query(F.data.startswith("renewal_preview:"))
 async def subscription_reminder_preview_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "renewals.send"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -18309,7 +20389,7 @@ async def subscription_reminder_preview_callback(callback: CallbackQuery) -> Non
         return
     await callback.answer()
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             subscription_reminder_preview_text(row),
             reply_markup=subscription_reminder_review_markup(int(row["id"])),
         )
@@ -18318,7 +20398,7 @@ async def subscription_reminder_preview_callback(callback: CallbackQuery) -> Non
 @dp.callback_query(F.data.startswith("renewal_send:"))
 async def subscription_reminder_send_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "renewals.send"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -18333,7 +20413,7 @@ async def subscription_reminder_send_callback(callback: CallbackQuery) -> None:
 
     target = int(row.get("telegram_id") or 0)
     try:
-        await bot.send_message(
+        await send_bot_message(
             target,
             str(row.get("draft_text") or ""),
             reply_markup=main_menu_for_user(target),
@@ -18347,7 +20427,7 @@ async def subscription_reminder_send_callback(callback: CallbackQuery) -> None:
 
     await callback.answer("Напоминание отправлено")
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             f"✅ Напоминание <b>#{queue_id}</b> отправлено пользователю <code>{target}</code> после вашего подтверждения.",
             reply_markup=admin_menu_for_user(admin_id),
         )
@@ -18356,7 +20436,7 @@ async def subscription_reminder_send_callback(callback: CallbackQuery) -> None:
 @dp.callback_query(F.data.startswith("renewal_dismiss:"))
 async def subscription_reminder_dismiss_callback(callback: CallbackQuery) -> None:
     admin_id = int(callback.from_user.id) if callback.from_user else 0
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "renewals.send"):
         await callback.answer("Только для администратора", show_alert=True)
         return
     raw_id = str(callback.data or "").split(":", 1)[-1]
@@ -18365,7 +20445,7 @@ async def subscription_reminder_dismiss_callback(callback: CallbackQuery) -> Non
         return
     await callback.answer("Черновик отклонён")
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             f"🗑 Черновик <b>#{int(raw_id)}</b> отмечен как «не отправлять».",
             reply_markup=admin_menu_for_user(admin_id),
         )
@@ -18374,13 +20454,13 @@ async def subscription_reminder_dismiss_callback(callback: CallbackQuery) -> Non
 @dp.message(Command("blocked"))
 async def admin_blocked_users(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "users.view"):
         return
     rows = list_blocked_users(50)
     if not rows:
-        await message.answer("⛔ Заблокированных пользователей нет.", reply_markup=admin_menu_for_message(message))
+        await answer_message(message, "⛔ Заблокированных пользователей нет.", reply_markup=admin_menu_for_message(message))
         return
-    await message.answer(
+    await answer_message(message, 
         "⛔ <b>Заблокированные пользователи</b>\n\n" + "\n".join(subscription_compact_line(r) for r in rows),
         reply_markup=admin_menu_for_message(message),
     )
@@ -18390,24 +20470,24 @@ async def admin_blocked_users(message: Message) -> None:
 @dp.message(Command("manager_requests"))
 async def staff_connections_admin(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
-        await message.answer(tr_user(admin_id, "admin_only"))
+    if not has_admin_permission(admin_id, "connections.view"):
+        await answer_message(message, tr_user(admin_id, "admin_only"))
         return
     rows = list_manager_connection_requests("pending", 50)
     if not rows:
-        await message.answer(
+        await answer_message(message, 
             "✅ Заявок на полное подключение нет.",
             reply_markup=admin_menu_for_message(message),
         )
         return
-    await message.answer(
+    await answer_message(message, 
         "🌟 <b>Полные подключения: API + менеджер</b>\n\n"
         "Каждая заявка проверена сервером: служебный менеджер видит Shop ID. "
         "Перед подтверждением сверьте, что магазин принадлежит указанному клиенту.",
         reply_markup=admin_menu_for_message(message),
     )
     for row in rows:
-        await message.answer(
+        await answer_message(message, 
             f"Заявка: <b>#{int(row['id'])}</b>\n"
             f"Telegram ID: <code>{int(row['telegram_id'])}</code>\n"
             f"Shop ID: <code>{int(row['shop_id'])}</code>\n"
@@ -18424,20 +20504,43 @@ async def staff_connections_button(message: Message) -> None:
     await staff_connections_admin(message)
 
 
+@dp.callback_query(F.data.startswith("mgrconfirm:"))
 @dp.callback_query(F.data.startswith("mgrconn:"))
 async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
     if not callback.from_user or not callback.message:
         return
     admin_id = int(callback.from_user.id)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "connections.decide"):
         await callback.answer("Только для администратора", show_alert=True)
         return
-    parts = str(callback.data or "").split(":")
-    if len(parts) != 3 or not parts[2].isdigit():
-        await callback.answer("Некорректная заявка", show_alert=True)
-        return
-    action = parts[1]
-    request_id = int(parts[2])
+    raw_callback = str(callback.data or "")
+    confirmed = raw_callback.startswith("mgrconfirm:")
+    if confirmed:
+        parts = raw_callback.split(":", 2)
+        if len(parts) != 3 or not parts[1].isdigit():
+            await callback.answer("Некорректное подтверждение", show_alert=True)
+            return
+        request_id = int(parts[1])
+        if not consume_confirmation(
+            db.connect,
+            actor_id=admin_id,
+            action="connection.approve",
+            target_id=str(request_id),
+            token=parts[2],
+        ):
+            await callback.answer(
+                "Подтверждение истекло или уже использовано",
+                show_alert=True,
+            )
+            return
+        action = "approve"
+    else:
+        parts = raw_callback.split(":")
+        if len(parts) != 3 or not parts[2].isdigit():
+            await callback.answer("Некорректная заявка", show_alert=True)
+            return
+        action = parts[1]
+        request_id = int(parts[2])
     row = get_manager_connection_request(request_id)
     if not row or str(row.get("status")) != "pending":
         await callback.answer(
@@ -18462,35 +20565,65 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
             "rejected",
             "rejected_by_admin",
         )
-        try:
-            lang = get_user_language(telegram_id)
-            await bot.send_message(
-                telegram_id,
-                (
-                    "❌ <b>To‘liq ulanish tasdiqlanmadi</b>\n\n"
-                    f"Shop ID: <code>{shop_id}</code>\n"
-                    "Shop ID va xodim huquqlarini tekshirib, qayta urinib ko‘ring."
-                    if lang == "uz"
-                    else "❌ <b>Полное подключение не подтверждено</b>\n\n"
-                    f"Shop ID: <code>{shop_id}</code>\n"
-                    "Проверьте Shop ID и права сотрудника, затем создайте заявку повторно."
-                ),
-                reply_markup=main_menu_for_user(telegram_id),
-            )
-        except Exception:
-            logging.exception(
-                "Manager connection rejection notification failed request=%s",
-                request_id,
-            )
+        lang = get_user_language(telegram_id)
+        await send_critical_client_message(
+            telegram_id,
+            (
+                "❌ <b>To‘liq ulanish tasdiqlanmadi</b>\n\n"
+                f"Shop ID: <code>{shop_id}</code>\n"
+                "Shop ID va xodim huquqlarini tekshirib, qayta urinib ko‘ring."
+                if lang == "uz"
+                else "❌ <b>Полное подключение не подтверждено</b>\n\n"
+                f"Shop ID: <code>{shop_id}</code>\n"
+                "Проверьте Shop ID и права сотрудника, затем создайте заявку повторно."
+            ),
+            event_key=f"manager_connection:{request_id}:rejected",
+            reply_markup=main_menu_for_user(telegram_id),
+        )
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
-        except Exception:
-            pass
+        except Exception as suppressed_error:
+            logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
         await callback.answer("Заявка отклонена")
         return
 
     if action != "approve":
         await callback.answer("Неизвестное действие", show_alert=True)
+        return
+
+    if not confirmed:
+        token = issue_confirmation(
+            db.connect,
+            actor_id=admin_id,
+            action="connection.approve",
+            target_id=str(request_id),
+            details={"telegram_id": telegram_id, "shop_id": shop_id},
+        )
+        access_control.audit(
+            actor_id=admin_id,
+            action="connection.approve.requested",
+            target_type="manager_connection_request",
+            target_id=str(request_id),
+            details={"telegram_id": telegram_id, "shop_id": shop_id},
+        )
+        await callback.answer()
+        await answer_message(callback.message, 
+            "⚠️ <b>Подтвердите полный доступ</b>\n\n"
+            f"Пользователь: <code>{telegram_id}</code>\n"
+            f"Shop ID: <code>{shop_id}</code>\n\n"
+            "Служебный менеджер получает доступ к данным кабинета. "
+            "Кнопка действует 5 минут.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Да, подтвердить подключение",
+                            callback_data=f"mgrconfirm:{request_id}:{token}",
+                        )
+                    ],
+                ]
+            ),
+        )
         return
 
     await callback.answer("Проверяю доступ…")
@@ -18502,17 +20635,24 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
         )
     except Exception as error:
         record_manager_connection_request_error(request_id, str(error))
+        incident = client_error_summary(
+            error,
+            action="manager_connection_approval",
+            user_id=telegram_id,
+            shop_id=shop_id,
+            lang="ru",
+        )
         logging.exception(
             "Manager connection approval failed request=%s user=%s shop=%s",
             request_id,
             telegram_id,
             shop_id,
         )
-        await callback.message.answer(
+        await answer_message(callback.message, 
             "⚠️ <b>Подключение пока не подтверждено</b>\n\n"
             f"Заявка: <b>#{request_id}</b>\n"
             f"Shop ID: <code>{shop_id}</code>\n"
-            f"Причина: <code>{escape(str(error)[:500])}</code>\n\n"
+            f"Причина: <code>{escape(incident)}</code>\n\n"
             "Заявка осталась в очереди. Исправьте доступ и нажмите "
             "«Подтвердить» ещё раз.",
             reply_markup=manager_connection_review_markup(request_id),
@@ -18524,26 +20664,32 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
         "approved",
         reviewed_by=admin_id,
     ):
-        await callback.message.answer(
+        await answer_message(callback.message, 
             "Подключение проверено, но заявка уже была обработана.",
             reply_markup=admin_menu_for_user(admin_id),
         )
         return
     try:
         await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await callback.message.answer(
+    except Exception as suppressed_error:
+        logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+    await answer_message(callback.message, 
         "✅ <b>Полное подключение подтверждено</b>\n\n"
         f"Telegram ID: <code>{telegram_id}</code>\n"
         f"Shop ID: <code>{shop_id}</code>\n"
         f"Доступ к данным: <b>{escape(str(result['base_access']))}</b>",
         reply_markup=admin_menu_for_user(admin_id),
     )
+    access_control.audit(
+        actor_id=admin_id,
+        action="connection.approved",
+        target_type="manager_connection_request",
+        target_id=str(request_id),
+        details={"telegram_id": telegram_id, "shop_id": shop_id},
+    )
     demo_activation = dict(result.get("demo") or {})
-    try:
-        lang = get_user_language(telegram_id)
-        client_text = (
+    lang = get_user_language(telegram_id)
+    client_text = (
             "✅ <b>To‘liq ulanish tasdiqlandi</b>\n\n"
             f"Shop ID: <code>{shop_id}</code>\n\n"
             "Endi savdo, qoldiq va hisobotlar bilan birga yangi sharhlar "
@@ -18553,27 +20699,491 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
             f"Shop ID: <code>{shop_id}</code>\n\n"
             "Теперь доступны продажи, остатки и отчёты, а также новые отзывы "
             "и таймслоты."
-        )
-        if demo_activation.get("status") == "active":
-            client_text += "\n\n" + demo_status_banner(telegram_id, lang)
-        elif demo_activation.get("status") in {"already_used", "expired"}:
-            client_text += (
-                "\n\nTo‘liq kirish uchun tarifni tanlang: /subscribe"
+    )
+    if demo_activation.get("status") == "active":
+        client_text += "\n\n" + demo_status_banner(telegram_id, lang)
+    elif demo_activation.get("status") in {"already_used", "expired"}:
+        client_text += (
+                "\n\nTo‘liq kirish uchun <b>💳 Tarifni tanlash</b> "
+                "tugmasini bosing."
                 if lang == "uz"
-                else "\n\nДля полного доступа выберите тариф: /subscribe"
+                else "\n\nДля полного доступа нажмите "
+                "<b>💳 Выбрать тариф</b>."
+        )
+    accepted = await send_critical_client_message(
+        telegram_id,
+        client_text,
+        event_key=f"manager_connection:{request_id}:approved",
+        reply_markup=main_menu_for_user(telegram_id),
+    )
+    if accepted and demo_activation.get("started"):
+        mark_trial_notice_sent(telegram_id, "connected")
+
+
+@dp.message(Command("roles"))
+async def admin_roles(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "roles.manage"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    raw = parse_args(message.text or "").strip()
+    target_id = int(raw) if raw.isdigit() else actor_id
+    roles = sorted(access_control.roles_for(target_id))
+    await answer_message(message, 
+        "🔐 <b>Роли доступа</b>\n\n"
+        f"Telegram ID: <code>{target_id}</code>\n"
+        f"Роли: <b>{escape(', '.join(roles) if roles else 'нет')}</b>\n\n"
+        "Изменение: <code>/role TELEGRAM_ID "
+        "owner|security|billing|operations|support on|off</code>",
+        reply_markup=admin_menu_for_user(actor_id),
+    )
+
+
+@dp.message(Command("role"))
+async def admin_role_change(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "roles.manage"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    parts = parse_args(message.text or "").split()
+    if (
+        len(parts) != 3
+        or not parts[0].isdigit()
+        or parts[2].lower() not in {"on", "off"}
+    ):
+        await answer_message(message, 
+            "Формат: <code>/role TELEGRAM_ID "
+            "owner|security|billing|operations|support on|off</code>"
+        )
+        return
+    target_id = int(parts[0])
+    role = parts[1].lower()
+    enabled = parts[2].lower() == "on"
+    try:
+        access_control.set_role(
+            actor_id=actor_id,
+            telegram_id=target_id,
+            role=role,
+            enabled=enabled,
+        )
+    except (ValueError, PermissionError) as error:
+        await answer_message(message, f"⛔ {escape(str(error))}")
+        return
+    await answer_message(message, 
+        f"✅ Роль <b>{escape(role)}</b> для <code>{target_id}</code> "
+        f"{'включена' if enabled else 'отозвана'}.\n\n"
+        "Роли из переменных BotHost имеют приоритет; чтобы отозвать такую "
+        "роль, удалите ID из соответствующей переменной.",
+        reply_markup=admin_menu_for_user(actor_id),
+    )
+
+
+def _rotate_encrypted_database_values() -> dict[str, int]:
+    columns = (
+        ("users", "telegram_id", "uzum_token_encrypted", cipher),
+        (
+            "fbo_cabinet_session",
+            "id",
+            "access_token_encrypted",
+            manager_cipher,
+        ),
+        (
+            "fbo_cabinet_session",
+            "id",
+            "refresh_token_encrypted",
+            manager_cipher,
+        ),
+        (
+            "claim_profiles",
+            "telegram_id",
+            "data_encrypted",
+            profile_cipher,
+        ),
+    )
+    counts: dict[str, int] = {}
+    with db.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for table, identity, column, column_cipher in columns:
+                exists = connection.execute(
+                    """
+                    SELECT 1 FROM sqlite_master
+                    WHERE type = 'table' AND name = ?
+                    """,
+                    (table,),
+                ).fetchone()
+                if not exists:
+                    continue
+                rows = connection.execute(
+                    f"SELECT {identity}, {column} FROM {table} "
+                    f"WHERE {column} IS NOT NULL AND {column} <> ''"
+                ).fetchall()
+                changed = 0
+                for row in rows:
+                    row_id = row[identity]
+                    current = str(row[column])
+                    plaintext = column_cipher.decrypt(current)
+                    rotated = column_cipher.encrypt(plaintext)
+                    if column_cipher.decrypt(rotated) != plaintext:
+                        raise RuntimeError("Encryption rotation verification failed")
+                    connection.execute(
+                        f"UPDATE {table} SET {column} = ? "
+                        f"WHERE {identity} = ?",
+                        (rotated, row_id),
+                    )
+                    changed += 1
+                counts[f"{table}.{column}"] = changed
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+    return counts
+
+
+@dp.message(Command("rotate_encryption"))
+async def rotate_encryption_keys(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not owner_only(actor_id):
+        await answer_message(message, "⛔ Только владелец может ротировать ключи.")
+        return
+    if parse_args(message.text or "").strip().lower() != "confirm":
+        await answer_message(message, 
+            "🔐 <b>Ротация шифрования</b>\n\n"
+            "1. Выполните <code>/backup_db</code>.\n"
+            "2. Задайте <code>ENCRYPTION_KEYS=НОВЫЙ,СТАРЫЙ</code> и "
+            "перезапустите бот.\n"
+            "3. Выполните <code>/rotate_encryption confirm</code>.\n"
+            "4. После проверки оставьте только новый ключ.\n\n"
+            "Без слова <code>confirm</code> данные не меняются."
+        )
+        return
+    configured_rings = {
+        "seller": cipher,
+        "manager": manager_cipher,
+        "profile": profile_cipher,
+    }
+    if all(
+        len(getattr(value, "_fernets", [])) < 2
+        for value in configured_rings.values()
+    ):
+        await answer_message(message, 
+            "⚠️ Для ротации нужны минимум два ключа в "
+            "<code>ENCRYPTION_KEYS=НОВЫЙ,СТАРЫЙ</code> или в отдельном "
+            "кольце SELLER/MANAGER/PROFILE."
+        )
+        return
+    try:
+        counts = await asyncio.to_thread(_rotate_encrypted_database_values)
+    except Exception as error:
+        await send_api_error(message, error)
+        return
+    access_control.audit(
+        actor_id=actor_id,
+        action="encryption.rotated",
+        target_type="database",
+        details={"counts": counts},
+    )
+    await answer_message(message, 
+        "✅ <b>Зашифрованные данные переведены на новый ключ</b>\n\n"
+        + "\n".join(
+            f"• <code>{escape(name)}</code>: {count}"
+            for name, count in sorted(counts.items())
+        )
+        + "\n\nПроверьте подключение магазина и менеджерскую сессию. "
+        "Затем старый ключ можно удалить из <code>ENCRYPTION_KEYS</code>."
+    )
+
+
+@dp.message(Command("health"))
+async def admin_health(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "health.view"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    with db.connect() as connection:
+        workers = [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT worker_name, state, restarts, updated_at
+                FROM worker_health
+                ORDER BY worker_name
+                """
+            ).fetchall()
+        ]
+        pending = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM notification_outbox "
+                "WHERE status = 'pending'"
+            ).fetchone()[0]
+        )
+        dead = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM notification_outbox "
+                "WHERE status = 'dead'"
+            ).fetchone()[0]
+        )
+        integrity = str(
+            connection.execute("PRAGMA quick_check").fetchone()[0]
+        )
+    worker_lines = [
+        f"• <code>{escape(str(row['worker_name']))}</code>: "
+        f"<b>{escape(str(row['state']))}</b> · restart {int(row['restarts'])}"
+        for row in workers
+    ] or ["• задачи ещё не запущены"]
+    api_metrics = _UZUM_API_METRICS.snapshot(window_seconds=3600)
+    operation_metrics = _USER_OPERATION_METRICS.snapshot(
+        window_seconds=3600
+    )
+    await answer_message(message, 
+        "🩺 <b>Состояние Seller.pro.uz</b>\n\n"
+        f"База: <b>{escape(integrity)}</b>\n"
+        f"Outbox: <b>{pending}</b> ожидают · <b>{dead}</b> dead-letter\n"
+        f"Очередь Uzum API: <b>{_UZUM_API_SCHEDULER.queue_depth()}</b>\n"
+        f"Uzum API за час: <b>{api_metrics['count']}</b> запросов · "
+        f"p95 <b>{api_metrics['p95_ms']:.0f} мс</b> · "
+        f"очередь p95 <b>{api_metrics['queue_wait_p95_ms']:.0f} мс</b> · "
+        f"ошибок <b>{api_metrics['error_count']}</b>\n"
+        f"Клиентские действия за час: <b>{operation_metrics['count']}</b> · "
+        f"p95 <b>{operation_metrics['p95_ms']:.0f} мс</b>\n"
+        f"Реальная бронь: <b>{'включена' if FBO_BOOKING_LIVE_ENABLED else 'выключена'}</b>\n\n"
+        + "\n".join(worker_lines),
+        reply_markup=admin_menu_for_user(actor_id),
+    )
+
+
+@dp.message(Command("product_metrics"))
+async def admin_product_metrics(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "analytics.view"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    metrics = product_metrics_snapshot(db.connect)
+    events = metrics["events"]
+    retention = metrics["retention"]
+
+    def conversion(numerator: int, denominator: int) -> str:
+        return (
+            f"{numerator / denominator * 100:.1f}%"
+            if denominator
+            else "—"
+        )
+
+    started = int(events.get("bot.started", 0))
+    connected = int(events.get("shop.api_connected", 0))
+    first_value = int(metrics["first_value_users"])
+    trial = int(metrics["trial_users"])
+    trial_paid = int(metrics["trial_to_paid_users"])
+    first_value_seconds = metrics.get("median_time_to_first_value_seconds")
+    first_value_time = (
+        f"{float(first_value_seconds) / 60:.1f} мин"
+        if first_value_seconds is not None
+        else "—"
+    )
+    retention_lines = []
+    for key in ("d1", "d7", "d30"):
+        row = retention[key]
+        retention_lines.append(
+            f"• {key.upper()}: <b>"
+            f"{conversion(int(row['retained']), int(row['eligible']))}</b> "
+            f"({int(row['retained'])}/{int(row['eligible'])})"
+        )
+    api_metrics = _UZUM_API_METRICS.snapshot(window_seconds=3600)
+    operation_metrics = _USER_OPERATION_METRICS.snapshot(
+        window_seconds=3600
+    )
+    error_lines = [
+        f"• <code>{escape(endpoint)}</code>: {count}"
+        for endpoint, count in api_metrics["errors_by_endpoint"]
+    ] or ["• ошибок за час нет"]
+    reason_labels = {
+        "price": "цена",
+        "not_useful": "не видит пользы",
+        "technical": "технические проблемы",
+        "temporary": "временно не нужно",
+        "other": "другое",
+    }
+    reason_lines = [
+        f"• {escape(reason_labels.get(reason, reason))}: <b>{count}</b>"
+        for reason, count in sorted(
+            metrics["nonrenewal_reasons"].items(),
+            key=lambda item: (-int(item[1]), item[0]),
+        )
+    ] or ["• ответов пока нет"]
+    delivery = metrics["notification_delivery"]
+    preferences = metrics["notification_preferences"]
+    feature_lines = [
+        f"• <code>{escape(key)}</code>: <b>{count}</b>"
+        for key, count in sorted(metrics["features_by_access"].items())
+    ] or ["• событий пока нет"]
+    await answer_message(message, 
+        "📈 <b>Продуктовые и эксплуатационные метрики</b>\n\n"
+        f"Стартовали: <b>{started}</b>\n"
+        f"Подключили API: <b>{connected}</b> "
+        f"({conversion(connected, started)})\n"
+        f"Получили первую ценность: <b>{first_value}</b> "
+        f"({conversion(first_value, connected)})\n"
+        f"Медиана до первой ценности: <b>{first_value_time}</b>\n"
+        f"Демо → оплата: <b>{trial_paid}/{trial}</b> "
+        f"({conversion(trial_paid, trial)})\n\n"
+        "<b>Retention:</b>\n"
+        + "\n".join(retention_lines)
+        + "\n\n"
+        "<b>Почему не продлевают:</b>\n"
+        + "\n".join(reason_lines)
+        + "\n\n"
+        "<b>Функции по уровню доступа:</b>\n"
+        + "\n".join(feature_lines)
+        + "\n\n"
+        "<b>Уведомления:</b> "
+        f"доставлено <b>{int(delivery.get('sent', 0))}</b>, "
+        f"ошибка/dead <b>{int(delivery.get('dead', 0)) + int(delivery.get('failed', 0))}</b>, "
+        f"включено/отключено настроек <b>{int(preferences['enabled'])}/"
+        f"{int(preferences['disabled'])}</b>\n\n"
+        f"<b>Клиентские действия за час:</b> p95 "
+        f"<b>{operation_metrics['p95_ms']:.0f} мс</b>, "
+        f"ошибок <b>{operation_metrics['error_count']}</b>\n"
+        f"<b>Uzum API за час:</b> p95 "
+        f"<b>{api_metrics['p95_ms']:.0f} мс</b>, "
+        f"очередь p50/p95 <b>{api_metrics['queue_wait_p50_ms']:.0f}/"
+        f"{api_metrics['queue_wait_p95_ms']:.0f} мс</b>, "
+        f"ошибок <b>{api_metrics['error_count']}</b>\n"
+        + "\n".join(error_lines),
+        reply_markup=admin_menu_for_user(actor_id),
+    )
+
+
+@dp.message(Command("dead_letters"))
+async def admin_dead_letters(message: Message) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "health.view"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    with db.connect() as connection:
+        rows = [
+            dict(row)
+            for row in connection.execute(
+                """
+                SELECT id, event_type, telegram_id, shop_id, attempts,
+                       last_error, updated_at
+                FROM notification_outbox
+                WHERE status = 'dead'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 20
+                """
+            ).fetchall()
+        ]
+    if not rows:
+        await answer_message(message, 
+            "✅ Dead-letter пуст: необработанных уведомлений нет.",
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        return
+    await answer_message(message, 
+        "🛑 <b>Необработанные уведомления</b>\n\n"
+        "Повтор доступен только операционной роли после отдельного "
+        "подтверждения. Последние 20 записей:",
+        reply_markup=admin_menu_for_user(actor_id),
+    )
+    for row in rows:
+        error = redact_sensitive(str(row.get("last_error") or "—"), limit=250)
+        markup = None
+        if has_admin_permission(actor_id, "integrations.manage"):
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🔁 Подготовить повтор",
+                            callback_data=f"deadretry:{int(row['id'])}:request",
+                        )
+                    ]
+                ]
             )
-        await bot.send_message(
-            telegram_id,
-            client_text,
-            reply_markup=main_menu_for_user(telegram_id),
+        await answer_message(message, 
+            f"ID: <code>{int(row['id'])}</code> · "
+            f"<code>{escape(str(row['event_type']))}</code>\n"
+            f"Пользователь: <code>{int(row['telegram_id'])}</code> · "
+            f"магазин <code>{int(row['shop_id'])}</code>\n"
+            f"Попыток: <b>{int(row['attempts'])}</b>\n"
+            f"Ошибка: <code>{escape(error)}</code>",
+            reply_markup=markup,
         )
-        if demo_activation.get("started"):
-            mark_trial_notice_sent(telegram_id, "connected")
-    except Exception:
-        logging.exception(
-            "Manager connection approval client notification failed request=%s",
-            request_id,
+
+
+@dp.callback_query(F.data.startswith("deadretry:"))
+async def admin_dead_letter_retry(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    actor_id = int(callback.from_user.id)
+    if not has_admin_permission(actor_id, "integrations.manage"):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 3 or not parts[1].isdigit():
+        await callback.answer("Некорректная запись", show_alert=True)
+        return
+    notification_id = int(parts[1])
+    if parts[2] == "request":
+        token = issue_confirmation(
+            db.connect,
+            actor_id=actor_id,
+            action="notification.retry",
+            target_id=str(notification_id),
+            details={},
         )
+        await answer_message(callback.message, 
+            "⚠️ <b>Повторить уведомление?</b>\n\n"
+            f"Dead-letter ID: <code>{notification_id}</code>\n"
+            "Перед повтором проверьте причину ошибки. Кнопка действует 5 минут.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Да, вернуть в очередь",
+                            callback_data=f"deadretry:{notification_id}:{token}",
+                        )
+                    ]
+                ]
+            ),
+        )
+        await callback.answer()
+        return
+    if not consume_confirmation(
+        db.connect,
+        actor_id=actor_id,
+        action="notification.retry",
+        target_id=str(notification_id),
+        token=parts[2],
+    ):
+        await callback.answer(
+            "Подтверждение истекло или уже использовано",
+            show_alert=True,
+        )
+        return
+    with db.connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE notification_outbox
+            SET status = 'pending', attempts = 0, next_attempt_at = NULL,
+                last_error = NULL, updated_at = ?
+            WHERE id = ? AND status = 'dead'
+            """,
+            (_dt_to_db(_utc_now()) or "", notification_id),
+        )
+        connection.commit()
+    if not cursor.rowcount:
+        await callback.answer("Запись уже обработана", show_alert=True)
+        return
+    access_control.audit(
+        actor_id=actor_id,
+        action="notification.retry",
+        target_type="outbox",
+        target_id=str(notification_id),
+    )
+    await callback.answer("Возвращено в очередь")
+    await callback.message.edit_text(
+        f"✅ Уведомление <code>{notification_id}</code> возвращено в очередь."
+    )
 
 
 
@@ -18585,8 +21195,8 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
 }))
 async def admin_api_connections(message: Message) -> None:
     telegram_id = upsert_from_message(message)
-    if not admin_only(telegram_id):
-        await message.answer(tr_user(telegram_id, "admin_only"))
+    if not has_admin_permission(telegram_id, "connections.view"):
+        await answer_message(message, tr_user(telegram_id, "admin_only"))
         return
 
     with db.connect() as conn:
@@ -18648,25 +21258,25 @@ async def admin_api_connections(message: Message) -> None:
     for line in lines:
         candidate = f"{chunk}\n{line}" if chunk else line
         if len(candidate) > 3800:
-            await message.answer(chunk, reply_markup=ADMIN_PANEL_MENU_RU)
+            await answer_message(message, chunk, reply_markup=ADMIN_PANEL_MENU_RU)
             chunk = line
         else:
             chunk = candidate
     if chunk:
-        await message.answer(chunk, reply_markup=ADMIN_PANEL_MENU_RU)
+        await answer_message(message, chunk, reply_markup=ADMIN_PANEL_MENU_RU)
 
 
 @dp.message(Command("users"))
 async def admin_users(message: Message) -> None:
     telegram_id = upsert_from_message(message)
-    if not admin_only(telegram_id):
+    if not has_admin_permission(telegram_id, "users.view"):
         return
     rows = list_subscription_users(30)
     if not rows:
-        await message.answer("Пользователей пока нет.", reply_markup=menu_for_message(message))
+        await answer_message(message, "Пользователей пока нет.", reply_markup=menu_for_message(message))
         return
     lines = [subscription_compact_line(row) for row in rows]
-    await message.answer(
+    await answer_message(message, 
         "👥 <b>Пользователи</b>\n\n"
         + "\n".join(lines)
         + "\n\nКоманды: <code>/renewals</code>, <code>/extend ID 30</code>, <code>/paid ID сумма дни</code>, <code>/payments</code>",
@@ -18677,11 +21287,11 @@ async def admin_users(message: Message) -> None:
 @dp.message(Command("user"))
 async def admin_user_info(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "users.view"):
         return
     arg = parse_args(message.text or "")
     if not arg.split() or not arg.split()[0].isdigit():
-        await message.answer("Напишите так: <code>/user TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/user TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg.split()[0])
     row = ensure_subscription(target)
@@ -18690,7 +21300,7 @@ async def admin_user_info(message: Message) -> None:
     shop_text = f"<code>{user['default_shop_id']}</code>" if user and user['default_shop_id'] else "—"
     payments = list_payments(target, 5)
     payments_text = "\n".join(payment_line(p) for p in payments) if payments else "—"
-    await message.answer(
+    await answer_message(message, 
         "👤 <b>Пользователь</b>\n\n"
         f"ID: <code>{target}</code>\n"
         f"Username: {username_text}\n"
@@ -18707,28 +21317,27 @@ async def admin_user_info(message: Message) -> None:
 @dp.message(Command("extend"))
 async def admin_extend(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     parts = parse_args(message.text or "").split()
     if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        await message.answer("Напишите так: <code>/extend TELEGRAM_ID 30</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/extend TELEGRAM_ID 30</code>", reply_markup=menu_for_message(message))
         return
     target = int(parts[0])
     days = int(parts[1])
     new_until = extend_subscription_days(target, days)
-    await message.answer(
+    await answer_message(message, 
         f"✅ Доступ продлён для <code>{target}</code> на {days} дней.\n"
         f"Активен до: <b>{_fmt_dt(new_until)}</b>",
         reply_markup=menu_for_message(message),
     )
-    try:
-        await bot.send_message(
-            target,
-            f"✅ Ваша подписка продлена на {days} дней.\nАктивна до: <b>{_fmt_dt(new_until)}</b>",
-            reply_markup=main_menu_for_user(target),
-        )
-    except Exception:
-        pass
+    await send_critical_client_message(
+        target,
+        f"✅ Ваша подписка продлена на {days} дней.\n"
+        f"Активна до: <b>{_fmt_dt(new_until)}</b>",
+        event_key=f"subscription:extended:{target}:{_fmt_dt(new_until)}",
+        reply_markup=main_menu_for_user(target),
+    )
 
 
 
@@ -18736,11 +21345,11 @@ async def admin_extend(message: Message) -> None:
 @dp.message(Command("paid"))
 async def admin_paid(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         return
     parts = parse_args(message.text or "").split(maxsplit=3)
     if len(parts) < 3 or not parts[0].isdigit() or not parts[1].replace("_", "").isdigit() or not parts[2].isdigit():
-        await message.answer(
+        await answer_message(message, 
             "Напишите так: <code>/paid TELEGRAM_ID СУММА ДНИ комментарий</code>\n"
             "Пример: <code>/paid 123456789 300000 30 чек Click</code>",
             reply_markup=menu_for_message(message),
@@ -18753,7 +21362,7 @@ async def admin_paid(message: Message) -> None:
     new_until = extend_subscription_days(target, days)
     payment_id = record_payment(target, amount, days, admin_id, comment)
     amount_text = f"{amount:,}".replace(",", " ")
-    await message.answer(
+    await answer_message(message, 
         f"✅ Оплата записана #{payment_id}\n"
         f"Пользователь: <code>{target}</code>\n"
         f"Сумма: <b>{amount_text}</b> сум\n"
@@ -18761,74 +21370,81 @@ async def admin_paid(message: Message) -> None:
         f"Доступ до: <b>{_fmt_dt(new_until)}</b>",
         reply_markup=menu_for_message(message),
     )
-    try:
-        await bot.send_message(
-            target,
-            "✅ <b>Оплата подтверждена</b>\n\n"
-            f"Подписка продлена на <b>{days}</b> дней.\n"
-            f"Доступ активен до: <b>{_fmt_dt(new_until)}</b>\n\n"
-            "Спасибо за оплату!",
-            reply_markup=main_menu_for_user(target),
-        )
-    except Exception:
-        pass
+    await send_critical_client_message(
+        target,
+        "✅ <b>Оплата подтверждена</b>\n\n"
+        f"Подписка продлена на <b>{days}</b> дней.\n"
+        f"Доступ активен до: <b>{_fmt_dt(new_until)}</b>\n\n"
+        "Спасибо за оплату!",
+        event_key=f"manual_payment:{payment_id}:approved",
+        reply_markup=main_menu_for_user(target),
+    )
 
 
 @dp.message(Command("paid1"))
 async def admin_paid_1_month(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/paid1 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/paid1 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 30)
     payment_id = record_payment(target, 300000, 30, admin_id, "1 месяц")
-    await message.answer(f"✅ Оплата #{payment_id}: 300 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
-    try:
-        await bot.send_message(target, f"✅ Оплата подтверждена. Подписка продлена на 1 месяц. Доступ до: <b>{_fmt_dt(new_until)}</b>", reply_markup=main_menu_for_user(target))
-    except Exception:
-        pass
+    await answer_message(message, f"✅ Оплата #{payment_id}: 300 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await send_critical_client_message(
+        target,
+        "✅ Оплата подтверждена. Подписка продлена на 1 месяц. "
+        f"Доступ до: <b>{_fmt_dt(new_until)}</b>",
+        event_key=f"manual_payment:{payment_id}:approved",
+        reply_markup=main_menu_for_user(target),
+    )
 
 
 @dp.message(Command("paid3"))
 async def admin_paid_3_months(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/paid3 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/paid3 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 90)
     payment_id = record_payment(target, 800000, 90, admin_id, "3 месяца")
-    await message.answer(f"✅ Оплата #{payment_id}: 800 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
-    try:
-        await bot.send_message(target, f"✅ Оплата подтверждена. Подписка продлена на 3 месяца. Доступ до: <b>{_fmt_dt(new_until)}</b>", reply_markup=main_menu_for_user(target))
-    except Exception:
-        pass
+    await answer_message(message, f"✅ Оплата #{payment_id}: 800 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await send_critical_client_message(
+        target,
+        "✅ Оплата подтверждена. Подписка продлена на 3 месяца. "
+        f"Доступ до: <b>{_fmt_dt(new_until)}</b>",
+        event_key=f"manual_payment:{payment_id}:approved",
+        reply_markup=main_menu_for_user(target),
+    )
 
 
 @dp.message(Command("paid6"))
 async def admin_paid_6_months(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/paid6 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/paid6 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 180)
     payment_id = record_payment(target, 1500000, 180, admin_id, "6 месяцев")
-    await message.answer(f"✅ Оплата #{payment_id}: 1 500 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
-    try:
-        await bot.send_message(target, f"✅ Оплата подтверждена. Подписка продлена на 6 месяцев. Доступ до: <b>{_fmt_dt(new_until)}</b>", reply_markup=main_menu_for_user(target))
-    except Exception:
-        pass
+    await answer_message(message, f"✅ Оплата #{payment_id}: 1 500 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await send_critical_client_message(
+        target,
+        "✅ Оплата подтверждена. Подписка продлена на 6 месяцев. "
+        f"Доступ до: <b>{_fmt_dt(new_until)}</b>",
+        event_key=f"manual_payment:{payment_id}:approved",
+        reply_markup=main_menu_for_user(target),
+    )
 
 
 def pending_payment_requests_markup(rows: list[dict[str, Any]]) -> InlineKeyboardMarkup | None:
@@ -18849,7 +21465,7 @@ def pending_payment_requests_markup(rows: list[dict[str, Any]]) -> InlineKeyboar
 @dp.message(Command("payments"))
 async def admin_payments(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "payments.view"):
         return
     args = parse_args(message.text or "").split()
     target = int(args[0]) if args and args[0].isdigit() else None
@@ -18862,15 +21478,15 @@ async def admin_payments(message: Message) -> None:
             f"{int(row['plan_months'])} мес. · {_payment_amount_text(int(row['amount']))} сум"
             for row in pending[:20]
         ]
-        await message.answer(
+        await answer_message(message, 
             f"🕐 <b>Чеки ожидают проверки: {len(pending)}</b>\n\n" + "\n".join(pending_lines),
             reply_markup=pending_payment_requests_markup(pending),
         )
     if rows:
         title = f"💳 <b>Оплаты пользователя <code>{target}</code></b>" if target else "💳 <b>Последние подтверждённые оплаты</b>"
-        await message.answer(title + "\n\n" + "\n".join(payment_line(row) for row in rows), reply_markup=menu_for_message(message))
+        await answer_message(message, title + "\n\n" + "\n".join(payment_line(row) for row in rows), reply_markup=menu_for_message(message))
     elif not pending:
-        await message.answer("💳 Чеков на проверке и подтверждённых оплат пока нет.", reply_markup=menu_for_message(message))
+        await answer_message(message, "💳 Чеков на проверке и подтверждённых оплат пока нет.", reply_markup=menu_for_message(message))
 
 
 def create_sqlite_backup(source_path: str | Path, destination_path: str | Path) -> Path:
@@ -18917,43 +21533,47 @@ def create_sqlite_backup(source_path: str | Path, destination_path: str | Path) 
 async def admin_backup_db(message: Message) -> None:
     admin_id = upsert_from_message(message)
     if not owner_only(admin_id):
-        await message.answer(
+        await answer_message(message, 
             "⛔ Резервную копию базы может скачать только владелец бота.",
             reply_markup=admin_menu_for_message(message) if admin_only(admin_id) else menu_for_message(message),
         )
         return
     path = Path(DB_PATH)
     if not path.exists():
-        await message.answer(f"❌ База не найдена: <code>{escape(str(path))}</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, f"❌ База не найдена: <code>{escape(str(path))}</code>", reply_markup=menu_for_message(message))
         return
-    await message.answer("📦 Создаю целостную резервную копию базы. Храните файл аккуратно — там данные пользователей.", reply_markup=menu_for_message(message))
-    backup_path = Path(tempfile.gettempdir()) / f"bot_backup_{admin_id}_{time.time_ns()}.db"
+    await answer_message(message, "📦 Создаю целостную резервную копию базы. Храните файл аккуратно — там данные пользователей.", reply_markup=menu_for_message(message))
     try:
-        await asyncio.to_thread(create_sqlite_backup, path, backup_path)
-        await message.answer_document(
-            FSInputFile(
-                str(backup_path),
-                filename=f"bot_backup_{datetime.now(UZT).strftime('%Y%m%d_%H%M')}.db",
+        with private_artifact_workspace(
+            telegram_id=admin_id,
+            shop_id=0,
+            purpose="database_backup",
+        ) as workspace:
+            backup_path = artifact_path(workspace, "bot_backup.db")
+            await asyncio.to_thread(create_sqlite_backup, path, backup_path)
+            enforce_private_file(backup_path)
+            await message.answer_document(
+                FSInputFile(
+                    str(backup_path),
+                    filename=f"bot_backup_{datetime.now(UZT).strftime('%Y%m%d_%H%M')}.db",
+                )
             )
-        )
     except Exception as e:
         await send_api_error(message, e)
-    finally:
-        backup_path.unlink(missing_ok=True)
 
 @dp.message(Command("demo", "trial"))
 async def admin_trial(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     parts = parse_args(message.text or "").split()
     if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        await message.answer("Напишите так: <code>/demo TELEGRAM_ID 3</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/demo TELEGRAM_ID 3</code>", reply_markup=menu_for_message(message))
         return
     target = int(parts[0])
     days = int(parts[1])
     new_until = set_trial_days(target, days)
-    await message.answer(
+    await answer_message(message, 
         f"🎁 Пользователю <code>{target}</code> добавлено <b>{max(1, days)}</b> дн. демо. "
         f"Новый срок: <b>{_fmt_dt(new_until)}</b>",
         reply_markup=menu_for_message(message),
@@ -18963,55 +21583,682 @@ async def admin_trial(message: Message) -> None:
 @dp.message(Command("block"))
 async def admin_block(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "users.block"):
         return
     arg = parse_args(message.text or "").split()
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/block TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/block TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     set_blocked(target, True)
-    await message.answer(f"⛔ Пользователь <code>{target}</code> заблокирован.", reply_markup=menu_for_message(message))
+    await answer_message(message, f"⛔ Пользователь <code>{target}</code> заблокирован.", reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("unblock"))
 async def admin_unblock(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "users.block"):
         return
     arg = parse_args(message.text or "").split()
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/unblock TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/unblock TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     set_blocked(target, False)
-    await message.answer(f"✅ Пользователь <code>{target}</code> разблокирован.", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Пользователь <code>{target}</code> разблокирован.", reply_markup=menu_for_message(message))
+
+
+_BROADCAST_AUDIENCES = {"active", "trial", "inactive", "all"}
+_BROADCAST_LANGUAGES = {"all", "ru", "uz"}
+
+
+def _broadcast_candidates(audience: str, language: str) -> list[int]:
+    normalized_audience = (
+        audience if audience in _BROADCAST_AUDIENCES else "active"
+    )
+    normalized_language = (
+        language if language in _BROADCAST_LANGUAGES else "all"
+    )
+    now = _utc_now()
+    staff_ids = all_admin_ids()
+    with db.connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                u.telegram_id,
+                COALESCE(s.blocked, 0) AS blocked,
+                s.trial_until,
+                s.subscription_until,
+                COALESCE(l.lang, 'ru') AS lang
+            FROM users AS u
+            LEFT JOIN subscriptions AS s
+              ON s.telegram_id = u.telegram_id
+            LEFT JOIN user_language AS l
+              ON l.telegram_id = u.telegram_id
+            ORDER BY u.telegram_id
+            """
+        ).fetchall()
+    candidates: list[int] = []
+    for raw in rows:
+        row = dict(raw)
+        telegram_id = int(row["telegram_id"])
+        if telegram_id in staff_ids or int(row.get("blocked") or 0) == 1:
+            continue
+        lang = normalize_lang(row.get("lang"))
+        if normalized_language != "all" and lang != normalized_language:
+            continue
+        paid_until = _dt_from_db(row.get("subscription_until"))
+        trial_until = _dt_from_db(row.get("trial_until"))
+        paid = bool(paid_until and paid_until > now)
+        trial = bool(not paid and trial_until and trial_until > now)
+        active = paid or trial
+        if normalized_audience == "active" and not active:
+            continue
+        if normalized_audience == "trial" and not trial:
+            continue
+        if normalized_audience == "inactive" and active:
+            continue
+        candidates.append(telegram_id)
+    return candidates
+
+
+def _clean_broadcast_body(body: str) -> str:
+    cleaned = str(body or "").strip()
+    if not cleaned:
+        raise ValueError("empty_broadcast")
+    if len(cleaned) > 3500:
+        raise ValueError("broadcast_too_long")
+    return cleaned
+
+
+def _create_broadcast_campaign(
+    actor_id: int,
+    body_ru: str,
+    body_uz: str,
+) -> int:
+    cleaned_ru = _clean_broadcast_body(body_ru)
+    cleaned_uz = _clean_broadcast_body(body_uz)
+    now_text = _dt_to_db(_utc_now()) or ""
+    key = hashlib.sha256(
+        f"{int(actor_id)}:{now_text}:{cleaned_ru}:{cleaned_uz}".encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    with db.connect() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO broadcast_campaigns (
+                actor_id, audience, language, body, body_ru, body_uz, status,
+                idempotency_key, created_at
+            ) VALUES (?, 'active', 'all', ?, ?, ?, 'draft', ?, ?)
+            """,
+            (
+                int(actor_id),
+                cleaned_ru,
+                cleaned_ru,
+                cleaned_uz,
+                key,
+                now_text,
+            ),
+        )
+        conn.commit()
+    return int(cursor.lastrowid)
+
+
+def _broadcast_campaign(campaign_id: int) -> dict[str, Any] | None:
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM broadcast_campaigns WHERE id = ?",
+            (int(campaign_id),),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def _broadcast_preview_markup(campaign: dict[str, Any]) -> InlineKeyboardMarkup:
+    campaign_id = int(campaign["id"])
+    audience = str(campaign.get("audience") or "active")
+    language = str(campaign.get("language") or "all")
+
+    def selected(value: str, current: str, label: str) -> str:
+        return f"✅ {label}" if value == current else label
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=selected("active", audience, "Активные"),
+                    callback_data=f"broadcast:{campaign_id}:audience:active",
+                ),
+                InlineKeyboardButton(
+                    text=selected("trial", audience, "Демо"),
+                    callback_data=f"broadcast:{campaign_id}:audience:trial",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=selected("inactive", audience, "Неактивные"),
+                    callback_data=f"broadcast:{campaign_id}:audience:inactive",
+                ),
+                InlineKeyboardButton(
+                    text=selected("all", audience, "Все"),
+                    callback_data=f"broadcast:{campaign_id}:audience:all",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=selected("all", language, "RU + UZ"),
+                    callback_data=f"broadcast:{campaign_id}:language:all",
+                ),
+                InlineKeyboardButton(
+                    text=selected("ru", language, "RU"),
+                    callback_data=f"broadcast:{campaign_id}:language:ru",
+                ),
+                InlineKeyboardButton(
+                    text=selected("uz", language, "UZ"),
+                    callback_data=f"broadcast:{campaign_id}:language:uz",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚀 Подтвердить отправку",
+                    callback_data=f"broadcast:{campaign_id}:confirm",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить",
+                    callback_data=f"broadcast:{campaign_id}:cancel",
+                )
+            ],
+        ]
+    )
+
+
+def _broadcast_preview_text(campaign: dict[str, Any]) -> str:
+    audience = str(campaign.get("audience") or "active")
+    language = str(campaign.get("language") or "all")
+    audience_labels = {
+        "active": "активная подписка или демо",
+        "trial": "только активное демо",
+        "inactive": "без активного доступа",
+        "all": "все незаблокированные",
+    }
+    language_labels = {"all": "RU + UZ", "ru": "RU", "uz": "UZ"}
+    count = len(_broadcast_candidates(audience, language))
+    return (
+        "📢 <b>Предпросмотр рассылки</b>\n\n"
+        f"Аудитория: <b>{escape(audience_labels.get(audience, audience))}</b>\n"
+        f"Язык интерфейса: <b>{escape(language_labels.get(language, language))}</b>\n"
+        f"Получателей сейчас: <b>{count}</b>\n\n"
+        "<b>RU:</b>\n"
+        f"{escape(str(campaign.get('body_ru') or campaign.get('body') or ''))}"
+        "\n\n"
+        "<b>UZ:</b>\n"
+        f"{escape(str(campaign.get('body_uz') or campaign.get('body') or ''))}"
+        "\n\n"
+        "До нажатия «Подтвердить отправку» сообщения не отправляются."
+    )
+
+
+async def _show_broadcast_preview(message: Message, campaign_id: int) -> None:
+    campaign = _broadcast_campaign(campaign_id)
+    if campaign is None:
+        await answer_message(message, "Черновик рассылки не найден.")
+        return
+    await answer_message(message, 
+        _broadcast_preview_text(campaign),
+        reply_markup=_broadcast_preview_markup(campaign),
+    )
+
+
+async def _begin_broadcast(
+    message: Message,
+    state: FSMContext,
+    *,
+    body_ru: str = "",
+) -> None:
+    admin_id = upsert_from_message(message)
+    if not has_admin_permission(admin_id, "broadcast.manage"):
+        return
+    await state.clear()
+    if body_ru:
+        try:
+            cleaned_ru = _clean_broadcast_body(body_ru)
+        except ValueError:
+            await answer_message(message, 
+                "Русский текст должен содержать от 1 до 3500 символов.",
+                reply_markup=admin_menu_for_message(message),
+            )
+            return
+        await state.update_data(broadcast_body_ru=cleaned_ru)
+        await state.set_state(BroadcastStates.waiting_for_uz)
+        prompt = (
+            "🇺🇿 <b>Теперь отправьте узбекский текст</b>\n\n"
+            "Он будет показан пользователям с языком UZ. Максимум: "
+            "3500 символов."
+        )
+        placeholder = "O‘zbekcha matn"
+    else:
+        await state.set_state(BroadcastStates.waiting_for_ru)
+        prompt = (
+            "📢 <b>Новая рассылка</b>\n\n"
+            "Сначала отправьте русский текст. Следующим сообщением бот "
+            "попросит отдельный узбекский текст. Затем появятся аудитория, "
+            "число получателей и предпросмотр. Без отдельного подтверждения "
+            "рассылка не начнётся.\n\n"
+            "Максимум: 3500 символов."
+        )
+        placeholder = "Русский текст"
+    await answer_message(message, 
+        prompt,
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="❌ Отмена")]],
+            resize_keyboard=True,
+            input_field_placeholder=placeholder,
+        ),
+    )
 
 
 @dp.message(Command("broadcast"))
-async def admin_broadcast(message: Message) -> None:
+async def admin_broadcast(message: Message, state: FSMContext) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "broadcast.manage"):
         return
     text = parse_args(message.text or "")
-    if not text:
-        await message.answer("Напишите так: <code>/broadcast текст рассылки</code>", reply_markup=menu_for_message(message))
+    await _begin_broadcast(message, state, body_ru=text)
+
+
+@dp.message(
+    BroadcastStates.waiting_for_ru,
+    F.text.in_({"❌ Отмена", "❌ Bekor qilish"}),
+)
+@dp.message(
+    BroadcastStates.waiting_for_uz,
+    F.text.in_({"❌ Отмена", "❌ Bekor qilish"}),
+)
+async def cancel_broadcast_input(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await answer_message(message, 
+        "Рассылка отменена.",
+        reply_markup=admin_menu_for_message(message),
+    )
+
+
+@dp.message(BroadcastStates.waiting_for_ru, F.text)
+async def receive_broadcast_ru(message: Message, state: FSMContext) -> None:
+    admin_id = upsert_from_message(message)
+    if not has_admin_permission(admin_id, "broadcast.manage"):
+        await state.clear()
         return
-    rows = list_subscription_users(500)
-    sent = 0
-    for row in rows:
-        target = int(row["telegram_id"])
+    try:
+        cleaned_ru = _clean_broadcast_body(message.text or "")
+    except ValueError:
+        await answer_message(message, 
+            "Русский текст должен содержать от 1 до 3500 символов."
+        )
+        return
+    await state.update_data(broadcast_body_ru=cleaned_ru)
+    await state.set_state(BroadcastStates.waiting_for_uz)
+    await answer_message(message, 
+        "🇺🇿 <b>Теперь отправьте узбекский текст</b>\n\n"
+        "Именно он будет отправлен пользователям с языком UZ. "
+        "Максимум: 3500 символов.",
+        reply_markup=ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="❌ Отмена")]],
+            resize_keyboard=True,
+            input_field_placeholder="O‘zbekcha matn",
+        ),
+    )
+
+
+@dp.message(BroadcastStates.waiting_for_uz, F.text)
+async def receive_broadcast_uz(message: Message, state: FSMContext) -> None:
+    admin_id = upsert_from_message(message)
+    if not has_admin_permission(admin_id, "broadcast.manage"):
+        await state.clear()
+        return
+    data = await state.get_data()
+    body_ru = str(data.get("broadcast_body_ru") or "")
+    try:
+        campaign_id = _create_broadcast_campaign(
+            admin_id,
+            body_ru,
+            message.text or "",
+        )
+    except ValueError:
+        await answer_message(message, 
+            "Узбекский текст должен содержать от 1 до 3500 символов."
+        )
+        return
+    await state.clear()
+    await _show_broadcast_preview(message, campaign_id)
+
+
+def _confirm_broadcast_campaign(campaign_id: int, actor_id: int) -> int:
+    campaign = _broadcast_campaign(campaign_id)
+    if (
+        campaign is None
+        or int(campaign["actor_id"]) != int(actor_id)
+        or str(campaign.get("status")) != "draft"
+    ):
+        return 0
+    recipients = _broadcast_candidates(
+        str(campaign.get("audience") or "active"),
+        str(campaign.get("language") or "all"),
+    )
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.execute(
+            """
+            UPDATE broadcast_campaigns
+            SET status = 'confirmed', confirmed_at = ?
+            WHERE id = ? AND actor_id = ? AND status = 'draft'
+            """,
+            (now_text, int(campaign_id), int(actor_id)),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return 0
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO broadcast_recipients (
+                campaign_id, telegram_id, status, attempts, updated_at
+            ) VALUES (?, ?, 'pending', 0, ?)
+            """,
+            [
+                (int(campaign_id), int(telegram_id), now_text)
+                for telegram_id in recipients
+            ],
+        )
+        conn.commit()
+    access_control.audit(
+        actor_id=int(actor_id),
+        action="broadcast.confirm",
+        target_type="campaign",
+        target_id=str(int(campaign_id)),
+        details={"recipient_count": len(recipients)},
+    )
+    return len(recipients)
+
+
+@dp.callback_query(F.data.startswith("broadcast:"))
+async def broadcast_callback(callback: CallbackQuery) -> None:
+    if not callback.from_user or not callback.message:
+        return
+    actor_id = int(callback.from_user.id)
+    if not has_admin_permission(actor_id, "broadcast.manage"):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    parts = str(callback.data or "").split(":")
+    if len(parts) < 3 or not parts[1].isdigit():
+        await callback.answer("Некорректная рассылка", show_alert=True)
+        return
+    campaign_id = int(parts[1])
+    campaign = _broadcast_campaign(campaign_id)
+    if campaign is None or int(campaign["actor_id"]) != actor_id:
+        await callback.answer("Черновик не найден", show_alert=True)
+        return
+    action = parts[2]
+    if str(campaign.get("status")) != "draft":
+        await callback.answer("Черновик уже обработан", show_alert=True)
+        return
+    if action in {"audience", "language"} and len(parts) == 4:
+        value = parts[3]
+        allowed = (
+            _BROADCAST_AUDIENCES
+            if action == "audience"
+            else _BROADCAST_LANGUAGES
+        )
+        if value not in allowed:
+            await callback.answer("Некорректный выбор", show_alert=True)
+            return
+        with db.connect() as conn:
+            conn.execute(
+                f"UPDATE broadcast_campaigns SET {action} = ? "
+                "WHERE id = ? AND actor_id = ? AND status = 'draft'",
+                (value, campaign_id, actor_id),
+            )
+            conn.commit()
+        campaign = _broadcast_campaign(campaign_id) or campaign
+        await callback.message.edit_text(
+            _broadcast_preview_text(campaign),
+            reply_markup=_broadcast_preview_markup(campaign),
+        )
+        await callback.answer("Обновлено")
+        return
+    if action == "cancel":
+        with db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE broadcast_campaigns
+                SET status = 'cancelled', completed_at = ?
+                WHERE id = ? AND actor_id = ? AND status = 'draft'
+                """,
+                (_dt_to_db(_utc_now()) or "", campaign_id, actor_id),
+            )
+            conn.commit()
+        await callback.message.edit_text("❌ Рассылка отменена. Сообщения не отправлены.")
+        await callback.answer()
+        return
+    if action == "confirm":
+        count = _confirm_broadcast_campaign(campaign_id, actor_id)
+        await callback.message.edit_text(
+            "✅ <b>Рассылка поставлена в очередь</b>\n\n"
+            f"Получателей: <b>{count}</b>. Отправка продолжится после "
+            "перезапуска, если бот будет остановлен."
+        )
+        await callback.answer("Рассылка подтверждена")
+        return
+    await callback.answer("Неизвестное действие", show_alert=True)
+
+
+async def _process_broadcast_campaign(campaign_id: int) -> None:
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE broadcast_campaigns
+            SET status = 'running'
+            WHERE id = ? AND status IN ('confirmed', 'running')
+            """,
+            (int(campaign_id),),
+        )
+        # A crash may leave a recipient in ``sending``. Retry it only after a
+        # grace period; the recipient primary key still prevents parallel sends.
+        stale_before = _dt_to_db(_utc_now() - timedelta(minutes=15)) or ""
+        conn.execute(
+            """
+            UPDATE broadcast_recipients
+            SET status = 'retry', updated_at = ?
+            WHERE campaign_id = ? AND status = 'sending' AND updated_at < ?
+            """,
+            (_dt_to_db(_utc_now()) or "", int(campaign_id), stale_before),
+        )
+        conn.commit()
+
+    campaign = _broadcast_campaign(campaign_id)
+    if campaign is None:
+        return
+    while True:
+        with db.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT telegram_id, attempts
+                FROM broadcast_recipients
+                WHERE campaign_id = ?
+                  AND status IN ('pending', 'retry')
+                  AND attempts < 3
+                ORDER BY telegram_id
+                LIMIT 1
+                """,
+                (int(campaign_id),),
+            ).fetchone()
+            if row is None:
+                break
+            target = int(row["telegram_id"])
+            attempts = int(row["attempts"] or 0) + 1
+            now_text = _dt_to_db(_utc_now()) or ""
+            cursor = conn.execute(
+                """
+                UPDATE broadcast_recipients
+                SET status = 'sending', attempts = ?, updated_at = ?
+                WHERE campaign_id = ? AND telegram_id = ?
+                  AND status IN ('pending', 'retry')
+                """,
+                (attempts, now_text, int(campaign_id), target),
+            )
+            conn.commit()
+        if not cursor.rowcount:
+            continue
         try:
-            await bot.send_message(target, "📢 <b>Сообщение от администратора</b>\n\n" + text, reply_markup=main_menu_for_user(target))
-            sent += 1
-            await asyncio.sleep(0.05)
+            target_language = get_user_language(target)
+            header = (
+                "📢 <b>Administrator xabari</b>"
+                if target_language == "uz"
+                else "📢 <b>Сообщение от администратора</b>"
+            )
+            body = (
+                campaign.get("body_uz")
+                if target_language == "uz"
+                else campaign.get("body_ru")
+            ) or campaign.get("body")
+            await send_bot_message(
+                target,
+                header + "\n\n" + escape(str(body or "")),
+                reply_markup=main_menu_for_user(target),
+            )
+        except (TelegramForbiddenError, TelegramBadRequest) as error:
+            retry = attempts < 3 and not isinstance(error, TelegramForbiddenError)
+            with db.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_recipients
+                    SET status = ?, last_error = ?, updated_at = ?
+                    WHERE campaign_id = ? AND telegram_id = ?
+                    """,
+                    (
+                        "retry" if retry else "failed",
+                        redact_sensitive(str(error), limit=300),
+                        _dt_to_db(_utc_now()) or "",
+                        int(campaign_id),
+                        target,
+                    ),
+                )
+                conn.commit()
+        except Exception as error:
+            error_id = log_exception_with_id(
+                logging.getLogger(__name__),
+                error,
+                action="broadcast_delivery",
+                user_id=target,
+                extra={
+                    "campaign_id": campaign_id,
+                },
+            )
+            with db.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_recipients
+                    SET status = ?, last_error = ?, updated_at = ?
+                    WHERE campaign_id = ? AND telegram_id = ?
+                    """,
+                    (
+                        "retry" if attempts < 3 else "failed",
+                        error_id,
+                        _dt_to_db(_utc_now()) or "",
+                        int(campaign_id),
+                        target,
+                    ),
+                )
+                conn.commit()
+        else:
+            with db.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_recipients
+                    SET status = 'sent', sent_at = ?, last_error = NULL,
+                        updated_at = ?
+                    WHERE campaign_id = ? AND telegram_id = ?
+                    """,
+                    (
+                        _dt_to_db(_utc_now()) or "",
+                        _dt_to_db(_utc_now()) or "",
+                        int(campaign_id),
+                        target,
+                    ),
+                )
+                conn.commit()
+        await asyncio.sleep(0.06)
+
+    with db.connect() as conn:
+        counts = {
+            str(row["status"]): int(row["count"])
+            for row in conn.execute(
+                """
+                SELECT status, COUNT(*) AS count
+                FROM broadcast_recipients
+                WHERE campaign_id = ?
+                GROUP BY status
+                """,
+                (int(campaign_id),),
+            ).fetchall()
+        }
+        remaining = sum(
+            counts.get(status, 0)
+            for status in ("pending", "retry", "sending")
+        )
+        if remaining == 0:
+            conn.execute(
+                """
+                UPDATE broadcast_campaigns
+                SET status = 'completed', completed_at = ?
+                WHERE id = ?
+                """,
+                (_dt_to_db(_utc_now()) or "", int(campaign_id)),
+            )
+            conn.commit()
+    if remaining == 0:
+        try:
+            await send_bot_message(
+                int(campaign["actor_id"]),
+                "✅ <b>Рассылка завершена</b>\n\n"
+                f"Отправлено: <b>{counts.get('sent', 0)}</b>\n"
+                f"Не доставлено после повторов: <b>{counts.get('failed', 0)}</b>",
+                reply_markup=admin_menu_for_user(int(campaign["actor_id"])),
+            )
         except Exception:
-            pass
-    await message.answer(f"✅ Рассылка завершена. Отправлено: {sent}", reply_markup=menu_for_message(message))
+            logging.exception(
+                "Broadcast completion notice failed campaign=%s",
+                campaign_id,
+            )
+
+
+async def broadcast_campaign_worker_loop() -> None:
+    while True:
+        with db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id
+                FROM broadcast_campaigns
+                WHERE status IN ('confirmed', 'running')
+                ORDER BY id
+                LIMIT 10
+                """
+            ).fetchall()
+        for row in rows:
+            await _process_broadcast_campaign(int(row["id"]))
+        await asyncio.sleep(10)
 
 
 @dp.message(Command("debug_product"))
 async def debug_product(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    if not owner_only(telegram_id):
+        await answer_message(message, 
+            "⛔ Диагностика доступна только владельцу сервиса.",
+            reply_markup=menu_for_message(message),
+        )
+        return
     req = await require_connection(message)
     if req is None:
         return
@@ -19021,17 +22268,20 @@ async def debug_product(message: Message) -> None:
         data = await client.get_products(shop_id, page=0, size=1)
         items = extract_items(data)
         if not items:
-            await message.answer(
-                "Товар для debug не найден. Ответ API:\n<code>"
-                + escape(compact_json_preview(data, limit=3000))
-                + "</code>",
+            await answer_message(message, 
+                "Товар для диагностики не найден. Uzum вернул пустой список.",
                 reply_markup=menu_for_message(message),
             )
             return
 
-        await message.answer(
+        await answer_message(message, 
             "🧪 <b>Первый товар — сырой JSON</b>\n\n<code>"
-            + escape(compact_json_preview(items[0], limit=3200))
+            + escape(
+                redact_sensitive(
+                    compact_json_preview(items[0], limit=3200),
+                    limit=3200,
+                )
+            )
             + "</code>",
             reply_markup=menu_for_message(message),
         )
@@ -19044,15 +22294,46 @@ async def export_products(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
 
     try:
         rows = await load_sku_rows(client, shop_id, max_pages=50)
         if not rows:
-            await message.answer("SKU-остатки для экспорта не найдены.", reply_markup=menu_for_message(message))
+            await answer_message(message, "SKU-остатки для экспорта не найдены.", reply_markup=menu_for_message(message))
             return
 
-        wb = Workbook()
+        with private_artifact_workspace(
+            telegram_id=telegram_id,
+            shop_id=shop_id,
+            purpose="stock_export",
+        ) as workspace:
+            public_name = f"uzum_stocks_{shop_id}.xlsx"
+            filename = artifact_path(workspace, public_name)
+            await asyncio.to_thread(
+                _write_stock_export_workbook,
+                rows,
+                filename,
+            )
+            enforce_private_file(filename)
+            await answer_message(message, 
+                f"✅ Экспортировано SKU-остатков: {len(rows)}",
+                reply_markup=menu_for_message(message),
+            )
+            await message.answer_document(
+                FSInputFile(filename, filename=public_name)
+            )
+    except Exception as e:
+        await send_api_error(message, e)
+
+
+def _write_stock_export_workbook(
+    rows: list[dict[str, Any]],
+    filename: str | Path,
+) -> Path:
+    """Build the potentially large stock workbook outside the event loop."""
+
+    wb = Workbook()
+    try:
         ws = wb.active
         ws.title = "Stocks"
         ws.append([
@@ -19081,7 +22362,7 @@ async def export_products(message: Message) -> None:
             "Статус",
         ])
 
-        for r in rows:
+        for r in excel_safe_data(rows):
             ws.append([
                 excel_value(r.get("product_id")),
                 excel_value(r.get("sku_id")),
@@ -19111,14 +22392,11 @@ async def export_products(message: Message) -> None:
         for column in ws.columns:
             max_len = max(len(str(cell.value or "")) for cell in column)
             ws.column_dimensions[column[0].column_letter].width = min(max(max_len + 2, 12), 70)
-
-        tmp_dir = Path(tempfile.gettempdir())
-        filename = tmp_dir / f"uzum_stocks_{shop_id}.xlsx"
-        wb.save(filename)
-        await message.answer(f"✅ Экспортировано SKU-остатков: {len(rows)}", reply_markup=menu_for_message(message))
-        await message.answer_document(FSInputFile(filename))
-    except Exception as e:
-        await send_api_error(message, e)
+        output = Path(filename)
+        wb.save(output)
+        return output
+    finally:
+        wb.close()
 
 
 # --- Управленческий Excel-отчёт ---
@@ -19201,29 +22479,6 @@ def _finance_datetime_for_report(item: dict[str, Any]) -> datetime | None:
     return _finance_order_datetime(item)
 
 
-def _normalize_finance_row(item: dict[str, Any]) -> dict[str, Any]:
-    status = _finance_status(item)
-    gross = _finance_gross_revenue(item)
-    commission = _finance_commission(item)
-    logistics = _finance_logistics(item)
-    direct = _finance_payout_direct(item)
-    payout = direct if direct is not None else max(0.0, gross - commission - logistics)
-    kind = "cancel" if _is_cancelled_status(status) else "return" if _is_returned_status(status) else "sale"
-    return {
-        "date": _finance_datetime_for_report(item),
-        "date_issued": _finance_issued_datetime(item),
-        "kind": kind,
-        "status": status,
-        "order_id": _finance_order_key_for_stats(item),
-        "title": _finance_title(item),
-        "sku": _finance_sku_key_for_stats(item),
-        "qty": _finance_qty(item),
-        "revenue": gross,
-        "commission": commission,
-        "logistics": logistics,
-        "payout": max(0.0, payout),
-        "withdrawn": _finance_withdrawn(item),
-    }
 
 
 def _daily_report_rows(
@@ -19497,6 +22752,7 @@ async def _build_full_excel_report(
     shop_id: int,
     *,
     lang: str = "ru",
+    output: Path | None = None,
 ) -> Path:
     generated_at = datetime.now(UZT).replace(tzinfo=None)
     period_ranges = {
@@ -19625,8 +22881,16 @@ async def _build_full_excel_report(
         "lost": lost_rows,
         "notes": notes,
     }
-    timestamp = generated_at.strftime("%Y-%m-%d_%H-%M")
-    filename = Path(tempfile.gettempdir()) / f"uzum_premium_report_{shop_id}_{timestamp}.xlsx"
+    if output is None:
+        handle = tempfile.NamedTemporaryFile(
+            prefix=f"sellerpro_{telegram_id}_{shop_id}_",
+            suffix=".xlsx",
+            delete=False,
+        )
+        handle.close()
+        filename = Path(handle.name)
+    else:
+        filename = Path(output)
     return await asyncio.to_thread(build_premium_workbook, payload, filename, lang=lang)
 
 
@@ -19640,7 +22904,7 @@ async def report_excel(message: Message) -> None:
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
 
-    await message.answer(
+    await answer_message(message, 
         (
             "⌛ Pullik boshqaruv Excel hisoboti tayyorlanmoqda...\n"
             "Barcha savdolar, foyda, qoldiq, yo‘qotishlar va tayyor amallar yig‘ilmoqda."
@@ -19650,37 +22914,39 @@ async def report_excel(message: Message) -> None:
         ),
         reply_markup=report_menu_for_message(message),
     )
-    filename: Path | None = None
     try:
-        filename = await _build_full_excel_report(
-            client,
-            telegram_id,
-            shop_id,
-            lang=lang,
-        )
-        await message.answer_document(
-            FSInputFile(filename),
-            caption=(
-                "✅ <b>Boshqaruv Excel hisoboti tayyor</b>\n\n"
-                "Ichida: xulosa va grafiklar, barcha savdolar, kunlik dinamika, "
-                "tovarlar foydasi, bekor qilish va qaytarishlar, qoldiq prognozi, "
-                "yo‘qotishlar hamda tayyor amallar ro‘yxati."
-                if lang == "uz"
-                else "✅ <b>Управленческий Excel-отчёт готов</b>\n\n"
-                "Внутри: сводка и графики, все продажи, динамика по дням, "
-                "прибыль по товарам, отмены и возвраты, прогноз остатков, "
-                "потери и готовый список действий."
-            ),
-            reply_markup=report_menu_for_message(message),
-        )
+        with private_artifact_workspace(
+            telegram_id=telegram_id,
+            shop_id=shop_id,
+            purpose="management_excel",
+        ) as workspace:
+            public_name = f"SellerPro_{shop_id}_30d.xlsx"
+            target = artifact_path(workspace, public_name)
+            filename = await _build_full_excel_report(
+                client,
+                telegram_id,
+                shop_id,
+                lang=lang,
+                output=target,
+            )
+            enforce_private_file(filename)
+            await message.answer_document(
+                FSInputFile(filename, filename=public_name),
+                caption=(
+                    "✅ <b>Boshqaruv Excel hisoboti tayyor</b>\n\n"
+                    "Ichida: xulosa va grafiklar, barcha savdolar, kunlik dinamika, "
+                    "tovarlar foydasi, bekor qilish va qaytarishlar, qoldiq prognozi, "
+                    "yo‘qotishlar hamda tayyor amallar ro‘yxati."
+                    if lang == "uz"
+                    else "✅ <b>Управленческий Excel-отчёт готов</b>\n\n"
+                    "Внутри: сводка и графики, все продажи, динамика по дням, "
+                    "прибыль по товарам, отмены и возвраты, прогноз остатков, "
+                    "потери и готовый список действий."
+                ),
+                reply_markup=report_menu_for_message(message),
+            )
     except Exception as e:
         await send_api_error(message, e)
-    finally:
-        if filename is not None:
-            try:
-                filename.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 # --- Четырёхстраничный управленческий PDF-отчёт ---
@@ -20018,6 +23284,7 @@ async def _build_seller_pdf_for_user(
     period_key: str,
     *,
     lang: str,
+    output: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     payload = await _collect_seller_pdf_payload(
         client,
@@ -20026,11 +23293,16 @@ async def _build_seller_pdf_for_user(
         period_key,
     )
     regular_font, bold_font = _fbo_pdf_font_paths()
-    timestamp = datetime.now(UZT).strftime("%Y-%m-%d_%H-%M-%S")
-    filename = (
-        Path(tempfile.gettempdir())
-        / f"sellerpro_pdf_{shop_id}_{period_key}_{timestamp}.pdf"
-    )
+    if output is None:
+        handle = tempfile.NamedTemporaryFile(
+            prefix=f"sellerpro_{telegram_id}_{shop_id}_",
+            suffix=".pdf",
+            delete=False,
+        )
+        handle.close()
+        filename = Path(handle.name)
+    else:
+        filename = Path(output)
     await asyncio.to_thread(
         build_seller_pdf_report,
         payload,
@@ -20063,13 +23335,16 @@ async def _send_detail_pdf_document(
         raise ValueError("Unsupported detailed PDF report kind")
     shop_id = int(payload.get("shop_id") or 0)
     telegram_id = int(message.from_user.id) if message.from_user else 0
-    filename = (
-        Path(tempfile.gettempdir())
-        / (
-            f"sellerpro_{public_labels[normalized_kind]}_{telegram_id}_"
-            f"{shop_id}_{time.time_ns()}.pdf"
-        )
+    public_name = (
+        f"SellerPro_{public_labels[normalized_kind]}_{shop_id}_30d.pdf"
     )
+    workspace_context = private_artifact_workspace(
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        purpose=f"detail_pdf_{normalized_kind}",
+    )
+    workspace = workspace_context.__enter__()
+    filename = artifact_path(workspace, public_name)
     try:
         regular_font, bold_font = _fbo_pdf_font_paths()
         await asyncio.to_thread(
@@ -20084,9 +23359,7 @@ async def _send_detail_pdf_document(
         with filename.open("rb") as stream:
             if stream.read(5) != b"%PDF-":
                 raise RuntimeError("Detailed report builder did not create a PDF")
-        public_name = (
-            f"SellerPro_{public_labels[normalized_kind]}_{shop_id}_30d.pdf"
-        )
+        enforce_private_file(filename)
         await message.answer_document(
             FSInputFile(str(filename), filename=public_name),
             caption=caption,
@@ -20102,10 +23375,7 @@ async def _send_detail_pdf_document(
         )
         return False
     finally:
-        try:
-            filename.unlink(missing_ok=True)
-        except OSError:
-            pass
+        workspace_context.__exit__(None, None, None)
 
 
 @dp.message(Command("pdf_report"))
@@ -20118,7 +23388,7 @@ async def seller_pdf_report_menu(message: Message) -> None:
     if req is None:
         return
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         (
             "📄 <b>Boshqaruv PDF hisoboti</b>\n\n"
             "Davrni tanlang. Hisobotda savdo, foyda, qoldiq, tavsiyalar, "
@@ -20178,7 +23448,7 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
     await callback.answer(
         "Tayyorlashni boshladim" if lang == "uz" else "Начал подготовку"
     )
-    await callback.message.answer(
+    await answer_message(callback.message, 
         (
             "⌛ Ma’lumotlarni yig‘ib, PDF tayyorlayapman. Bu biroz vaqt olishi mumkin..."
             if lang == "uz"
@@ -20187,14 +23457,23 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
     )
     _PDF_REPORT_IN_PROGRESS.add(progress_key)
     filename: Path | None = None
+    workspace_context = private_artifact_workspace(
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        purpose=f"management_pdf_{period_key}",
+    )
+    workspace = workspace_context.__enter__()
     try:
+        public_name = f"SellerPro_{shop_id}_{period_key}.pdf"
         filename, payload = await _build_seller_pdf_for_user(
             client,
             telegram_id,
             shop_id,
             period_key,
             lang=lang,
+            output=artifact_path(workspace, public_name),
         )
+        enforce_private_file(filename)
         stats = dict(payload.get("stats") or {})
         profit = dict(payload.get("profit") or {})
         coverage = float(profit.get("coverage") or 0)
@@ -20247,7 +23526,6 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
                 if lang == "uz"
                 else "\n⚠️ Сравнение с предыдущим периодом временно недоступно."
             )
-        public_name = f"SellerPro_{shop_id}_{period_key}.pdf"
         await callback.message.answer_document(
             FSInputFile(str(filename), filename=public_name),
             caption=(
@@ -20262,30 +23540,27 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
             reply_markup=report_menu_for_user(telegram_id),
         )
     except Exception as error:
-        logging.exception(
-            "PDF report failed user=%s shop=%s period=%s",
-            telegram_id,
-            shop_id,
-            period_key,
+        incident = log_exception_with_id(
+            logging.getLogger("sellerpro"),
+            error,
+            action="management_pdf",
+            user_id=telegram_id,
+            shop_id=shop_id,
+            extra={"period": period_key},
         )
-        raw = escape(str(error))
-        await callback.message.answer(
+        await answer_message(callback.message, 
             (
                 "⚠️ <b>PDF hisobotni yaratib bo‘lmadi</b>\n"
-                f"<code>{raw[:900]}</code>"
+                f"Xato ID: <code>{incident}</code>"
                 if lang == "uz"
                 else "⚠️ <b>Не удалось сформировать PDF-отчёт</b>\n"
-                f"<code>{raw[:900]}</code>"
+                f"ID ошибки: <code>{incident}</code>"
             ),
             reply_markup=report_menu_for_user(telegram_id),
         )
     finally:
         _PDF_REPORT_IN_PROGRESS.discard(progress_key)
-        if filename is not None:
-            try:
-                filename.unlink(missing_ok=True)
-            except OSError:
-                pass
+        workspace_context.__exit__(None, None, None)
 
 
 # --- Уведомления о новых заказах ---
@@ -20405,67 +23680,6 @@ def connected_shop_titles_for_user(telegram_id: int) -> dict[int, str]:
     return result
 
 
-async def check_new_orders_once() -> None:
-    users = connected_users_for_order_watch()
-    for row in users:
-        telegram_id = int(row["telegram_id"])
-        shop_id = int(row["default_shop_id"])
-        encrypted_token = row["uzum_token_encrypted"]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = UzumClient(
-                token,
-                UZUM_API_BASE_URL,
-                language=get_user_language(telegram_id),
-            )
-            data = await client.get_fbs_orders(shop_id, status="CREATED", page=0, size=20)
-            items = extract_items(data)
-        except Exception:
-            logging.exception("Order watcher: failed to check orders for %s", telegram_id)
-            continue
-
-        keys_now = [order_key(item) for item in items]
-        scope = (telegram_id, shop_id)
-        known = _seen_order_keys_by_scope.setdefault(scope, set())
-
-        # Первый проход: просто запоминаем текущие заказы, чтобы не прислать старые как новые.
-        if scope not in _orders_watch_initialized_scopes:
-            known.update(keys_now)
-            _orders_watch_initialized_scopes.add(scope)
-            logging.info(
-                "Order watcher initialized for user=%s shop=%s orders=%s",
-                telegram_id,
-                shop_id,
-                len(keys_now),
-            )
-            continue
-
-        new_items = [item for item, key in zip(items, keys_now) if key not in known]
-        known.update(keys_now)
-
-        # Чтобы память не росла бесконечно.
-        if len(known) > 1000:
-            _seen_order_keys_by_scope[scope] = set(keys_now)
-
-        if not new_items:
-            continue
-
-        lines = [format_order_line(item) for item in new_items[:5]]
-        more = "" if len(new_items) <= 5 else f"\n\nЕщё новых заказов: {len(new_items) - 5}"
-        text = (
-            f"🔔 <b>Новый заказ CREATED</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n"
-            f"Новых заказов: <b>{len(new_items)}</b>\n\n"
-            + "\n\n".join(lines)
-            + more
-            + "\n\nОткрыть список: <code>/orders</code>"
-        )
-
-        try:
-            await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-        except Exception:
-            logging.exception("Order watcher: failed to send notification to %s", telegram_id)
 
 
 async def order_watch_loop() -> None:
@@ -20477,7 +23691,8 @@ async def order_watch_loop() -> None:
     )
     if not NEW_ORDER_NOTIFICATIONS:
         logging.info("Order watcher disabled globally; no FBS order API requests will be made")
-        return
+        while True:
+            await asyncio.sleep(3600)
     while True:
         try:
             await check_new_orders_once()
@@ -20499,7 +23714,7 @@ async def notify_status(message: Message) -> None:
         (telegram_id, watched_shop_id) in _orders_watch_initialized_scopes
         for watched_shop_id in shop_ids
     )
-    await message.answer(
+    await answer_message(message, 
         "🔔 <b>Уведомления о новых заказах</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
         f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
@@ -20529,74 +23744,6 @@ def stock_row_key(row: dict[str, Any]) -> str:
     return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-async def check_low_stock_once() -> None:
-    users = connected_users_for_order_watch()
-    threshold = max(0, LOW_STOCK_THRESHOLD)
-
-    for row in users:
-        telegram_id = int(row["telegram_id"])
-        shop_id = int(row["default_shop_id"])
-        encrypted_token = row["uzum_token_encrypted"]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = UzumClient(
-                token,
-                UZUM_API_BASE_URL,
-                language=get_user_language(telegram_id),
-            )
-            rows = await load_sku_rows(client, shop_id, max_pages=50)
-        except Exception:
-            logging.exception("Low stock watcher: failed to check stocks for %s", telegram_id)
-            continue
-
-        low_rows = [
-            r
-            for r in rows
-            if r.get("total") is not None and int(r.get("total") or 0) <= threshold
-        ]
-        low_keys_now = [stock_row_key(r) for r in low_rows]
-        known = _seen_low_stock_keys_by_user.setdefault(telegram_id, set())
-
-        # Первый проход: запоминаем текущие низкие остатки, чтобы не прислать старые как новые.
-        if telegram_id not in _low_stock_watch_initialized:
-            known.update(low_keys_now)
-            _low_stock_watch_initialized.add(telegram_id)
-            logging.info(
-                "Low stock watcher initialized for user=%s shop=%s low_skus=%s threshold=%s",
-                telegram_id,
-                shop_id,
-                len(low_keys_now),
-                threshold,
-            )
-            continue
-
-        new_low_rows = [r for r, key in zip(low_rows, low_keys_now) if key not in known]
-        known.update(low_keys_now)
-
-        # Если товар восстановился выше порога, удаляем его из known.
-        # Тогда при повторном падении ниже порога бот снова уведомит.
-        _seen_low_stock_keys_by_user[telegram_id] = set(low_keys_now)
-
-        if not new_low_rows:
-            continue
-
-        lines = [format_sku_stock_line(item, mode="all") for item in new_low_rows[:10]]
-        more = "" if len(new_low_rows) <= 10 else f"\n\nЕщё SKU с низким остатком: {len(new_low_rows) - 10}"
-        text = (
-            f"📉 <b>Товар заканчивается</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n"
-            f"Порог: ≤ <b>{threshold}</b> шт.\n"
-            f"Новых позиций с низким остатком: <b>{len(new_low_rows)}</b>\n\n"
-            + "\n\n".join(lines)
-            + more
-            + f"\n\nПоказать все низкие остатки: <code>/lowstock {threshold}</code>"
-        )
-
-        try:
-            await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-        except Exception:
-            logging.exception("Low stock watcher: failed to send notification to %s", telegram_id)
 
 
 async def low_stock_watch_loop() -> None:
@@ -20630,7 +23777,7 @@ async def lowstock_notify_status(message: Message) -> None:
         _load_stock_watch_snapshot(telegram_id, watched_shop_id, "low") is not None
         for watched_shop_id in shop_ids
     )
-    await message.answer(
+    await answer_message(message, 
         "📉 <b>Уведомления о низких остатках</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
         f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
@@ -20652,70 +23799,6 @@ _seen_out_of_stock_keys_by_user: dict[int, set[str]] = {}
 _out_of_stock_watch_initialized: set[int] = set()
 
 
-async def check_out_of_stock_once() -> None:
-    users = connected_users_for_order_watch()
-
-    for row in users:
-        telegram_id = int(row["telegram_id"])
-        shop_id = int(row["default_shop_id"])
-        encrypted_token = row["uzum_token_encrypted"]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = UzumClient(
-                token,
-                UZUM_API_BASE_URL,
-                language=get_user_language(telegram_id),
-            )
-            rows = await load_sku_rows(client, shop_id, max_pages=50)
-        except Exception:
-            logging.exception("Out of stock watcher: failed to check stocks for %s", telegram_id)
-            continue
-
-        zero_rows = [
-            r
-            for r in rows
-            if r.get("total") is not None and int(r.get("total") or 0) == 0
-        ]
-        zero_keys_now = [stock_row_key(r) for r in zero_rows]
-        known = _seen_out_of_stock_keys_by_user.setdefault(telegram_id, set())
-
-        # Первый проход: запоминаем текущие нулевые остатки, чтобы не прислать старые как новые.
-        if telegram_id not in _out_of_stock_watch_initialized:
-            known.update(zero_keys_now)
-            _out_of_stock_watch_initialized.add(telegram_id)
-            logging.info(
-                "Out of stock watcher initialized for user=%s shop=%s zero_skus=%s",
-                telegram_id,
-                shop_id,
-                len(zero_keys_now),
-            )
-            continue
-
-        new_zero_rows = [r for r, key in zip(zero_rows, zero_keys_now) if key not in known]
-
-        # Если товар снова появился в наличии, удаляем его из known.
-        # Тогда при повторном падении до 0 бот снова уведомит.
-        _seen_out_of_stock_keys_by_user[telegram_id] = set(zero_keys_now)
-
-        if not new_zero_rows:
-            continue
-
-        lines = [format_sku_stock_line(item, mode="all") for item in new_zero_rows[:10]]
-        more = "" if len(new_zero_rows) <= 10 else f"\n\nЕщё SKU с нулевым остатком: {len(new_zero_rows) - 10}"
-        text = (
-            f"❌ <b>Товар закончился</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n"
-            f"Новых позиций с остатком 0: <b>{len(new_zero_rows)}</b>\n\n"
-            + "\n\n".join(lines)
-            + more
-            + "\n\nПоказать товары с низким остатком: <code>/lowstock 0</code>"
-        )
-
-        try:
-            await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-        except Exception:
-            logging.exception("Out of stock watcher: failed to send notification to %s", telegram_id)
 
 
 async def out_of_stock_watch_loop() -> None:
@@ -20746,7 +23829,7 @@ async def outofstock_notify_status(message: Message) -> None:
         _load_stock_watch_snapshot(telegram_id, watched_shop_id, "zero") is not None
         for watched_shop_id in shop_ids
     )
-    await message.answer(
+    await answer_message(message, 
         "❌ <b>Уведомления о нулевых остатках</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
         f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
@@ -20766,33 +23849,6 @@ _seen_sale_keys_by_user: dict[int, set[str]] = {}
 _sales_watch_initialized: set[int] = set()
 
 
-def sale_key(item: dict[str, Any]) -> str:
-    for key in (
-        "id",
-        "orderItemId",
-        "orderItem_id",
-        "orderId",
-        "order_id",
-        "skuId",
-        "sku_id",
-        "postingNumber",
-        "number",
-        "barcode",
-    ):
-        value = item.get(key)
-        if value not in (None, ""):
-            # Добавляем дату/сумму, чтобы разные продажи одного SKU не слиплись.
-            date_part = ""
-            for dk in ("date", "orderDate", "createdAt", "operationDate", "saleDate"):
-                dv = item.get(dk)
-                if dv not in (None, ""):
-                    date_part = str(dv)
-                    break
-            amount = _finance_revenue(item)
-            qty = _finance_qty(item)
-            return f"{key}:{value}|{date_part}|{qty}|{amount}"
-    raw = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def _deep_pick_value(obj: Any, names: tuple[str, ...]) -> Any:
@@ -20864,129 +23920,8 @@ def format_sale_line(item: dict[str, Any]) -> str:
     )
 
 
-def build_new_sale_message(item: dict[str, Any], shop_id: int | None = None, lang: str = "ru") -> str:
-    lang = normalize_lang(lang)
-    title = escape(_finance_title(item))
-    sku = escape(_finance_sku_title(item))
-    qty = _finance_qty(item)
-
-    # Для уведомления показываем цену за штуку, как в Noorza Bot.
-    unit_price = _deep_pick_number(item, ("sellPrice", "soldPrice", "price", "skuPrice", "productPrice"))
-    if unit_price is None:
-        unit_price = _finance_gross_revenue(item) / max(1.0, qty)
-
-    commission = _finance_commission(item)
-    logistics = _finance_logistics(item)
-    payout_direct = _finance_payout_direct(item)
-    payout = payout_direct if payout_direct is not None else max(0.0, _finance_gross_revenue(item) - commission - logistics)
-
-    if lang == "uz":
-        shop_line = f"🏪 Do‘kon: <code>{shop_id}</code>\n" if shop_id is not None else ""
-        return (
-            "🛒 <b>Yangi savdo</b>\n\n"
-            + shop_line +
-            f"📦 Tovar: <b>{title}</b>\n"
-            f"🔖 SKU: <code>{sku}</code>\n"
-            f"🔢 Soni: <b>{qty:g} dona</b>\n\n"
-            f"💵 Narx: <b>{_format_money(float(unit_price or 0))}</b>\n"
-            f"🏷 Komissiya: <b>{_format_money(float(commission))}</b>\n"
-            f"🚚 Logistika: <b>{_format_money(float(logistics))}</b>\n"
-            f"✅ To‘lovga: <b>{_format_money(float(payout))}</b>\n\n"
-            f"🆔 Buyurtma: <code>{escape(_finance_order_id(item))}</code>\n"
-            f"📌 Status: <code>{escape(_finance_status(item))}</code>\n"
-            f"🕒 Sana: {escape(_format_finance_date(_finance_date_value(item)))}"
-        )
-
-    shop_line = f"🏪 Магазин: <code>{shop_id}</code>\n" if shop_id is not None else ""
-    return (
-        "🛒 <b>Новая продажа</b>\n\n"
-        + shop_line +
-        f"📦 Товар: <b>{title}</b>\n"
-        f"🔖 SKU: <code>{sku}</code>\n"
-        f"🔢 Кол-во: <b>{qty:g} шт.</b>\n\n"
-        f"💵 Цена: <b>{_format_money(float(unit_price or 0))}</b>\n"
-        f"🏷 Комиссия: <b>{_format_money(float(commission))}</b>\n"
-        f"🚚 Логистика: <b>{_format_money(float(logistics))}</b>\n"
-        f"✅ К выплате: <b>{_format_money(float(payout))}</b>\n\n"
-        f"🆔 Заказ: <code>{escape(_finance_order_id(item))}</code>\n"
-        f"📌 Статус: <code>{escape(_finance_status(item))}</code>\n"
-        f"🕒 Дата: {escape(_format_finance_date(_finance_date_value(item)))}"
-    )
 
 
-async def check_new_sales_once() -> None:
-    users = connected_users_for_order_watch()
-    date_from, date_to = _today_range_ms()
-
-    for row in users:
-        telegram_id = int(row["telegram_id"])
-        shop_id = int(row["default_shop_id"])
-        encrypted_token = row["uzum_token_encrypted"]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = UzumClient(
-                token,
-                UZUM_API_BASE_URL,
-                language=get_user_language(telegram_id),
-            )
-            rows, first_response = await _load_finance_orders(
-                client,
-                shop_id,
-                date_from_ms=date_from,
-                date_to_ms=date_to,
-                max_pages=5,
-                page_size=100,
-            )
-        except Exception:
-            logging.exception("Sales watcher: failed to check sales for %s", telegram_id)
-            continue
-
-        keys_now = [sale_key(item) for item in rows]
-        known = _seen_sale_keys_by_user.setdefault(telegram_id, set())
-
-        # Первый проход: запоминаем текущие продажи за сегодня, чтобы не прислать старые.
-        if telegram_id not in _sales_watch_initialized:
-            known.update(keys_now)
-            _sales_watch_initialized.add(telegram_id)
-            logging.info(
-                "Sales watcher initialized for user=%s shop=%s sales_rows=%s",
-                telegram_id,
-                shop_id,
-                len(keys_now),
-            )
-            continue
-
-        new_rows = [item for item, key in zip(rows, keys_now) if key not in known]
-        known.update(keys_now)
-
-        if len(known) > 3000:
-            _seen_sale_keys_by_user[telegram_id] = set(keys_now)
-
-        if not new_rows:
-            continue
-
-        # Отправляем каждую новую продажу отдельным сообщением в стиле Noorza Bot.
-        for item in new_rows[:10]:
-            try:
-                await bot.send_message(
-                    telegram_id,
-                    build_new_sale_message(item, shop_id=shop_id, lang=get_user_language(telegram_id)),
-                    reply_markup=main_menu_for_user(telegram_id),
-                )
-                await asyncio.sleep(0.15)
-            except Exception:
-                logging.exception("Sales watcher: failed to send sale notification to %s", telegram_id)
-
-        if len(new_rows) > 10:
-            try:
-                await bot.send_message(
-                    telegram_id,
-                    f"➕ Ещё новых строк продаж: <b>{len(new_rows) - 10}</b>\nПодробно: <code>/balance</code>",
-                    reply_markup=main_menu_for_user(telegram_id),
-                )
-            except Exception:
-                logging.exception("Sales watcher: failed to send summary notification to %s", telegram_id)
 
 
 async def sales_watch_loop() -> None:
@@ -21017,7 +23952,7 @@ async def sales_notify_status(message: Message) -> None:
         _watch_is_initialized(telegram_id, watched_shop_id, "finance")
         for watched_shop_id in shop_ids
     )
-    await message.answer(
+    await answer_message(message, 
         "💸 <b>Уведомления о новых продажах</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
         f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
@@ -21088,76 +24023,6 @@ def _format_stock_change_line(key: str, before: dict[str, Any], after: dict[str,
     return f"• <b>{title}</b>\n  " + " | ".join(parts) + delta_text
 
 
-async def check_stock_change_once() -> None:
-    users = connected_users_for_order_watch()
-
-    for row in users:
-        telegram_id = int(row["telegram_id"])
-        shop_id = int(row["default_shop_id"])
-        encrypted_token = row["uzum_token_encrypted"]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = UzumClient(
-                token,
-                UZUM_API_BASE_URL,
-                language=get_user_language(telegram_id),
-            )
-            rows = await load_sku_rows(client, shop_id, max_pages=20)
-            snapshot_now = _stock_change_snapshot(rows)
-        except Exception:
-            logging.exception("Stock change watcher: failed to check stocks for %s", telegram_id)
-            continue
-
-        previous = _stock_snapshot_by_user.setdefault(telegram_id, {})
-
-        # Первый проход: только запоминаем, чтобы не прислать старые изменения.
-        if telegram_id not in _stock_change_watch_initialized:
-            _stock_snapshot_by_user[telegram_id] = snapshot_now
-            _stock_change_watch_initialized.add(telegram_id)
-            logging.info(
-                "Stock change watcher initialized for user=%s shop=%s skus=%s",
-                telegram_id,
-                shop_id,
-                len(snapshot_now),
-            )
-            continue
-
-        decreased: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-        for key, after in snapshot_now.items():
-            before = previous.get(key)
-            if not before:
-                continue
-            before_total = int(before.get("total") or 0)
-            after_total = int(after.get("total") or 0)
-            before_fbo = int(before.get("fbo") or 0)
-            after_fbo = int(after.get("fbo") or 0)
-            before_fbs = int(before.get("fbs") or 0)
-            after_fbs = int(after.get("fbs") or 0)
-
-            if after_total < before_total or after_fbo < before_fbo or after_fbs < before_fbs:
-                decreased.append((key, before, after))
-
-        _stock_snapshot_by_user[telegram_id] = snapshot_now
-
-        if not decreased:
-            continue
-
-        lines = [_format_stock_change_line(key, before, after) for key, before, after in decreased[:10]]
-        more = "" if len(decreased) <= 10 else f"\n\nЕщё изменений: {len(decreased) - 10}"
-        text = (
-            "📦 <b>Изменение остатков</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n"
-            "Уменьшился остаток по SKU. Это может быть продажа, резерв, списание или изменение склада.\n\n"
-            + "\n\n".join(lines)
-            + more
-            + "\n\nПроверить остатки: <code>/stock</code>"
-        )
-
-        try:
-            await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-        except Exception:
-            logging.exception("Stock change watcher: failed to send notification to %s", telegram_id)
 
 
 async def stock_change_watch_loop() -> None:
@@ -21184,7 +24049,7 @@ async def stock_change_notify_status(message: Message) -> None:
     _, _, shop_id = req
     enabled = product_setting_enabled(telegram_id, "notify_stock_change")
     initialized = telegram_id in _stock_change_watch_initialized
-    await message.answer(
+    await answer_message(message, 
         "📦 <b>Уведомления об изменении остатков</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
         f"Магазин: <code>{shop_id}</code>\n"
@@ -21325,13 +24190,283 @@ async def attention_report(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     wait_text = "⌛ Do‘konni tekshiryapman..." if lang == "uz" else "⌛ Проверяю магазин..."
-    await message.answer(wait_text, reply_markup=attention_menu_for_message(message))
+    await answer_message(message, wait_text, reply_markup=attention_menu_for_message(message))
     try:
         text = await _build_attention_summary(message)
         if text:
-            await message.answer(text, reply_markup=attention_menu_for_message(message))
+            await answer_message(message, text, reply_markup=attention_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
+
+
+def _save_dashboard_sales_cache(
+    telegram_id: int,
+    shop_id: int,
+    rows: list[dict[str, Any]],
+) -> None:
+    date_from_ms, date_to_ms = _today_range_ms()
+    today_rows: list[dict[str, Any]] = []
+    for item in rows:
+        value = _finance_datetime_for_report(item)
+        if value is None:
+            continue
+        timestamp_ms = int(value.replace(tzinfo=UZT).timestamp() * 1000) if value.tzinfo is None else int(value.timestamp() * 1000)
+        if date_from_ms <= timestamp_ms <= date_to_ms:
+            today_rows.append(item)
+    stats = _build_noorza_today_stats(today_rows)
+    known_profit: float | None = None
+    cost_coverage = 0.0
+    try:
+        costs = get_unit_cost_map(telegram_id, shop_id)
+        finance_settings = ensure_finance_settings(telegram_id, shop_id)
+        unit_rows = _build_unit_rows_from_finance(
+            today_rows,
+            costs,
+            tax_percent=float(
+                finance_settings.get("tax_percent") or 0
+            ),
+        )
+        known_units = sum(
+            float(row.get("known_cost_qty") or 0)
+            for row in unit_rows
+        )
+        sold_units = sum(
+            float(row.get("qty") or 0)
+            for row in unit_rows
+        )
+        if known_units > 0:
+            known_profit = sum(
+                float(row.get("net_profit") or 0)
+                for row in unit_rows
+                if row.get("net_profit") is not None
+            )
+            cost_coverage = known_units / max(known_units, sold_units)
+    except Exception:
+        logging.exception(
+            "Today dashboard profit cache failed user=%s shop=%s",
+            telegram_id,
+            shop_id,
+        )
+    payload = {
+        "sales": {
+            "orders": int(stats.get("orders") or 0),
+            "units": float(stats.get("units") or 0),
+            "revenue": float(stats.get("revenue") or 0),
+            "payout": float(stats.get("payout_total") or 0),
+            "cancelled": int(stats.get("cancelled") or 0),
+            "known_profit": known_profit,
+            "cost_coverage": cost_coverage,
+        }
+    }
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as connection:
+        existing = connection.execute(
+            """
+            SELECT payload_json FROM dashboard_cache
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (int(telegram_id), int(shop_id)),
+        ).fetchone()
+        if existing:
+            try:
+                previous = json.loads(str(existing["payload_json"] or "{}"))
+                if isinstance(previous, dict):
+                    previous.update(payload)
+                    payload = previous
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+        connection.execute(
+            """
+            INSERT INTO dashboard_cache (
+                telegram_id, shop_id, payload_json, refreshed_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                refreshed_at = excluded.refreshed_at
+            """,
+            (
+                int(telegram_id),
+                int(shop_id),
+                json.dumps(payload, ensure_ascii=False, default=str),
+                now_text,
+            ),
+        )
+        connection.commit()
+
+
+def _today_dashboard_text(telegram_id: int) -> str:
+    lang = get_user_language(telegram_id)
+    shop_id = db.get_default_shop_id(telegram_id)
+    if shop_id is None:
+        return (
+            "Avval do‘konni ulang."
+            if lang == "uz"
+            else "Сначала подключите магазин."
+        )
+    shop_id = int(shop_id)
+    sales: dict[str, Any] | None = None
+    refreshed_at: str | None = None
+    zero_count: int | None = None
+    low_count: int | None = None
+    review_pending = 0
+    review_critical = 0
+    fbs_today = 0
+    with db.connect() as connection:
+        cache = connection.execute(
+            """
+            SELECT payload_json, refreshed_at
+            FROM dashboard_cache
+            WHERE telegram_id = ? AND shop_id = ?
+            """,
+            (int(telegram_id), shop_id),
+        ).fetchone()
+        if cache:
+            try:
+                payload = json.loads(str(cache["payload_json"] or "{}"))
+                if isinstance(payload, dict) and isinstance(payload.get("sales"), dict):
+                    sales = dict(payload["sales"])
+                    refreshed_at = str(cache["refreshed_at"] or "")
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+        stock = connection.execute(
+            """
+            SELECT snapshot_json
+            FROM stock_watch_snapshot
+            WHERE telegram_id = ? AND shop_id = ?
+              AND watch_type IN ('low', 'zero', 'change')
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (int(telegram_id), shop_id),
+        ).fetchone()
+        if stock:
+            try:
+                snapshot = json.loads(str(stock["snapshot_json"] or "{}"))
+                if isinstance(snapshot, dict):
+                    totals = [
+                        int((item or {}).get("total") or 0)
+                        for item in snapshot.values()
+                        if isinstance(item, dict)
+                    ]
+                    zero_count = sum(1 for value in totals if value <= 0)
+                    low_count = sum(
+                        1
+                        for value in totals
+                        if 0 < value <= LOW_STOCK_THRESHOLD
+                    )
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+        review_rows = connection.execute(
+            """
+            SELECT review_json
+            FROM cabinet_review_items
+            WHERE telegram_id = ? AND shop_id = ?
+              AND COALESCE(reply_status, '') <> 'sent'
+            """,
+            (int(telegram_id), shop_id),
+        ).fetchall()
+        review_pending = len(review_rows)
+        for row in review_rows:
+            try:
+                review = json.loads(str(row["review_json"] or "{}"))
+                if _review_rating_value(review) <= 3:
+                    review_critical += 1
+            except Exception:
+                continue
+        start_uzt = datetime.now(UZT).replace(
+            hour=0,
+            minute=0,
+            second=0,
+            microsecond=0,
+        ).astimezone(timezone.utc)
+        fbs_today = int(
+            connection.execute(
+                """
+                SELECT COUNT(*)
+                FROM fbs_order_watch_events
+                WHERE telegram_id = ? AND shop_id = ?
+                  AND first_seen_at >= ?
+                """,
+                (int(telegram_id), shop_id, _dt_to_db(start_uzt) or ""),
+            ).fetchone()[0]
+        )
+
+    if sales is None:
+        sales_lines = (
+            "💰 Savdo: <b>yangilash kerak</b>"
+            if lang == "uz"
+            else "💰 Продажи: <b>нужно обновить</b>"
+        )
+    else:
+        known_profit = sales.get("known_profit")
+        profit_line = (
+            (
+                f"📈 Ma’lum foyda*: <b>{_format_money(float(known_profit))}</b> "
+                f"({float(sales.get('cost_coverage') or 0) * 100:.0f}% savdo)"
+                if lang == "uz"
+                else f"📈 Прибыль по известным данным*: "
+                f"<b>{_format_money(float(known_profit))}</b> "
+                f"({float(sales.get('cost_coverage') or 0) * 100:.0f}% продаж)"
+            )
+            if known_profit is not None
+            else (
+                "📈 Ma’lum foyda*: <b>purchasePrice yetarli emas</b>"
+                if lang == "uz"
+                else "📈 Прибыль по известным данным*: "
+                "<b>не хватает purchasePrice</b>"
+            )
+        )
+        sales_lines = (
+            f"💰 Tushum: <b>{_format_money(float(sales.get('revenue') or 0))}</b>\n"
+            f"🛍 Buyurtmalar: <b>{int(sales.get('orders') or 0)}</b> · "
+            f"{float(sales.get('units') or 0):g} dona\n"
+            f"{profit_line}"
+            if lang == "uz"
+            else f"💰 Выручка: <b>{_format_money(float(sales.get('revenue') or 0))}</b>\n"
+            f"🛍 Заказы: <b>{int(sales.get('orders') or 0)}</b> · "
+            f"{float(sales.get('units') or 0):g} шт.\n"
+            f"{profit_line}"
+        )
+    stock_line = (
+        "📦 Qoldiq: <b>tekshiruv kutilmoqda</b>"
+        if zero_count is None and lang == "uz"
+        else "📦 Остатки: <b>ожидается проверка</b>"
+        if zero_count is None
+        else f"📦 Tugagan: <b>{zero_count}</b> · tez tugaydi: <b>{low_count}</b>"
+        if lang == "uz"
+        else f"📦 Закончились: <b>{zero_count}</b> · мало: <b>{low_count}</b>"
+    )
+    age = _fmt_dt(refreshed_at) if refreshed_at else "—"
+    if lang == "uz":
+        return (
+            "📍 <b>Bugun</b>\n\n"
+            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+            f"{sales_lines}\n"
+            f"🔔 Yangi FBS: <b>{fbs_today}</b>\n"
+            f"{stock_line}\n"
+            f"⭐ Javobsiz sharhlar: <b>{review_pending}</b> "
+            f"(1–3★: <b>{review_critical}</b>)\n"
+            f"❌ Bugungi bekor qilishlar: "
+            f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
+            f"Yangilangan: <b>{age}</b>\n"
+            "* purchasePrice ma’lum bo‘lgan savdolar va soliq stavkasi bo‘yicha.\n"
+            "Aniq raqamlar uchun «📊 Savdoni yangilash»ni bosing."
+        )
+    return (
+        "📍 <b>Сегодня</b>\n\n"
+        f"🏪 Магазин: <code>{shop_id}</code>\n"
+        f"{sales_lines}\n"
+        f"🔔 Новые FBS: <b>{fbs_today}</b>\n"
+        f"{stock_line}\n"
+        f"⭐ Без ответа: <b>{review_pending}</b> "
+        f"(1–3★: <b>{review_critical}</b>)\n"
+        f"❌ Отмены сегодня: "
+        f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
+        f"Обновлено: <b>{age}</b>\n"
+        "* По продажам с известным purchasePrice и указанной ставкой налога.\n"
+        "Для точных цифр нажмите «📊 Обновить продажи»."
+    )
+
 
 # --- Главное меню в стиле Noorza Bot ---
 @dp.message(F.text == "👑 Admin")
@@ -21364,6 +24499,33 @@ async def button_admin_blocked(message: Message) -> None:
     await admin_blocked_users(message)
 
 
+@dp.message(F.text.in_({"📍 Сегодня", "📍 Bugun"}))
+async def button_today_dashboard(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    if not await require_active_subscription(message, telegram_id):
+        return
+    track_product_event(
+        telegram_id,
+        "dashboard.today.opened",
+        shop_id=db.get_default_shop_id(telegram_id),
+        first_value=True,
+    )
+    await answer_message(message, 
+        _today_dashboard_text(telegram_id),
+        reply_markup=today_menu_for_message(message),
+    )
+
+
+@dp.message(F.text.in_({"📊 Обновить продажи", "📊 Savdoni yangilash"}))
+async def button_refresh_today_sales(message: Message) -> None:
+    await today_sales(message)
+
+
+@dp.message(F.text.in_({"🛒 Заказы", "🛒 Buyurtmalar"}))
+async def button_today_orders(message: Message) -> None:
+    await orders(message)
+
+
 @dp.message(F.text == "💰 Savdo")
 @dp.message(F.text == "💰 Продажи")
 async def button_sales_section_simple(message: Message) -> None:
@@ -21383,7 +24545,7 @@ async def button_sales_section_simple(message: Message) -> None:
             "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
             "Юнит-экономика отправляет короткую сводку и подробный PDF."
         )
-    await message.answer(text, reply_markup=sales_menu_for_message(message))
+    await answer_message(message, text, reply_markup=sales_menu_for_message(message))
 
 
 @dp.message(F.text.in_({"✨ Ещё по продажам", "✨ Yana savdo tahlili"}))
@@ -21394,7 +24556,7 @@ async def button_sales_more(message: Message) -> None:
         if get_user_language(telegram_id) == "uz"
         else "✨ <b>Дополнительная аналитика</b>\nЗдесь собраны подробные инструменты, которые нужны не каждый день."
     )
-    await message.answer(text, reply_markup=sales_more_menu_for_message(message))
+    await answer_message(message, text, reply_markup=sales_more_menu_for_message(message))
 
 
 @dp.message(F.text.in_({"⬅️ Продажи", "⬅️ Savdo"}))
@@ -21402,21 +24564,20 @@ async def button_back_to_sales(message: Message) -> None:
     await button_sales_section_simple(message)
 
 
-@dp.message(F.text == "📦 Ombor")
-@dp.message(F.text == "📦 Склад")
+@dp.message(F.text.in_({"📦 Ombor", "📦 Склад", "📦 Товары", "📦 Tovarlar"}))
 async def button_stock_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     text = (
-        "📦 <b>Ombor</b>\n\n"
+        "📦 <b>Tovarlar</b>\n\n"
         "«Yo‘qolganlar» va «Brak» alohida oddiy Excel hisobotlarini beradi.\n"
         "«Pretenziyalar» rekvizitlar bilan tayyor PDF hujjatlarini yaratadi."
         if lang == "uz"
-        else "📦 <b>Склад</b>\n\n"
+        else "📦 <b>Товары</b>\n\n"
         "«Потерянные» и «Брак» дают отдельные простые Excel-отчёты.\n"
         "«Претензии» создают готовые PDF с вашими реквизитами."
     )
-    await message.answer(text, reply_markup=stock_menu_for_message(message))
+    await answer_message(message, text, reply_markup=stock_menu_for_message(message))
 
 
 @dp.message(F.text == "🔔 Xabarnomalar")
@@ -21430,7 +24591,56 @@ async def button_notifications_section_simple(message: Message) -> None:
 async def button_reports_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
-    await message.answer(_reports_section_text(lang), reply_markup=report_menu_for_message(message))
+    await answer_message(message, _reports_section_text(lang), reply_markup=report_menu_for_message(message))
+
+
+@dp.message(F.text.in_({"☰ Ещё", "☰ Yana"}))
+async def button_more_section(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    if get_user_language(telegram_id) == "uz":
+        text = (
+            "☰ <b>Yana</b>\n\n"
+            "Yetkazib berish, hisobotlar, moliya va sozlamalar shu yerda."
+        )
+    else:
+        text = (
+            "☰ <b>Ещё</b>\n\n"
+            "Здесь находятся поставки, отчёты, финансы и настройки."
+        )
+    await answer_message(message, text, reply_markup=more_menu_for_message(message))
+
+
+@dp.message(F.text.in_({"🚚 Поставки", "🚚 Yetkazib berish"}))
+async def button_supplies_section(message: Message) -> None:
+    telegram_id = upsert_from_message(message)
+    text = (
+        "🚚 <b>Yetkazib berish</b>\n\n"
+        "Taymslot, FBO yuk xatlari, qabul nazorati va yetkazish "
+        "parametrlari bir joyda."
+        if get_user_language(telegram_id) == "uz"
+        else "🚚 <b>Поставки</b>\n\n"
+        "Таймслоты, накладные FBO, контроль приёмки и параметры "
+        "поставки собраны в одном разделе."
+    )
+    await answer_message(message, 
+        text,
+        reply_markup=supplies_menu_for_message(message),
+    )
+
+
+@dp.message(F.text.in_({"📄 Накладные FBO", "📄 FBO yuk xatlari"}))
+async def button_fbo_invoices(message: Message) -> None:
+    await fbo_invoices(message)
+
+
+@dp.message(F.text.in_({"🚚 Контроль приёмки", "🚚 Qabul nazorati"}))
+async def button_fbo_acceptance_control(message: Message) -> None:
+    await fbo_acceptance_notification_status(message)
+
+
+@dp.message(F.text.in_({"⬅️ Ещё", "⬅️ Yana"}))
+async def button_back_to_more(message: Message) -> None:
+    await button_more_section(message)
 
 
 @dp.message(F.text.in_({"🏠 Обзор магазина", "🏠 Do‘kon holati"}))
@@ -21460,7 +24670,7 @@ async def button_finance_section(message: Message) -> None:
         else "🧮 <b>Финансы</b>\nЗдесь выбирается налоговая ставка, показываются расходы Uzum и реальная прибыль.\n"
         "Расходы Uzum приходят как короткая сводка в чате и подробный PDF."
     )
-    await message.answer(text, reply_markup=finance_menu_for_message(message))
+    await answer_message(message, text, reply_markup=finance_menu_for_message(message))
 
 
 @dp.message(F.text.in_({"🔐 Подключение Uzum", "🔐 Uzum ulanishi", "🔐 API и подключение", "🔐 API va ulanish"}))
@@ -21487,7 +24697,7 @@ async def button_connection_section(message: Message) -> None:
             "Здесь можно проверить соединение, безопасно обновить API-ключ "
             "или добавить к API служебного менеджера и открыть полный режим."
         )
-    await message.answer(text, reply_markup=connection_menu_for_message(message))
+    await answer_message(message, text, reply_markup=connection_menu_for_message(message))
 
 
 @dp.message(F.text == "🧠 Tekshirish")
@@ -21509,7 +24719,7 @@ async def button_attention_section(message: Message) -> None:
             "«Отмены и возвраты» ничего не отменяет — кнопка отправляет короткую "
             "сводку и подробный PDF."
         )
-    await message.answer(text, reply_markup=attention_menu_for_message(message))
+    await answer_message(message, text, reply_markup=attention_menu_for_message(message))
 
 
 @dp.message(F.text == "🔍 Hozir tekshirish")
@@ -21558,7 +24768,7 @@ async def ikpu_catalog_report(message: Message) -> None:
     if not await require_premium_subscription(message, telegram_id):
         return
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ IKPU / MXIK kodlarini Uzumdan tekshiryapman..."
         if lang == "uz"
         else "⌛ Проверяю ИКПУ / МХИК по данным Uzum...",
@@ -21585,7 +24795,7 @@ async def ikpu_catalog_report(message: Message) -> None:
             "Manba: Uzum Product API dagi <code>ikpu</code> maydoni." if lang == "uz" else "Источник: поле <code>ikpu</code> в Uzum Product API.",
         ]
         if not missing_rows:
-            await message.answer(
+            await answer_message(message, 
                 title + "\n\n" + "\n".join(summary) + (
                     "\n\n✅ Barcha SKUlarda IKPU / MXIK kodi bor."
                     if lang == "uz"
@@ -21673,18 +24883,11 @@ async def button_admin_backup(message: Message) -> None:
 
 @dp.message(F.text == "📢 Xabar yuborish")
 @dp.message(F.text == "📢 Рассылка")
-async def button_admin_broadcast_help(message: Message) -> None:
-    admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
-        return
-    await message.answer(
-        "📢 <b>Рассылка</b>\n\n"
-        "Чтобы отправить сообщение всем пользователям, напишите:\n"
-        "<code>/broadcast ваш текст</code>\n\n"
-        "Пример:\n"
-        "<code>/broadcast Завтра в 09:00 будет обновление бота.</code>",
-        reply_markup=admin_menu_for_message(message),
-    )
+async def button_admin_broadcast_help(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    await _begin_broadcast(message, state)
 
 
 @dp.message(F.text == "✅ Ulanishni tekshirish")
@@ -21704,7 +24907,7 @@ async def button_main_menu(message: Message) -> None:
     text = tr_user(telegram_id, "main_menu")
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id) + "\n\n" + text
-    await message.answer(text, reply_markup=menu_for_message(message))
+    await answer_message(message, text, reply_markup=menu_for_message(message))
 
 
 
@@ -21815,33 +25018,21 @@ async def _download_product_barcodes_pdf(
     shop_id: int,
     data: list[dict[str, int]],
 ) -> bytes:
-    """Делает бинарный POST и возвращает PDF; Accept специально меняется на application/pdf."""
-    import httpx
-
-    url = f"{client.base_url}/v1/product/shop/{int(shop_id)}/barcodes/print"
-    headers = dict(getattr(client, "headers", {}) or {})
-    headers["Accept"] = "application/pdf"
-    headers["Content-Type"] = "application/json"
-    timeout = httpx.Timeout(120.0, connect=15.0)
-
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http:
-        response = await http.post(url, headers=headers, json={"data": data})
-
-    if response.status_code >= 400:
-        try:
-            body: Any = response.json()
-            body_text = json.dumps(body, ensure_ascii=False, default=str)
-        except Exception:
-            body_text = response.text[:1500]
-        raise RuntimeError(f"Uzum API error {response.status_code}: {body_text}")
-
-    content = response.content
-    content_type = (response.headers.get("content-type") or "").lower()
+    """Download a PDF through the shared, rate-limited Seller API transport."""
+    content = await client._request(
+        "POST",
+        f"/v1/product/shop/{int(shop_id)}/barcodes/print",
+        headers={"Accept": "application/pdf"},
+        json={"data": data},
+        timeout=120.0,
+    )
+    if not isinstance(content, (bytes, bytearray)):
+        raise RuntimeError("Uzum API вернул неожиданный формат файла этикеток")
+    content = bytes(content)
     if not content:
         raise RuntimeError("Uzum API вернул пустой файл этикеток")
-    if not content.startswith(b"%PDF") and "application/pdf" not in content_type:
-        preview = content[:1200].decode("utf-8", errors="replace")
-        raise RuntimeError(f"Uzum API вернул не PDF: {preview}")
+    if not content.startswith(b"%PDF"):
+        raise RuntimeError("Uzum API вернул файл этикеток в неверном формате")
     return content
 
 
@@ -21863,7 +25054,7 @@ async def sku_labels_start(message: Message, state: FSMContext) -> None:
                 if normalize_lang(lang) == "uz"
                 else "⚠️ Uzum API не вернул доступные размеры этикеток. Попробуйте позже."
             )
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
         await state.update_data(barcode_shop_id=shop_id)
@@ -21879,7 +25070,7 @@ async def sku_labels_start(message: Message, state: FSMContext) -> None:
                 f"Магазин: <code>{shop_id}</code>\n"
                 "Сначала выберите размер этикетки 👇"
             )
-        await message.answer(text, reply_markup=_barcode_type_markup(types, lang))
+        await answer_message(message, text, reply_markup=_barcode_type_markup(types, lang))
     except Exception as error:
         await state.clear()
         await send_api_error(message, error)
@@ -21892,7 +25083,7 @@ async def sku_labels_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     if callback.message:
         lang = get_user_language(callback.from_user.id)
         text = "Amal bekor qilindi." if normalize_lang(lang) == "uz" else "Печать этикеток отменена."
-        await callback.message.answer(text, reply_markup=main_menu_for_user(callback.from_user.id))
+        await answer_message(callback.message, text, reply_markup=main_menu_for_user(callback.from_user.id))
 
 
 @dp.callback_query(F.data.startswith("barcode_type:"))
@@ -21929,7 +25120,7 @@ async def sku_label_type_selected(callback: CallbackQuery, state: FSMContext) ->
             "<code>12345678 10</code>\n"
             "<code>87654321 5</code>\n\n"
             "Bir SKU uchun 1–100 dona. Bir nechta SKU alohida qatorda.\n"
-            "Bekor qilish: <code>/cancel</code>"
+            "Bekor qilish uchun pastdagi tugmani bosing."
         )
     else:
         text = (
@@ -21938,15 +25129,21 @@ async def sku_label_type_selected(callback: CallbackQuery, state: FSMContext) ->
             "<code>12345678 10</code>\n"
             "<code>87654321 5</code>\n\n"
             "Для одного SKU — от 1 до 100 этикеток.\n"
-            "Отмена: <code>/cancel</code>"
+            "Для отмены нажмите кнопку ниже."
         )
-    await callback.message.answer(text)
+    await answer_message(callback.message, 
+        text,
+        reply_markup=cancel_input_menu_for_user(telegram_id),
+    )
 
 
 @dp.message(BarcodePrintStates.waiting_for_items)
 async def sku_label_items_received(message: Message, state: FSMContext) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
+    if str(message.text or "").strip() in {"❌ Отмена", "❌ Bekor qilish"}:
+        await cancel(message, state)
+        return
     items, error = _parse_barcode_items(message.text or "")
     if error:
         if normalize_lang(lang) == "uz":
@@ -21962,7 +25159,7 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
             text = (
                 f"⚠️ {reason}\n\n"
                 "To‘g‘ri misol:\n<code>12345678 10\n87654321 5</code>\n\n"
-                "Bekor qilish: <code>/cancel</code>"
+                "Bekor qilish uchun pastdagi tugmani bosing."
             )
         else:
             if error == "too_many_skus":
@@ -21977,9 +25174,12 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
             text = (
                 f"⚠️ {reason}\n\n"
                 "Правильный пример:\n<code>12345678 10\n87654321 5</code>\n\n"
-                "Отмена: <code>/cancel</code>"
+                "Для отмены нажмите кнопку ниже."
             )
-        await message.answer(text)
+        await answer_message(message, 
+            text,
+            reply_markup=cancel_input_menu_for_user(telegram_id),
+        )
         return
 
     saved = await state.get_data()
@@ -21987,8 +25187,14 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
         barcode_type_id = int(saved.get("barcode_type_id"))
     except (TypeError, ValueError):
         await state.clear()
-        await message.answer(
-            "Размер этикетки потерян. Запустите <code>/labels</code> ещё раз.",
+        await answer_message(message, 
+            (
+                "Etiketka o‘lchami saqlanmadi. "
+                "<b>📦 Tovarlar → 🏷 Etiketkalar</b> bo‘limini qayta oching."
+                if normalize_lang(lang) == "uz"
+                else "Размер этикетки не сохранился. Снова откройте "
+                "<b>📦 Товары → 🏷 Этикетки</b>."
+            ),
             reply_markup=stock_menu_for_message(message),
         )
         return
@@ -22013,14 +25219,20 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
         if normalize_lang(lang) == "uz"
         else f"⏳ Формирую PDF на {total_labels} этикеток..."
     )
-    await message.answer(wait_text)
+    await answer_message(message, wait_text)
 
-    path: str | None = None
+    workspace_context = private_artifact_workspace(
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        purpose="sku_labels",
+    )
+    workspace = workspace_context.__enter__()
+    public_name = f"uzum_sku_labels_{shop_id}.pdf"
+    path = artifact_path(workspace, public_name)
     try:
         pdf = await _download_product_barcodes_pdf(client, shop_id, payload)
-        with tempfile.NamedTemporaryFile(prefix=f"uzum_labels_{shop_id}_", suffix=".pdf", delete=False) as tmp:
-            tmp.write(pdf)
-            path = tmp.name
+        await asyncio.to_thread(path.write_bytes, pdf)
+        enforce_private_file(path)
 
         caption = (
             f"🏷 SKU etiketkalari tayyor\nDo‘kon: <code>{shop_id}</code>\nSKU: <b>{len(items)}</b> | Etiketka: <b>{total_labels}</b>"
@@ -22028,7 +25240,7 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
             else f"🏷 Этикетки SKU готовы\nМагазин: <code>{shop_id}</code>\nSKU: <b>{len(items)}</b> | Этикеток: <b>{total_labels}</b>"
         )
         await message.answer_document(
-            FSInputFile(path, filename=f"uzum_sku_labels_{shop_id}.pdf"),
+            FSInputFile(str(path), filename=public_name),
             caption=caption,
             reply_markup=stock_menu_for_message(message),
         )
@@ -22037,11 +25249,7 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
         # Оставляем выбранный размер и состояние: пользователь может исправить SKU и повторить.
         await send_api_error(message, error)
     finally:
-        if path:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        workspace_context.__exit__(None, None, None)
 
 
 @dp.message(F.text == "🏷 Этикетки SKU")
@@ -22157,12 +25365,10 @@ async def button_help(message: Message) -> None:
             elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Qayerga bosish kerak?</b>\n\n"
-                    "🏠 <b>Do‘kon holati</b> — asosiy ko‘rsatkichlar\n"
-                    "💰 <b>Savdo</b> — davr, foyda va top tovarlar\n"
-                    "📦 <b>Ombor</b> — qoldiq, yo‘qotish va yetkazish rejasi\n"
-                    "🚨 <b>Hozir muhim</b> — birinchi navbatdagi muammolar\n"
-                    "📊 <b>Hisobotlar</b> — Excel va tayyor xulosalar\n"
-                    "⚙️ <b>Sozlamalar</b> — xabarnomalar, moliya va ulanish\n\n"
+                    "📍 <b>Bugun</b> — asosiy ko‘rsatkichlar va muhim ishlar\n"
+                    "📦 <b>Tovarlar</b> — qoldiq, yo‘qotish va yetkazish rejasi\n"
+                    "⭐ <b>Sharhlar</b> — javob kutayotgan sharhlar\n"
+                    "☰ <b>Yana</b> — hisobotlar, moliya, yetkazish va sozlamalar\n\n"
                     "Muammo bo‘lsa, pastdagi tugma orqali administratorga yozing."
                 )
             else:
@@ -22194,12 +25400,10 @@ async def button_help(message: Message) -> None:
             elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Куда нажимать?</b>\n\n"
-                    "🏠 <b>Обзор магазина</b> — главные показатели\n"
-                    "💰 <b>Продажи</b> — периоды, прибыль и топ товаров\n"
-                    "📦 <b>Склад</b> — остатки, потери и план поставки\n"
-                    "🚨 <b>Важно сейчас</b> — проблемы, требующие действий\n"
-                    "📊 <b>Отчёты</b> — Excel и готовые сводки\n"
-                    "⚙️ <b>Настройки</b> — уведомления, финансы и подключение\n\n"
+                    "📍 <b>Сегодня</b> — главные показатели и важные дела\n"
+                    "📦 <b>Товары</b> — остатки, потери и план поставки\n"
+                    "⭐ <b>Отзывы</b> — очередь отзывов без ответа\n"
+                    "☰ <b>Ещё</b> — отчёты, финансы, поставки и настройки\n\n"
                     "Если что-то не получается, напишите администратору кнопкой ниже."
                 )
             else:
@@ -22216,7 +25420,7 @@ async def button_help(message: Message) -> None:
                 "отзывов и таймслотов не будет.\n\n"
                 "👤 <b>Менеджер</b> — все функции, включая отзывы и таймслоты."
             )
-    await message.answer(text, reply_markup=help_links_markup(lang) or settings_menu_for_message(message))
+    await answer_message(message, text, reply_markup=help_links_markup(lang) or settings_menu_for_message(message))
 
 
 @dp.message(F.text.in_({"🎥 Видеоинструкция", "🎥 Как подключить", "🎥 API ulash videosi", "🎥 Qanday ulash kerak"}))
@@ -22227,7 +25431,7 @@ async def button_video_instruction(message: Message) -> None:
 # Старые красивые кнопки оставлены для совместимости, если они остались у пользователя в Telegram.
 @dp.message(F.text == "📊 Аналитика")
 async def section_analytics(message: Message) -> None:
-    await message.answer(tr_user(upsert_from_message(message), "main_menu"), reply_markup=menu_for_message(message))
+    await answer_message(message, tr_user(upsert_from_message(message), "main_menu"), reply_markup=menu_for_message(message))
 
 
 @dp.message(F.text == "📦 Товары")
@@ -22261,7 +25465,7 @@ async def section_settings(message: Message) -> None:
             if trial
             else "⚙️ <b>Настройки</b>\n\nУведомления, магазины, финансы и подключение Uzum собраны здесь."
         )
-    await message.answer(text, reply_markup=settings_menu_for_message(message))
+    await answer_message(message, text, reply_markup=settings_menu_for_message(message))
 
 
 @dp.message(F.text == "⭐ Отзывы")
@@ -22393,8 +25597,8 @@ def _shop_id_from_any(shop: Any) -> int | None:
             try:
                 if value not in (None, ""):
                     return int(value)
-            except Exception:
-                pass
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
         for value in shop.values():
             if isinstance(value, dict):
                 found = _shop_id_from_any(value)
@@ -22406,8 +25610,8 @@ def _shop_id_from_any(shop: Any) -> int | None:
             try:
                 if value not in (None, ""):
                     return int(value)
-            except Exception:
-                pass
+            except Exception as suppressed_error:
+                logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
     return None
 
 
@@ -22505,51 +25709,8 @@ def _match_key(kind: str, value: Any) -> str | None:
     return f"{kind}:{normalized}"
 
 
-def _sale_match_keys(item: dict[str, Any]) -> set[str]:
-    """Return typed Finance API identifiers for safe SKU matching."""
-    keys: set[str] = set()
-
-    def add(kind: str, *names: str) -> None:
-        for name in names:
-            value = _deep_pick_value(item, (name,))
-            key = _match_key(kind, value)
-            if key:
-                keys.add(key)
-
-    add("id", "skuId", "sku_id", "offerId")
-    add("barcode", "barcode")
-    add("seller", "sellerSku", "sellerItemCode", "article")
-    add("variant", "skuTitle", "skuName", "skuFullTitle", "offerName")
-    add("product", "productTitle", "productName")
-
-    # Some Finance response variants expose only a generic `sku` or `title`.
-    generic_sku = _deep_pick_value(item, ("sku",))
-    for kind in ("id", "variant"):
-        key = _match_key(kind, generic_sku)
-        if key:
-            keys.add(key)
-    title_key = _match_key("product", _finance_title(item))
-    if title_key:
-        keys.add(title_key)
-    return keys
 
 
-def _stock_match_keys(row: dict[str, Any]) -> set[str]:
-    """Return identifiers compatible with `_sale_match_keys`."""
-    keys: set[str] = set()
-
-    def add(kind: str, *fields: str) -> None:
-        for field in fields:
-            key = _match_key(kind, row.get(field))
-            if key:
-                keys.add(key)
-
-    add("id", "sku_id", "skuId", "offerId")
-    add("barcode", "barcode")
-    add("seller", "seller_item_code", "sellerItemCode", "article")
-    add("variant", "sku_full_title", "sku_title", "skuFullTitle", "skuTitle", "sku")
-    add("product", "product_title", "productTitle", "title")
-    return keys
 
 
 def _unique_stock_match_keys(stock_rows: list[dict[str, Any]]) -> list[set[str]]:
@@ -22697,7 +25858,14 @@ async def _all_shops_finance_stats(
                     access_blocked += 1
             else:
                 logging.exception("All shops balance: failed for shop=%s", sid)
-            per_shop.append(f"• <code>{sid}</code>: ошибка API — {escape(str(e)[:80])}")
+            per_shop.append(
+                f"• <code>{sid}</code>: "
+                + (
+                    "API vaqtincha mavjud emas"
+                    if lang == "uz"
+                    else "API временно недоступен"
+                )
+            )
     if respect_access_pause and shops_list and access_blocked >= len(shops_list):
         raise BackgroundUzumAccessPaused(
             "All connected shops are paused after Uzum access denial"
@@ -22976,10 +26144,14 @@ async def balance_all_shops(message: Message) -> None:
         return
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer("Сначала подключите Uzum API-токен: <code>/connect</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, 
+            "Сначала подключите Uzum в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
+            reply_markup=main_menu_for_user(telegram_id),
+        )
         return
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ Barcha do‘konlar bo‘yicha savdo, tannarx va xarajatlar hisoblanmoqda..."
         if normalize_lang(lang) == "uz"
         else "⌛ Считаю продажи, себестоимость и расходы по всем магазинам...",
@@ -22994,7 +26166,7 @@ async def balance_all_shops(message: Message) -> None:
             date_to,
             days=30,
         )
-        await message.answer(
+        await answer_message(message, 
             _format_all_shops_business(
                 telegram_id,
                 days=30,
@@ -23080,12 +26252,12 @@ async def top_products(message: Message) -> None:
     telegram_id = message.from_user.id if message.from_user else 0
     lang = get_user_language(telegram_id)
     days = TOP_PRODUCTS_DAYS
-    await message.answer(f"⌛ {days} kunlik top tovarlarni hisoblayapman..." if lang == "uz" else f"⌛ Считаю топ товаров за {days} дней...", reply_markup=sales_menu_for_message(message))
+    await answer_message(message, f"⌛ {days} kunlik top tovarlarni hisoblayapman..." if lang == "uz" else f"⌛ Считаю топ товаров за {days} дней...", reply_markup=sales_menu_for_message(message))
     try:
         top, stats = await _top_products_for_shop(client, shop_id, days)
         if not top:
             text = f"🏆 <b>{days} kunlik top tovarlar</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nSavdolar topilmadi." if lang == "uz" else f"🏆 <b>Топ товаров за {days} дней</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nПродаж не найдено."
-            await message.answer(text, reply_markup=sales_menu_for_message(message))
+            await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
         title = f"🏆 <b>{days} kunlik top tovarlar</b>" if lang == "uz" else f"🏆 <b>Топ товаров за {days} дней</b>"
         summary = [
@@ -23133,7 +26305,7 @@ async def dead_stock(message: Message) -> None:
     telegram_id = message.from_user.id if message.from_user else 0
     lang = get_user_language(telegram_id)
     days = DEAD_STOCK_DAYS
-    await message.answer(f"⌛ {days} kun sotilmagan tovarlarni qidiryapman..." if lang == "uz" else f"⌛ Ищу товары с остатком, но без продаж за {days} дней...", reply_markup=sales_menu_for_message(message))
+    await answer_message(message, f"⌛ {days} kun sotilmagan tovarlarni qidiryapman..." if lang == "uz" else f"⌛ Ищу товары с остатком, но без продаж за {days} дней...", reply_markup=sales_menu_for_message(message))
     try:
         date_from, date_to = _days_range_ms(days)
         sales_rows, _ = await _load_finance_orders(client, shop_id, date_from_ms=date_from, date_to_ms=date_to, max_pages=5, page_size=100)
@@ -23154,7 +26326,7 @@ async def dead_stock(message: Message) -> None:
         candidates.sort(key=lambda x: float(x.get("value") or 0), reverse=True)
         if not candidates:
             text = f"🐢 <b>{days} kun sotilmagan tovarlar</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nQoldiqda turib sotilmayotgan tovarlar topilmadi." if lang == "uz" else f"🐢 <b>Товары без продаж за {days} дней</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nНе нашёл товаров с остатком и нулевыми продажами."
-            await message.answer(text, reply_markup=sales_menu_for_message(message))
+            await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
         total_value = sum(float(x.get("value") or 0) for x in candidates)
         title = f"🐢 <b>{days} kun sotilmagan tovarlar</b>" if lang == "uz" else f"🐢 <b>Товары без продаж за {days} дней</b>"
@@ -23333,7 +26505,7 @@ async def smart_lowstock(message: Message) -> None:
     _, client, shop_id = req
     telegram_id = message.from_user.id if message.from_user else 0
     lang = get_user_language(telegram_id)
-    await message.answer("⌛ Qoldiq necha kunga yetishini hisoblayapman..." if lang == "uz" else "⌛ Считаю, на сколько дней хватит остатков...", reply_markup=stock_menu_for_message(message))
+    await answer_message(message, "⌛ Qoldiq necha kunga yetishini hisoblayapman..." if lang == "uz" else "⌛ Считаю, на сколько дней хватит остатков...", reply_markup=stock_menu_for_message(message))
     try:
         date_from, date_to = _days_range_ms(30)
         sales_rows, _, _ = await _load_finance_range_flexible(client, shop_id, date_from, date_to)
@@ -23377,7 +26549,7 @@ async def smart_lowstock(message: Message) -> None:
                 "По скорости продаж и текущему остатку товаров для пополнения не найдено."
                 f"{no_demand_note}"
             )
-            await message.answer(text, reply_markup=stock_menu_for_message(message))
+            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
         title = "🚚 <b>Yetkazib berish rejasi</b>" if lang == "uz" else "🚚 <b>План поставки</b>"
@@ -24095,21 +27267,23 @@ async def morning_report(message: Message) -> None:
     lang = get_user_language(telegram_id)
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer(
-            "Avval Uzum API-kalitini ulang: <code>/connect</code>"
+        await answer_message(message, 
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if lang == "uz"
-            else "Сначала подключите Uzum API-ключ: <code>/connect</code>",
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=menu_for_message(message),
         )
         return
-    await message.answer(
+    await answer_message(message, 
         "⌛ Kechagi hisobot tayyorlanmoqda..."
         if lang == "uz"
         else "⌛ Готовлю отчёт за вчера...",
         reply_markup=menu_for_message(message),
     )
     try:
-        await message.answer(await _build_morning_report_text(telegram_id, client), reply_markup=menu_for_message(message))
+        await answer_message(message, await _build_morning_report_text(telegram_id, client), reply_markup=menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
 
@@ -24159,59 +27333,67 @@ async def _send_daily_finance_report(
     report_date: date,
     lang: str,
 ) -> None:
-    await message.answer(
+    await answer_message(message, 
         f"⌛ {report_date.strftime('%d.%m.%Y')} uchun hisobot tayyorlanmoqda..."
         if lang == "uz"
         else f"⌛ Готовлю отчёт за {report_date.strftime('%d.%m.%Y')}...",
         reply_markup=report_menu_for_user(telegram_id),
     )
-    files: list[Path] = []
     try:
         payload = await _collect_market_daily_report(telegram_id, client, report_date)
-        await message.answer(
+        await answer_message(message, 
             _format_market_daily_report(payload, lang=lang),
             reply_markup=report_menu_for_user(telegram_id),
         )
         stamp = report_date.strftime("%Y-%m-%d")
-        xlsx = await asyncio.to_thread(
-            build_daily_finance_workbook,
-            payload,
-            Path(tempfile.gettempdir()) / f"SellerPro_daily_{stamp}.xlsx",
-            lang=lang,
-        )
-        pdf = await asyncio.to_thread(
-            build_daily_finance_pdf,
-            payload,
-            Path(tempfile.gettempdir()) / f"SellerPro_daily_{stamp}.pdf",
-            lang=lang,
-        )
-        files.extend([Path(pdf), Path(xlsx)])
-        await message.answer_document(
-            FSInputFile(str(pdf), filename=f"SellerPro_daily_{stamp}.pdf"),
-            caption=(
-                f"📄 Kunlik hisobot · {report_date.strftime('%d.%m.%Y')}"
-                if lang == "uz"
-                else f"📄 Дневной отчёт · {report_date.strftime('%d.%m.%Y')}"
-            ),
-            reply_markup=report_menu_for_user(telegram_id),
-        )
-        await message.answer_document(
-            FSInputFile(str(xlsx), filename=f"SellerPro_daily_{stamp}.xlsx"),
-            caption=(
-                "📊 Excel: xulosa, tovarlar va Uzum xarajatlari"
-                if lang == "uz"
-                else "📊 Excel: сводка, товары и расходы Uzum"
-            ),
-            reply_markup=report_menu_for_user(telegram_id),
-        )
+        shop_id = int(payload.get("shop_id") or 0)
+        with private_artifact_workspace(
+            telegram_id=telegram_id,
+            shop_id=shop_id,
+            purpose="daily_report",
+        ) as workspace:
+            xlsx_target = artifact_path(
+                workspace,
+                f"SellerPro_daily_{stamp}.xlsx",
+            )
+            pdf_target = artifact_path(
+                workspace,
+                f"SellerPro_daily_{stamp}.pdf",
+            )
+            xlsx = await asyncio.to_thread(
+                build_daily_finance_workbook,
+                payload,
+                xlsx_target,
+                lang=lang,
+            )
+            pdf = await asyncio.to_thread(
+                build_daily_finance_pdf,
+                payload,
+                pdf_target,
+                lang=lang,
+            )
+            enforce_private_file(xlsx)
+            enforce_private_file(pdf)
+            await message.answer_document(
+                FSInputFile(str(pdf), filename=f"SellerPro_daily_{stamp}.pdf"),
+                caption=(
+                    f"📄 Kunlik hisobot · {report_date.strftime('%d.%m.%Y')}"
+                    if lang == "uz"
+                    else f"📄 Дневной отчёт · {report_date.strftime('%d.%m.%Y')}"
+                ),
+                reply_markup=report_menu_for_user(telegram_id),
+            )
+            await message.answer_document(
+                FSInputFile(str(xlsx), filename=f"SellerPro_daily_{stamp}.xlsx"),
+                caption=(
+                    "📊 Excel: xulosa, tovarlar va Uzum xarajatlari"
+                    if lang == "uz"
+                    else "📊 Excel: сводка, товары и расходы Uzum"
+                ),
+                reply_markup=report_menu_for_user(telegram_id),
+            )
     except Exception as error:
         await send_api_error(message, error)
-    finally:
-        for path in files:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 @dp.message(F.text.in_({
@@ -24229,15 +27411,17 @@ async def daily_finance_report_menu(message: Message, state: FSMContext) -> None
     await state.clear()
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer(
-            "Avval Uzum API tokenini ulang: <code>/connect</code>"
+        await answer_message(message, 
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if get_user_language(telegram_id) == "uz"
-            else "Сначала подключите Uzum API-токен: <code>/connect</code>",
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=report_menu_for_message(message),
         )
         return
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         (
             "📅 <b>Kunlik hisobot</b>\n\nSana tanlang. Bot chatdagi xulosa, tushunarli PDF va uch varaqli Excel yuboradi."
             if lang == "uz"
@@ -24254,10 +27438,12 @@ async def daily_finance_report_command(message: Message) -> None:
         return
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await message.answer(
-            "Avval Uzum API tokenini ulang: <code>/connect</code>"
+        await answer_message(message, 
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if get_user_language(telegram_id) == "uz"
-            else "Сначала подключите Uzum API-токен: <code>/connect</code>",
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=report_menu_for_user(telegram_id),
         )
         return
@@ -24265,7 +27451,7 @@ async def daily_finance_report_command(message: Message) -> None:
     try:
         report_date = _requested_daily_report_date(str(message.text or ""))
     except ValueError as error:
-        await message.answer(
+        await answer_message(message, 
             "Sanani shunday yozing: <code>/daily_file 21.07.2026</code>."
             if lang == "uz"
             else f"{escape(str(error))}\nПример: <code>/daily_file 21.07.2026</code>.",
@@ -24291,7 +27477,7 @@ async def daily_finance_report_callback(callback: CallbackQuery, state: FSMConte
         return
     if action == "back":
         await state.clear()
-        await callback.message.answer(
+        await answer_message(callback.message, 
             _reports_section_text(lang),
             reply_markup=report_menu_for_user(telegram_id),
         )
@@ -24302,11 +27488,13 @@ async def daily_finance_report_callback(callback: CallbackQuery, state: FSMConte
         return
     if action == "custom":
         await state.set_state(DailyReportStates.waiting_for_date)
-        await callback.message.answer(
-            "Sanani KK.OO.YYYY formatida yuboring. Masalan: <code>21.07.2026</code>"
+        await answer_message(callback.message, 
+            "Sanani KK.OO.YYYY formatida yuboring. Masalan: "
+            "<code>21.07.2026</code>\nBekor qilish uchun pastdagi tugmani bosing."
             if lang == "uz"
-            else "Отправьте дату в формате ДД.ММ.ГГГГ. Например: <code>21.07.2026</code>\nДля отмены: /cancel",
-            reply_markup=report_menu_for_user(telegram_id),
+            else "Отправьте дату в формате ДД.ММ.ГГГГ. Например: "
+            "<code>21.07.2026</code>\nДля отмены нажмите кнопку ниже.",
+            reply_markup=cancel_input_menu_for_user(telegram_id),
         )
         await callback.answer()
         return
@@ -24315,10 +27503,12 @@ async def daily_finance_report_callback(callback: CallbackQuery, state: FSMConte
         return
     client = get_uzum_for_user(telegram_id)
     if client is None:
-        await callback.message.answer(
-            "Avval Uzum API tokenini ulang: <code>/connect</code>"
+        await answer_message(callback.message, 
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if lang == "uz"
-            else "Сначала подключите Uzum API-токен: <code>/connect</code>",
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=report_menu_for_user(telegram_id),
         )
         await callback.answer()
@@ -24339,14 +27529,19 @@ async def daily_finance_report_custom_date(message: Message, state: FSMContext) 
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     raw = str(message.text or "").strip()
+    if raw in {"❌ Отмена", "❌ Bekor qilish"}:
+        await cancel(message, state)
+        return
     try:
         report_date = _requested_daily_report_date(f"/daily_file {raw}")
-    except ValueError as error:
-        await message.answer(
-            "Sanani KK.OO.YYYY formatida yuboring. Masalan: <code>21.07.2026</code>"
+    except ValueError:
+        await answer_message(message, 
+            "Sanani KK.OO.YYYY formatida yuboring. Masalan: "
+            "<code>21.07.2026</code>\nBekor qilish uchun pastdagi tugmani bosing."
             if lang == "uz"
-            else f"{escape(str(error))}\nПопробуйте ещё раз или отправьте /cancel.",
-            reply_markup=report_menu_for_user(telegram_id),
+            else "Введите дату в формате ДД.ММ.ГГГГ. Например: "
+            "<code>21.07.2026</code>\nДля отмены нажмите кнопку ниже.",
+            reply_markup=cancel_input_menu_for_user(telegram_id),
         )
         return
     if not await require_active_subscription(message, telegram_id):
@@ -24355,10 +27550,12 @@ async def daily_finance_report_custom_date(message: Message, state: FSMContext) 
     client = get_uzum_for_user(telegram_id)
     if client is None:
         await state.clear()
-        await message.answer(
-            "Avval Uzum API tokenini ulang: <code>/connect</code>"
+        await answer_message(message, 
+            "Avval <b>☰ Yana → ⚙️ Sozlamalar → 🔐 Uzum ulanishi</b> "
+            "bo‘limida API-kalitni ulang."
             if lang == "uz"
-            else "Сначала подключите Uzum API-токен: <code>/connect</code>",
+            else "Сначала подключите API-ключ в разделе "
+            "<b>☰ Ещё → ⚙️ Настройки → 🔐 Подключение Uzum</b>.",
             reply_markup=report_menu_for_user(telegram_id),
         )
         return
@@ -24375,118 +27572,52 @@ async def daily_finance_report_custom_date(message: Message, state: FSMContext) 
 @dp.message(Command("extend1", "extend_month"))
 async def admin_extend_1_month(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/extend1 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/extend1 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 30)
-    await message.answer(f"✅ Продлено на 1 месяц для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Продлено на 1 месяц для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("extend3"))
 async def admin_extend_3_months(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/extend3 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/extend3 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 90)
-    await message.answer(f"✅ Продлено на 3 месяца для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Продлено на 3 месяца для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("extend6"))
 async def admin_extend_6_months(message: Message) -> None:
     admin_id = upsert_from_message(message)
-    if not admin_only(admin_id):
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
     if not arg or not arg[0].isdigit():
-        await message.answer("Напишите так: <code>/extend6 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
+        await answer_message(message, "Напишите так: <code>/extend6 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
     new_until = extend_subscription_days(target, 180)
-    await message.answer(f"✅ Продлено на 6 месяцев для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Продлено на 6 месяцев для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
 
 
 
 
 # --- Юнит-экономика ---
-def _unit_group_key(item: dict[str, Any]) -> str:
-    sku = _finance_sku_title(item)
-    if sku and sku != "-":
-        return _unit_sku_key(sku)
-    return _unit_sku_key(_finance_title(item))
 
 
-def _unit_cost_lookup(costs: dict[str, dict[str, Any]], item: dict[str, Any]) -> float | None:
-    for key in (_finance_sku_title(item), _finance_title(item), str(_deep_pick_value(item, ("skuId", "sku", "barcode", "offerId")) or "")):
-        sku_key = _unit_sku_key(key)
-        if sku_key and sku_key in costs:
-            try:
-                return float(costs[sku_key].get("cost") or 0)
-            except Exception:
-                return None
-    return None
 
 
-def _build_unit_rows_from_finance(
-    rows: list[dict[str, Any]],
-    costs: dict[str, dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Aggregate finance rows by SKU and attach saved seller costs."""
-    groups: dict[str, dict[str, Any]] = {}
-    for item in rows:
-        status = _finance_status(item)
-        if _is_cancelled_status(status) or _is_returned_status(status):
-            continue
-        title = _finance_product_title(item)
-        key = _finance_product_group_key(item, title)
-        if not key:
-            continue
-        variant_key = _finance_variant_key(item) or f"row:{finance_identity_key(item)}"
-        variant_label = _distinct_sku_for_display(title, _finance_sku_title(item))
-        qty = _finance_qty(item)
-        revenue = _finance_gross_revenue(item)
-        commission = _finance_commission(item)
-        logistics = _finance_logistics(item)
-        payout_direct = _finance_payout_direct(item)
-        payout = payout_direct if payout_direct is not None else max(0.0, revenue - commission - logistics)
-        cost_per_unit = _unit_cost_lookup(costs, item)
-        entry = groups.setdefault(key, {
-            "sku": _finance_sku_title(item),
-            "title": _finance_title(item),
-            "qty": 0.0,
-            "revenue": 0.0,
-            "commission": 0.0,
-            "logistics": 0.0,
-            "payout": 0.0,
-            "cost_per_unit": cost_per_unit,
-            "cost_total": 0.0,
-            "profit": None,
-        })
-        if entry.get("cost_per_unit") is None and cost_per_unit is not None:
-            entry["cost_per_unit"] = cost_per_unit
-        entry["qty"] += qty
-        entry["revenue"] += revenue
-        entry["commission"] += commission
-        entry["logistics"] += logistics
-        entry["payout"] += max(0.0, payout)
-        if cost_per_unit is not None:
-            entry["cost_total"] += float(cost_per_unit) * qty
-    for entry in groups.values():
-        if entry.get("cost_per_unit") is not None:
-            entry["profit"] = float(entry.get("payout") or 0) - float(entry.get("cost_total") or 0)
-            revenue = float(entry.get("revenue") or 0)
-            entry["margin"] = (float(entry["profit"]) / revenue * 100.0) if revenue > 0 else 0.0
-        else:
-            entry["margin"] = None
-    return sorted(groups.values(), key=lambda x: float(x.get("revenue") or 0), reverse=True)
 
 
 async def _unit_economy_for_shop(client: UzumClient, telegram_id: int, shop_id: int, days: int = 30) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
@@ -24598,12 +27729,12 @@ async def unit_economy(message: Message) -> None:
         return
     _, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer("⌛ Hisoblayapman..." if lang == "uz" else "⌛ Считаю юнит-экономику...", reply_markup=sales_menu_for_message(message))
+    await answer_message(message, "⌛ Hisoblayapman..." if lang == "uz" else "⌛ Считаю юнит-экономику...", reply_markup=sales_menu_for_message(message))
     try:
         rows, stats, saved_costs = await _unit_economy_for_shop(client, telegram_id, shop_id, days=30)
         if not rows:
             text = f"🧾 <b>Unit iqtisodiyot</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nSavdolar topilmadi." if lang == "uz" else f"🧾 <b>Юнит-экономика</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nПродаж не найдено."
-            await message.answer(text, reply_markup=sales_menu_for_message(message))
+            await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
         unit_summary = _profit_summary_from_unit_rows(rows, stats)
         total_known_profit = float(unit_summary.get("net_profit_after_tax") or 0)
@@ -24674,7 +27805,7 @@ async def unit_economy(message: Message) -> None:
         )
         if sent:
             return
-        await message.answer(
+        await answer_message(message, 
             (
                 "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
                 if lang == "uz"
@@ -24747,7 +27878,7 @@ async def show_uzum_cost_status(message: Message, *, force: bool = True) -> None
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ Uzum tannarxlarini yangilayapman..."
         if lang == "uz"
         else "⌛ Обновляю себестоимость из Uzum...",
@@ -24798,7 +27929,7 @@ async def show_uzum_cost_status(message: Message, *, force: bool = True) -> None
                 "Excel и ручные значения в расчёте прибыли не используются."
                 f"{stale_note}"
             )
-        await message.answer(text_value, reply_markup=finance_menu_for_message(message))
+        await answer_message(message, text_value, reply_markup=finance_menu_for_message(message))
     except Exception as error:
         await send_api_error(message, error)
 
@@ -24807,229 +27938,19 @@ async def show_uzum_cost_status(message: Message, *, force: bool = True) -> None
 async def set_cost_command(message: Message) -> None:
     await show_uzum_cost_status(message)
     return
-    telegram_id = upsert_from_message(message)
-    req = await require_connection(message)
-    if req is None:
-        return
-    _, _, shop_id = req
-    lang = get_user_language(telegram_id)
-    parsed = _parse_cost_command_args(message.text or "")
-    if not parsed:
-        text = (
-            "Tannarxni shunday kiriting:\n<code>/cost SKU 60000</code>\n\nMasalan:\n<code>/cost NOORZA-NR751-BEJEV-XXL 60000</code>"
-            if lang == "uz" else
-            "Укажите себестоимость так:\n<code>/cost SKU 60000</code>\n\nНапример:\n<code>/cost NOORZA-NR751-БЕЖЕВ-XXL 60000</code>"
-        )
-        await message.answer(text, reply_markup=menu_for_message(message))
-        return
-    sku, cost = parsed
-    save_unit_cost(telegram_id, shop_id, sku, cost, title=sku)
-    if lang == "uz":
-        await message.answer(f"✅ Saqlandi\n🔖 SKU: <code>{escape(sku)}</code>\n🧾 Tannarx: <b>{_format_money(cost)}</b>", reply_markup=menu_for_message(message))
-    else:
-        await message.answer(f"✅ Сохранено\n🔖 SKU: <code>{escape(sku)}</code>\n🧾 Себестоимость: <b>{_format_money(cost)}</b>", reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("costs"))
 async def costs_command(message: Message) -> None:
     await show_uzum_cost_status(message)
     return
-    telegram_id = upsert_from_message(message)
-    req = await require_connection(message)
-    if req is None:
-        return
-    _, _, shop_id = req
-    lang = get_user_language(telegram_id)
-    rows = list_unit_costs(telegram_id, shop_id, limit=50)
-    if not rows:
-        text = "Hali tannarxlar kiritilmagan. Qo‘shish: <code>/cost SKU 60000</code>" if lang == "uz" else "Себестоимость ещё не указана. Добавить: <code>/cost SKU 60000</code>"
-        await message.answer(text, reply_markup=menu_for_message(message))
-        return
-    title = "🧾 <b>Saqlangan tannarxlar</b>" if lang == "uz" else "🧾 <b>Сохранённая себестоимость</b>"
-    lines = [title, f"🏪 <code>{shop_id}</code>"]
-    for r in rows:
-        lines.append(f"• <code>{escape(str(r.get('sku_key') or ''))}</code> — <b>{_format_money(float(r.get('cost') or 0))}</b>")
-    await message.answer("\n".join(lines), reply_markup=menu_for_message(message))
 
 
 @dp.message(Command("delcost", "delete_cost"))
 async def delete_cost_command(message: Message) -> None:
     await show_uzum_cost_status(message)
     return
-    telegram_id = upsert_from_message(message)
-    req = await require_connection(message)
-    if req is None:
-        return
-    _, _, shop_id = req
-    sku = parse_args(message.text or "").strip()
-    lang = get_user_language(telegram_id)
-    if not sku:
-        await message.answer("Напишите так: <code>/delcost SKU</code>", reply_markup=menu_for_message(message))
-        return
-    ok = delete_unit_cost(telegram_id, shop_id, sku)
-    if lang == "uz":
-        await message.answer("✅ O‘chirildi" if ok else "Topilmadi", reply_markup=menu_for_message(message))
-    else:
-        await message.answer("✅ Удалено" if ok else "Не найдено", reply_markup=menu_for_message(message))
 
-
-
-def _build_cost_template(path: str, lang: str = "ru") -> None:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "Себестоимость" if lang != "uz" else "Tannarx"
-    headers = ["SKU", "Себестоимость", "Название (необязательно)"] if lang != "uz" else ["SKU", "Tannarx", "Nomi (ixtiyoriy)"]
-    ws.append(headers)
-    ws.append(["NOORZA-NR751-BEJEV-XXL", 60000, "Пример товара" if lang != "uz" else "Tovar namunasi"])
-    ws.append(["NOORZA-KOR101-SERIY", 45000, ""])
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
-        cell.fill = PatternFill("solid", fgColor="D9EAF7")
-        cell.alignment = Alignment(horizontal="center")
-    ws.column_dimensions["A"].width = 34
-    ws.column_dimensions["B"].width = 18
-    ws.column_dimensions["C"].width = 38
-    ws.freeze_panes = "A2"
-    wb.save(path)
-
-
-def _normalize_header(value: Any) -> str:
-    text = str(value or "").strip().lower().replace("ё", "е")
-    text = text.replace(" ", "_").replace("-", "_")
-    return text
-
-
-def _parse_excel_cost_value(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if float(value) >= 0 else None
-    s = str(value).strip()
-    if not s:
-        return None
-    s = s.replace("сум", "").replace("so'm", "").replace("so‘m", "").replace("uzs", "")
-    s = s.replace(" ", "").replace("\u00a0", "").replace(",", ".")
-    try:
-        val = float(s)
-        return val if val >= 0 else None
-    except Exception:
-        return None
-
-
-def _detect_cost_columns(ws) -> tuple[int, int, int | None, int]:
-    header_values = [cell.value for cell in ws[1]]
-    normalized = [_normalize_header(v) for v in header_values]
-    sku_col = cost_col = title_col = None
-    for idx, h in enumerate(normalized, start=1):
-        if h in {"sku", "артикул", "sku_id", "sku_title", "шк", "barcode", "offerid", "offer_id"}:
-            sku_col = idx
-        if h in {"себестоимость", "sebestoimost", "tannarx", "cost", "purchase_price", "закуп", "закупочная_цена", "tan_narx"}:
-            cost_col = idx
-        if h in {"название", "name", "title", "nomi", "товар", "product", "product_title", "название_(необязательно)", "nomi_(ixtiyoriy)"}:
-            title_col = idx
-    if sku_col and cost_col:
-        return sku_col, cost_col, title_col, 2
-    return 1, 2, 3, 1
-
-
-def _validate_cost_workbook_file(path: str | Path) -> None:
-    workbook_path = Path(path)
-    if workbook_path.stat().st_size > COST_IMPORT_MAX_FILE_BYTES:
-        raise ValueError(
-            f"Файл слишком большой. Максимум: {COST_IMPORT_MAX_FILE_BYTES // 1_048_576} МБ."
-        )
-    try:
-        with zipfile.ZipFile(workbook_path) as archive:
-            members = archive.infolist()
-            if any(member.flag_bits & 0x1 for member in members):
-                raise ValueError("Защищённые паролем Excel-файлы не поддерживаются.")
-            unpacked_size = sum(max(0, int(member.file_size)) for member in members)
-            if unpacked_size > COST_IMPORT_MAX_UNCOMPRESSED_BYTES:
-                raise ValueError("Excel-файл содержит слишком большой объём распакованных данных.")
-    except zipfile.BadZipFile as error:
-        raise ValueError("Файл повреждён или не является корректным .xlsx.") from error
-
-
-def _parse_costs_workbook(path: str) -> tuple[list[dict[str, Any]], list[str]]:
-    _validate_cost_workbook_file(path)
-    wb = load_workbook(path, data_only=True, read_only=True)
-    try:
-        ws = wb.active
-        sku_col, cost_col, title_col, start_row = _detect_cost_columns(ws)
-        imported: list[dict[str, Any]] = []
-        errors: list[str] = []
-        seen: set[str] = set()
-        for row_idx, row in enumerate(
-            ws.iter_rows(min_row=start_row, values_only=True),
-            start=start_row,
-        ):
-            if row_idx - start_row >= COST_IMPORT_MAX_ROWS:
-                errors.append(
-                    f"Достигнут лимит импорта: {COST_IMPORT_MAX_ROWS} строк. Остальные строки пропущены."
-                )
-                break
-            sku_val = row[sku_col - 1] if len(row) >= sku_col else None
-            cost_val = row[cost_col - 1] if len(row) >= cost_col else None
-            title_val = row[title_col - 1] if title_col and len(row) >= title_col else ""
-            sku = str(sku_val or "").strip()
-            if not sku:
-                continue
-            cost = _parse_excel_cost_value(cost_val)
-            if cost is None:
-                errors.append(f"Строка {row_idx}: неверная себестоимость для {sku}")
-                continue
-            key = _unit_sku_key(sku)
-            if not key:
-                errors.append(f"Строка {row_idx}: неверный SKU")
-                continue
-            if key in seen:
-                continue
-            seen.add(key)
-            imported.append(
-                {
-                    "sku": sku,
-                    "cost": float(cost),
-                    "title": str(title_val or "").strip(),
-                }
-            )
-        return imported, errors
-    finally:
-        wb.close()
-
-
-def _save_unit_costs_bulk(
-    telegram_id: int,
-    shop_id: int,
-    items: list[dict[str, Any]],
-) -> int:
-    init_unit_economy_tables()
-    now_text = _dt_to_db(_utc_now()) or ""
-    values = [
-        (
-            int(telegram_id),
-            int(shop_id),
-            _unit_sku_key(item.get("sku")),
-            str(item.get("title") or "—").strip(),
-            float(item.get("cost") or 0),
-            now_text,
-        )
-        for item in items
-        if _unit_sku_key(item.get("sku"))
-    ]
-    with db.connect() as conn:
-        conn.executemany(
-            """
-            INSERT INTO unit_costs (telegram_id, shop_id, sku_key, title, cost, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(telegram_id, shop_id, sku_key) DO UPDATE SET
-                title = excluded.title,
-                cost = excluded.cost,
-                updated_at = excluded.updated_at
-            """,
-            values,
-        )
-        conn.commit()
-    return len(values)
 
 
 @dp.message(Command("cost_template", "costs_template", "template_costs"))
@@ -25038,33 +27959,6 @@ async def cost_template_command(message: Message, state: FSMContext | None = Non
         await state.clear()
     await show_uzum_cost_status(message)
     return
-    telegram_id = upsert_from_message(message)
-    lang = get_user_language(telegram_id)
-    if state is not None:
-        await state.set_state(CostImportStates.waiting_for_file)
-    filename = f"unit_costs_template_{telegram_id}.xlsx"
-    file_path = str(Path(tempfile.gettempdir()) / filename)
-    _build_cost_template(file_path, lang=lang)
-    if lang == "uz":
-        text = (
-            "📥 <b>Tannarxlarni Excel orqali yuklash</b>\n\n"
-            "1. Shablonni yuklab oling.\n"
-            "2. SKU va tannarxlarni to‘ldiring.\n"
-            "3. Tayyor Excel faylni shu chatga yuboring.\n\n"
-            "Ustunlar: <b>SKU</b> va <b>Tannarx</b>.\n"
-            "Bekor qilish: <code>/cancel</code>"
-        )
-    else:
-        text = (
-            "📥 <b>Загрузка себестоимости через Excel</b>\n\n"
-            "1. Скачайте шаблон.\n"
-            "2. Заполните SKU и себестоимость.\n"
-            "3. Отправьте готовый Excel-файл сюда в чат.\n\n"
-            "Обязательные колонки: <b>SKU</b> и <b>Себестоимость</b>.\n"
-            "Отмена: <code>/cancel</code>"
-        )
-    await message.answer(text, reply_markup=menu_for_message(message))
-    await message.answer_document(FSInputFile(file_path, filename="unit_costs_template.xlsx"))
 
 
 @dp.message(Command("import_costs", "upload_costs"))
@@ -25072,108 +27966,6 @@ async def import_costs_command(message: Message, state: FSMContext) -> None:
     await state.clear()
     await show_uzum_cost_status(message)
     return
-    telegram_id = upsert_from_message(message)
-    lang = get_user_language(telegram_id)
-    await state.set_state(CostImportStates.waiting_for_file)
-    text = (
-        "📥 Excel faylni yuboring. Shablon kerak bo‘lsa: <code>/cost_template</code>\nBekor qilish: <code>/cancel</code>"
-        if lang == "uz"
-        else "📥 Отправьте Excel-файл с себестоимостью. Шаблон: <code>/cost_template</code>\nОтмена: <code>/cancel</code>"
-    )
-    await message.answer(text, reply_markup=menu_for_message(message))
-
-
-@dp.message(CostImportStates.waiting_for_file, F.document)
-async def receive_costs_excel(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await show_uzum_cost_status(message)
-    return
-    telegram_id = upsert_from_message(message)
-    lang = get_user_language(telegram_id)
-    req = await require_connection(message)
-    if req is None:
-        return
-    _, _, shop_id = req
-    document = message.document
-    if document is None:
-        return
-    filename = (document.file_name or "").lower()
-    if not (filename.endswith(".xlsx") or filename.endswith(".xlsm")):
-        await message.answer(
-            "Excel fayl .xlsx formatida bo‘lishi kerak." if lang == "uz" else "Нужен Excel-файл в формате .xlsx.",
-            reply_markup=menu_for_message(message),
-        )
-        return
-    if document.file_size and int(document.file_size) > COST_IMPORT_MAX_FILE_BYTES:
-        await message.answer(
-            (
-                f"Excel fayl juda katta. Maksimum: {COST_IMPORT_MAX_FILE_BYTES // 1_048_576} MB."
-                if lang == "uz"
-                else f"Excel-файл слишком большой. Максимум: {COST_IMPORT_MAX_FILE_BYTES // 1_048_576} МБ."
-            ),
-            reply_markup=menu_for_message(message),
-        )
-        return
-    tmp_path = str(
-        Path(tempfile.gettempdir()) / f"costs_{telegram_id}_{time.time_ns()}.xlsx"
-    )
-    try:
-        await bot.download(document, destination=tmp_path)
-        items, errors = await asyncio.to_thread(_parse_costs_workbook, tmp_path)
-        if not items:
-            await message.answer(
-                "Faylda saqlash uchun SKU va tannarx topilmadi." if lang == "uz" else "В файле не нашёл SKU и себестоимость для сохранения.",
-                reply_markup=menu_for_message(message),
-            )
-            return
-        saved_count = await asyncio.to_thread(
-            _save_unit_costs_bulk,
-            telegram_id,
-            int(shop_id),
-            items,
-        )
-        await state.clear()
-        preview = "\n".join([f"• <code>{escape(i['sku'])}</code> — <b>{_format_money(float(i['cost']))}</b>" for i in items[:10]])
-        more = max(0, len(items) - 10)
-        if lang == "uz":
-            text = f"✅ <b>Tannarxlar saqlandi</b>\n\n🏪 Do‘kon: <code>{shop_id}</code>\n📦 Saqlandi: <b>{saved_count}</b> SKU"
-            if preview:
-                text += "\n\n" + preview
-            if more:
-                text += f"\n...yana {more} ta"
-            text += "\n\nEndi <b>🧾 Unit iqtisodiyot</b> yoki <b>💰 Foyda</b> bo‘limini tekshiring."
-        else:
-            text = f"✅ <b>Себестоимость сохранена</b>\n\n🏪 Магазин: <code>{shop_id}</code>\n📦 Сохранено: <b>{saved_count}</b> SKU"
-            if preview:
-                text += "\n\n" + preview
-            if more:
-                text += f"\n...ещё {more} шт."
-            text += "\n\nТеперь проверьте <b>🧾 Юнит-экономику</b> или <b>💰 Прибыль</b>."
-        if errors:
-            text += ("\n\n⚠️ Ошибки: " if lang != "uz" else "\n\n⚠️ Xatolar: ") + str(len(errors))
-            text += "\n" + "\n".join(escape(e) for e in errors[:5])
-        await message.answer(text, reply_markup=sales_menu_for_message(message))
-    except ValueError as error:
-        await message.answer(
-            (
-                f"❌ Excel faylni yuklab bo‘lmadi: {escape(str(error))}"
-                if lang == "uz"
-                else f"❌ Не удалось импортировать Excel: {escape(str(error))}"
-            ),
-            reply_markup=menu_for_message(message),
-        )
-    except Exception as e:
-        await send_api_error(message, e)
-    finally:
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-
-@dp.message(CostImportStates.waiting_for_file)
-async def receive_costs_excel_wrong(message: Message) -> None:
-    await show_uzum_cost_status(message)
 
 
 def _profit_summary_from_unit_rows(rows: list[dict[str, Any]], stats: dict[str, Any]) -> dict[str, Any]:
@@ -25505,7 +28297,7 @@ async def profit_report(message: Message) -> None:
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer("⌛ Foydani hisoblayapman..." if lang == "uz" else "⌛ Считаю прибыль...", reply_markup=sales_menu_for_message(message))
+    await answer_message(message, "⌛ Foydani hisoblayapman..." if lang == "uz" else "⌛ Считаю прибыль...", reply_markup=sales_menu_for_message(message))
     try:
         rows, stats, _ = await _unit_economy_for_shop(client, telegram_id, shop_id, days=30)
         summary_stats = _profit_summary_from_unit_rows(rows, stats)
@@ -25562,9 +28354,11 @@ async def profit_report(message: Message) -> None:
                 else "⚠️ Расходы Uzum временно недоступны; чистая прибыль неполная."
             )
         summary.append(
-            "⚙️ Xarajatlarni o‘zgartirish: <code>/finance_settings</code>"
+            "⚙️ Xarajatlarni o‘zgartirish: "
+            "<b>☰ Yana → 🧮 Moliya → 🧮 Xarajat va soliq</b>"
             if lang == "uz"
-            else "⚙️ Изменить налоги и расходы: <code>/finance_settings</code>"
+            else "⚙️ Изменить налоги и расходы: "
+            "<b>☰ Ещё → 🧮 Финансы → 🧮 Расходы и налоги</b>"
         )
         profitable = [item for item in known if float(item.get("net_profit") or 0) >= 0][:5]
         loss_making = sorted(
@@ -25675,6 +28469,7 @@ async def button_smart_lowstock(message: Message) -> None:
 _daily_report_sent: set[tuple[int, str]] = set()
 
 
+@schema_once
 def init_daily_report_delivery_table() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -25793,7 +28588,9 @@ async def _build_scheduled_period_text(
                 f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0))}"
                 for index, item in enumerate(top, start=1)
             )
-        lines.extend(["", "💼 Keyingi qadamlar: /control_center"])
+        lines.extend(
+            ["", "💼 Keyingi qadamlar: <b>📍 Bugun → 🚨 Hozir muhim</b>"]
+        )
         return "\n".join(lines)
 
     title = "📅 <b>Еженедельный управленческий отчёт</b>" if kind == "weekly" else "🗓 <b>Ежемесячный управленческий отчёт</b>"
@@ -25815,7 +28612,9 @@ async def _build_scheduled_period_text(
             f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0))}"
             for index, item in enumerate(top, start=1)
         )
-    lines.extend(["", "💼 Следующие действия: /control_center"])
+    lines.extend(
+        ["", "💼 Следующие действия: <b>📍 Сегодня → 🚨 Важно сейчас</b>"]
+    )
     return "\n".join(lines)
 
 
@@ -25879,7 +28678,7 @@ async def daily_report_loop() -> None:
                                 respect_access_pause=True,
                             )
                         )
-                        await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
+                        await send_bot_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
                         mark_scheduled_report_sent(telegram_id, kind, period_key)
                         if kind == "daily":
                             mark_daily_report_sent(telegram_id, period_key)
@@ -25925,9 +28724,9 @@ async def subscription_reminder_loop() -> None:
                     rows = list_pending_subscription_reminders(500)
                     digest = build_subscription_action_digest(rows, int(summary.get("created") or 0))
                     sent_to_admin = False
-                    for admin_id in sorted(ADMIN_IDS):
+                    for admin_id in sorted(all_admin_ids()):
                         try:
-                            await bot.send_message(
+                            await send_bot_message(
                                 admin_id,
                                 digest,
                                 reply_markup=subscription_queue_markup(rows) or ADMIN_PANEL_MENU_RU,
@@ -25938,8 +28737,8 @@ async def subscription_reminder_loop() -> None:
                             logging.exception("Subscription action digest failed for admin=%s", admin_id)
                     if sent_to_admin:
                         _subscription_automation_state_set("last_admin_digest_day", today_key)
-                    elif not ADMIN_IDS:
-                        logging.error("Subscription action digest skipped: ADMIN_IDS is empty")
+                    elif not all_admin_ids():
+                        logging.error("Subscription action digest skipped: no admin roles configured")
         except Exception:
             logging.exception("Subscription draft loop error")
         await asyncio.sleep(3600)
@@ -26013,7 +28812,7 @@ async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
                     "Повторно подключать API-ключ не нужно.\n\n"
                     "Для полного доступа выберите тариф 👇"
                 )
-                markup: Any = payment_plan_markup(lang)
+                markup: Any = payment_plan_markup(lang, feedback=True)
         elif trial_until - now <= timedelta(hours=24):
             if not row.get("day_before_notice_sent_at"):
                 notice = "day_before"
@@ -26031,7 +28830,7 @@ async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
         if notice is None:
             continue
         try:
-            await bot.send_message(
+            await send_bot_message(
                 telegram_id,
                 text,
                 reply_markup=markup,
@@ -26228,298 +29027,87 @@ async def check_new_orders_once() -> None:
         try:
             token = cipher.decrypt(encrypted_token)
             client = _uzum_client_for_group(token, group)
-            data = await client.get_fbs_orders(shop_id, status="CREATED", page=0, size=20)
-            items = extract_items(data)
+            items: list[dict[str, Any]] = []
+            response_keys: set[str] = set()
+            for page in range(FBS_ORDER_WATCH_PAGES):
+                data = await client.get_fbs_orders(
+                    shop_id,
+                    status="CREATED",
+                    page=page,
+                    size=100,
+                )
+                page_items = [
+                    item
+                    for item in extract_items(data)
+                    if isinstance(item, dict)
+                ]
+                for item in page_items:
+                    key = order_key(item)
+                    if key in response_keys:
+                        continue
+                    response_keys.add(key)
+                    items.append(item)
+                if len(page_items) < 100:
+                    break
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
-        keys_now = [order_key(item) for item in items]
-        for telegram_id in telegram_ids:
-            scope = (telegram_id, shop_id)
-            known = _seen_order_keys_by_scope.setdefault(scope, set())
-            if scope not in _orders_watch_initialized_scopes:
-                known.update(keys_now)
-                _orders_watch_initialized_scopes.add(scope)
-                logging.info(
-                    "Order watcher initialized for user=%s shop=%s orders=%s",
-                    telegram_id, shop_id, len(keys_now),
-                )
-                continue
-
-            new_items = [item for item, key in zip(items, keys_now) if key not in known]
-            known.update(keys_now)
-            if len(known) > 1000:
-                _seen_order_keys_by_scope[scope] = set(keys_now)
-            if not new_items:
-                continue
-
-            lines = [format_order_line(item) for item in new_items[:5]]
-            more = "" if len(new_items) <= 5 else f"\n\nЕщё новых заказов: {len(new_items) - 5}"
-            text = (
-                f"🔔 <b>Новый заказ CREATED</b>\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                f"Новых заказов: <b>{len(new_items)}</b>\n\n"
-                + "\n\n".join(lines)
-                + more
-                + "\n\nОткрыть список: <code>/orders</code>"
+        def order_event_time(item: dict[str, Any]) -> datetime | None:
+            value = pick(
+                item,
+                "createdAt",
+                "dateCreated",
+                "createdDate",
+                "orderDate",
+                "date",
+                default=None,
             )
-            try:
-                await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-                await asyncio.sleep(0.15)
-            except TelegramForbiddenError:
+            parsed = _datetime_for_report(value)
+            if parsed is None:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UZT)
+            return parsed.astimezone(timezone.utc)
+
+        for telegram_id in telegram_ids:
+            initialized, new_items = durable_fbs_snapshot(
+                db.connect,
+                telegram_id=telegram_id,
+                shop_id=shop_id,
+                items=items,
+                key_for=order_key,
+                event_time_for=order_event_time,
+                initial_lookback_seconds=FBS_INITIAL_LOOKBACK_MINUTES * 60,
+            )
+            if not initialized:
                 logging.info(
-                    "Order watcher delivery paused user=%s shop=%s reason=bot_blocked",
+                    "Order watcher durable baseline user=%s shop=%s "
+                    "orders=%s recovered_recent=%s lookback_minutes=%s",
                     telegram_id,
                     shop_id,
+                    len(items),
+                    len(new_items),
+                    FBS_INITIAL_LOOKBACK_MINUTES,
                 )
-            except Exception:
-                logging.exception("Order watcher: failed to send notification to %s", telegram_id)
-        await asyncio.sleep(0.5)
-
-
-async def check_low_stock_once() -> None:
-    for group in connected_watch_groups("notify_low_stock"):
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows = await _load_watch_stock_rows(client, shop_id)
-        except Exception as error:
-            _log_watcher_api_failure(
-                "Low stock watcher",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
-            continue
-
-        for telegram_id in telegram_ids:
-            threshold = max(0, int(ensure_product_settings(telegram_id).get("low_stock_threshold") or 0))
-            low_rows = [r for r in rows if r.get("total") is not None and int(r.get("total") or 0) <= threshold]
-            low_keys_now = [stock_row_key(r) for r in low_rows]
-            known = _seen_low_stock_keys_by_user.setdefault(telegram_id, set())
-            if telegram_id not in _low_stock_watch_initialized:
-                known.update(low_keys_now)
-                _low_stock_watch_initialized.add(telegram_id)
+            if new_items:
                 logging.info(
-                    "Low stock watcher initialized for user=%s shop=%s low_skus=%s threshold=%s",
-                    telegram_id, shop_id, len(low_keys_now), threshold,
+                    "Order watcher queued durable events user=%s shop=%s new=%s",
+                    telegram_id,
+                    shop_id,
+                    len(new_items),
                 )
-                continue
-
-            new_low_rows = [r for r, key in zip(low_rows, low_keys_now) if key not in known]
-            _seen_low_stock_keys_by_user[telegram_id] = set(low_keys_now)
-            if not new_low_rows:
-                continue
-
-            lines = [format_sku_stock_line(item, mode="all") for item in new_low_rows[:10]]
-            more = "" if len(new_low_rows) <= 10 else f"\n\nЕщё SKU с низким остатком: {len(new_low_rows) - 10}"
-            text = (
-                f"📉 <b>Товар заканчивается</b>\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                f"Порог: ≤ <b>{threshold}</b> шт.\n"
-                f"Новых позиций с низким остатком: <b>{len(new_low_rows)}</b>\n\n"
-                + "\n\n".join(lines)
-                + more
-                + f"\n\nПоказать все низкие остатки: <code>/lowstock {threshold}</code>"
-            )
-            try:
-                await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-                await asyncio.sleep(0.15)
-            except Exception:
-                logging.exception("Low stock watcher: failed to send notification to %s", telegram_id)
+        await _deliver_pending_notifications()
         await asyncio.sleep(0.5)
 
 
-async def check_out_of_stock_once() -> None:
-    for group in connected_watch_groups("notify_out_of_stock"):
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows = await _load_watch_stock_rows(client, shop_id)
-        except Exception as error:
-            _log_watcher_api_failure(
-                "Out of stock watcher",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
-            continue
-
-        zero_rows = [r for r in rows if r.get("total") is not None and int(r.get("total") or 0) == 0]
-        zero_keys_now = [stock_row_key(r) for r in zero_rows]
-
-        for telegram_id in telegram_ids:
-            known = _seen_out_of_stock_keys_by_user.setdefault(telegram_id, set())
-            if telegram_id not in _out_of_stock_watch_initialized:
-                known.update(zero_keys_now)
-                _out_of_stock_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Out of stock watcher initialized for user=%s shop=%s zero_skus=%s",
-                    telegram_id, shop_id, len(zero_keys_now),
-                )
-                continue
-
-            new_zero_rows = [r for r, key in zip(zero_rows, zero_keys_now) if key not in known]
-            _seen_out_of_stock_keys_by_user[telegram_id] = set(zero_keys_now)
-            if not new_zero_rows:
-                continue
-
-            lines = [format_sku_stock_line(item, mode="all") for item in new_zero_rows[:10]]
-            more = "" if len(new_zero_rows) <= 10 else f"\n\nЕщё SKU с нулевым остатком: {len(new_zero_rows) - 10}"
-            text = (
-                "❌ <b>Товар закончился</b>\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                f"Новых позиций с остатком 0: <b>{len(new_zero_rows)}</b>\n\n"
-                + "\n\n".join(lines)
-                + more
-                + "\n\nПоказать остатки: <code>/stock</code>"
-            )
-            try:
-                await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-                await asyncio.sleep(0.15)
-            except Exception:
-                logging.exception("Out of stock watcher: failed to send notification to %s", telegram_id)
-        await asyncio.sleep(0.5)
 
 
-async def check_new_sales_once() -> None:
-    date_from, date_to = _today_range_ms()
-    for group in connected_watch_groups("notify_sales", "notify_cancellations"):
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows, first_response = await _load_finance_orders(
-                client,
-                shop_id,
-                date_from_ms=date_from,
-                date_to_ms=date_to,
-                max_pages=5,
-                page_size=100,
-            )
-        except Exception:
-            logging.exception("Sales watcher optimized: failed to check shop=%s users=%s", shop_id, telegram_ids)
-            await asyncio.sleep(3)
-            continue
-
-        keys_now = [sale_key(item) for item in rows]
-        for telegram_id in telegram_ids:
-            sales_enabled = product_setting_enabled(telegram_id, "notify_sales")
-            cancellations_enabled = product_setting_enabled(telegram_id, "notify_cancellations")
-            known = _seen_sale_keys_by_user.setdefault(telegram_id, set())
-            if telegram_id not in _sales_watch_initialized:
-                known.update(keys_now)
-                _sales_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Sales watcher initialized for user=%s shop=%s sales_rows=%s",
-                    telegram_id, shop_id, len(keys_now),
-                )
-                continue
-
-            new_rows = [item for item, key in zip(rows, keys_now) if key not in known]
-            known.update(keys_now)
-            if len(known) > 3000:
-                _seen_sale_keys_by_user[telegram_id] = set(keys_now)
-            if not new_rows:
-                continue
-
-            for item in new_rows[:10]:
-                try:
-                    await bot.send_message(telegram_id, build_new_sale_message(item, shop_id=shop_id, lang=get_user_language(telegram_id)), reply_markup=main_menu_for_user(telegram_id))
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    logging.exception("Sales watcher: failed to send sale notification to %s", telegram_id)
-
-            if len(new_rows) > 10:
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        f"➕ Ещё новых строк продаж: <b>{len(new_rows) - 10}</b>\nПодробно: <code>/balance</code>",
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except Exception:
-                    logging.exception("Sales watcher: failed to send summary notification to %s", telegram_id)
-        await asyncio.sleep(0.5)
 
 
-async def check_stock_change_once() -> None:
-    for group in connected_watch_groups("notify_stock_change"):
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
 
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows = await _load_watch_stock_rows(client, shop_id)
-            snapshot_now = _stock_change_snapshot(rows)
-        except Exception as error:
-            _log_watcher_api_failure(
-                "Stock change watcher",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
-            continue
 
-        for telegram_id in telegram_ids:
-            previous = _stock_snapshot_by_user.setdefault(telegram_id, {})
-            if telegram_id not in _stock_change_watch_initialized:
-                _stock_snapshot_by_user[telegram_id] = snapshot_now
-                _stock_change_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Stock change watcher initialized for user=%s shop=%s skus=%s",
-                    telegram_id, shop_id, len(snapshot_now),
-                )
-                continue
-
-            decreased: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-            for key, after in snapshot_now.items():
-                before = previous.get(key)
-                if not before:
-                    continue
-                before_total = int(before.get("total") or 0)
-                after_total = int(after.get("total") or 0)
-                before_fbo = int(before.get("fbo") or 0)
-                after_fbo = int(after.get("fbo") or 0)
-                before_fbs = int(before.get("fbs") or 0)
-                after_fbs = int(after.get("fbs") or 0)
-                if after_total < before_total or after_fbo < before_fbo or after_fbs < before_fbs:
-                    decreased.append((key, before, after))
-
-            _stock_snapshot_by_user[telegram_id] = snapshot_now
-            if not decreased:
-                continue
-
-            lines = [_format_stock_change_line(key, before, after) for key, before, after in decreased[:10]]
-            more = "" if len(decreased) <= 10 else f"\n\nЕщё изменений: {len(decreased) - 10}"
-            text = (
-                "📦 <b>Изменение остатков</b>\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                "Уменьшился остаток по SKU. Это может быть продажа, резерв, списание или изменение склада.\n\n"
-                + "\n\n".join(lines)
-                + more
-                + "\n\nПроверить остатки: <code>/stock</code>"
-            )
-            try:
-                await bot.send_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-                await asyncio.sleep(0.15)
-            except Exception:
-                logging.exception("Stock change watcher: failed to send notification to %s", telegram_id)
-        await asyncio.sleep(0.5)
 
 
 # --- Уведомления об отменах через Finance API ---
@@ -26530,161 +29118,11 @@ CANCEL_NOTIFICATIONS = os.getenv("CANCEL_NOTIFICATIONS", "1").strip().lower() in
 _sale_status_by_user: dict[int, dict[str, str]] = {}
 
 
-def finance_identity_key(item: dict[str, Any]) -> str:
-    """Стабильный ключ строки продажи без количества/суммы/статуса.
-
-    Нужен, чтобы увидеть изменение статуса PROCESSING -> CANCELED у той же продажи.
-    """
-    parts: list[str] = []
-    order_id = _finance_order_id(item)
-    sale_id = _finance_sale_id(item)
-    sku = str(_deep_pick_value(item, ("skuId", "sku_id", "skuTitle", "skuName", "barcode")) or "-")
-    title = _finance_title(item)
-    for label, value in (("order", order_id), ("sale", sale_id), ("sku", sku), ("title", title)):
-        if value not in (None, "", "-"):
-            parts.append(f"{label}:{value}")
-    if parts:
-        return "|".join(parts)
-    raw = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def build_cancel_message(item: dict[str, Any], shop_id: int | None = None, lang: str = "ru") -> str:
-    lang = normalize_lang(lang)
-    title = escape(_finance_title(item))
-    sku = escape(_finance_sku_title(item))
-    qty = _finance_qty(item)
-    unit_price = _deep_pick_number(item, ("sellPrice", "soldPrice", "price", "skuPrice", "productPrice"))
-    status = escape(_finance_status(item))
-    order_id = escape(_finance_order_id(item))
-    sale_id = escape(_finance_sale_id(item))
-    date_text = escape(_format_finance_date(_finance_date_value(item)))
-
-    if lang == "uz":
-        shop_line = f"🏪 Do‘kon: <code>{shop_id}</code>\n" if shop_id is not None else ""
-        price_line = f"💵 Summa: <b>{_format_money(float(unit_price or 0))}</b>\n" if unit_price is not None else ""
-        return (
-            "❌ <b>Buyurtma bekor qilindi</b>\n\n"
-            + shop_line +
-            f"📦 Tovar: <b>{title}</b>\n"
-            f"🔖 SKU: <code>{sku}</code>\n"
-            f"🔢 Soni: <b>{qty:g} dona</b>\n\n"
-            + price_line +
-            f"🆔 Buyurtma: <code>{order_id}</code>\n"
-            f"📌 Status: <code>{status}</code>\n"
-            f"🕒 Sana: {date_text}"
-        )
-
-    shop_line = f"🏪 Магазин: <code>{shop_id}</code>\n" if shop_id is not None else ""
-    price_line = f"💵 Сумма: <b>{_format_money(float(unit_price or 0))}</b>\n" if unit_price is not None else ""
-    return (
-        "❌ <b>Отмена заказа</b>\n\n"
-        + shop_line +
-        f"📦 Товар: <b>{title}</b>\n"
-        f"🔖 SKU: <code>{sku}</code>\n"
-        f"🔢 Кол-во: <b>{qty:g} шт.</b>\n\n"
-        + price_line +
-        f"🆔 Заказ: <code>{order_id}</code>\n"
-        f"📌 Статус: <code>{status}</code>\n"
-        f"🕒 Дата: {date_text}"
-    )
 
 
 # Переопределяем watcher продаж: теперь он присылает и новые продажи, и новые отмены.
-async def check_new_sales_once() -> None:
-    date_from, date_to = _today_range_ms()
-    for group in connected_watch_groups():
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows, first_response = await _load_finance_orders(
-                client,
-                shop_id,
-                date_from_ms=date_from,
-                date_to_ms=date_to,
-                max_pages=5,
-                page_size=100,
-            )
-        except Exception:
-            logging.exception("Sales watcher optimized: failed to check shop=%s users=%s", shop_id, telegram_ids)
-            await asyncio.sleep(3)
-            continue
-
-        keys_now = [sale_key(item) for item in rows]
-        identity_status_now = {finance_identity_key(item): _finance_status(item) for item in rows}
-
-        for telegram_id in telegram_ids:
-            known = _seen_sale_keys_by_user.setdefault(telegram_id, set())
-            status_memory = _sale_status_by_user.setdefault(telegram_id, {})
-
-            # Первый проход: запоминаем текущее состояние, чтобы не прислать старые продажи/отмены.
-            if telegram_id not in _sales_watch_initialized:
-                known.update(keys_now)
-                status_memory.update(identity_status_now)
-                _sales_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Sales watcher initialized for user=%s shop=%s sales_rows=%s",
-                    telegram_id, shop_id, len(keys_now),
-                )
-                continue
-
-            cancel_rows: list[dict[str, Any]] = []
-            if CANCEL_NOTIFICATIONS:
-                for item in rows:
-                    ident = finance_identity_key(item)
-                    current_status = _finance_status(item)
-                    previous_status = status_memory.get(ident)
-                    # Уведомляем, если строка стала отменённой после предыдущей проверки.
-                    if _is_cancelled_status(current_status) and not _is_cancelled_status(str(previous_status or "")):
-                        cancel_rows.append(item)
-                status_memory.update(identity_status_now)
-
-            # Новые строки продаж. Отменённые строки не отправляем как "новая продажа".
-            new_rows = [
-                item for item, key in zip(rows, keys_now)
-                if key not in known and not _is_cancelled_status(_finance_status(item))
-            ]
-            known.update(keys_now)
-            if len(known) > 3000:
-                _seen_sale_keys_by_user[telegram_id] = set(keys_now)
-
-            for item in new_rows[:10]:
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        build_new_sale_message(item, shop_id=shop_id, lang=get_user_language(telegram_id)),
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    logging.exception("Sales watcher: failed to send sale notification to %s", telegram_id)
-
-            for item in cancel_rows[:10]:
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        build_cancel_message(item, shop_id=shop_id, lang=get_user_language(telegram_id)),
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    logging.exception("Sales watcher: failed to send cancel notification to %s", telegram_id)
-
-            total_extra = max(0, len(new_rows) - 10) + max(0, len(cancel_rows) - 10)
-            if total_extra:
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        f"➕ Ещё новых событий: <b>{total_extra}</b>\nПодробно: <code>/balance</code>",
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except Exception:
-                    logging.exception("Sales watcher: failed to send summary notification to %s", telegram_id)
-        await asyncio.sleep(0.5)
 
 
 @dp.message(Command("cancel_notify_status", "cancellations_notify_status"))
@@ -26712,7 +29150,7 @@ async def cancel_notify_status(message: Message) -> None:
             f"Проверка каждые: <b>{max(60, SALE_CHECK_INTERVAL_SECONDS)}</b> сек.\n\n"
             "Бот отслеживает новые отмены через Finance API."
         )
-    await message.answer(text, reply_markup=main_menu_for_user(telegram_id))
+    await answer_message(message, text, reply_markup=main_menu_for_user(telegram_id))
 
 
 # --- Персональные уведомления, расписание, расходы и поставка ---
@@ -27310,7 +29748,7 @@ async def tax_selection_screen(message: Message) -> None:
         return
     telegram_id, _, shop_id = req
     current = float(ensure_finance_settings(telegram_id, shop_id).get("tax_percent") or 0)
-    await message.answer(
+    await answer_message(message, 
         tax_selection_text(telegram_id, shop_id),
         reply_markup=tax_selection_markup(telegram_id, current),
     )
@@ -27365,7 +29803,7 @@ async def tax_selection_set(callback: CallbackQuery, state: FSMContext) -> None:
         await state.set_state(ProductSettingsStates.waiting_for_value)
         await state.update_data(product_setting_field="tax_percent", product_setting_return_section="finance")
         if callback.message:
-            await callback.message.answer(
+            await answer_message(callback.message, 
                 "Soliq foizini kiriting: 0 dan 100 gacha." if lang == "uz" else "Введите налог в процентах: от 0 до 100.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(text="❌ Bekor qilish" if lang == "uz" else "❌ Отмена", callback_data="settingeditcancel")
@@ -27415,7 +29853,7 @@ async def notification_hub_screen(message: Message, *, section: str = "main") ->
     else:
         text = notification_hub_text(telegram_id)
         markup = notification_hub_markup(telegram_id)
-    await message.answer(text, reply_markup=markup)
+    await answer_message(message, text, reply_markup=markup)
 
 
 @dp.callback_query(F.data.startswith("notifyhub:"))
@@ -27479,7 +29917,7 @@ async def sales_mode_screen(message: Message) -> None:
     if not await require_active_subscription(message, telegram_id):
         return
     back_to = "trial" if subscription_access_level(telegram_id) == "trial" else "automation"
-    await message.answer(
+    await answer_message(message, 
         sales_mode_selection_text(telegram_id),
         reply_markup=sales_mode_selection_markup(telegram_id, back_to=back_to),
     )
@@ -27514,7 +29952,7 @@ async def sales_mode_callback(callback: CallbackQuery) -> None:
                     if normalize_lang(lang) == "uz"
                     else "💸 Настройки уведомлений о продажах сохранены."
                 )
-                await callback.message.answer(
+                await answer_message(callback.message, 
                     "Demo uchun ochiq funksiyani tanlang 👇"
                     if normalize_lang(lang) == "uz"
                     else "Выберите доступную функцию демо 👇",
@@ -27601,7 +30039,7 @@ async def loss_defect_notification_status(message: Message) -> None:
             f"Состояние: {'исходные значения сохранены' if initialized else 'инициализация при следующей проверке'}\n\n"
             "Бот уведомит при увеличении quantityMissing или quantityDefected."
         )
-    await message.answer(text, reply_markup=notify_menu_for_message(message))
+    await answer_message(message, text, reply_markup=notify_menu_for_message(message))
 
 
 @dp.message(Command("fbo_acceptance_notify_status", "fbo_acceptance_notifications"))
@@ -27632,7 +30070,7 @@ async def fbo_acceptance_notification_status(message: Message) -> None:
             f"Контроль: {'активен' if initialized else 'инициализация при следующей проверке'}\n\n"
             "При полной приёмке придёт краткое уведомление, при расхождении — PDF со списком товаров."
         )
-    await message.answer(text, reply_markup=notify_menu_for_message(message))
+    await answer_message(message, text, reply_markup=notify_menu_for_message(message))
 
 
 @dp.message(Command("supply_settings", "replenishment_settings"))
@@ -27648,7 +30086,7 @@ async def supply_settings_screen(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not await require_active_subscription(message, telegram_id):
         return
-    await message.answer(supply_settings_text(telegram_id), reply_markup=supply_settings_markup(telegram_id))
+    await answer_message(message, supply_settings_text(telegram_id), reply_markup=supply_settings_markup(telegram_id))
 
 
 @dp.message(Command("finance_settings", "expenses_settings"))
@@ -27664,7 +30102,7 @@ async def finance_settings_screen(message: Message) -> None:
         return
     telegram_id, _, shop_id = req
     expense_summary = await load_finance_settings_uzum_expenses(telegram_id, shop_id)
-    await message.answer(
+    await answer_message(message, 
         finance_settings_text(
             telegram_id,
             shop_id,
@@ -27713,7 +30151,7 @@ async def uzum_expenses_report(message: Message) -> None:
     if not await require_premium_subscription(message, telegram_id):
         return
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ Uzum xarajatlarini 30 kun uchun yuklayapman..."
         if lang == "uz"
         else "⌛ Загружаю расходы Uzum за 30 дней...",
@@ -27728,7 +30166,7 @@ async def uzum_expenses_report(message: Message) -> None:
         force=True,
     )
     if not summary.get("available"):
-        await message.answer(
+        await answer_message(message, 
             (
                 "⚠️ <b>Uzum xarajatlari vaqtincha olinmadi</b>\n\n"
                 "Foyda hisobida bu ma’lumot yetishmayotgani ko‘rsatiladi. Keyinroq qayta urinib ko‘ring."
@@ -27789,7 +30227,7 @@ async def uzum_expenses_report(message: Message) -> None:
             if lang == "uz"
             else "За выбранный период подтверждённых расходов Uzum не найдено."
         )
-        await message.answer(
+        await answer_message(message, 
             title + "\n\n" + "\n".join(header) + "\n\n" + empty_text,
             reply_markup=finance_menu_for_message(message),
         )
@@ -27825,7 +30263,7 @@ async def uzum_expenses_report(message: Message) -> None:
     )
     if sent:
         return
-    await message.answer(
+    await answer_message(message, 
         (
             "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
             if lang == "uz"
@@ -27941,7 +30379,7 @@ async def automation_edit_callback(callback: CallbackQuery, state: FSMContext) -
     await state.set_state(ProductSettingsStates.waiting_for_value)
     await state.update_data(product_setting_field=field, product_setting_return_section=return_section)
     if callback.message:
-        await callback.message.answer(
+        await answer_message(callback.message, 
             (prompts_uz if lang == "uz" else prompts_ru)[field],
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(
@@ -27977,11 +30415,11 @@ async def product_setting_value_received(message: Message, state: FSMContext) ->
     try:
         value = float(raw)
     except ValueError:
-        await message.answer("Son kiriting." if lang == "uz" else "Введите число.")
+        await answer_message(message, "Son kiriting." if lang == "uz" else "Введите число.")
         return
     limits = PRODUCT_NUMERIC_LIMITS.get(field) or FINANCE_NUMERIC_LIMITS.get(field)
     if not limits or not (limits[0] <= value <= limits[1]):
-        await message.answer(
+        await answer_message(message, 
             f"Qiymat {limits[0]:g} dan {limits[1]:g} gacha bo‘lishi kerak."
             if lang == "uz" and limits
             else f"Допустимое значение: от {limits[0]:g} до {limits[1]:g}." if limits
@@ -27994,19 +30432,19 @@ async def product_setting_value_received(message: Message, state: FSMContext) ->
         update_product_setting(telegram_id, field, int(value))
         await state.clear()
         if field in {"lead_time_days", "safety_days", "target_cover_days"}:
-            await message.answer(supply_settings_text(telegram_id), reply_markup=supply_settings_markup(telegram_id))
+            await answer_message(message, supply_settings_text(telegram_id), reply_markup=supply_settings_markup(telegram_id))
         elif return_section in NOTIFICATION_SECTION_FIELDS:
-            await message.answer(
+            await answer_message(message, 
                 notification_section_text(telegram_id, return_section),
                 reply_markup=notification_section_markup(telegram_id, return_section),
             )
         else:
-            await message.answer(automation_settings_text(telegram_id), reply_markup=automation_settings_markup(telegram_id))
+            await answer_message(message, automation_settings_text(telegram_id), reply_markup=automation_settings_markup(telegram_id))
         return
     shop_id = db.get_default_shop_id(telegram_id)
     if shop_id is None:
         await state.clear()
-        await message.answer("Avval do‘konni ulang." if lang == "uz" else "Сначала подключите магазин.", reply_markup=menu_for_message(message))
+        await answer_message(message, "Avval do‘konni ulang." if lang == "uz" else "Сначала подключите магазин.", reply_markup=menu_for_message(message))
         return
     update_finance_setting(telegram_id, int(shop_id), field, value)
     await state.clear()
@@ -28014,7 +30452,7 @@ async def product_setting_value_received(message: Message, state: FSMContext) ->
         telegram_id,
         int(shop_id),
     )
-    await message.answer(
+    await answer_message(message, 
         finance_settings_text(
             telegram_id,
             int(shop_id),
@@ -28213,9 +30651,9 @@ async def _render_business_center(
         try:
             await target.edit_text(text, reply_markup=markup)
         except Exception:
-            await target.answer(text, reply_markup=markup)
+            await answer_message(target, text, reply_markup=markup)
     else:
-        await target.answer(text, reply_markup=markup)
+        await answer_message(target, text, reply_markup=markup)
     return data
 
 
@@ -28227,7 +30665,7 @@ async def business_control_center(message: Message) -> None:
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer(
+    await answer_message(message, 
         "⌛ Do‘kon tekshirilmoqda..." if lang == "uz" else "⌛ Проверяю магазин и расставляю приоритеты...",
         reply_markup=attention_menu_for_message(message),
     )
@@ -28291,10 +30729,10 @@ async def business_value_report(message: Message) -> None:
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    await message.answer("⌛ Foyda hisoblanmoqda..." if lang == "uz" else "⌛ Считаю потенциальную пользу...", reply_markup=attention_menu_for_message(message))
+    await answer_message(message, "⌛ Foyda hisoblanmoqda..." if lang == "uz" else "⌛ Считаю потенциальную пользу...", reply_markup=attention_menu_for_message(message))
     try:
         data = await _collect_business_control_data(telegram_id, client, shop_id)
-        await message.answer(
+        await answer_message(message, 
             _business_value_text(telegram_id, shop_id, data),
             reply_markup=_business_center_markup(telegram_id, shop_id, list(data.get("actions") or [])),
         )
@@ -28378,13 +30816,13 @@ async def friendly_auto_start(message: Message, state: FSMContext) -> None:
     # Если пользователь был в процессе подключения/импорта, не сбрасываем состояние без причины.
     if current_state:
         if lang == "uz":
-            await message.answer(
+            await answer_message(message, 
                 "Hozir bot avvalgi amal uchun ma’lumot kutmoqda. Oldingi ko‘rsatmaga muvofiq javob bering "
                 "yoki ekrandagi <b>Bekor qilish</b> tugmasini bosing.",
                 reply_markup=menu_for_message(message),
             )
         else:
-            await message.answer(
+            await answer_message(message, 
                 "Сейчас бот ждёт данные для предыдущего действия. Ответьте по подсказке выше "
                 "или нажмите кнопку <b>Отмена</b>, если она показана.",
                 reply_markup=menu_for_message(message),
@@ -28405,7 +30843,7 @@ async def friendly_auto_start(message: Message, state: FSMContext) -> None:
             if connected
             else "Сначала нажмите <b>🎥 Как подключить</b>, затем <b>🔌 Подключить магазин</b> 👇"
         )
-    await message.answer(text, reply_markup=menu_for_message(message))
+    await answer_message(message, text, reply_markup=menu_for_message(message))
 
 
 @dp.message(F.photo)
@@ -28423,10 +30861,10 @@ async def recover_payment_receipt_after_restart(message: Message, state: FSMCont
 
 # --- Финальная чистка узбекских сообщений для клиентов ---
 # Убирает оставшиеся русские фразы в разделах уведомлений, подписки и помощи.
-_FINAL_UZ_TRANSLATE_RUNTIME_TEXT_TO_UZ = translate_runtime_text_to_uz
+_FINAL_UZ_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_clean3
 
 
-def translate_runtime_text_to_uz(text: str) -> str:
+def _translate_runtime_text_to_uz_final(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     text = _FINAL_UZ_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
@@ -28507,10 +30945,10 @@ def translate_runtime_text_to_uz(text: str) -> str:
 # --- FULL CHECK: финальная узбекская чистка перед запуском ---
 # Этот слой специально стоит самым последним: исправляет смешанные русско-узбекские
 # фразы, которые появляются из старых русских отчётов после автоматической замены.
-_FULL_CHECK_TRANSLATE_RUNTIME_TEXT_TO_UZ = translate_runtime_text_to_uz
+_FULL_CHECK_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_final
 
 
-def translate_runtime_text_to_uz(text: str) -> str:
+def _translate_runtime_text_to_uz_full_check(text: str) -> str:
     if not isinstance(text, str) or not text:
         return text
     text = _FULL_CHECK_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
@@ -28789,7 +31227,7 @@ def translate_runtime_text_to_uz(text: str) -> str:
 
 
 # --- FINAL AUDIT LAYER: исправления после полной проверки примеров ---
-_AUDIT_TRANSLATE_RUNTIME_TEXT_TO_UZ = translate_runtime_text_to_uz
+_AUDIT_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_full_check
 
 
 def translate_runtime_text_to_uz(text: str) -> str:
@@ -28862,6 +31300,7 @@ def translate_runtime_text_to_uz(text: str) -> str:
 # --- Надёжный watcher отмен: хранит статусы в БД и проверяет последние 7 дней ---
 # Причина: память Python очищается при SIGTERM/перезапуске BotHost. Без БД отмена,
 # произошедшая во время перезапуска, могла быть принята за исходное состояние и не отправлялась.
+@schema_once
 def init_sale_status_watch_table() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -29353,7 +31792,7 @@ async def maybe_send_hourly_sales_digest(
         )
         return False
     try:
-        await bot.send_message(
+        await send_bot_message(
             telegram_id,
             build_sales_digest_message(
                 summary,
@@ -29655,7 +32094,7 @@ async def maybe_send_hourly_sales_digest_all_shops(
         shop_titles=connected_shop_titles_for_user(telegram_id),
     )
     try:
-        await bot.send_message(
+        await send_bot_message(
             telegram_id,
             message,
             reply_markup=main_menu_for_user(telegram_id),
@@ -29692,258 +32131,6 @@ _sales_full_scan_at_by_group: dict[str, float] = {}
 
 
 # Финальное переопределение. sales_watch_loop использует именно эту версию.
-async def check_new_sales_once() -> None:
-    now = _utc_now()
-    date_to = int(now.timestamp() * 1000)
-
-    for group in connected_watch_groups("notify_sales", "notify_cancellations"):
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(x) for x in group["telegram_ids"]]
-        watch_key = _watch_group_key(group)
-        last_full_scan = _sales_full_scan_at_by_group.get(watch_key)
-        full_scan = (
-            last_full_scan is None
-            or time.monotonic() - last_full_scan >= SALES_WATCH_FULL_SCAN_INTERVAL_SECONDS
-        )
-        if full_scan:
-            # Полная сверка нужна для отмен старых заказов, но раз в час достаточно.
-            date_from = int((now - timedelta(days=7)).timestamp() * 1000)
-            max_pages = 10
-        else:
-            # Частый опрос смотрит только свежее окно и создаёт заметно меньше страниц API.
-            date_from = int(
-                (now - timedelta(hours=SALES_WATCH_FAST_LOOKBACK_HOURS)).timestamp() * 1000
-            )
-            max_pages = 5
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-            rows, _ = await _load_finance_orders(
-                client,
-                shop_id,
-                date_from_ms=date_from,
-                date_to_ms=date_to,
-                max_pages=max_pages,
-                page_size=100,
-            )
-            if full_scan:
-                _sales_full_scan_at_by_group[watch_key] = time.monotonic()
-                logging.info(
-                    "Sales watcher full reconciliation completed shop=%s rows=%s next_full_in=%ss",
-                    shop_id,
-                    len(rows),
-                    SALES_WATCH_FULL_SCAN_INTERVAL_SECONDS,
-                )
-        except Exception as error:
-            _log_watcher_api_failure(
-                "Sales/cancel watcher",
-                error,
-                shop_id=shop_id,
-                telegram_ids=telegram_ids,
-            )
-            continue
-
-        identity_status_now = {
-            finance_identity_key(item): _finance_status(item)
-            for item in rows
-        }
-
-        for telegram_id in telegram_ids:
-            sales_mode = get_sales_notification_mode(telegram_id)
-            cancellations_enabled = product_setting_enabled(telegram_id, "notify_cancellations")
-            status_memory = _sale_status_by_user.setdefault(telegram_id, {})
-
-            # Загружаем статусы из SQLite. Они не пропадают после SIGTERM.
-            saved_statuses = load_saved_sale_statuses(telegram_id, shop_id)
-            if saved_statuses:
-                status_memory.update(saved_statuses)
-
-            # Первый снимок фиксируется отдельно, поэтому даже магазин без единой продажи
-            # не потеряет свою первую будущую продажу после перезапуска бота.
-            sales_baseline_ready = operational_watcher_initialized(
-                telegram_id,
-                shop_id,
-                "sales",
-            )
-            first_ever_snapshot = not saved_statuses and not sales_baseline_ready
-
-            cancel_rows: list[dict[str, Any]] = []
-            if cancellations_enabled and not first_ever_snapshot:
-                for item in rows:
-                    ident = finance_identity_key(item)
-                    current_status = _finance_status(item)
-                    previous_status = status_memory.get(ident)
-                    if (
-                        _is_cancelled_status(current_status)
-                        and (
-                            previous_status is None
-                            or not _is_cancelled_status(str(previous_status))
-                        )
-                    ):
-                        cancel_rows.append(item)
-
-            if first_ever_snapshot:
-                new_rows: list[dict[str, Any]] = []
-            else:
-                new_rows = [
-                    item
-                    for item in rows
-                    if finance_identity_key(item) not in saved_statuses
-                    and not _is_cancelled_status(_finance_status(item))
-                    and not _is_returned_status(_finance_status(item))
-                ]
-
-            scope = (telegram_id, shop_id)
-            if scope not in _sales_watch_initialized_scopes:
-                _sales_watch_initialized_scopes.add(scope)
-                _sales_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Sales watcher initialized for user=%s shop=%s sales_rows=%s "
-                    "saved_statuses=%s mode=%s",
-                    telegram_id,
-                    shop_id,
-                    len(rows),
-                    len(saved_statuses),
-                    sales_mode,
-                )
-
-            no_longer_sales = [
-                finance_identity_key(item)
-                for item in rows
-                if _is_cancelled_status(_finance_status(item))
-                or _is_returned_status(_finance_status(item))
-            ]
-            if no_longer_sales:
-                discard_sales_digest_events(
-                    telegram_id,
-                    shop_id,
-                    no_longer_sales,
-                )
-
-            if sales_mode == "hourly" and new_rows:
-                inserted = enqueue_sales_digest_events(
-                    telegram_id,
-                    shop_id,
-                    new_rows,
-                    detected_at=now,
-                )
-                logging.info(
-                    "Hourly sales digest queued user=%s shop=%s detected=%s inserted=%s",
-                    telegram_id,
-                    shop_id,
-                    len(new_rows),
-                    inserted,
-                )
-
-            status_memory.update(identity_status_now)
-            save_sale_statuses(telegram_id, shop_id, identity_status_now)
-            if not sales_baseline_ready:
-                mark_operational_watcher_initialized(
-                    telegram_id,
-                    shop_id,
-                    "sales",
-                )
-
-            if sales_mode == "instant":
-                for item in new_rows[:INSTANT_SALE_BURST_LIMIT]:
-                    try:
-                        await bot.send_message(
-                            telegram_id,
-                            build_new_sale_message(
-                                item,
-                                shop_id=shop_id,
-                                lang=get_user_language(telegram_id),
-                            ),
-                            reply_markup=main_menu_for_user(telegram_id),
-                        )
-                        await asyncio.sleep(0.15)
-                    except Exception:
-                        logging.exception(
-                            "Sales watcher: failed to send sale notification to %s",
-                            telegram_id,
-                        )
-
-                overflow = new_rows[INSTANT_SALE_BURST_LIMIT:]
-                if overflow:
-                    summary = summarize_sales_digest_items(
-                        overflow,
-                        shop_id=shop_id,
-                        period_start=now - timedelta(seconds=max(60, SALE_CHECK_INTERVAL_SECONDS)),
-                        period_end=now,
-                    )
-                    try:
-                        await bot.send_message(
-                            telegram_id,
-                            build_sales_digest_message(
-                                summary,
-                                lang=get_user_language(telegram_id),
-                                burst=True,
-                            ),
-                            reply_markup=main_menu_for_user(telegram_id),
-                        )
-                    except Exception:
-                        logging.exception(
-                            "Sales watcher: failed to send burst summary to %s",
-                            telegram_id,
-                        )
-
-            for item in cancel_rows[:10]:
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        build_cancel_message(
-                            item,
-                            shop_id=shop_id,
-                            lang=get_user_language(telegram_id),
-                        ),
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                    logging.info(
-                        "Cancel notification sent user=%s shop=%s order=%s status=%s",
-                        telegram_id,
-                        shop_id,
-                        _finance_order_id(item),
-                        _finance_status(item),
-                    )
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    logging.exception(
-                        "Sales watcher: failed to send cancel notification to %s",
-                        telegram_id,
-                    )
-
-            if len(cancel_rows) > 10:
-                lang = get_user_language(telegram_id)
-                extra = len(cancel_rows) - 10
-                text = (
-                    f"➕ Yana bekor qilingan buyurtmalar: <b>{extra}</b>\n"
-                    "Batafsil: <code>/balance</code>"
-                    if normalize_lang(lang) == "uz"
-                    else f"➕ Ещё отмен за эту проверку: <b>{extra}</b>\n"
-                    "Подробно: <code>/balance</code>"
-                )
-                try:
-                    await bot.send_message(
-                        telegram_id,
-                        text,
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except Exception:
-                    logging.exception(
-                        "Sales watcher: failed to send cancel overflow to %s",
-                        telegram_id,
-                    )
-
-            if sales_mode == "hourly":
-                await maybe_send_hourly_sales_digest(
-                    telegram_id,
-                    shop_id,
-                    now=now,
-                )
-
-        await asyncio.sleep(0.5)
 
 
 # --- Операционные уведомления: потери/брак и приёмка FBO ---
@@ -30050,7 +32237,9 @@ def build_loss_defect_notification(
                 )
         if len(changes) > len(shown):
             lines.extend(["", f"Yana o‘zgarishlar: <b>{len(changes) - len(shown)}</b>"])
-        lines.extend(["", "Barcha yig‘ma yo‘qotishlar: <code>/lost</code>"])
+        lines.extend(
+            ["", "Barcha yo‘qotishlar: <b>📦 Tovarlar → 🧭 Yo‘qolganlar</b>"]
+        )
         return "\n".join(lines)
 
     lines = [
@@ -30085,7 +32274,7 @@ def build_loss_defect_notification(
             )
     if len(changes) > len(shown):
         lines.extend(["", f"Ещё изменений: <b>{len(changes) - len(shown)}</b>"])
-    lines.extend(["", "Все накопительные потери: <code>/lost</code>"])
+    lines.extend(["", "Все потери: <b>📦 Товары → 🧭 Потерянные</b>"])
     return "\n".join(lines)
 
 
@@ -30766,7 +32955,7 @@ async def check_loss_defect_once() -> None:
             delivered = not changes
             if changes:
                 try:
-                    await bot.send_message(
+                    await send_bot_message(
                         telegram_id,
                         build_loss_defect_notification(
                             shop_id,
@@ -31068,7 +33257,7 @@ async def check_fbo_acceptance_once() -> None:
 
                     lang = get_user_language(telegram_id)
                     try:
-                        await bot.send_message(
+                        await send_bot_message(
                             telegram_id,
                             build_fbo_acceptance_notification(summary, lang=lang),
                             reply_markup=main_menu_for_user(telegram_id),
@@ -31111,7 +33300,7 @@ async def check_fbo_acceptance_once() -> None:
                                 char if char.isalnum() else "_"
                                 for char in str(summary.get("invoice_number") or summary.get("invoice_id") or "invoice")
                             )[:40]
-                            await bot.send_document(
+                            await send_bot_document(
                                 telegram_id,
                                 FSInputFile(
                                     str(pdf_path),
@@ -31134,13 +33323,13 @@ async def check_fbo_acceptance_once() -> None:
                                 if normalize_lang(lang) == "uz"
                                 else "\n\n⚠️ PDF не сформирован, но расхождение сохранено и требует проверки."
                             )
-                            await bot.send_message(
+                            await send_bot_message(
                                 telegram_id,
                                 text + fallback_note,
                                 reply_markup=main_menu_for_user(telegram_id),
                             )
                     else:
-                        await bot.send_message(
+                        await send_bot_message(
                             telegram_id,
                             text,
                             reply_markup=main_menu_for_user(telegram_id),
@@ -32530,6 +34719,7 @@ def build_cancel_message(
     )
 
 
+@schema_once
 def init_release_watch_tables() -> None:
     with db.connect() as conn:
         conn.execute(
@@ -32750,6 +34940,77 @@ def _enqueue_notification(
     return bool(cursor.rowcount)
 
 
+def _enqueue_system_message(
+    telegram_id: int,
+    event_key: str,
+    text: str,
+) -> bool:
+    clean_text = str(text or "").strip()
+    if not clean_text or len(clean_text) > 4000:
+        raise ValueError("System notification text must contain 1–4000 characters")
+    created = _enqueue_notification(
+        "system_message",
+        int(telegram_id),
+        0,
+        str(event_key),
+        {"text": clean_text},
+    )
+    if created:
+        return True
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM notification_outbox
+            WHERE event_type = 'system_message'
+              AND telegram_id = ?
+              AND shop_id = 0
+              AND event_key = ?
+              AND status IN ('pending', 'processing', 'sent')
+            LIMIT 1
+            """,
+            (int(telegram_id), str(event_key)),
+        ).fetchone()
+    return row is not None
+
+
+async def send_critical_client_message(
+    telegram_id: int,
+    text: str,
+    *,
+    event_key: str,
+    reply_markup: Any | None = None,
+) -> bool:
+    """Deliver account-changing notices now or persist them for retry."""
+
+    try:
+        await send_bot_message(
+            int(telegram_id),
+            text,
+            reply_markup=reply_markup or main_menu_for_user(telegram_id),
+        )
+        return True
+    except TelegramForbiddenError as error:
+        mark_telegram_delivery_blocked(int(telegram_id), error)
+        logging.info(
+            "Critical client notice paused user=%s event=%s reason=bot_blocked",
+            telegram_id,
+            event_key,
+        )
+        return False
+    except Exception as error:
+        queued = _enqueue_system_message(telegram_id, event_key, text)
+        logging.error(
+            "Critical client notice deferred user=%s event=%s queued=%s "
+            "error=%s",
+            telegram_id,
+            event_key,
+            queued,
+            type(error).__name__,
+        )
+        return bool(queued)
+
+
 def _pending_notifications(limit: int) -> list[dict[str, Any]]:
     now_text = _dt_to_db(_utc_now()) or ""
     with db.connect() as conn:
@@ -32783,7 +35044,11 @@ def _mark_notification_sent(notification_id: int) -> None:
         conn.commit()
 
 
-def _mark_notification_failed(notification_id: int, attempts: int, error: str) -> None:
+def _mark_notification_failed(
+    notification_id: int,
+    attempts: int,
+    error: str,
+) -> str:
     now = _utc_now()
     new_attempts = int(attempts) + 1
     if NOTIFICATION_MAX_ATTEMPTS > 0 and new_attempts >= NOTIFICATION_MAX_ATTEMPTS:
@@ -32805,12 +35070,13 @@ def _mark_notification_failed(notification_id: int, attempts: int, error: str) -
                 status,
                 new_attempts,
                 next_attempt,
-                str(error)[:1000],
+                redact_sensitive(str(error), limit=1000),
                 _dt_to_db(now) or "",
                 int(notification_id),
             ),
         )
         conn.commit()
+    return status
 
 
 
@@ -32884,6 +35150,69 @@ def build_sale_digest_message(
     return "\n".join(lines)
 
 
+def build_fbs_order_notification(
+    item: dict[str, Any],
+    *,
+    shop_id: int,
+    lang: str,
+) -> str:
+    order_id = escape(
+        str(
+            pick(
+                item,
+                "orderId",
+                "id",
+                "postingNumber",
+                "number",
+                default="—",
+            )
+        )
+    )
+    title = escape(
+        _short_text(
+            str(
+                pick(
+                    item,
+                    "productTitle",
+                    "title",
+                    "productName",
+                    default="—",
+                )
+            ),
+            120,
+        )
+    )
+    quantity = clean_num(
+        _num_from_value(
+            pick(
+                item,
+                "quantity",
+                "amount",
+                "count",
+                default=1,
+            )
+        )
+        or 0
+    )
+    if normalize_lang(lang) == "uz":
+        return (
+            "🔔 <b>Yangi FBS buyurtma</b>\n\n"
+            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+            f"🆔 Buyurtma: <code>{order_id}</code>\n"
+            f"📦 Tovar: <b>{title}</b>\n"
+            f"🔢 Soni: <b>{quantity}</b>\n\n"
+            "Tafsilotlar: <b>📍 Bugun → Buyurtmalar</b>."
+        )
+    return (
+        "🔔 <b>Новый FBS-заказ</b>\n\n"
+        f"🏪 Магазин: <code>{shop_id}</code>\n"
+        f"🆔 Заказ: <code>{order_id}</code>\n"
+        f"📦 Товар: <b>{title}</b>\n"
+        f"🔢 Количество: <b>{quantity}</b>\n\n"
+        "Подробности: <b>📍 Сегодня → Заказы</b>."
+    )
+
+
 def _single_order_payload(data: Any) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
@@ -32940,7 +35269,10 @@ async def _deliver_pending_notifications() -> None:
             event_type = str(row["event_type"])
             if not telegram_delivery_allowed(telegram_id):
                 continue
-            required_feature = None if event_type == "access_issue" else (
+            required_feature = None if event_type in {
+                "access_issue",
+                "system_message",
+            } else (
                 "sales_notifications"
                 if event_type in {"sale", "sale_digest"}
                 else "premium"
@@ -32979,6 +35311,12 @@ async def _deliver_pending_notifications() -> None:
                     lang=get_user_language(telegram_id),
                     telegram_id=telegram_id,
                 )
+            elif event_type == "system_message":
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError(
+                        "Outbox system notification must contain 1–4000 characters"
+                    )
             elif event_type in {"supply_reminder", "return_pickup_reminder"}:
                 text = str(payload.get("text") or "").strip()
                 if not text:
@@ -32989,7 +35327,13 @@ async def _deliver_pending_notifications() -> None:
                 item = payload.get("item")
                 if not isinstance(item, dict):
                     raise ValueError("Outbox payload has no finance item")
-                if event_type == "sale":
+                if event_type == "fbs_order":
+                    text = build_fbs_order_notification(
+                        item,
+                        shop_id=shop_id,
+                        lang=get_user_language(telegram_id),
+                    )
+                elif event_type == "sale":
                     text = build_new_sale_message(
                         item,
                         shop_id=shop_id,
@@ -33006,7 +35350,7 @@ async def _deliver_pending_notifications() -> None:
                 else:
                     raise ValueError(f"Unknown outbox event type: {event_type}")
 
-            await bot.send_message(
+            await send_bot_message(
                 telegram_id,
                 text,
                 reply_markup=main_menu_for_user(telegram_id),
@@ -33029,7 +35373,7 @@ async def _deliver_pending_notifications() -> None:
             )
             continue
         except Exception as exc:
-            _mark_notification_failed(
+            delivery_status = _mark_notification_failed(
                 notification_id,
                 int(row.get("attempts") or 0),
                 str(exc),
@@ -33039,6 +35383,24 @@ async def _deliver_pending_notifications() -> None:
                 notification_id,
                 row.get("telegram_id"),
             )
+            if delivery_status == "dead":
+                for owner_id in sorted(all_owner_ids()):
+                    try:
+                        await send_bot_message(
+                            owner_id,
+                            "🛑 <b>Уведомление перенесено в dead-letter</b>\n\n"
+                            f"ID: <code>{notification_id}</code>\n"
+                            f"Тип: <code>{escape(str(row.get('event_type') or ''))}</code>\n"
+                            f"Пользователь: <code>{int(row.get('telegram_id') or 0)}</code>\n\n"
+                            "Проверить и повторить: <code>/dead_letters</code>",
+                            reply_markup=admin_menu_for_user(owner_id),
+                        )
+                    except Exception:
+                        logging.exception(
+                            "Dead-letter alert failed owner=%s notification=%s",
+                            owner_id,
+                            notification_id,
+                        )
             # Telegram/network outage usually affects subsequent messages too.
             break
 
@@ -33238,174 +35600,6 @@ async def _load_cancel_status_rows(
     return rows
 
 
-async def check_new_sales_once() -> None:
-    for group in connected_watch_groups():
-        shop_id = int(group["shop_id"])
-        encrypted_token = group["uzum_token_encrypted"]
-        telegram_ids = [int(value) for value in group["telegram_ids"]]
-
-        try:
-            token = cipher.decrypt(encrypted_token)
-            client = _uzum_client_for_group(token, group)
-
-            state_by_user = {
-                telegram_id: _load_finance_watch_state(telegram_id, shop_id)
-                for telegram_id in telegram_ids
-            }
-            initialized_by_user = {
-                telegram_id: _watch_is_initialized(telegram_id, shop_id, "finance")
-                for telegram_id in telegram_ids
-            }
-            known_union: set[str] = set()
-            for state in state_by_user.values():
-                known_union.update(state.keys())
-            baseline_group = not any(initialized_by_user.values())
-
-            recent_rows = await _load_finance_watch_pages(
-                client,
-                shop_id,
-                known_identities=known_union,
-                baseline=baseline_group,
-            )
-            cancel_rows = await _load_cancel_status_rows(client, shop_id)
-
-            merged: dict[str, dict[str, Any]] = {}
-            for item in recent_rows + cancel_rows:
-                identity = finance_identity_key(item)
-                current = merged.get(identity)
-                if current is None:
-                    merged[identity] = item
-                    continue
-                current_score = (
-                    _finance_cancelled_qty(current),
-                    _finance_return_qty(current),
-                    str(_finance_status(current)),
-                )
-                item_score = (
-                    _finance_cancelled_qty(item),
-                    _finance_return_qty(item),
-                    str(_finance_status(item)),
-                )
-                if item_score > current_score:
-                    merged[identity] = item
-            rows = list(merged.values())
-
-        except Exception:
-            logging.exception(
-                "Release finance watcher failed shop=%s users=%s",
-                shop_id,
-                telegram_ids,
-            )
-            await asyncio.sleep(3)
-            continue
-
-        for telegram_id in telegram_ids:
-            previous = state_by_user.get(telegram_id, {})
-            initialized = initialized_by_user.get(telegram_id, False)
-
-            if not initialized:
-                _save_finance_watch_rows(telegram_id, shop_id, rows)
-                _set_watch_initialized(telegram_id, shop_id, "finance")
-                _sales_watch_initialized.add(telegram_id)
-                logging.info(
-                    "Sales watcher baseline user=%s shop=%s rows=%s",
-                    telegram_id,
-                    shop_id,
-                    len(rows),
-                )
-                continue
-
-            new_sales: list[dict[str, Any]] = []
-            for item in rows:
-                identity = finance_identity_key(item)
-                before = previous.get(identity)
-                net_qty = _finance_qty(item)
-                cancelled_qty = _finance_cancelled_qty(item)
-                status = _finance_status(item)
-
-                if before is None:
-                    if net_qty > 0:
-                        new_sales.append(item)
-                    if cancelled_qty > 0 or _has_cancel_event_status(status):
-                        _enqueue_notification(
-                            "cancel",
-                            telegram_id,
-                            shop_id,
-                            f"{identity}:cancel:{cancelled_qty:g}:{_status_upper(status)}",
-                            {"item": item, "cancel_qty": cancelled_qty},
-                        )
-                    continue
-
-                previous_cancelled = float(before.get("cancelled_qty") or 0)
-                if cancelled_qty > previous_cancelled:
-                    delta = cancelled_qty - previous_cancelled
-                    _enqueue_notification(
-                        "cancel",
-                        telegram_id,
-                        shop_id,
-                        f"{identity}:cancel:{cancelled_qty:g}:{_status_upper(status)}",
-                        {"item": item, "cancel_qty": delta},
-                    )
-                elif (
-                    _has_cancel_event_status(status)
-                    and not _has_cancel_event_status(before.get("status"))
-                ):
-                    # Do not invent a cancelled quantity for partial cancellation
-                    # when the API omitted it. The message will explicitly say that
-                    # the exact quantity was not supplied.
-                    fallback_qty = (
-                        _finance_original_qty(item)
-                        if _is_full_cancelled_status(status)
-                        else 0.0
-                    )
-                    _enqueue_notification(
-                        "cancel",
-                        telegram_id,
-                        shop_id,
-                        f"{identity}:cancel-status:{_status_upper(status)}",
-                        {"item": item, "cancel_qty": fallback_qty},
-                    )
-
-            if (
-                SALE_DIGEST_THRESHOLD > 0
-                and len(new_sales) > SALE_DIGEST_THRESHOLD
-            ):
-                digest_ids = sorted(finance_identity_key(item) for item in new_sales)
-                digest_hash = hashlib.sha256(
-                    "|".join(digest_ids).encode("utf-8")
-                ).hexdigest()[:32]
-                _enqueue_notification(
-                    "sale_digest",
-                    telegram_id,
-                    shop_id,
-                    f"digest:{digest_hash}",
-                    {"summary": _sale_digest_payload(new_sales)},
-                )
-                logging.info(
-                    "High-volume sale digest queued user=%s shop=%s rows=%s",
-                    telegram_id,
-                    shop_id,
-                    len(new_sales),
-                )
-            else:
-                for item in new_sales:
-                    identity = finance_identity_key(item)
-                    _enqueue_notification(
-                        "sale",
-                        telegram_id,
-                        shop_id,
-                        identity,
-                        {"item": item},
-                    )
-
-            # State is committed only after durable outbox rows were inserted.
-            # A crash before this point causes harmless deduplicated re-enqueueing.
-            _save_finance_watch_rows(telegram_id, shop_id, rows)
-            _sales_watch_initialized.add(telegram_id)
-
-        await asyncio.sleep(0.2)
-
-    await _deliver_pending_notifications()
 
 
 def _minimal_stock_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -33569,10 +35763,10 @@ async def check_low_stock_once() -> None:
                     f"Новых позиций: <b>{len(event_rows)}</b>\n\n"
                     + "\n\n".join(lines)
                     + more
-                    + f"\n\nПоказать все: <code>/lowstock {threshold}</code>"
+                    + "\n\nВсе позиции: <b>📦 Товары → 📦 Все остатки</b>"
                 )
                 try:
-                    await bot.send_message(
+                    await send_bot_message(
                         telegram_id,
                         text,
                         reply_markup=main_menu_for_user(telegram_id),
@@ -33648,10 +35842,10 @@ async def check_out_of_stock_once() -> None:
                     f"Новых позиций с остатком 0: <b>{len(event_rows)}</b>\n\n"
                     + "\n\n".join(lines)
                     + more
-                    + "\n\nПоказать остатки: <code>/stock</code>"
+                    + "\n\nОстатки: <b>📦 Товары → 📦 Все остатки</b>"
                 )
                 try:
-                    await bot.send_message(
+                    await send_bot_message(
                         telegram_id,
                         text,
                         reply_markup=main_menu_for_user(telegram_id),
@@ -33741,10 +35935,10 @@ async def check_stock_change_once() -> None:
                     "Уменьшился остаток товара.\n\n"
                     + "\n\n".join(lines)
                     + more
-                    + "\n\nПроверить остатки: <code>/stock</code>"
+                    + "\n\nПроверить: <b>📦 Товары → 📦 Все остатки</b>"
                 )
                 try:
-                    await bot.send_message(
+                    await send_bot_message(
                         telegram_id,
                         text,
                         reply_markup=main_menu_for_user(telegram_id),
@@ -33980,7 +36174,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r32-reviews-api-fix"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r34-audit-hardening"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -34639,6 +36833,11 @@ async def check_new_sales_once() -> None:
 
         now = _utc_now()
         for telegram_id in telegram_ids:
+            _save_dashboard_sales_cache(
+                telegram_id,
+                shop_id,
+                recent_rows,
+            )
             previous = state_by_user.get(telegram_id, {})
             initialized = initialized_by_user.get(telegram_id, False)
             sales_mode = get_sales_notification_mode(telegram_id)
@@ -34764,33 +36963,129 @@ async def check_new_sales_once() -> None:
     await _deliver_pending_notifications()
 
 
-_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
-
-
-def _spawn_background_task(coro: Any, name: str) -> asyncio.Task[Any]:
-    task = asyncio.create_task(coro, name=name)
-    _BACKGROUND_TASKS.add(task)
-
-    def _done(completed: asyncio.Task[Any]) -> None:
-        _BACKGROUND_TASKS.discard(completed)
-        if completed.cancelled():
-            return
+async def _notify_worker_failure(
+    name: str,
+    error: str,
+    restarts: int,
+) -> None:
+    if restarts not in {1, 3, 5, 10}:
+        return
+    for owner_id in sorted(all_owner_ids()):
         try:
-            error = completed.exception()
-        except asyncio.CancelledError:
-            return
-        if error is not None:
-            logging.error(
-                "Background task stopped unexpectedly name=%s",
-                completed.get_name(),
-                exc_info=(type(error), error, error.__traceback__),
+            await send_bot_message(
+                owner_id,
+                "🚨 <b>Фоновая задача перезапущена</b>\n\n"
+                f"Задача: <code>{escape(name)}</code>\n"
+                f"Перезапусков: <b>{restarts}</b>\n"
+                f"Ошибка: <code>{escape(redact_sensitive(error, limit=300))}</code>",
+                reply_markup=admin_menu_for_user(owner_id),
+            )
+        except Exception:
+            logging.exception(
+                "Worker failure alert delivery failed worker=%s owner=%s",
+                name,
+                owner_id,
             )
 
-    task.add_done_callback(_done)
-    return task
+
+async def _persist_worker_state_async(
+    name: str,
+    state: str,
+    details: dict[str, Any],
+) -> None:
+    try:
+        await asyncio.to_thread(
+            persist_worker_state,
+            db.connect,
+            name,
+            state,
+            details,
+        )
+    except Exception as error:
+        logging.error(
+            "Worker state persistence failed worker=%s state=%s error=%s",
+            name,
+            state,
+            type(error).__name__,
+        )
+
+
+def _worker_state_callback(
+    name: str,
+    state: str,
+    details: dict[str, Any],
+) -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        persist_worker_state(db.connect, name, state, details)
+        return
+    loop.create_task(
+        _persist_worker_state_async(name, state, details),
+        name=f"worker-state:{name}:{state}",
+    )
+    if state == "failed":
+        loop.create_task(
+                _notify_worker_failure(
+                    name,
+                    str(details.get("error") or "unknown"),
+                    int(details.get("restarts") or 0),
+                ),
+                name=f"worker-alert:{name}",
+        )
+
+
+_BACKGROUND_SUPERVISOR = BackgroundSupervisor(
+    state_callback=_worker_state_callback,
+    min_backoff=2.0,
+    max_backoff=300.0,
+)
+
+
+def _spawn_background_worker(
+    factory: Any,
+    name: str,
+) -> asyncio.Task[Any]:
+    return _BACKGROUND_SUPERVISOR.start(name, factory)
+
+
+def _record_release_install() -> None:
+    source_revision = (
+        os.getenv("SOURCE_REVISION", "").strip()
+        or os.getenv("GIT_COMMIT_SHA", "").strip()
+        or "local-build"
+    )
+    artifact_sha256 = os.getenv("RELEASE_ARTIFACT_SHA256", "").strip() or None
+    with db.connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO release_manifest (
+                release_version, source_revision, artifact_sha256, installed_at
+            ) VALUES (?, ?, ?, ?)
+            ON CONFLICT (release_version) DO UPDATE SET
+                source_revision = excluded.source_revision,
+                artifact_sha256 = COALESCE(
+                    excluded.artifact_sha256,
+                    release_manifest.artifact_sha256
+                )
+            """,
+            (
+                PREMIUM_RELEASE_VERSION,
+                source_revision[:200],
+                artifact_sha256,
+                _dt_to_db(_utc_now()) or "",
+            ),
+        )
+        conn.commit()
 
 
 async def main() -> None:
+    owners = all_owner_ids()
+    if not owners:
+        raise RuntimeError(
+            "No owner role configured. Set OWNER_IDS in BotHost before startup."
+        )
+    _record_release_install()
     logging.info(
         "PREMIUM_RELEASE_LOADED version=%s base=%s",
         PREMIUM_RELEASE_VERSION,
@@ -34840,26 +37135,30 @@ async def main() -> None:
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
     )
     logging.info(
-        "CONNECTION_CHOICE_R32_LOADED: api=True full_requires_personal_api=True "
+        "CONNECTION_CHOICE_R34_LOADED: api=True full_requires_personal_api=True "
         "manager_enabled=%s service_phone=%s manager_session=%s approval_required=True",
         STAFF_CONNECT_ENABLED,
         bool(FBO_SERVICE_PHONE),
         bool(fbo_cabinet_session_info().get("configured")),
     )
     logging.info(
-        "FBO_SLOT_BOOKING_R32_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
+        "FBO_SLOT_BOOKING_R34_LOADED: enabled=%s live=%s manager_session=%s interval=%ss",
         FBO_BOOKING_ENABLED,
         FBO_BOOKING_LIVE_ENABLED,
         bool(fbo_cabinet_session_info().get("configured")),
         FBO_SLOT_CHECK_INTERVAL_SECONDS,
     )
     logging.info(
-        "CABINET_REVIEWS_R32_LOADED: enabled=%s notifications=%s "
+        "CABINET_REVIEWS_R34_LOADED: enabled=%s notifications=%s "
         "manager_session=%s confirmation_required=True interval=%ss",
         CABINET_REVIEWS_ENABLED,
         REVIEW_NOTIFICATIONS,
         bool(fbo_cabinet_session_info().get("configured")),
         REVIEW_CHECK_INTERVAL_SECONDS,
+    )
+    logging.info(
+        "CLIENT_UI_R34_LOADED: Today, Products, Reviews and More + "
+        "priority review inbox + contextual reply variants"
     )
     logging.info("FBO_ACCEPTANCE_RECONCILIATION_LOADED: invoice/product totals + stale-zero guard")
     logging.info("SELLER_REPORTS_LOADED: daily PDF/Excel + loss/damage claim documents")
@@ -34886,24 +37185,40 @@ async def main() -> None:
     init_cabinet_review_tables()
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING_UPDATES)
 
-    # Loops have staggered initial sleeps inside their implementations.
-    _spawn_background_task(order_watch_loop(), "order_watch")
-    _spawn_background_task(low_stock_watch_loop(), "low_stock_watch")
-    _spawn_background_task(out_of_stock_watch_loop(), "out_of_stock_watch")
-    _spawn_background_task(sales_watch_loop(), "sales_watch")
+    # Each loop is supervised and restarted with bounded exponential backoff.
+    _spawn_background_worker(order_watch_loop, "order_watch")
+    _spawn_background_worker(low_stock_watch_loop, "low_stock_watch")
+    _spawn_background_worker(out_of_stock_watch_loop, "out_of_stock_watch")
+    _spawn_background_worker(sales_watch_loop, "sales_watch")
     if STOCK_CHANGE_NOTIFICATIONS:
-        _spawn_background_task(stock_change_watch_loop(), "stock_change_watch")
-    _spawn_background_task(loss_defect_watch_loop(), "loss_defect_watch")
-    _spawn_background_task(fbo_acceptance_watch_loop(), "fbo_acceptance_watch")
-    _spawn_background_task(logistics_reminder_watch_loop(), "logistics_reminder_watch")
+        _spawn_background_worker(stock_change_watch_loop, "stock_change_watch")
+    _spawn_background_worker(loss_defect_watch_loop, "loss_defect_watch")
+    _spawn_background_worker(fbo_acceptance_watch_loop, "fbo_acceptance_watch")
+    _spawn_background_worker(
+        logistics_reminder_watch_loop,
+        "logistics_reminder_watch",
+    )
     if FBO_BOOKING_ENABLED:
-        _spawn_background_task(fbo_slot_watch_loop(), "fbo_slot_watch")
-    _spawn_background_task(daily_report_loop(), "daily_report")
-    _spawn_background_task(trial_lifecycle_loop(), "demo_lifecycle")
+        _spawn_background_worker(fbo_slot_watch_loop, "fbo_slot_watch")
+    _spawn_background_worker(daily_report_loop, "daily_report")
+    _spawn_background_worker(trial_lifecycle_loop, "demo_lifecycle")
     if SUBSCRIPTION_REMINDERS:
-        _spawn_background_task(subscription_reminder_loop(), "subscription_reminder")
-    _spawn_background_task(reviews_watch_loop(), "reviews_watch")
-    await dp.start_polling(bot)
+        _spawn_background_worker(
+            subscription_reminder_loop,
+            "subscription_reminder",
+        )
+    _spawn_background_worker(reviews_watch_loop, "reviews_watch")
+    _spawn_background_worker(
+        broadcast_campaign_worker_loop,
+        "broadcast_campaign",
+    )
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await _BACKGROUND_SUPERVISOR.shutdown()
+        await UzumClient.aclose_shared_clients()
+        await UzumCabinetClient.aclose_shared_clients()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

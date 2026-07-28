@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
+import re
 import threading
+import time as monotonic_time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, time, timezone
-from typing import Any, Callable
+from typing import Any, Callable, ClassVar
 from urllib.parse import urlencode
+
+import httpx
 
 
 class CabinetApiError(RuntimeError):
@@ -129,6 +135,8 @@ class UzumCabinetClient:
     refresh. Passwords and one-time codes are never accepted by this class.
     """
 
+    _shared_clients: ClassVar[dict[int, httpx.AsyncClient]] = {}
+
     def __init__(
         self,
         access_token: str,
@@ -137,13 +145,21 @@ class UzumCabinetClient:
         base_url: str = "https://api-seller.uzum.uz/api",
         timeout_seconds: int = 25,
         token_saver: Callable[[str, str], None] | None = None,
+        audit_saver: Callable[..., None] | None = None,
     ) -> None:
         self.access_token = str(access_token or "").strip()
         self.refresh_token = str(refresh_token or "").strip()
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.timeout_seconds = max(5, min(60, int(timeout_seconds)))
         self.token_saver = token_saver
-        self._request_lock = threading.Lock()
+        self.audit_saver = audit_saver
+        # Refresh is serialized, ordinary reads are not.  In r33 one lock was
+        # held for the full network request and a single slow shop blocked
+        # reviews and slots for every other shop.
+        self._refresh_lock = threading.Lock()
+        self._async_refresh_lock: asyncio.Lock | None = None
+        self._async_read_semaphore: asyncio.Semaphore | None = None
+        self._async_write_semaphore: asyncio.Semaphore | None = None
 
     def _decode_json(self, raw: bytes) -> Any:
         if not raw:
@@ -248,24 +264,320 @@ class UzumCabinetClient:
             self.token_saver(access_token, refresh_token)
 
     def _request_sync(self, method: str, path: str, payload: Any | None = None) -> Any:
-        with self._request_lock:
-            if not self.access_token:
-                self._refresh_sync()
-            body = (
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                if payload is not None
-                else None
-            )
-            try:
-                return self._open(method, path, body=body)
-            except CabinetApiError as error:
-                if error.status != 401:
-                    raise
-            self._refresh_sync()
+        if not self.access_token:
+            with self._refresh_lock:
+                if not self.access_token:
+                    self._refresh_sync()
+        body = (
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if payload is not None
+            else None
+        )
+        token_used = self.access_token
+        try:
             return self._open(method, path, body=body)
+        except CabinetApiError as error:
+            if error.status != 401:
+                raise
+        with self._refresh_lock:
+            # Another request may already have rotated the shared session.
+            if self.access_token == token_used:
+                self._refresh_sync()
+        return self._open(method, path, body=body)
 
-    async def request(self, method: str, path: str, payload: Any | None = None) -> Any:
-        return await asyncio.to_thread(self._request_sync, method, path, payload)
+    def _async_lock(self) -> asyncio.Lock:
+        if self._async_refresh_lock is None:
+            self._async_refresh_lock = asyncio.Lock()
+        return self._async_refresh_lock
+
+    def _read_semaphore(self) -> asyncio.Semaphore:
+        if self._async_read_semaphore is None:
+            self._async_read_semaphore = asyncio.Semaphore(
+                max(
+                    1,
+                    min(
+                        50,
+                        int(
+                            os.getenv(
+                                "CABINET_READ_CONCURRENCY",
+                                "12",
+                            )
+                            or "12"
+                        ),
+                    ),
+                )
+            )
+        return self._async_read_semaphore
+
+    def _write_semaphore(self) -> asyncio.Semaphore:
+        if self._async_write_semaphore is None:
+            self._async_write_semaphore = asyncio.Semaphore(
+                max(
+                    1,
+                    min(
+                        5,
+                        int(
+                            os.getenv(
+                                "CABINET_WRITE_CONCURRENCY",
+                                "1",
+                            )
+                            or "1"
+                        ),
+                    ),
+                )
+            )
+        return self._async_write_semaphore
+
+    @staticmethod
+    def _operation_class(method: str, path: str) -> str:
+        endpoint = str(path or "").split("?", 1)[0].lower().rstrip("/")
+        if endpoint.endswith(("/reply/create", "/time-slot/set")):
+            return "write"
+        if str(method or "").upper() in {"PUT", "PATCH", "DELETE"}:
+            return "write"
+        return "read"
+
+    @staticmethod
+    def _shop_scope(path: str, payload: Any | None) -> int | None:
+        match = re.search(r"/shop/(\d+)(?:/|$)", str(path or ""))
+        if match:
+            return int(match.group(1))
+        if isinstance(payload, dict):
+            for key in ("shopId", "sellerId", "shop_id"):
+                value = payload.get(key)
+                if value is not None and str(value).isdigit():
+                    return int(value)
+            shop_ids = payload.get("shopIds")
+            if isinstance(shop_ids, (list, tuple)):
+                for value in shop_ids:
+                    if value is not None and str(value).isdigit():
+                        return int(value)
+        return None
+
+    @staticmethod
+    def _audit_endpoint(path: str) -> str:
+        clean = str(path or "").split("?", 1)[0][:240]
+        return re.sub(r"/\d{3,}(?=/|$)", "/:id", clean)
+
+    @classmethod
+    def _shared_client(cls) -> httpx.AsyncClient:
+        loop_key = id(asyncio.get_running_loop())
+        client = cls._shared_clients.get(loop_key)
+        if client is not None:
+            return client
+        timeout = httpx.Timeout(25.0, connect=10.0)
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        limits_type = getattr(httpx, "Limits", None)
+        if limits_type is not None:
+            kwargs["limits"] = limits_type(
+                max_connections=30,
+                max_keepalive_connections=15,
+                keepalive_expiry=30.0,
+            )
+        client = httpx.AsyncClient(**kwargs)
+        cls._shared_clients[loop_key] = client
+        return client
+
+    async def _open_async(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Any | None = None,
+        form: dict[str, Any] | None = None,
+        authenticated: bool = True,
+    ) -> Any:
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "Seller.pro.uz Cabinet Assistant",
+        }
+        if authenticated and self.access_token:
+            headers["Authorization"] = f"Bearer {self.access_token}"
+        try:
+            response = await self._shared_client().request(
+                method.upper(),
+                f"{self.base_url}{path}",
+                headers=headers,
+                json=payload if form is None else None,
+                data=form,
+                timeout=self.timeout_seconds,
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as error:
+            raise CabinetApiError(
+                0,
+                type(error).__name__,
+                code="network_error",
+                retryable=True,
+            ) from None
+        if response.status_code >= 400:
+            try:
+                raw = response.json()
+            except Exception:
+                raw = {}
+            message, code = _message_from_error_payload(raw)
+            for secret in (self.access_token, self.refresh_token):
+                if secret and len(secret) >= 6:
+                    message = message.replace(secret, "[redacted]")
+                    code = code.replace(secret, "[redacted]")
+            error_type = (
+                SlotUnavailableError
+                if _looks_like_slot_conflict(response.status_code, message, code)
+                else CabinetApiError
+            )
+            raise error_type(
+                int(response.status_code),
+                message,
+                code=code,
+                retryable=int(response.status_code) == 429
+                or int(response.status_code) >= 500,
+            )
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except Exception:
+            return {}
+
+    async def _refresh_async(self) -> None:
+        if not self.refresh_token:
+            raise CabinetApiError(
+                401,
+                "manager session requires reconnection",
+                code="refresh_token_missing",
+            )
+        try:
+            payload = await self._open_async(
+                "POST",
+                "/oauth/token",
+                form={
+                    "grant_type": "refresh_token",
+                    "refresh_token": self.refresh_token,
+                },
+                authenticated=False,
+            )
+        except CabinetApiError as error:
+            if error.status in {400, 401, 403}:
+                raise CabinetApiError(
+                    401,
+                    "manager session requires reconnection",
+                    code=error.code or "refresh_failed",
+                ) from None
+            raise
+        data = _unwrap_payload(payload)
+        if not isinstance(data, dict):
+            raise CabinetApiError(401, "invalid refresh response", code="refresh_invalid")
+        access_token = str(
+            data.get("access_token") or data.get("accessToken") or ""
+        ).strip()
+        refresh_token = str(
+            data.get("refresh_token")
+            or data.get("refreshToken")
+            or self.refresh_token
+            or ""
+        ).strip()
+        if not access_token:
+            raise CabinetApiError(
+                401,
+                "refresh response has no access token",
+                code="refresh_invalid",
+            )
+        self.access_token = access_token
+        self.refresh_token = refresh_token
+        if self.token_saver is not None:
+            self.token_saver(access_token, refresh_token)
+
+    async def _request_async(
+        self,
+        method: str,
+        path: str,
+        payload: Any | None,
+    ) -> Any:
+        if not self.access_token:
+            async with self._async_lock():
+                if not self.access_token:
+                    await self._refresh_async()
+        token_used = self.access_token
+        try:
+            return await self._open_async(method, path, payload=payload)
+        except CabinetApiError as error:
+            if error.status != 401:
+                raise
+        async with self._async_lock():
+            if self.access_token == token_used:
+                await self._refresh_async()
+        return await self._open_async(method, path, payload=payload)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        payload: Any | None = None,
+        *,
+        audit_shop_id: int | None = None,
+    ) -> Any:
+        operation_class = self._operation_class(method, path)
+        semaphore = (
+            self._write_semaphore()
+            if operation_class == "write"
+            else self._read_semaphore()
+        )
+        started = monotonic_time.monotonic()
+        status_code = 200
+        outcome = "ok"
+        try:
+            async with semaphore:
+                # Keep subclass-based deterministic tests and custom
+                # transports compatible; production uses pooled async HTTP.
+                if type(self)._open is not UzumCabinetClient._open:
+                    return await asyncio.to_thread(
+                        self._request_sync,
+                        method,
+                        path,
+                        payload,
+                    )
+                return await self._request_async(method, path, payload)
+        except CabinetApiError as error:
+            status_code = int(error.status)
+            outcome = "error"
+            raise
+        except Exception:
+            status_code = 0
+            outcome = "error"
+            raise
+        finally:
+            if self.audit_saver is not None:
+                try:
+                    await asyncio.to_thread(
+                        self.audit_saver,
+                        shop_id=(
+                            int(audit_shop_id)
+                            if audit_shop_id is not None
+                            else self._shop_scope(path, payload)
+                        ),
+                        method=str(method or "").upper(),
+                        endpoint=self._audit_endpoint(path),
+                        operation_class=operation_class,
+                        outcome=outcome,
+                        status_code=status_code,
+                        duration_ms=(
+                            monotonic_time.monotonic() - started
+                        )
+                        * 1000,
+                    )
+                except Exception:
+                    logging.exception(
+                        "Cabinet request audit failed endpoint=%s",
+                        self._audit_endpoint(path),
+                    )
+
+    @classmethod
+    async def aclose_shared_clients(cls) -> None:
+        clients = list(cls._shared_clients.values())
+        cls._shared_clients.clear()
+        for client in clients:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                await close()
 
     async def get_invoice(self, shop_id: int, invoice_id: int) -> dict[str, Any]:
         response = await self.request(

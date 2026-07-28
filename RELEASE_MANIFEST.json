@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "release_version": "2026.07.28-premium-r34-audit-hardening",
+  "built_at": "2026-07-28T12:40:14+05:00",
+  "source_revision": "tree-sha256:9012fb24dd71c9c9f336b06c74d20b76f22369b3fff50d9ffa2f21351de20e95",
+  "artifact_sha256": null,
+  "artifact_sha256_source": "SellerPro_r34_full_audit_fixes_UPDATE.zip.sha256",
+  "requirements_lock_sha256": "ef2c32364f8eaf3bbd88012e75e0ccf06132f4d4a1eabdb2be8afc64e73ed7e7",
+  "python": "3.11",
+  "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba",
+  "database_migrations": [
+    3401,
+    3402,
+    3403,
+    3404
+  ],
+  "validation": {
+    "unit_regression_integration_tests": 95,
+    "production_schema_upgrade": "passed",
+    "sqlite_integrity_check": "passed",
+    "backup_restore": "passed",
+    "import_smoke": "passed",
+    "load_smoke": "passed",
+    "architecture_guard": "passed",
+    "configuration_guard": "passed",
+    "release_context_guard": "passed",
+    "pyright_errors": 0,
+    "pip_check": "passed"
+  },
+  "safety_defaults": {
+    "fbo_live_booking": false,
+    "web_nonce_ttl_max_seconds": 60,
+    "container_user": "10001:10001",
+    "container_read_only_root": true
+  }
+}

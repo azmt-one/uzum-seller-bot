@@ -4,6 +4,8 @@ import json
 from html import escape
 from typing import Any
 
+from app.security import excel_safe_text
+
 STATUS_KEYS = ("status", "state", "productStatus", "skuStatus", "availability")
 
 
@@ -294,8 +296,10 @@ def excel_value(value: Any) -> str | int | float:
     if value is None or value == "—":
         return ""
     if isinstance(value, (int, float, str)):
-        return value
-    return json.dumps(value, ensure_ascii=False, default=str)
+        return excel_safe_text(value)
+    return excel_safe_text(
+        json.dumps(value, ensure_ascii=False, default=str)
+    )
 
 
 def to_number(value: Any) -> float | None:

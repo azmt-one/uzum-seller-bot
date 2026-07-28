@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 
 def now_iso() -> str:
@@ -22,9 +23,35 @@ class Database:
         self._init()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+        timeout_seconds = max(
+            1.0,
+            min(
+                60.0,
+                float(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000")) / 1000,
+            ),
+        )
+        conn = sqlite3.connect(self.path, timeout=timeout_seconds)
         conn.row_factory = sqlite3.Row
+        conn.execute(
+            f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}"
+        )
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @contextmanager
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Run a short atomic write with explicit commit/rollback semantics."""
+
+        connection = self.connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield connection
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def _init(self) -> None:
         with self.connect() as conn:
@@ -185,13 +212,38 @@ class TokenCipher:
                 "ENCRYPTION_KEY is empty. Generate it with: "
                 "python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
             )
-        self.fernet = Fernet(key.encode())
+        # The first key is active for writes; the remaining keys are read-only
+        # fallbacks used during rotation.  A single legacy ENCRYPTION_KEY keeps
+        # exactly the old storage format and requires no data migration.
+        values = [
+            item.strip()
+            for item in str(key).replace(";", ",").split(",")
+            if item.strip()
+        ]
+        if not values:
+            raise RuntimeError("No usable encryption keys were supplied")
+        self._fernets = [Fernet(item.encode()) for item in values]
+        self.fernet = MultiFernet(self._fernets)
+        self.active_version = 1
 
     def encrypt(self, token: str) -> str:
-        return self.fernet.encrypt(token.encode()).decode()
+        encrypted = self._fernets[0].encrypt(token.encode()).decode()
+        # Version the ciphertext only when a rotation key ring is configured.
+        # This keeps every existing one-key installation byte-compatible.
+        return f"k{self.active_version}:{encrypted}" if len(self._fernets) > 1 else encrypted
 
     def decrypt(self, encrypted_token: str) -> str:
-        return self.fernet.decrypt(encrypted_token.encode()).decode()
+        value = str(encrypted_token or "")
+        if value.startswith("k") and ":" in value:
+            prefix, candidate = value.split(":", 1)
+            if prefix[1:].isdigit():
+                value = candidate
+        try:
+            return self.fernet.decrypt(value.encode()).decode()
+        except InvalidToken:
+            # Preserve the original exception type expected by callers while
+            # avoiding inclusion of ciphertext in error messages.
+            raise InvalidToken("Encrypted value cannot be decrypted by the configured key ring") from None
 
 
 def extract_shop_id(shop: dict[str, Any]) -> int | None:
@@ -200,7 +252,7 @@ def extract_shop_id(shop: dict[str, Any]) -> int | None:
         if value is not None:
             try:
                 return int(value)
-            except Exception:
+            except (TypeError, ValueError):
                 pass
     for value in shop.values():
         if isinstance(value, dict):

@@ -12,6 +12,8 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from app.security import excel_safe_data
+
 
 NAVY = "4F4F4F"
 PURPLE = "5B6065"
@@ -372,6 +374,7 @@ def build_daily_finance_workbook(
     *,
     lang: str = "uz",
 ) -> Path:
+    payload = excel_safe_data(payload)
     path = _resolve_output(output, "sellerpro_daily_", ".xlsx")
     uz = str(lang).lower() == "uz"
     products = list(payload.get("products") or [])
@@ -1389,6 +1392,7 @@ def _build_legacy_compensation_workbook(
     kind: str,
     lang: str = "ru",
 ) -> Path:
+    rows = excel_safe_data(rows)
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
         raise ValueError("kind must be 'loss' or 'damage'")
@@ -1509,6 +1513,7 @@ def build_compensation_workbook(
 ) -> Path:
     """Create the plain loss/defect register used as a claim attachment."""
 
+    rows = excel_safe_data(rows)
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
         raise ValueError("kind must be 'loss' or 'damage'")
@@ -2274,6 +2279,7 @@ def build_daily_finance_workbook(
 ) -> Path:
     """Create a two-sheet daily workbook with plain labels and no charts."""
 
+    payload = excel_safe_data(payload)
     path = _resolve_output(output, "sellerpro_daily_", ".xlsx")
     uz = str(lang).lower() == "uz"
     accepted = dict(payload.get("accepted") or {})

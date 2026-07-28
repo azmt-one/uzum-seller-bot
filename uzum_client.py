@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Iterable
+import asyncio
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any, ClassVar, Iterable
 
 import httpx
 
@@ -8,8 +11,35 @@ import httpx
 class UzumApiError(Exception):
     """Raised when Uzum Seller API returns an error response."""
 
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        self.status = int(status)
+        self.retry_after = retry_after
+        safe = _sanitize_error_body(message)
+        super().__init__(f"Uzum API error {self.status}: {safe}")
+
+
+_SECRET = re.compile(
+    r"(?i)(token|secret|password|authorization|api[_-]?key)"
+    r"(\s*[:=]\s*)([^\s,;]+)"
+)
+
+
+def _sanitize_error_body(value: Any) -> str:
+    text = str(value or "")
+    text = _SECRET.sub(r"\1\2[redacted]", text)
+    return text[:700]
+
 
 class UzumClient:
+    _shared_clients: ClassVar[dict[int, httpx.AsyncClient]] = {}
+    _request_policy: ClassVar[Callable[..., Awaitable[Any]] | None] = None
+
     def __init__(
         self,
         token: str,
@@ -40,20 +70,84 @@ class UzumClient:
         return self
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        policy = type(self)._request_policy
+        if policy is not None:
+            return await policy(self, method, path, **kwargs)
+        return await self._request_transport(method, path, **kwargs)
+
+    async def _request_transport(
+        self,
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> Any:
         url = f"{self.base_url}{path}"
-        timeout = httpx.Timeout(30.0, connect=10.0)
-        async with httpx.AsyncClient(timeout=timeout) as client:
-            response = await client.request(method, url, headers=self.headers, **kwargs)
+        client = self._shared_client()
+        request_headers = dict(self.headers)
+        request_headers.update(dict(kwargs.pop("headers", {}) or {}))
+        response = await client.request(
+            method,
+            url,
+            headers=request_headers,
+            **kwargs,
+        )
         if response.status_code >= 400:
             try:
                 body = response.json()
             except Exception:
-                body = response.text[:1000]
-            raise UzumApiError(f"Uzum API error {response.status_code}: {body}")
+                body = response.text[:700]
+            retry_after: float | None = None
+            retry_value = response.headers.get("retry-after")
+            if retry_value:
+                try:
+                    retry_after = max(0.0, float(retry_value))
+                except (TypeError, ValueError):
+                    retry_after = None
+            raise UzumApiError(
+                int(response.status_code),
+                str(body),
+                retry_after=retry_after,
+            )
         content_type = response.headers.get("content-type", "")
         if "application/json" in content_type or response.text.startswith(("{", "[")):
             return response.json()
         return response.content
+
+    @classmethod
+    def configure_request_policy(
+        cls,
+        policy: Callable[..., Awaitable[Any]] | None,
+    ) -> None:
+        """Install the explicit process-wide scheduler without monkey-patching."""
+        cls._request_policy = policy
+
+    @classmethod
+    def _shared_client(cls) -> httpx.AsyncClient:
+        loop_key = id(asyncio.get_running_loop())
+        client = cls._shared_clients.get(loop_key)
+        if client is not None:
+            return client
+        timeout = httpx.Timeout(30.0, connect=10.0)
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        limits_type = getattr(httpx, "Limits", None)
+        if limits_type is not None:
+            kwargs["limits"] = limits_type(
+                max_connections=50,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            )
+        client = httpx.AsyncClient(**kwargs)
+        cls._shared_clients[loop_key] = client
+        return client
+
+    @classmethod
+    async def aclose_shared_clients(cls) -> None:
+        clients = list(cls._shared_clients.values())
+        cls._shared_clients.clear()
+        for client in clients:
+            close = getattr(client, "aclose", None)
+            if close is not None:
+                await close()
 
     async def get_shops(self) -> Any:
         return await self._request("GET", "/v1/shops")

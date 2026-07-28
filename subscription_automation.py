@@ -106,3 +106,4 @@ def build_reminder_draft(
         f"<b>Тарифы:</b>\n{plans_text}\n\n"
         "Для оплаты: /subscribe"
     )
+

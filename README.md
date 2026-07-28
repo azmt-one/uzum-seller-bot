@@ -1,94 +1,88 @@
-# Uzum Seller Assistant
+# Seller.pro.uz r34
 
-Telegram-бот для селлеров Uzum: продажи, баланс, остатки, уведомления, отчёты, подписки и юнит-экономика.
+Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
+stock, review replies, reports, notifications, subscriptions and operational
+control for multiple shops.
 
-## Релиз r12: финансы Uzum и напоминания
+## Client experience
 
-- себестоимость берётся только из документированного поля Uzum `purchasePrice`;
-- цена продажи, ручные значения и старый Excel не используются как замена отсутствующей себестоимости;
-- расходы Uzum загружаются из Finance API, а комиссия и логистика не вычитаются повторно;
-- чистая прибыль показывается только при 100% покрытии себестоимостью и доступных расходах; иначе результат явно помечен как неполный;
-- добавлены аудит ИКПУ/МХИК и сведения о платном хранении SKU;
-- раздел **«Все магазины»** объединяет продажи, себестоимость, расходы и результат по каждому магазину;
-- бот напоминает о слоте поставки FBO за 24 и 3 часа, а о платном хранении возврата — за 3, 2, 1 день и при его начале;
-- новые напоминания сохраняются в SQLite, не дублируются после перезапуска и отдельно отключаются в настройках;
-- управленческий PDF показывает налог, дополнительные расходы Uzum и честный итог по известным данным.
+The permanent menu has four clear destinations:
 
-В релиз также входят исправления стабильности и безопасности r11:
+- **📍 Сегодня** — revenue, known profit, unanswered reviews, critical stock
+  and current cancellations;
+- **📦 Товары** — stock, supply forecast, losses and product reports;
+- **⭐ Отзывы** — one prioritized review at a time, reply tone, alternate
+  suggestions, manual editing and explicit publication confirmation;
+- **☰ Ещё** — reports, supplies and slot search, subscription, help and
+  settings.
 
-- восстановлены команды `/products`, `/stock`, `/fbo`, `/fbs` и кнопка **«Все остатки»**;
-- все статические кнопки русского и узбекского меню имеют ровно один обработчик;
-- складские уведомления учитывают личные переключатели и порог каждого пользователя;
-- `/trial TELEGRAM_ID ДНИ` теперь добавляет дни к действующему trial, а не сокращает его;
-- `/backup_db` создаёт целостный SQLite-снимок вместе с данными WAL;
-- старые ручные значения себестоимости сохраняются в базе для совместимости, но больше не участвуют в расчётах;
-- один пользователь не может параллельно запустить несколько тяжёлых обработчиков, а общая конкурентность ограничена;
-- Docker-контекст исключает `.env`, базы, логи и другие локальные секреты;
-- обновлена библиотека шифрования и добавлены регрессионные тесты.
+Core client flows work through buttons. Slash commands remain supported only
+as compatibility shortcuts and for operational administration.
 
-## Управленческий PDF-отчёт
+## r34 safety and reliability
 
-Пользователи с полной подпиской могут открыть **📊 Отчёты → 📄 PDF-отчёт**
-или команду `/pdf_report` и выбрать период: сегодня, 7 или 30 дней. PDF содержит:
+- every generated report uses a private request-scoped directory and is
+  deleted after delivery;
+- FBS cursors and notification outbox survive restarts; the first r34 run
+  recovers only fresh orders inside a bounded lookback window;
+- background workers are supervised, restarted with backoff and exposed in
+  `/health`;
+- Uzum requests share connection pools and a fair per-token priority
+  scheduler with `Retry-After` handling;
+- roles are separated into owner, security, billing, operations and support;
+- critical payment and manager-access actions require a second one-time
+  confirmation and are written to an audit log;
+- API tokens support a `NEW,OLD` rotation key ring and are never included in
+  web payloads;
+- Excel exports neutralize formula injection;
+- broadcasts have separate RU and UZ bodies, a recipient preview, persistent
+  progress, retry state and explicit confirmation;
+- live FBO booking is disabled unless two independent safety switches are
+  deliberately set.
 
-- ключевые продажи и динамику;
-- прибыль с явным покрытием себестоимостью только из Uzum;
-- остатки, прогноз дефицита и план действий;
-- отмены, возвраты, новый и накопительный брак.
+The container uses an immutable base-image digest, a non-root user, an
+allowlisted build context, a read-only root filesystem and hash-locked Python
+dependencies.
 
-История нового брака ведётся ботом с момента установки этой версии. Docker-образ
-устанавливает Unicode-шрифт автоматически; при локальном запуске без DejaVu Sans
-можно указать путь к `.ttf` через `PDF_FONT_PATH`.
+## Install
 
-## Безопасный контроль подписок
+For BotHost or an existing r33 installation, follow
+`BOT_HOST_UPDATE_R34.md`. Keep the existing database at `/app/data/bot.db`,
+`ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
-Бот ежедневно проверяет `trial_until` и `subscription_until` в SQLite, создаёт
-черновики за 7, 3 и 1 день до окончания и после окончания доступа, затем
-присылает администраторам список действий. Черновики переживают перезапуск
-бота и не дублируются.
-
-- `/renewals` — обновить и открыть список действий;
-- `/reminder НОМЕР` — проверить конкретный черновик;
-- отправка клиенту выполняется только кнопкой **«Подтвердить и отправить»**;
-- без подтверждения автоматизация не пишет клиентам, не продлевает подписку и
-  не блокирует пользователя.
-
-Время ежедневной админ-сводки задаётся через
-`SUBSCRIPTION_ADMIN_DIGEST_HOUR_UZT` (по умолчанию 09:00, UTC+5), а окна —
-через `SUBSCRIPTION_REMINDER_DAYS=7,3,1`.
-
-## Запуск
-
-1. Заполните переменные окружения на BotHost или создайте `.env` по примеру `.env.example`.
-2. Установите зависимости:
+For a clean local validation:
 
 ```bash
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
+python qa/validate_config.py --schema config.schema.json --example .env.example
+python -m compileall -q .
+PYTHONPATH=qa/stubs:. python -m unittest discover -s qa -p "test_*.py" -v
+PYTHONPATH=. python qa/architecture_guard.py
+PYTHONPATH=. python qa/production_schema_smoke.py
+PYTHONPATH=. python qa/load_smoke.py
+PYTHONPATH=qa/stubs:. python qa/import_smoke.py
+python qa/verify_release_manifest.py
 ```
 
-3. Запустите:
+Start locally:
 
 ```bash
+cp .env.example .env
+# Fill the required secrets and owner ID.
 python main.py
 ```
 
-Для BotHost загрузите содержимое релизного ZIP целиком, сохраните существующие
-переменные окружения и постоянный каталог `/app/data`. Для полного поиска брака
-проверьте значения `LOSS_REPORT_FILTERS=ALL,ARCHIVE,DEFECTED` и
-`LOSS_REPORT_MAX_REQUESTS=60`. После запуска в журнале должна появиться строка:
-
-```text
-PREMIUM_RELEASE_LOADED version=2026.07.20-premium-r12-uzum-finance-reminders
-UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit
-LOGISTICS_REMINDERS_LOADED: FBO slots + return paid-storage deadlines
-```
-
-Проверка перед публикацией:
+Container start:
 
 ```bash
-python -m unittest -v test_subscription_automation.py test_uzum_finance.py test_release_regressions.py test_report_artifacts.py
+docker compose up --build -d
 ```
 
-## Важно
+Configuration is fully indexed in `config.schema.json` and explained in
+`CONFIGURATION.md`. Never commit `.env`, databases, logs, receipts, backups or
+seller credentials.
 
-Не храните в GitHub реальные токены, `.env`, `bot.db` и API-ключи продавцов.
+`RELEASE_MANIFEST.json` identifies the exact source tree and migrations.
+Deploy from one private, tagged repository and set `SOURCE_REVISION` plus
+`RELEASE_ARTIFACT_SHA256` in production so the database release record remains
+traceable.

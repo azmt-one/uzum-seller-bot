@@ -1,0 +1,128 @@
+# Seller.pro.uz r34 configuration
+
+`config.schema.json` is the machine-readable source of truth for every
+environment variable referenced by r34. `.env.example` contains every
+canonical setting with safe defaults and blank secret values.
+
+## Required production values
+
+| Variable | Purpose | Update rule |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | BotFather token | Keep the current value; rotate only after a suspected leak |
+| `DB_PATH` | Persistent SQLite file | Keep `/app/data/bot.db` on BotHost |
+| `ENCRYPTION_KEY` | Encrypts seller API tokens | Never replace during an ordinary update |
+| `OWNER_IDS` | Comma-separated owner Telegram IDs | Use the smallest possible owner set |
+
+`ENCRYPTION_KEYS=NEW,OLD` is used only for a planned rotation. Start with both
+keys, run `/rotate_encryption confirm`, verify every integration, then remove
+the old key. A database backup is mandatory before rotation.
+
+For cryptographic separation, r34 also accepts
+`SELLER_ENCRYPTION_KEYS`, `MANAGER_ENCRYPTION_KEYS` and
+`PROFILE_ENCRYPTION_KEYS`. Each falls back to `ENCRYPTION_KEYS`, so an ordinary
+upgrade remains fully compatible. To split one scope, set it to
+`NEW_SCOPE_KEY,OLD_SHARED_KEY`, run the rotation, verify that scope, and only
+then remove the shared fallback from that scope.
+
+## Staff roles
+
+| Variable | Access |
+|---|---|
+| `OWNER_IDS` | All actions, including roles and key rotation |
+| `SECURITY_IDS` | Users, blocking, roles, audit and health |
+| `BILLING_IDS` | Payments, subscription decisions and renewals |
+| `OPERATIONS_IDS` | Connections, broadcasts, integrations, health and metrics |
+| `SUPPORT_IDS` | Read-only users, connections, payments and health |
+
+Do not put one person into several groups unless their duties genuinely
+require it. Every role change and critical decision is audited.
+
+## Uzum request limits
+
+- `UZUM_API_MIN_INTERVAL_SECONDS=1.0` applies per API-token fingerprint.
+- `UZUM_API_MAX_CONCURRENT=8` caps total concurrent Seller API calls.
+- `UZUM_API_429_RETRIES=3` and the delay settings honor `Retry-After`.
+- `FBS_INITIAL_LOOKBACK_MINUTES=60` recovers fresh orders when the durable
+  watcher state is initialized without announcing older orders.
+
+Increase these values only after reviewing `/health`, `/product_metrics` and
+Uzum 429 rates. Background work has lower priority than an explicit client
+request.
+
+Manager-cabinet traffic uses separate limits:
+
+- `CABINET_READ_CONCURRENCY=12` allows independent review and slot reads;
+- `CABINET_WRITE_CONCURRENCY=1` serializes mutations such as review replies;
+- the refresh-token lock covers only token rotation, not ordinary requests;
+- every request is recorded without tokens in `cabinet_api_audit` and scoped
+  to the exact shop.
+
+## Full manager access
+
+`FBO_SERVICE_PHONE`, `FBO_CABINET_ACCESS_TOKEN` and
+`FBO_CABINET_REFRESH_TOKEN` belong only in the protected deployment
+environment. A client never sends a password, SMS code or session token.
+The two bootstrap token variables are cleared from the running process after
+their encrypted database copy is verified. Remove the plaintext variables from
+the BotHost service itself after the first successful start.
+
+Live booking remains off with:
+
+```text
+FBO_BOOKING_LIVE_ENABLED=0
+FBO_BOOKING_LIVE_ACK=
+```
+
+Enabling it requires both `FBO_BOOKING_LIVE_ENABLED=1` and the exact,
+deliberate acknowledgement:
+
+```text
+FBO_BOOKING_LIVE_ACK=R34-I-ACCEPT-LIVE-BOOKING-RISK
+```
+
+Do this only in a separately approved pilot. Review lookup and slot search do
+not require live booking.
+
+## Database and files
+
+- `SQLITE_BUSY_TIMEOUT_MS=10000` is applied to every connection.
+- `SQLITE_WAL=1` is recommended for BotHost.
+- mount `/app/data` as the only writable persistent path;
+- keep the container root filesystem read-only and `/tmp` as temporary
+  `tmpfs`;
+- reports and backups are created in private request directories with mode
+  `0700`; files use mode `0600` and are removed after delivery.
+
+## Health and release identity
+
+- `HEALTH_WORKER_MAX_AGE_SECONDS=300` is the maximum heartbeat age;
+- `HEALTH_REQUIRED_WORKERS` may narrow the required set only for an
+  intentionally disabled deployment profile;
+- `SOURCE_REVISION` must match `RELEASE_MANIFEST.json`;
+- `RELEASE_ARTIFACT_SHA256` must match the delivered archive `.sha256`.
+
+Docker health verifies SQLite integrity, migrations `3401`–`3404` and every
+required worker heartbeat. `/health` additionally shows outbox/dead-letter,
+Uzum queue depth, error rate and p95 timings. `/product_metrics` shows the
+onboarding funnel, first value, trial-to-paid, retention, feature use,
+notification outcomes and non-renewal reasons.
+
+## Compatibility aliases
+
+Legacy aliases listed in `config.schema.json` remain readable for old
+deployments, but only canonical variables should be set in a new service.
+Never set a canonical variable and its alias to different values. In
+particular use `TELEGRAM_BOT_TOKEN`, `DB_PATH`, `OWNER_IDS` and
+`FBO_SERVICE_PHONE`.
+
+Old `ADMIN_IDS` and `MANAGER_IDS` remain compatibility aliases for the limited
+`operations` role; they no longer grant billing, security or owner
+permissions.
+
+Validate configuration files without contacting Telegram or Uzum:
+
+```bash
+python qa/validate_config.py \
+  --schema config.schema.json \
+  --example .env.example
+```
