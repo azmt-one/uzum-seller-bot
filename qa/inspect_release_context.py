@@ -34,6 +34,14 @@ REQUIRED_TOOL_PINS = {
     "ruff==0.16.0",
     "pyright@1.1.411",
 }
+FORBIDDEN_BOTHOST_RUNTIME_NAMES = {
+    "package.json",
+}
+FORBIDDEN_BOTHOST_RUNTIME_SUFFIXES = {
+    ".cjs",
+    ".js",
+    ".mjs",
+}
 
 
 def docker_copy_sources(dockerfile: str) -> set[str]:
@@ -108,6 +116,21 @@ def main() -> None:
             (".db", ".sqlite", ".sqlite3", ".log")
         ):
             raise SystemExit(f"Forbidden release-context path: {path.name}")
+
+    runtime_markers = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in ROOT.rglob("*")
+        if path.is_file()
+        and (
+            path.name.lower() in FORBIDDEN_BOTHOST_RUNTIME_NAMES
+            or path.suffix.lower() in FORBIDDEN_BOTHOST_RUNTIME_SUFFIXES
+        )
+    )
+    if runtime_markers:
+        raise SystemExit(
+            "Node runtime marker can confuse BotHost entrypoint detection: "
+            + ", ".join(runtime_markers)
+        )
     print(
         f"release context ok: {len(sources)} allowlisted COPY sources, "
         f"{len(requirements)} locked requirements, "
