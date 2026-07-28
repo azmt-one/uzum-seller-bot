@@ -855,8 +855,10 @@ def build_seller_detail_pdf(
     """Render one detailed button report without flooding the Telegram chat."""
 
     normalized_kind = str(kind or "").strip().lower()
-    if normalized_kind not in {"expenses", "cancellations", "unit"}:
-        raise ValueError("kind must be expenses, cancellations or unit")
+    if normalized_kind not in {"expenses", "cancellations", "unit", "profit"}:
+        raise ValueError(
+            "kind must be expenses, cancellations, unit or profit"
+        )
 
     _register_fonts(regular_font_path, bold_font_path)
     output_path = Path(output)
@@ -878,6 +880,11 @@ def build_seller_detail_pdf(
             normalized_lang,
             "Юнит-экономика",
             "Unit iqtisodiyot",
+        ),
+        "profit": _t(
+            normalized_lang,
+            "Прибыль за 30 дней",
+            "30 kunlik foyda",
         ),
     }
     doc = SimpleDocTemplate(
@@ -1250,43 +1257,121 @@ def build_seller_detail_pdf(
         )
 
     else:
+        is_profit = normalized_kind == "profit"
         coverage = max(0.0, min(1.0, _num(summary.get("coverage"))))
         has_known_profit = (
             int(_num(summary.get("known_count"))) > 0
             or _num(summary.get("known_revenue")) > 0
         )
-        metrics = [
-            (
-                _t(normalized_lang, "Товаров в отчёте", "Hisobotdagi tovarlar"),
-                str(len(rows)),
-            ),
-            (
-                _t(normalized_lang, "Продано", "Sotilgan"),
-                _qty(summary.get("units")),
-            ),
-            (
-                _t(normalized_lang, "Выручка", "Tushum"),
-                _money(summary.get("revenue"), normalized_lang),
-            ),
-            (
-                _t(normalized_lang, "К выплате", "To‘lovga"),
-                _money(summary.get("payout"), normalized_lang),
-            ),
-            (
-                _t(normalized_lang, "Прибыль товаров после налога", "Soliqdan keyingi tovar foydasi"),
-                _money(summary.get("net_profit"), normalized_lang)
-                if has_known_profit
-                else "-",
-            ),
-            (
-                _t(normalized_lang, "Покрытие себестоимостью", "Tannarx qamrovi"),
-                f"{coverage * 100:.1f}%",
-            ),
-            (
-                _t(normalized_lang, "SKU без себестоимости", "Tannarxsiz SKU"),
-                str(int(_num(summary.get("missing_count")))),
-            ),
-        ]
+        business = dict(payload.get("business_profit") or {})
+        complete_profit = bool(business.get("complete"))
+        result_label = _t(
+            normalized_lang,
+            "Чистая прибыль"
+            if complete_profit
+            else "Результат по известным данным",
+            "Sof foyda"
+            if complete_profit
+            else "Ma’lum ma’lumotlar bo‘yicha natija",
+        )
+        if is_profit:
+            metrics = [
+                (
+                    _t(normalized_lang, "Продано", "Sotilgan"),
+                    _qty(summary.get("units")),
+                ),
+                (
+                    _t(normalized_lang, "Выручка", "Tushum"),
+                    _money(
+                        business.get("calculation_revenue"),
+                        normalized_lang,
+                    ),
+                ),
+                (
+                    _t(normalized_lang, "К выплате", "To‘lovga"),
+                    _money(
+                        business.get("calculation_payout"),
+                        normalized_lang,
+                    ),
+                ),
+                (
+                    result_label,
+                    _money(business.get("net_profit"), normalized_lang),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "Покрытие себестоимостью",
+                        "Tannarx qamrovi",
+                    ),
+                    f"{coverage * 100:.1f}%",
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "SKU без себестоимости",
+                        "Tannarxsiz SKU",
+                    ),
+                    str(int(_num(summary.get("missing_count")))),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "Товаров в отчёте",
+                        "Hisobotdagi tovarlar",
+                    ),
+                    str(len(rows)),
+                ),
+            ]
+        else:
+            metrics = [
+                (
+                    _t(
+                        normalized_lang,
+                        "Товаров в отчёте",
+                        "Hisobotdagi tovarlar",
+                    ),
+                    str(len(rows)),
+                ),
+                (
+                    _t(normalized_lang, "Продано", "Sotilgan"),
+                    _qty(summary.get("units")),
+                ),
+                (
+                    _t(normalized_lang, "Выручка", "Tushum"),
+                    _money(summary.get("revenue"), normalized_lang),
+                ),
+                (
+                    _t(normalized_lang, "К выплате", "To‘lovga"),
+                    _money(summary.get("payout"), normalized_lang),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "Прибыль товаров после налога",
+                        "Soliqdan keyingi tovar foydasi",
+                    ),
+                    _money(summary.get("net_profit"), normalized_lang)
+                    if has_known_profit
+                    else "-",
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "Покрытие себестоимостью",
+                        "Tannarx qamrovi",
+                    ),
+                    f"{coverage * 100:.1f}%",
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "SKU без себестоимости",
+                        "Tannarxsiz SKU",
+                    ),
+                    str(int(_num(summary.get("missing_count")))),
+                ),
+            ]
         story.append(
             _detail_metric_table(
                 metrics,
@@ -1294,6 +1379,131 @@ def build_seller_detail_pdf(
                 value_style=metric_value,
             )
         )
+        if is_profit:
+            bridge_rows: list[list[Any]] = [
+                [
+                    _paragraph(
+                        _t(normalized_lang, "Этап расчёта", "Hisob bosqichi"),
+                        small_center,
+                        bold=True,
+                    ),
+                    _paragraph(
+                        _t(normalized_lang, "Сумма", "Summa"),
+                        small_center,
+                        bold=True,
+                    ),
+                ]
+            ]
+            bridge_values = [
+                (
+                    _t(normalized_lang, "Выручка", "Tushum"),
+                    business.get("calculation_revenue"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "- Комиссия Uzum",
+                        "- Uzum komissiyasi",
+                    ),
+                    business.get("calculation_commission"),
+                ),
+                (
+                    _t(normalized_lang, "- Логистика", "- Logistika"),
+                    business.get("calculation_logistics"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "- Другие удержания внутри выплаты",
+                        "- To‘lov ichidagi boshqa ushlanmalar",
+                    ),
+                    business.get("other_payout_deductions"),
+                ),
+                (
+                    _t(normalized_lang, "= К выплате", "= To‘lovga"),
+                    business.get("calculation_payout"),
+                ),
+                (
+                    _t(normalized_lang, "- Себестоимость", "- Tannarx"),
+                    business.get("cost_total"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "= Прибыль до налога",
+                        "= Soliqdan oldingi foyda",
+                    ),
+                    business.get("known_profit"),
+                ),
+                (
+                    _t(normalized_lang, "- Налог", "- Soliq"),
+                    business.get("tax_expense"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "- Доп. расходы Uzum",
+                        "- Uzum qo‘shimcha xarajatlari",
+                    ),
+                    business.get("uzum_expense_deductions"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "+ Возвраты от Uzum",
+                        "+ Uzum qaytargan mablag‘",
+                    ),
+                    business.get("uzum_expense_refunds"),
+                ),
+                (
+                    _t(
+                        normalized_lang,
+                        "- Внешние расходы",
+                        "- Tashqi xarajatlar",
+                    ),
+                    business.get("external_expense_total"),
+                ),
+                (f"= {result_label}", business.get("net_profit")),
+            ]
+            if _num(business.get("payout_adjustment")) > 0.005:
+                bridge_values.insert(
+                    4,
+                    (
+                        _t(
+                            normalized_lang,
+                            "+ Корректировка выплаты Uzum",
+                            "+ Uzum to‘lov tuzatishi",
+                        ),
+                        business.get("payout_adjustment"),
+                    ),
+                )
+            for label, value in bridge_values:
+                bridge_rows.append(
+                    [
+                        _paragraph(label, small),
+                        _paragraph(
+                            _money(value, normalized_lang),
+                            small_right,
+                        ),
+                    ]
+                )
+            story.extend(
+                [
+                    Paragraph(
+                        _t(
+                            normalized_lang,
+                            "Как получился результат",
+                            "Natija qanday hisoblandi",
+                        ),
+                        section_style,
+                    ),
+                    _table(
+                        bridge_rows,
+                        [190 * mm, 80 * mm],
+                        total_row=True,
+                    ),
+                ]
+            )
         story.append(
             Paragraph(
                 _t(
@@ -1462,6 +1672,21 @@ def build_seller_detail_pdf(
             "va ROI soliqdan keyin, lekin umumiy Uzum va tashqi xarajatlarni "
             "taqsimlamasdan ko‘rsatiladi.",
         )
+        if is_profit:
+            note += _t(
+                normalized_lang,
+                " Общие расходы полностью учтены в итоговом расчёте выше, "
+                "но не распределены между отдельными товарами.",
+                " Umumiy xarajatlar yuqoridagi yakuniy hisobda to‘liq "
+                "hisobga olingan, lekin alohida tovarlarga taqsimlanmagan.",
+            )
+            if not bool(business.get("uzum_expenses_available", True)):
+                note += _t(
+                    normalized_lang,
+                    " Расходы Uzum временно недоступны, поэтому итог неполный.",
+                    " Uzum xarajatlari vaqtincha olinmadi, shuning uchun "
+                    "yakuniy natija to‘liq emas.",
+                )
         if not known_rows:
             note += _t(
                 normalized_lang,

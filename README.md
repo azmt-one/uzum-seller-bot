@@ -1,4 +1,4 @@
-# Seller.pro.uz r34
+# Seller.pro.uz r35
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -18,6 +18,18 @@ The permanent menu has four clear destinations:
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r35 report reliability
+
+- Cyrillic and Uzbek PDF fonts are bundled with the application, so reports
+  no longer depend on fonts installed by the hosting platform;
+- every generated PDF and Excel workbook is validated before Telegram
+  receives it;
+- the 30-day profit screen is a short chat summary plus a detailed PDF with
+  the calculation bridge and all products;
+- an unavailable optional loss section no longer aborts the full Excel
+  report;
+- duplicate text-button routes are rejected by the release tests.
 
 ## r34 safety and reliability
 
@@ -46,8 +58,8 @@ dependencies.
 
 ## Install
 
-For BotHost or an existing r33 installation, follow
-`BOT_HOST_UPDATE_R34.md`. Keep the existing database at `/app/data/bot.db`,
+For BotHost or an existing installation, follow
+`BOT_HOST_UPDATE_R35.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

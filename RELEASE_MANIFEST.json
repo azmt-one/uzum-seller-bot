@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.07.28-premium-r34-audit-hardening",
-  "built_at": "2026-07-28T15:56:19+05:00",
-  "source_revision": "tree-sha256:b153c92e400f273eca0298e23f05634856a4849674f290e9eabbd7712db16f0e",
+  "release_version": "2026.07.28-premium-r35-report-reliability",
+  "built_at": "2026-07-28T16:52:23+05:00",
+  "source_revision": "tree-sha256:1b674d9ac2ab202efd15b2ba8c251de365c46ca99a159cbfd7a13f491f26304c",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "23c9931dfbf812dc53bd650d7f25bda867fd0a5c66823f310740e053de113d38",
@@ -15,7 +15,11 @@
     3404
   ],
   "validation": {
-    "unit_regression_integration_tests": 95,
+    "unit_regression_integration_tests": 100,
+    "visual_pdf_pages": 73,
+    "visual_spreadsheet_sheets": 13,
+    "pdf_font_fallback": "passed",
+    "artifact_integrity_checks": "passed",
     "production_schema_upgrade": "passed",
     "sqlite_integrity_check": "passed",
     "backup_restore": "passed",
