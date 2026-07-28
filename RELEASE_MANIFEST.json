@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.07.28-premium-r35-report-reliability",
-  "built_at": "2026-07-28T16:52:23+05:00",
-  "source_revision": "tree-sha256:1b674d9ac2ab202efd15b2ba8c251de365c46ca99a159cbfd7a13f491f26304c",
+  "release_version": "2026.07.28-premium-r36-menu-categories",
+  "built_at": "2026-07-28T23:33:08+05:00",
+  "source_revision": "tree-sha256:28e9441f8732b86e14041730aa971311620d4fd14cfe67d6410d2aca337dc15c",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "23c9931dfbf812dc53bd650d7f25bda867fd0a5c66823f310740e053de113d38",

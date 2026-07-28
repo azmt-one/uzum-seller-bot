@@ -6347,81 +6347,81 @@ MAIN_MENU_UZ_ADMIN = ReplyKeyboardMarkup(
     input_field_placeholder="Avval do‘konni ulang",
 )
 
-# Главное меню после подключения: только ежедневные действия.
-# Редкие функции находятся внутри «Ещё», поэтому ни одна сводка не выглядит
-# обязательной стартовой кнопкой.
+# Главное меню после подключения: четыре устойчивые категории.
+# Отзывы, таймслоты, финансы и настройки находятся внутри «Ещё» и не
+# конкурируют с ежедневными разделами продаж, склада и отчётов.
 MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
-        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="☰ Ещё")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="📊 Отчёты"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Что хотите сделать?",
+    input_field_placeholder="Выберите раздел",
 )
 
 MAIN_MENU_RU_CONNECTED_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
-        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="☰ Ещё")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="📊 Отчёты"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Что хотите сделать?",
+    input_field_placeholder="Выберите раздел",
 )
 
 MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
-        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="☰ Yana")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="📊 Hisobotlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Nima qilmoqchisiz?",
+    input_field_placeholder="Bo‘limni tanlang",
 )
 
 MAIN_MENU_UZ_CONNECTED_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
-        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="☰ Yana")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="📊 Hisobotlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Nima qilmoqchisiz?",
+    input_field_placeholder="Bo‘limni tanlang",
 )
 
-# API-only connection: keep the missing cabinet capabilities visible as one
-# explicit upgrade entry instead of showing buttons that will fail at runtime.
+# API-only connection has the same stable root. Missing cabinet capabilities
+# are shown as explicit locked entries only after the user opens «Ещё».
 MAIN_MENU_RU_CONNECTED_API = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
-        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="☰ Ещё")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="📊 Отчёты"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Что хотите сделать?",
+    input_field_placeholder="Выберите раздел",
 )
 
 MAIN_MENU_RU_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Сегодня"), KeyboardButton(text="📦 Товары")],
-        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="☰ Ещё")],
+        [KeyboardButton(text="💰 Продажи"), KeyboardButton(text="📦 Склад")],
+        [KeyboardButton(text="📊 Отчёты"), KeyboardButton(text="☰ Ещё")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Что хотите сделать?",
+    input_field_placeholder="Выберите раздел",
 )
 
 MAIN_MENU_UZ_CONNECTED_API = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
-        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="☰ Yana")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="📊 Hisobotlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Nima qilmoqchisiz?",
+    input_field_placeholder="Bo‘limni tanlang",
 )
 
 MAIN_MENU_UZ_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📍 Bugun"), KeyboardButton(text="📦 Tovarlar")],
-        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="☰ Yana")],
+        [KeyboardButton(text="💰 Savdo"), KeyboardButton(text="📦 Ombor")],
+        [KeyboardButton(text="📊 Hisobotlar"), KeyboardButton(text="☰ Yana")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Nima qilmoqchisiz?",
+    input_field_placeholder="Bo‘limni tanlang",
 )
 
 # Бесплатное демо показывает три доступные функции и отдельно объясняет,
@@ -6538,22 +6538,24 @@ SALES_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📆 Вчера")],
         [KeyboardButton(text="🗓 Продажи 7 дней"), KeyboardButton(text="📅 Продажи 30 дней")],
-        [KeyboardButton(text="💰 Прибыль 30 дней"), KeyboardButton(text="✨ Ещё по продажам")],
+        [KeyboardButton(text="🛒 Заказы"), KeyboardButton(text="💰 Прибыль 30 дней")],
+        [KeyboardButton(text="✨ Ещё по продажам")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Выберите период продаж",
+    input_field_placeholder="Продажи и заказы",
 )
 
 SALES_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Bugun"), KeyboardButton(text="📆 Kecha")],
         [KeyboardButton(text="🗓 7 kunlik savdo"), KeyboardButton(text="📅 30 kunlik savdo")],
-        [KeyboardButton(text="💰 30 kunlik foyda"), KeyboardButton(text="✨ Yana savdo tahlili")],
+        [KeyboardButton(text="🛒 Buyurtmalar"), KeyboardButton(text="💰 30 kunlik foyda")],
+        [KeyboardButton(text="✨ Yana savdo tahlili")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Savdo davrini tanlang",
+    input_field_placeholder="Savdo va buyurtmalar",
 )
 
 SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
@@ -6646,9 +6648,9 @@ REPORT_MENU_UZ = ReplyKeyboardMarkup(
 
 MORE_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🧮 Финансы"), KeyboardButton(text="⚙️ Настройки")],
-        [KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
         [KeyboardButton(text="💎 Подписка")],
         [KeyboardButton(text="🏠 Главное")],
     ],
@@ -6658,9 +6660,33 @@ MORE_MENU_RU = ReplyKeyboardMarkup(
 
 MORE_MENU_RU_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="📊 Отчёты")],
-        [KeyboardButton(text="🧮 Финансы"), KeyboardButton(text="⚙️ Настройки")],
-        [KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="💎 Подписка"), KeyboardButton(text="👑 Админ")],
+        [KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Дополнительные разделы",
+)
+
+MORE_MENU_RU_API = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
+        [KeyboardButton(text="💎 Подписка")],
+        [KeyboardButton(text="🏠 Главное")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Дополнительные разделы",
+)
+
+MORE_MENU_RU_API_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
+        [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
+        [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
         [KeyboardButton(text="💎 Подписка"), KeyboardButton(text="👑 Админ")],
         [KeyboardButton(text="🏠 Главное")],
     ],
@@ -6670,9 +6696,9 @@ MORE_MENU_RU_ADMIN = ReplyKeyboardMarkup(
 
 MORE_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🧮 Moliya"), KeyboardButton(text="⚙️ Sozlamalar")],
-        [KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
+        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
         [KeyboardButton(text="💎 Obuna")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
@@ -6682,9 +6708,33 @@ MORE_MENU_UZ = ReplyKeyboardMarkup(
 
 MORE_MENU_UZ_ADMIN = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="📊 Hisobotlar")],
-        [KeyboardButton(text="🧮 Moliya"), KeyboardButton(text="⚙️ Sozlamalar")],
-        [KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
+        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="💎 Obuna"), KeyboardButton(text="👑 Admin")],
+        [KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Qo‘shimcha bo‘limlar",
+)
+
+MORE_MENU_UZ_API = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
+        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
+        [KeyboardButton(text="💎 Obuna")],
+        [KeyboardButton(text="🏠 Asosiy")],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Qo‘shimcha bo‘limlar",
+)
+
+MORE_MENU_UZ_API_ADMIN = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
+        [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
+        [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
         [KeyboardButton(text="💎 Obuna"), KeyboardButton(text="👑 Admin")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
@@ -7019,9 +7069,19 @@ def report_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 def more_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     lang = get_user_language(telegram_id)
     admin = is_admin(telegram_id)
+    connected = _user_has_uzum_connection(telegram_id)
+    manager_mode = (
+        default_connection_mode(int(telegram_id)) == CONNECTION_MODE_MANAGER
+        if telegram_id is not None and connected
+        else False
+    )
     if lang == "uz":
-        return MORE_MENU_UZ_ADMIN if admin else MORE_MENU_UZ
-    return MORE_MENU_RU_ADMIN if admin else MORE_MENU_RU
+        if manager_mode:
+            return MORE_MENU_UZ_ADMIN if admin else MORE_MENU_UZ
+        return MORE_MENU_UZ_API_ADMIN if admin else MORE_MENU_UZ_API
+    if manager_mode:
+        return MORE_MENU_RU_ADMIN if admin else MORE_MENU_RU
+    return MORE_MENU_RU_API_ADMIN if admin else MORE_MENU_RU_API
 
 
 def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
@@ -10045,12 +10105,13 @@ async def start(message: Message) -> None:
                     "Bot savdo va muhim o‘zgarishlarni o‘zi yuboradi.\n\n"
                     "<b>Asosiy bo‘limlar:</b>\n"
                     "💰 Savdo · 📦 Ombor\n"
+                    "📊 Hisobotlar · ☰ Yana\n\n"
                     + (
-                        "⭐ Sharhlar · 🗓 Taymslotlar\n"
+                        "Sharhlar va taymslotlar <b>☰ Yana</b> ichida."
                         if manager_mode
-                        else "🔒 Sharhlar va taymslotlar — to‘liq ulanishdan keyin\n"
+                        else "Sharhlar va taymslotlar <b>☰ Yana</b> ichida "
+                        "qulflangan — to‘liq ulanish kerak."
                     )
-                    + "Hisobotlar va sozlamalar — <b>☰ Yana</b> ichida."
                 )
             else:
                 text = (
@@ -10095,12 +10156,13 @@ async def start(message: Message) -> None:
                     "Бот сам присылает продажи и важные изменения.\n\n"
                     "<b>Основные разделы:</b>\n"
                     "💰 Продажи · 📦 Склад\n"
+                    "📊 Отчёты · ☰ Ещё\n\n"
                     + (
-                        "⭐ Отзывы · 🗓 Таймслоты\n"
+                        "Отзывы и таймслоты находятся внутри <b>☰ Ещё</b>."
                         if manager_mode
-                        else "🔒 Отзывы и таймслоты — после полного подключения\n"
+                        else "Отзывы и таймслоты внутри <b>☰ Ещё</b> "
+                        "показаны закрытыми — требуется полное подключение."
                     )
-                    + "Отчёты и настройки находятся внутри <b>☰ Ещё</b>."
                 )
             else:
                 text = (
@@ -16235,7 +16297,8 @@ async def dashboard(message: Message) -> None:
             f"• Примерная стоимость доступного остатка: <b>{_format_money(float(st['stock_value']))}</b>\n\n"
             "ℹ️ <i>Это сумма штук по всем SKU, а не количество карточек. "
             "Ожидающие товары, брак и потери сюда не входят.</i>\n\n"
-            "Подробнее: <b>💰 Продажи</b>, <b>📦 Склад</b> или <b>🚨 Важно сейчас</b>.",
+            "Подробнее: <b>💰 Продажи</b>, <b>📦 Склад</b>, "
+            "<b>📊 Отчёты</b> или <b>☰ Ещё</b>.",
             reply_markup=menu_for_message(message),
         )
     except Exception as e:
@@ -24494,7 +24557,7 @@ def _today_dashboard_text(telegram_id: int) -> str:
             f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
             f"Yangilangan: <b>{age}</b>\n"
             "* purchasePrice ma’lum bo‘lgan savdolar va soliq stavkasi bo‘yicha.\n"
-            "Aniq raqamlar uchun «📊 Savdoni yangilash»ni bosing."
+            "Aniq raqamlar uchun <b>💰 Savdo → 📊 Bugun</b> bo‘limini oching."
         )
     return (
         "📍 <b>Сегодня</b>\n\n"
@@ -24508,7 +24571,7 @@ def _today_dashboard_text(telegram_id: int) -> str:
         f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
         f"Обновлено: <b>{age}</b>\n"
         "* По продажам с известным purchasePrice и указанной ставкой налога.\n"
-        "Для точных цифр нажмите «📊 Обновить продажи»."
+        "Для точных цифр откройте <b>💰 Продажи → 📊 Сегодня</b>."
     )
 
 
@@ -24580,12 +24643,12 @@ async def button_sales_section_simple(message: Message) -> None:
     else:
         text = (
             "💰 <b>Savdo</b>\n\n"
-            "Savdo — qancha sotildi va qancha to‘lov bo‘ladi.\n"
+            "Bugungi, kechagi va davr bo‘yicha savdo hamda buyurtmalar shu yerda.\n"
             "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi.\n"
             "Unit iqtisodiyot qisqa xulosa va batafsil PDF faylini yuboradi."
             if lang == "uz"
             else "💰 <b>Продажи</b>\n\n"
-            "Продажи — сколько продано и сколько будет выплачено.\n"
+            "Здесь собраны продажи и заказы за сегодня, вчера и выбранные периоды.\n"
             "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
             "Юнит-экономика отправляет короткую сводку и подробный PDF."
         )
@@ -24613,11 +24676,13 @@ async def button_stock_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     text = (
-        "📦 <b>Tovarlar</b>\n\n"
+        "📦 <b>Ombor</b>\n\n"
+        "Qoldiq, yetkazish rejasi va ombordagi muammolar shu yerda.\n"
         "«Yo‘qolganlar» va «Brak» alohida oddiy Excel hisobotlarini beradi.\n"
         "«Pretenziyalar» rekvizitlar bilan tayyor PDF hujjatlarini yaratadi."
         if lang == "uz"
-        else "📦 <b>Товары</b>\n\n"
+        else "📦 <b>Склад</b>\n\n"
+        "Здесь собраны остатки, план поставки и складские проблемы.\n"
         "«Потерянные» и «Брак» дают отдельные простые Excel-отчёты.\n"
         "«Претензии» создают готовые PDF с вашими реквизитами."
     )
@@ -24644,12 +24709,14 @@ async def button_more_section(message: Message) -> None:
     if get_user_language(telegram_id) == "uz":
         text = (
             "☰ <b>Yana</b>\n\n"
-            "Yetkazib berish, hisobotlar, moliya va sozlamalar shu yerda."
+            "Sharhlar, muhim tekshiruvlar, yetkazib berish, moliya va "
+            "sozlamalar shu yerda."
         )
     else:
         text = (
             "☰ <b>Ещё</b>\n\n"
-            "Здесь находятся поставки, отчёты, финансы и настройки."
+            "Здесь находятся отзывы, важные проверки, поставки, финансы "
+            "и настройки."
         )
     await answer_message(message, text, reply_markup=more_menu_for_message(message))
 
@@ -25403,10 +25470,11 @@ async def button_help(message: Message) -> None:
             elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Qayerga bosish kerak?</b>\n\n"
-                    "📍 <b>Bugun</b> — asosiy ko‘rsatkichlar va muhim ishlar\n"
-                    "📦 <b>Tovarlar</b> — qoldiq, yo‘qotish va yetkazish rejasi\n"
-                    "⭐ <b>Sharhlar</b> — javob kutayotgan sharhlar\n"
-                    "☰ <b>Yana</b> — hisobotlar, moliya, yetkazish va sozlamalar\n\n"
+                    "💰 <b>Savdo</b> — savdo davrlari, buyurtmalar, foyda va tahlil\n"
+                    "📦 <b>Ombor</b> — qoldiq, yo‘qotish, brak va yetkazish rejasi\n"
+                    "📊 <b>Hisobotlar</b> — kunlik, PDF, Excel va avtohisobotlar\n"
+                    "☰ <b>Yana</b> — sharhlar, muhim tekshiruvlar, yetkazish, "
+                    "moliya va sozlamalar\n\n"
                     "Muammo bo‘lsa, pastdagi tugma orqali administratorga yozing."
                 )
             else:
@@ -25438,10 +25506,11 @@ async def button_help(message: Message) -> None:
             elif access_level in {"admin", "paid"}:
                 text = (
                     "ℹ️ <b>Куда нажимать?</b>\n\n"
-                    "📍 <b>Сегодня</b> — главные показатели и важные дела\n"
-                    "📦 <b>Товары</b> — остатки, потери и план поставки\n"
-                    "⭐ <b>Отзывы</b> — очередь отзывов без ответа\n"
-                    "☰ <b>Ещё</b> — отчёты, финансы, поставки и настройки\n\n"
+                    "💰 <b>Продажи</b> — периоды, заказы, прибыль и аналитика\n"
+                    "📦 <b>Склад</b> — остатки, потери, брак и план поставки\n"
+                    "📊 <b>Отчёты</b> — дневной, PDF, Excel и автоотчёты\n"
+                    "☰ <b>Ещё</b> — отзывы, важные проверки, поставки, "
+                    "финансы и настройки\n\n"
                     "Если что-то не получается, напишите администратору кнопкой ниже."
                 )
             else:
@@ -36270,7 +36339,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r35-report-reliability"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r36-menu-categories"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -37209,6 +37278,9 @@ async def main() -> None:
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
         "validated PDF/XLSX + detailed profit PDF"
+    )
+    logging.info(
+        "MENU_CATEGORIES_R36_LOADED: sales + stock + reports + more"
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")

@@ -581,11 +581,12 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r35-report-reliability"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r36-menu-categories"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
         self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)
+        self.assertIn("MENU_CATEGORIES_R36_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
@@ -642,29 +643,50 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("_send_cabinet_review_reply", callback)
         self.assertIn("verification_required", callback)
 
-    def test_client_main_menu_is_compact_and_nested(self) -> None:
+    def test_client_main_menu_has_four_business_categories(self) -> None:
         start = MAIN_SOURCE.index("MAIN_MENU_RU_CONNECTED =")
         end = MAIN_SOURCE.index("MAIN_MENU_RU_CONNECTED_ADMIN =", start)
         menu = MAIN_SOURCE[start:end]
         self.assertNotIn("Обзор магазина", menu)
         self.assertNotIn("Важно сейчас", menu)
-        self.assertNotIn("Отчёты", menu)
         self.assertNotIn("Настройки", menu)
+        self.assertNotIn("Отзывы", menu)
+        self.assertNotIn("Сегодня", menu)
+        self.assertNotIn("Товары", menu)
         self.assertEqual(menu.count("KeyboardButton("), 4)
         for label in (
-            "📍 Сегодня",
-            "📦 Товары",
-            "⭐ Отзывы",
+            "💰 Продажи",
+            "📦 Склад",
+            "📊 Отчёты",
             "☰ Ещё",
         ):
             self.assertIn(label, menu)
         self.assertNotIn("🗓 Таймслоты", menu)
+
         more_start = MAIN_SOURCE.index("MORE_MENU_RU =")
         more_end = MAIN_SOURCE.index("MORE_MENU_RU_ADMIN =", more_start)
         more_menu = MAIN_SOURCE[more_start:more_end]
+        self.assertIn("⭐ Отзывы", more_menu)
+        self.assertIn("🚨 Важно сейчас", more_menu)
         self.assertIn("🚚 Поставки", more_menu)
-        self.assertIn("📊 Отчёты", more_menu)
+        self.assertIn("🧮 Финансы", more_menu)
         self.assertIn("⚙️ Настройки", more_menu)
+        self.assertNotIn("📊 Отчёты", more_menu)
+        self.assertNotIn("👑 Админ", more_menu)
+
+        api_more_start = MAIN_SOURCE.index("MORE_MENU_RU_API =")
+        api_more_end = MAIN_SOURCE.index("MORE_MENU_RU_API_ADMIN =", api_more_start)
+        api_more_menu = MAIN_SOURCE[api_more_start:api_more_end]
+        self.assertIn("🔒 Отзывы", api_more_menu)
+        self.assertNotIn("⭐ Отзывы", api_more_menu)
+
+        selector = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("more_menu_for_user"),
+        )
+        self.assertIn("manager_mode", selector)
+        self.assertIn("MORE_MENU_RU_API", selector)
+        self.assertIn("MORE_MENU_UZ_API", selector)
 
     def test_clients_choose_api_or_full_manager_connection(self) -> None:
         choice = ast.get_source_segment(
@@ -1145,6 +1167,25 @@ class ReleaseTests(unittest.TestCase):
             if len(functions) > 1
         }
         self.assertEqual(duplicates, {})
+        for label, function_name in {
+            "💰 Продажи": "button_sales_section_simple",
+            "💰 Savdo": "button_sales_section_simple",
+            "📦 Склад": "button_stock_section_simple",
+            "📦 Ombor": "button_stock_section_simple",
+            "📊 Отчёты": "button_reports_section_simple",
+            "📊 Hisobotlar": "button_reports_section_simple",
+            "☰ Ещё": "button_more_section",
+            "☰ Yana": "button_more_section",
+            "⭐ Отзывы": "button_reviews",
+            "⭐ Sharhlar": "button_reviews",
+            "🔒 Отзывы": "manager_connection_button",
+            "🔒 Sharhlar": "manager_connection_button",
+            "🛒 Заказы": "button_today_orders",
+            "🛒 Buyurtmalar": "button_today_orders",
+            "🚨 Важно сейчас": "button_important_now",
+            "🚨 Hozir muhim": "button_important_now",
+        }.items():
+            self.assertEqual(owners.get(label), {function_name}, label)
 
     def test_optional_excel_loss_section_cannot_abort_report(self) -> None:
         source = ast.get_source_segment(
