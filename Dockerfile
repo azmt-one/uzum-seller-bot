@@ -18,7 +18,9 @@ RUN apt-get update \
 
 COPY --chown=sellerpro:sellerpro requirements.lock /app/requirements.lock
 RUN python -m pip install --no-cache-dir --require-hashes \
-    -r /app/requirements.lock
+    -r /app/requirements.lock \
+    && python -m pip uninstall --yes setuptools wheel \
+    && python -m pip check
 
 COPY --chown=sellerpro:sellerpro main.py db.py formatters.py /app/
 COPY --chown=sellerpro:sellerpro seller_pdf_report.py seller_reports.py /app/

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.07.28-premium-r34-audit-hardening",
   "built_at": "2026-07-28T14:04:48+05:00",
-  "source_revision": "tree-sha256:e2b417e835c06edcbd9a458cc49129998e0f8e5219c48d9f2eac13f959d50c53",
+  "source_revision": "tree-sha256:ff56708f28f46d0cac18dbb95dbdbdadd308046265a554dca61bd980fdcb6fac",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "23c9931dfbf812dc53bd650d7f25bda867fd0a5c66823f310740e053de113d38",
