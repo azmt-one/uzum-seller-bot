@@ -31,6 +31,38 @@ REVIEW_TEXT_KEYS = (
     "message",
     "description",
 )
+REVIEW_RATING_KEYS = (
+    "rating",
+    "stars",
+    "mark",
+    "grade",
+    "score",
+)
+REVIEW_ANSWER_KEYS = (
+    "answer",
+    "reply",
+    "sellerAnswer",
+    "sellerReply",
+    "response",
+    "commentAnswer",
+    "replyText",
+    "answerText",
+)
+REVIEW_ANSWER_FLAG_KEYS = (
+    "hasReply",
+    "hasAnswer",
+    "answered",
+    "isAnswered",
+    "replied",
+    "isReplied",
+    "sellerReplied",
+)
+REVIEW_ANSWER_STATUS_KEYS = (
+    "replyStatus",
+    "answerStatus",
+    "responseStatus",
+    "status",
+)
 REVIEW_LIST_KEYS = (
     "reviews",
     "feedbacks",
@@ -137,27 +169,153 @@ def review_reply_candidates(
     return [OFFICIAL_REVIEW_REPLY_PATH]
 
 
+def _meaningful(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().casefold() not in {"", "none", "null", "—", "-"}
+    if isinstance(value, dict):
+        return any(_meaningful(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_meaningful(item) for item in value)
+    return True
+
+
+def _first_present(value: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in value:
+            return value.get(key)
+    return None
+
+
 def _looks_like_review(value: Any) -> bool:
+    """Accept only real review rows, not pagination/summary/service objects.
+
+    The cabinet can return dictionaries which contain review-shaped keys with
+    null values. Previously one such object was enough for the whole list to be
+    accepted, producing phantom "Без ответа" rows with empty rating/date/text.
+    """
+
     if not isinstance(value, dict):
         return False
-    keys = {str(key) for key in value}
-    return bool(keys.intersection(REVIEW_ID_KEYS)) and bool(
-        keys.intersection(REVIEW_TEXT_KEYS)
-        or keys.intersection({"rating", "stars", "mark", "grade", "score"})
-    )
+
+    review_id = _first_present(value, REVIEW_ID_KEYS)
+    if not _meaningful(review_id):
+        return False
+
+    text = _first_present(value, REVIEW_TEXT_KEYS)
+    rating = _first_present(value, REVIEW_RATING_KEYS)
+    return _meaningful(text) or _meaningful(rating)
+
+
+def _answer_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        return "" if text.casefold() in {"", "none", "null", "—", "-"} else text
+    if isinstance(value, dict):
+        for key in (
+            "text",
+            "content",
+            "comment",
+            "message",
+            "description",
+            "answer",
+            "reply",
+            "value",
+        ):
+            text = _answer_text(value.get(key))
+            if text:
+                return text
+    if isinstance(value, list):
+        for item in value:
+            text = _answer_text(item)
+            if text:
+                return text
+    return ""
+
+
+def _has_seller_reply(value: dict[str, Any]) -> tuple[bool, str]:
+    for key in REVIEW_ANSWER_KEYS:
+        if key not in value:
+            continue
+        text = _answer_text(value.get(key))
+        if text:
+            return True, text
+
+    for key in REVIEW_ANSWER_FLAG_KEYS:
+        if key not in value:
+            continue
+        raw = value.get(key)
+        if raw is True or str(raw or "").strip().casefold() in {
+            "1",
+            "true",
+            "yes",
+            "answered",
+            "replied",
+            "with_reply",
+            "with-reply",
+        }:
+            return True, ""
+
+    answered_statuses = {
+        "answered",
+        "replied",
+        "with_reply",
+        "with-reply",
+        "reply_created",
+        "published",
+    }
+    for key in REVIEW_ANSWER_STATUS_KEYS:
+        if key not in value:
+            continue
+        status = str(value.get(key) or "").strip().casefold()
+        if status in answered_statuses:
+            return True, ""
+
+    return False, ""
+
+
+def _normalize_review_item(value: dict[str, Any]) -> dict[str, Any]:
+    """Expose cabinet reply state through fields consumed by main.py.
+
+    Different cabinet versions represent a seller answer as text, nested JSON,
+    a boolean flag or a status. main.py already understands sellerAnswer, so we
+    normalize all those variants here without coupling the UI to one API shape.
+    """
+
+    row = dict(value)
+    answered, answer_text = _has_seller_reply(row)
+    if answered:
+        current = _answer_text(row.get("sellerAnswer"))
+        row["sellerAnswer"] = current or answer_text or "answered"
+    return row
+
+
+def _clean_review_rows(value: list[Any]) -> list[dict[str, Any]]:
+    return [
+        _normalize_review_item(item)
+        for item in value
+        if isinstance(item, dict) and _looks_like_review(item)
+    ]
 
 
 def extract_review_items(payload: Any) -> tuple[list[dict[str, Any]], bool]:
-    """Return review rows and whether the response shape was recognized.
+    """Return real review rows and whether the response shape was recognized.
 
-    An explicitly empty ``reviews``/``content`` list is a valid response. A
-    random empty object is not, which lets callers safely probe read-only
-    candidate endpoints without treating an unrelated 200 response as success.
+    Explicitly empty review/content arrays remain valid responses. Non-review
+    dictionaries inside a recognized list are filtered instead of becoming
+    phantom unanswered reviews.
     """
 
     if isinstance(payload, list):
-        rows = [item for item in payload if isinstance(item, dict)]
-        return rows, not rows or any(_looks_like_review(item) for item in rows)
+        rows = _clean_review_rows(payload)
+        return rows, not payload or bool(rows)
     if not isinstance(payload, dict):
         return [], False
 
@@ -166,8 +324,8 @@ def extract_review_items(payload: Any) -> tuple[list[dict[str, Any]], bool]:
             continue
         value = payload.get(key)
         if isinstance(value, list):
-            rows = [item for item in value if isinstance(item, dict)]
-            if not rows or any(_looks_like_review(item) for item in rows):
+            rows = _clean_review_rows(value)
+            if not value or rows:
                 return rows, True
         elif isinstance(value, dict):
             rows, recognized = extract_review_items(value)
