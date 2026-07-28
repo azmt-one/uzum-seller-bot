@@ -1227,6 +1227,10 @@ FBS_ORDER_WATCH_PAGES = max(
     1,
     min(10, int(os.getenv("FBS_ORDER_WATCH_PAGES", "3") or "3")),
 )
+# Uzum /v2/fbs/orders rejects page sizes above 50 with
+# illegal-argument-001. Keep this limit code-owned so a deployment setting
+# cannot accidentally break every connected shop.
+FBS_ORDER_WATCH_PAGE_SIZE = 50
 FBS_INITIAL_LOOKBACK_MINUTES = max(
     0,
     min(
@@ -29215,7 +29219,7 @@ async def check_new_orders_once() -> None:
                     shop_id,
                     status="CREATED",
                     page=page,
-                    size=100,
+                    size=FBS_ORDER_WATCH_PAGE_SIZE,
                 )
                 page_items = [
                     item
@@ -29228,7 +29232,7 @@ async def check_new_orders_once() -> None:
                         continue
                     response_keys.add(key)
                     items.append(item)
-                if len(page_items) < 100:
+                if len(page_items) < FBS_ORDER_WATCH_PAGE_SIZE:
                     break
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
@@ -36339,7 +36343,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r36-menu-categories"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r37-fbs-order-watch"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -37281,6 +37285,10 @@ async def main() -> None:
     )
     logging.info(
         "MENU_CATEGORIES_R36_LOADED: sales + stock + reports + more"
+    )
+    logging.info(
+        "FBS_ORDER_WATCH_R37_LOADED: /v2/fbs/orders page size capped at %s",
+        FBS_ORDER_WATCH_PAGE_SIZE,
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
