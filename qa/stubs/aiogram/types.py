@@ -1,0 +1,45 @@
+from __future__ import annotations
+
+from typing import Any
+
+
+class _Simple:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.args = args
+        self.__dict__.update(kwargs)
+
+
+class CallbackQuery(_Simple):
+    async def answer(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class FSInputFile(_Simple):
+    pass
+
+
+class InlineKeyboardButton(_Simple):
+    pass
+
+
+class InlineKeyboardMarkup(_Simple):
+    pass
+
+
+class KeyboardButton(_Simple):
+    pass
+
+
+class Message(_Simple):
+    async def answer(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def answer_document(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    async def edit_text(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class ReplyKeyboardMarkup(_Simple):
+    pass

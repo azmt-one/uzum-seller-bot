@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import unittest
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from unittest.mock import patch
+
+from uzum_cabinet import (
+    CabinetApiError,
+    UzumCabinetClient,
+    filter_time_slots,
+    same_slot_time,
+)
+
+
+UZT = timezone(timedelta(hours=5))
+
+
+def _epoch_ms(value: datetime) -> int:
+    return int(value.timestamp() * 1000)
+
+
+class CaptureClient(UzumCabinetClient):
+    def __init__(self, response: Any) -> None:
+        super().__init__("access", "refresh")
+        self.response = response
+        self.calls: list[tuple[str, str, Any]] = []
+
+    async def request(self, method: str, path: str, payload: Any | None = None) -> Any:
+        self.calls.append((method, path, payload))
+        return self.response
+
+
+class RefreshClient(UzumCabinetClient):
+    def __init__(self, saver) -> None:
+        super().__init__("expired", "refresh-old", token_saver=saver)
+        self.calls: list[tuple[str, str]] = []
+
+    def _open(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        authenticated: bool = True,
+    ) -> Any:
+        self.calls.append((method, path))
+        if path == "/oauth/token":
+            return {
+                "access_token": "access-new",
+                "refresh_token": "refresh-new",
+            }
+        if self.access_token == "expired":
+            raise CabinetApiError(401, "expired", code="unauthorized")
+        return {"payload": {"id": 77}}
+
+
+class RejectedRefreshClient(RefreshClient):
+    def _open(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        content_type: str = "application/json",
+        authenticated: bool = True,
+    ) -> Any:
+        if path == "/oauth/token":
+            raise CabinetApiError(400, "invalid refresh", code="invalid_grant")
+        raise CabinetApiError(401, "expired", code="unauthorized")
+
+
+class AsyncProbeClient(UzumCabinetClient):
+    def __init__(self, audit_saver=None) -> None:
+        super().__init__(
+            "access",
+            "refresh",
+            audit_saver=audit_saver,
+        )
+        self.active_reads = 0
+        self.active_writes = 0
+        self.max_reads = 0
+        self.max_writes = 0
+
+    async def _open_async(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Any | None = None,
+        form: dict[str, Any] | None = None,
+        authenticated: bool = True,
+    ) -> Any:
+        operation = self._operation_class(method, path)
+        if operation == "write":
+            self.active_writes += 1
+            self.max_writes = max(self.max_writes, self.active_writes)
+        else:
+            self.active_reads += 1
+            self.max_reads = max(self.max_reads, self.active_reads)
+        try:
+            await asyncio.sleep(0.02)
+            return {"ok": True}
+        finally:
+            if operation == "write":
+                self.active_writes -= 1
+            else:
+                self.active_reads -= 1
+
+
+class CabinetClientTests(unittest.TestCase):
+    def test_filters_slots_in_tashkent_date_and_time(self) -> None:
+        slots = [
+            {
+                "timeFrom": _epoch_ms(datetime(2026, 7, 28, 4, 0, tzinfo=timezone.utc)),
+                "timeTo": _epoch_ms(datetime(2026, 7, 28, 5, 0, tzinfo=timezone.utc)),
+            },
+            {
+                "timeFrom": _epoch_ms(datetime(2026, 7, 28, 12, 0, tzinfo=timezone.utc)),
+                "timeTo": _epoch_ms(datetime(2026, 7, 28, 13, 0, tzinfo=timezone.utc)),
+            },
+        ]
+        matches = filter_time_slots(
+            slots,
+            date_from=date(2026, 7, 28),
+            date_to=date(2026, 7, 28),
+            time_from=time(8, 0),
+            time_to=time(12, 0),
+            local_tz=UZT,
+        )
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["timeFrom"], slots[0]["timeFrom"])
+
+    def test_slot_must_end_inside_selected_window(self) -> None:
+        crossing = {
+            "timeFrom": _epoch_ms(datetime(2026, 7, 28, 6, 30, tzinfo=timezone.utc)),
+            "timeTo": _epoch_ms(datetime(2026, 7, 28, 7, 30, tzinfo=timezone.utc)),
+        }
+        matches = filter_time_slots(
+            [crossing],
+            date_from=date(2026, 7, 28),
+            date_to=date(2026, 7, 28),
+            time_from=time(8, 0),
+            time_to=time(12, 0),
+            local_tz=UZT,
+        )
+        self.assertEqual(matches, [])
+
+    def test_get_slots_uses_current_batch_endpoint_and_exact_values(self) -> None:
+        response = {
+            "payload": {
+                "timeSlots": [
+                    {"timeFrom": 1785200400000, "timeTo": 1785204000000}
+                ]
+            }
+        }
+        client = CaptureClient(response)
+        slots = asyncio.run(
+            client.get_time_slots(5937, [12345], "FBO", 1785196800000)
+        )
+        self.assertEqual(slots, response["payload"]["timeSlots"])
+        self.assertEqual(
+            client.calls,
+            [
+                (
+                    "POST",
+                    "/seller/shop/5937/v2/invoice/time-slot/get",
+                    {
+                        "invoiceIds": [12345],
+                        "poolSource": "FBO",
+                        "timeFrom": 1785196800000,
+                    },
+                )
+            ],
+        )
+
+    def test_set_slot_sends_original_time_from(self) -> None:
+        client = CaptureClient({"success": True})
+        asyncio.run(
+            client.set_time_slot(
+                5937,
+                12345,
+                stock_id=88,
+                pool_source="FBO",
+                time_from="2026-07-28T09:00:00Z",
+            )
+        )
+        self.assertEqual(
+            client.calls[0][2],
+            {
+                "timeFrom": "2026-07-28T09:00:00Z",
+                "invoiceIds": [12345],
+                "stockId": 88,
+                "poolSource": "FBO",
+            },
+        )
+
+    def test_get_shops_uses_manager_cabinet_endpoint(self) -> None:
+        response = {"payload": [{"id": 5937, "title": "NOORZA"}]}
+        client = CaptureClient(response)
+        result = asyncio.run(client.get_shops())
+        self.assertEqual(result, response)
+        self.assertEqual(
+            client.calls,
+            [("GET", "/seller/shop/", None)],
+        )
+
+    def test_401_refreshes_once_and_persists_rotated_tokens(self) -> None:
+        saved: list[tuple[str, str]] = []
+        client = RefreshClient(lambda access, refresh: saved.append((access, refresh)))
+        result = asyncio.run(client.get_invoice(5937, 77))
+        self.assertEqual(result["id"], 77)
+        self.assertEqual(saved, [("access-new", "refresh-new")])
+        self.assertEqual(
+            client.calls,
+            [
+                ("GET", "/seller/shop/5937/invoice/77"),
+                ("POST", "/oauth/token"),
+                ("GET", "/seller/shop/5937/invoice/77"),
+            ],
+        )
+
+    def test_rejected_refresh_is_classified_as_reconnect_required(self) -> None:
+        client = RejectedRefreshClient(lambda access, refresh: None)
+        with self.assertRaises(CabinetApiError) as caught:
+            asyncio.run(client.get_invoice(5937, 77))
+        self.assertEqual(caught.exception.status, 401)
+        self.assertEqual(caught.exception.code, "invalid_grant")
+
+    def test_reads_are_concurrent_but_writes_are_serialized(self) -> None:
+        async def scenario() -> tuple[int, int]:
+            with patch.dict(
+                os.environ,
+                {
+                    "CABINET_READ_CONCURRENCY": "4",
+                    "CABINET_WRITE_CONCURRENCY": "1",
+                },
+                clear=False,
+            ):
+                client = AsyncProbeClient()
+                await asyncio.gather(
+                    *[
+                        client.request(
+                            "POST",
+                            f"/seller/product-reviews?page={index}",
+                            {"shopIds": [5900 + index]},
+                        )
+                        for index in range(4)
+                    ]
+                )
+                await asyncio.gather(
+                    *[
+                        client.request(
+                            "POST",
+                            "/seller/product-reviews/reply/create",
+                            [{"reviewId": str(index), "content": "Спасибо"}],
+                            audit_shop_id=5900 + index,
+                        )
+                        for index in range(4)
+                    ]
+                )
+                return client.max_reads, client.max_writes
+
+        max_reads, max_writes = asyncio.run(scenario())
+        self.assertGreater(max_reads, 1)
+        self.assertEqual(max_writes, 1)
+
+    def test_audit_records_sanitized_endpoint_and_exact_shop_scope(self) -> None:
+        audit_rows: list[dict[str, Any]] = []
+        client = AsyncProbeClient(
+            audit_saver=lambda **values: audit_rows.append(values)
+        )
+
+        asyncio.run(
+            client.request(
+                "POST",
+                "/seller/product-reviews/reply/create?debug=1",
+                [{"reviewId": "987654", "content": "Спасибо"}],
+                audit_shop_id=5937,
+            )
+        )
+
+        self.assertEqual(len(audit_rows), 1)
+        self.assertEqual(audit_rows[0]["shop_id"], 5937)
+        self.assertEqual(
+            audit_rows[0]["endpoint"],
+            "/seller/product-reviews/reply/create",
+        )
+        self.assertEqual(audit_rows[0]["operation_class"], "write")
+        self.assertEqual(audit_rows[0]["outcome"], "ok")
+
+    def test_shop_scope_recognizes_review_shop_ids_payload(self) -> None:
+        audit_rows: list[dict[str, Any]] = []
+        client = AsyncProbeClient(
+            audit_saver=lambda **values: audit_rows.append(values)
+        )
+        asyncio.run(
+            client.request(
+                "POST",
+                "/seller/product-reviews",
+                {"shopIds": [7364], "filter": "ALL"},
+            )
+        )
+        self.assertEqual(audit_rows[0]["shop_id"], 7364)
+
+    def test_same_slot_time_accepts_iso_and_epoch_equivalent(self) -> None:
+        iso = "2026-07-28T09:00:00Z"
+        epoch = _epoch_ms(datetime(2026, 7, 28, 9, 0, tzinfo=timezone.utc))
+        self.assertTrue(same_slot_time(iso, epoch))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
