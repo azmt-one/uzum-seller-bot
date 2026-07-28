@@ -4,8 +4,9 @@ import json
 import sqlite3
 import statistics
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any
 
 
 def utc_now_text() -> str:

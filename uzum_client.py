@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
-from typing import Any, ClassVar, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any, ClassVar
 
 import httpx
 
@@ -61,7 +61,7 @@ class UzumClient:
             "Accept-Language": "uz-UZ" if self.language == "uz" else "ru-RU",
         }
 
-    def set_language(self, language: str) -> "UzumClient":
+    def set_language(self, language: str) -> UzumClient:
         """Switch response localization without changing the API token."""
         self.language = "uz" if str(language or "").lower().startswith("uz") else "ru"
         self.headers["Accept-Language"] = (
@@ -94,7 +94,7 @@ class UzumClient:
         if response.status_code >= 400:
             try:
                 body = response.json()
-            except Exception:
+            except ValueError:
                 body = response.text[:700]
             retry_after: float | None = None
             retry_value = response.headers.get("retry-after")

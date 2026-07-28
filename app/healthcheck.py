@@ -6,7 +6,6 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-
 LATEST_MIGRATION = 3404
 DEFAULT_REQUIRED_WORKERS = {
     "order_watch",

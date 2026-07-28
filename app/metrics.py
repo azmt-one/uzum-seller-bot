@@ -7,7 +7,6 @@ from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Any
 
-
 _PATH_ID = re.compile(r"/(?:\d{3,}|[0-9a-f]{16,})(?=/|$)", re.IGNORECASE)
 
 

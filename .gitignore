@@ -1,5 +1,6 @@
 .env
 *.env
+!.env.example
 .venv/
 .deps/
 venv/
@@ -8,7 +9,17 @@ __pycache__/
 *.log
 *.xlsx
 *.db
+*.db-*
+*.sqlite
+*.sqlite3
 bot.db
 data/
+backup/
+backups/
+tmp/
+temp/
+*.zip
+*.tar
+*.tar.gz
 .idea/
 .vscode/

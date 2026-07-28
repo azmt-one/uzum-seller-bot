@@ -12,7 +12,6 @@ from typing import Any
 
 from .security import redact_sensitive
 
-
 TaskFactory = Callable[[], Awaitable[Any]]
 StateCallback = Callable[[str, str, dict[str, Any]], None]
 
@@ -139,7 +138,9 @@ class BackgroundSupervisor:
             except asyncio.CancelledError:
                 self._state(name, "stopped", restarts=restarts)
                 raise
-            except Exception as error:
+            # A supervisor is the final resilience boundary for arbitrary
+            # worker implementations; cancellation is handled separately.
+            except Exception as error:  # noqa: BLE001
                 restarts += 1
                 safe_error = redact_sensitive(
                     f"{type(error).__name__}: {error}",
