@@ -16,6 +16,7 @@ from pypdf import PdfReader
 import formatters
 import seller_pdf_report
 import seller_reports
+from app import pdf_support
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -580,14 +581,16 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r34-audit-hardening"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r35-report-reliability"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
+        self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
             ("uzum_expenses_report", "expenses"),
+            ("profit_report", "profit"),
         ):
             source = ast.get_source_segment(
                 MAIN_SOURCE,
@@ -776,8 +779,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("WHERE telegram_id = ? AND mode = 'manager'", helper)
 
     def test_detailed_button_pdfs_are_bilingual_and_complete(self) -> None:
-        regular = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-        bold = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+        regular, bold = pdf_support.resolve_pdf_font_paths(
+            app_dir=Path("/directory-that-does-not-exist"),
+            system_regular_fonts=(),
+            system_bold_fonts=(),
+        )
         self.assertTrue(regular.exists())
         self.assertTrue(bold.exists())
 
@@ -890,6 +896,55 @@ class ReleaseTests(unittest.TestCase):
                         },
                         "rows": unit_rows,
                     },
+                    "profit": {
+                        "shop_id": 12345,
+                        "generated_at": datetime(2026, 7, 25, 15, 30),
+                        "period_label": "26.06.2026 - 25.07.2026",
+                        "summary": {
+                            "units": 90,
+                            "revenue": sum(
+                                row["revenue"] for row in unit_rows
+                            ),
+                            "payout": sum(
+                                row["payout"] for row in unit_rows
+                            ),
+                            "net_profit": 1450000,
+                            "coverage": 1,
+                            "missing_count": 0,
+                            "known_count": len(unit_rows),
+                            "known_revenue": sum(
+                                row["known_revenue"] for row in unit_rows
+                            ),
+                        },
+                        "business_profit": {
+                            "complete": True,
+                            "calculation_revenue": sum(
+                                row["revenue"] for row in unit_rows
+                            ),
+                            "calculation_commission": sum(
+                                row["commission"] for row in unit_rows
+                            ),
+                            "calculation_logistics": sum(
+                                row["logistics"] for row in unit_rows
+                            ),
+                            "other_payout_deductions": 0,
+                            "payout_adjustment": 0,
+                            "calculation_payout": sum(
+                                row["payout"] for row in unit_rows
+                            ),
+                            "cost_total": sum(
+                                row["cost_total"] for row in unit_rows
+                            ),
+                            "known_profit": 1980000,
+                            "tax_expense": 360000,
+                            "uzum_expense_deductions": 120000,
+                            "uzum_expense_refunds": 0,
+                            "external_expense_total": 50000,
+                            "net_profit": 1450000,
+                            "uzum_expenses_available": True,
+                        },
+                        "rows": unit_rows,
+                    },
                 }
                 expected_titles = {
                     "expenses": "Расходы Uzum" if lang == "ru" else "Uzum xarajatlari",
@@ -899,6 +954,11 @@ class ReleaseTests(unittest.TestCase):
                         else "Bekor qilish va qaytarishlar"
                     ),
                     "unit": "Юнит-экономика" if lang == "ru" else "Unit iqtisodiyot",
+                    "profit": (
+                        "Прибыль за 30 дней"
+                        if lang == "ru"
+                        else "30 kunlik foyda"
+                    ),
                 }
                 last_title = (
                     "45. Очень длинное название товара"
@@ -923,10 +983,191 @@ class ReleaseTests(unittest.TestCase):
                     self.assertIn(expected_titles[kind], pdf_text)
                     if kind != "expenses":
                         self.assertIn(last_title, pdf_text)
+                    if kind == "profit":
+                        self.assertIn(
+                            "Как получился результат"
+                            if lang == "ru"
+                            else "Natija qanday hisoblandi",
+                            pdf_text,
+                        )
+
+    def test_bundled_pdf_fonts_work_without_system_fonts(self) -> None:
+        regular, bold = pdf_support.resolve_pdf_font_paths(
+            app_dir=Path("/directory-that-does-not-exist"),
+            system_regular_fonts=(),
+            system_bold_fonts=(),
+        )
+        self.assertEqual(regular.name, "DejaVuSans.ttf")
+        self.assertEqual(bold.name, "DejaVuSans-Bold.ttf")
+        self.assertTrue(regular.is_file())
+        self.assertTrue(bold.is_file())
+        self.assertGreater(regular.stat().st_size, 500_000)
+        self.assertGreater(bold.stat().st_size, 500_000)
+
+    def test_report_artifact_validators_reject_truncated_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            workbook_path = root / "valid.xlsx"
+            workbook = Workbook()
+            workbook.active["A1"] = "Seller.pro.uz"
+            workbook.save(workbook_path)
+            workbook.close()
+            self.assertEqual(
+                pdf_support.validate_xlsx_file(workbook_path),
+                workbook_path,
+            )
+
+            regular, bold = pdf_support.resolve_pdf_font_paths(
+                app_dir=root,
+                system_regular_fonts=(),
+                system_bold_fonts=(),
+            )
+            pdf_path = seller_pdf_report.build_seller_detail_pdf(
+                {
+                    "shop_id": 12345,
+                    "period_label": "30 дней",
+                    "summary": {
+                        "total": 1000,
+                        "booked_count": 1,
+                        "deductions": 1000,
+                        "refunds": 0,
+                    },
+                    "rows": [],
+                },
+                root / "valid.pdf",
+                kind="expenses",
+                lang="ru",
+                regular_font_path=regular,
+                bold_font_path=bold,
+            )
+            self.assertEqual(
+                pdf_support.validate_pdf_file(pdf_path),
+                pdf_path,
+            )
+
+            bad_pdf = root / "broken.pdf"
+            bad_pdf.write_bytes(b"%PDF-1.7\ntruncated")
+            with self.assertRaises(RuntimeError):
+                pdf_support.validate_pdf_file(bad_pdf)
+            bad_xlsx = root / "broken.xlsx"
+            bad_xlsx.write_bytes(b"not an Excel workbook")
+            with self.assertRaises(RuntimeError):
+                pdf_support.validate_xlsx_file(bad_xlsx)
+
+    def test_every_report_delivery_validates_artifact(self) -> None:
+        expectations = {
+            "send_stock_list": ("validate_pdf_file", "answer_document"),
+            "_send_compensation_register": (
+                "validate_xlsx_file",
+                "answer_document",
+            ),
+            "loss_claim_documents": (
+                "validate_xlsx_file",
+                "validate_pdf_file",
+                "answer_document",
+            ),
+            "export_products": ("validate_xlsx_file", "answer_document"),
+            "report_excel": ("validate_xlsx_file", "answer_document"),
+            "_build_seller_pdf_for_user": (
+                "validate_pdf_file",
+                "return filename",
+            ),
+            "_send_detail_pdf_document": (
+                "validate_pdf_file",
+                "answer_document",
+            ),
+            "sku_label_items_received": (
+                "validate_pdf_file",
+                "answer_document",
+            ),
+            "_send_daily_finance_report": (
+                "validate_xlsx_file",
+                "validate_pdf_file",
+                "answer_document",
+            ),
+            "check_fbo_acceptance_once": (
+                "validate_pdf_file",
+                "send_bot_document",
+            ),
+        }
+        for function_name, markers in expectations.items():
+            source = ast.get_source_segment(
+                MAIN_SOURCE,
+                _main_function(function_name),
+            )
+            for marker in markers:
+                self.assertIn(marker, source, function_name)
+
+    def test_message_labels_have_single_owner(self) -> None:
+        tree = ast.parse(MAIN_SOURCE)
+        owners: dict[str, set[str]] = {}
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if not (
+                    isinstance(decorator, ast.Call)
+                    and isinstance(decorator.func, ast.Attribute)
+                    and decorator.func.attr == "message"
+                    and decorator.args
+                ):
+                    continue
+                expression = decorator.args[0]
+                labels: list[str] = []
+                if (
+                    isinstance(expression, ast.Compare)
+                    and len(expression.comparators) == 1
+                    and isinstance(expression.comparators[0], ast.Constant)
+                    and isinstance(expression.comparators[0].value, str)
+                ):
+                    labels = [expression.comparators[0].value]
+                elif (
+                    isinstance(expression, ast.Call)
+                    and isinstance(expression.func, ast.Attribute)
+                    and expression.func.attr == "in_"
+                    and expression.args
+                    and isinstance(
+                        expression.args[0],
+                        (ast.Set, ast.Tuple, ast.List),
+                    )
+                ):
+                    labels = [
+                        item.value
+                        for item in expression.args[0].elts
+                        if isinstance(item, ast.Constant)
+                        and isinstance(item.value, str)
+                    ]
+                for label in labels:
+                    owners.setdefault(label, set()).add(node.name)
+        duplicates = {
+            label: sorted(functions)
+            for label, functions in owners.items()
+            if len(functions) > 1
+        }
+        self.assertEqual(duplicates, {})
+
+    def test_optional_excel_loss_section_cannot_abort_report(self) -> None:
+        source = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("_build_full_excel_report"),
+        )
+        self.assertIn(
+            "Excel report: cumulative loss section unavailable",
+            source,
+        )
+        self.assertIn("loss_data_available = False", source)
+        self.assertIn("lost_rows = []", source)
+        self.assertIn(
+            "Остальные листы отчёта сформированы",
+            source,
+        )
 
     def test_detail_pdf_keeps_unknown_costs_and_refunds_honest(self) -> None:
-        regular = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-        bold = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+        regular, bold = pdf_support.resolve_pdf_font_paths(
+            app_dir=Path("/missing"),
+            system_regular_fonts=(),
+            system_bold_fonts=(),
+        )
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             expenses = seller_pdf_report.build_seller_detail_pdf(

@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from formatters import flatten_sku_rows
+from app.pdf_support import resolve_pdf_font_paths
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
 from seller_reports import (
     build_claim_pdf,
@@ -279,7 +280,73 @@ def _detail_payloads(lang: str) -> dict[str, dict]:
                 "net_profit": sum(item["net_profit"] for item in unit_rows),
                 "coverage": 1,
                 "missing_count": 0,
+                "known_count": len(unit_rows),
                 "known_revenue": sum(item["known_revenue"] for item in unit_rows),
+            },
+            "rows": unit_rows,
+        },
+        "profit": {
+            "shop_id": 12345,
+            "generated_at": datetime(2026, 7, 25, 15, 30),
+            "period_label": "26.06.2026 - 25.07.2026",
+            "summary": {
+                "units": sum(item["qty"] for item in unit_rows),
+                "revenue": sum(item["revenue"] for item in unit_rows),
+                "payout": sum(item["payout"] for item in unit_rows),
+                "net_profit": (
+                    sum(item["payout"] for item in unit_rows)
+                    - sum(item["cost_total"] for item in unit_rows)
+                    - sum(
+                        item["known_tax_expense"] for item in unit_rows
+                    )
+                    - 70000
+                ),
+                "coverage": 1,
+                "missing_count": 0,
+                "known_count": len(unit_rows),
+                "known_revenue": sum(
+                    item["known_revenue"] for item in unit_rows
+                ),
+            },
+            "business_profit": {
+                "complete": True,
+                "calculation_revenue": sum(
+                    item["revenue"] for item in unit_rows
+                ),
+                "calculation_commission": sum(
+                    item["commission"] for item in unit_rows
+                ),
+                "calculation_logistics": sum(
+                    item["logistics"] for item in unit_rows
+                ),
+                "other_payout_deductions": 0,
+                "payout_adjustment": 0,
+                "calculation_payout": sum(
+                    item["payout"] for item in unit_rows
+                ),
+                "cost_total": sum(
+                    item["cost_total"] for item in unit_rows
+                ),
+                "known_profit": (
+                    sum(item["payout"] for item in unit_rows)
+                    - sum(item["cost_total"] for item in unit_rows)
+                ),
+                "tax_expense": sum(
+                    item["known_tax_expense"] for item in unit_rows
+                ),
+                "uzum_expense_deductions": 25000,
+                "uzum_expense_refunds": 5000,
+                "external_expense_total": 50000,
+                "net_profit": (
+                    sum(item["payout"] for item in unit_rows)
+                    - sum(item["cost_total"] for item in unit_rows)
+                    - sum(
+                        item["known_tax_expense"] for item in unit_rows
+                    )
+                    - 25000
+                    + 5000
+                    - 50000
+                ),
             },
             "rows": unit_rows,
         },
@@ -296,8 +363,11 @@ def generate(target: Path) -> list[Path]:
         "bank_account": "20208000900000000001",
         "mfo": "00443",
     }
-    regular = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
-    bold = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+    regular, bold = resolve_pdf_font_paths(
+        app_dir=target / "empty-app-directory",
+        system_regular_fonts=(),
+        system_bold_fonts=(),
+    )
 
     outputs.append(_build_full_workbook(target / "full_ru.xlsx"))
     for lang in ("ru", "uz"):
@@ -380,6 +450,14 @@ def generate(target: Path) -> list[Path]:
                     details["unit"],
                     target / f"unit_{lang}.pdf",
                     kind="unit",
+                    lang=lang,
+                    regular_font_path=regular,
+                    bold_font_path=bold,
+                ),
+                build_seller_detail_pdf(
+                    details["profit"],
+                    target / f"profit_{lang}.pdf",
+                    kind="profit",
                     lang=lang,
                     regular_font_path=regular,
                     bold_font_path=bold,

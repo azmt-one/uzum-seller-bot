@@ -61,7 +61,7 @@ with sqlite3.connect(database_path) as legacy_connection:
 import main  # noqa: E402
 
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.07.28-premium-r34-audit-hardening"
+assert main.PREMIUM_RELEASE_VERSION == "2026.07.28-premium-r35-report-reliability"
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
 with main.db.connect() as connection:
     fbo_columns = {

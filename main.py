@@ -104,6 +104,11 @@ from app.artifacts import (
 )
 from app.metrics import ApiMetrics
 from app.observability import BackgroundSupervisor, persist_worker_state
+from app.pdf_support import (
+    resolve_pdf_font_paths,
+    validate_pdf_file,
+    validate_xlsx_file,
+)
 from app.release_r34 import (
     apply_release_migrations,
     consume_confirmation,
@@ -11263,6 +11268,7 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
             lang=lang,
             generated_at=datetime.now(UZT),
         )
+        validate_pdf_file(pdf_path)
 
         if lang == "uz":
             caption = (
@@ -12832,6 +12838,7 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 kind=kind,
                 lang=lang,
             )
+            validate_xlsx_file(output)
             enforce_private_file(output)
             caption = (
                 f"✅ {label.capitalize()}: {summary['quantity']} dona. "
@@ -12996,6 +13003,10 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                     seller_details=seller_details,
                     lang=lang,
                 )
+            if extension == "xlsx":
+                validate_xlsx_file(path)
+            else:
+                validate_pdf_file(path)
             paths.append(Path(path))
             enforce_private_file(path)
 
@@ -22314,6 +22325,7 @@ async def export_products(message: Message) -> None:
                 rows,
                 filename,
             )
+            validate_xlsx_file(filename)
             enforce_private_file(filename)
             await answer_message(message, 
                 f"✅ Экспортировано SKU-остатков: {len(rows)}",
@@ -22838,8 +22850,25 @@ async def _build_full_excel_report(
                 "reorder_date": plan_item.get("reorder_date"),
                 "avg_daily": float(plan_item.get("avg_daily") or 0),
             })
-    loss_raw, unavailable_loss_filters = await _load_all_time_loss_rows(client, shop_id)
-    _, lost_rows = _build_stock_report_rows(loss_raw, finance_by_period.get("7d", []))
+    loss_data_available = True
+    try:
+        loss_raw, unavailable_loss_filters = await _load_all_time_loss_rows(
+            client,
+            shop_id,
+        )
+        _, lost_rows = _build_stock_report_rows(
+            loss_raw,
+            finance_by_period.get("7d", []),
+        )
+    except Exception:
+        loss_data_available = False
+        logging.exception(
+            "Excel report: cumulative loss section unavailable user=%s shop=%s",
+            telegram_id,
+            shop_id,
+        )
+        unavailable_loss_filters = []
+        lost_rows = []
     stock_rows_for_actions = [
         {**row, "missing": 0, "defected": 0}
         for row in stock_rows
@@ -22864,6 +22893,12 @@ async def _build_full_excel_report(
             lang,
             "Часть фильтров товаров Uzum была временно недоступна: " + ", ".join(unavailable_loss_filters) + ". Список потерь может быть неполным.",
             "Uzum tovar filtrlarining bir qismi vaqtincha ishlamadi: " + ", ".join(unavailable_loss_filters) + ". Yo‘qotishlar ro‘yxati to‘liq bo‘lmasligi mumkin.",
+        ))
+    if not loss_data_available:
+        notes.append(_t(
+            lang,
+            "Раздел потерь временно недоступен. Остальные листы отчёта сформированы.",
+            "Yo‘qotishlar bo‘limi vaqtincha mavjud emas. Hisobotning boshqa varaqlari tayyorlandi.",
         ))
 
     payload = {
@@ -22929,6 +22964,7 @@ async def report_excel(message: Message) -> None:
                 lang=lang,
                 output=target,
             )
+            validate_xlsx_file(filename)
             enforce_private_file(filename)
             await message.answer_document(
                 FSInputFile(filename, filename=public_name),
@@ -23311,6 +23347,7 @@ async def _build_seller_pdf_for_user(
         regular_font_path=regular_font,
         bold_font_path=bold_font,
     )
+    validate_pdf_file(filename)
     return filename, payload
 
 
@@ -23330,6 +23367,7 @@ async def _send_detail_pdf_document(
         "expenses": "expenses",
         "cancellations": "cancellations_returns",
         "unit": "unit_economy",
+        "profit": "profit",
     }
     if normalized_kind not in public_labels:
         raise ValueError("Unsupported detailed PDF report kind")
@@ -23356,9 +23394,7 @@ async def _send_detail_pdf_document(
             regular_font_path=regular_font,
             bold_font_path=bold_font,
         )
-        with filename.open("rb") as stream:
-            if stream.read(5) != b"%PDF-":
-                raise RuntimeError("Detailed report builder did not create a PDF")
+        validate_pdf_file(filename)
         enforce_private_file(filename)
         await message.answer_document(
             FSInputFile(str(filename), filename=public_name),
@@ -23548,14 +23584,22 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
             shop_id=shop_id,
             extra={"period": period_key},
         )
-        await answer_message(callback.message, 
-            (
+        known = classify_client_error(error)
+        if known is not None:
+            title = known.title_uz if lang == "uz" else known.title_ru
+            body = known.body_uz if lang == "uz" else known.body_ru
+            user_text = f"⚠️ <b>{escape(title)}</b>\n\n{escape(body)}"
+        else:
+            user_text = (
                 "⚠️ <b>PDF hisobotni yaratib bo‘lmadi</b>\n"
                 f"Xato ID: <code>{incident}</code>"
                 if lang == "uz"
                 else "⚠️ <b>Не удалось сформировать PDF-отчёт</b>\n"
                 f"ID ошибки: <code>{incident}</code>"
-            ),
+            )
+        await answer_message(
+            callback.message,
+            user_text,
             reply_markup=report_menu_for_user(telegram_id),
         )
     finally:
@@ -25232,6 +25276,7 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
     try:
         pdf = await _download_product_barcodes_pdf(client, shop_id, payload)
         await asyncio.to_thread(path.write_bytes, pdf)
+        validate_pdf_file(path)
         enforce_private_file(path)
 
         caption = (
@@ -25312,18 +25357,11 @@ async def button_lowstock_short(message: Message) -> None:
     await lowstock(message)
 
 
-@dp.message(F.text == "🧭 Yo‘qolganlar")
-@dp.message(F.text == "🧭 Потерянные")
-@dp.message(F.text == "🧭 Yo‘qolgan tovarlar")
 @dp.message(F.text == "🧭 Yo‘qotish va brak")
-@dp.message(F.text == "🧭 Потерянные товары")
 @dp.message(F.text == "🧭 Потери и брак")
 async def button_lost(message: Message) -> None:
-    if str(message.text or "") in {"🧭 Потери и брак", "🧭 Yo‘qotish va brak"}:
-        await _send_compensation_register(message, kind="loss")
-        await _send_compensation_register(message, kind="damage")
-        return
-    await lost_goods(message)
+    await _send_compensation_register(message, kind="loss")
+    await _send_compensation_register(message, kind="damage")
 
 
 @dp.message(F.text == "💎 Obuna")
@@ -25432,11 +25470,6 @@ async def button_video_instruction(message: Message) -> None:
 @dp.message(F.text == "📊 Аналитика")
 async def section_analytics(message: Message) -> None:
     await answer_message(message, tr_user(upsert_from_message(message), "main_menu"), reply_markup=menu_for_message(message))
-
-
-@dp.message(F.text == "📦 Товары")
-async def section_products(message: Message) -> None:
-    await stock(message)
 
 
 @dp.message(F.text == "🛒 Заказы/продажи")
@@ -27372,6 +27405,8 @@ async def _send_daily_finance_report(
                 pdf_target,
                 lang=lang,
             )
+            validate_xlsx_file(xlsx)
+            validate_pdf_file(pdf)
             enforce_private_file(xlsx)
             enforce_private_file(pdf)
             await message.answer_document(
@@ -28322,6 +28357,83 @@ async def profit_report(message: Message) -> None:
             reverse=True,
         )
         complete_profit = bool(business_profit.get("complete"))
+        result_label = (
+            "Sof foyda"
+            if lang == "uz" and complete_profit
+            else "Ma’lum ma’lumotlar bo‘yicha natija"
+            if lang == "uz"
+            else "Чистая прибыль"
+            if complete_profit
+            else "Результат по известным данным"
+        )
+        coverage = float(summary_stats.get("coverage") or 0)
+        short_caption = (
+            "💰 <b>30 kunlik foyda</b>\n"
+            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
+            f"💵 Tushum: <b>{_format_money(float(business_profit.get('calculation_revenue') or 0))}</b>\n"
+            f"✅ To‘lovga: <b>{_format_money(float(business_profit.get('calculation_payout') or 0))}</b>\n"
+            f"💰 {result_label}: <b>{_format_money(float(business_profit.get('net_profit') or 0))}</b>\n"
+            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>\n"
+            "📎 Batafsil hisob va barcha tovarlar PDF faylda."
+            if lang == "uz"
+            else "💰 <b>Прибыль за 30 дней</b>\n"
+            f"🏪 Магазин: <code>{shop_id}</code>\n"
+            f"💵 Выручка: <b>{_format_money(float(business_profit.get('calculation_revenue') or 0))}</b>\n"
+            f"✅ К выплате: <b>{_format_money(float(business_profit.get('calculation_payout') or 0))}</b>\n"
+            f"💰 {result_label}: <b>{_format_money(float(business_profit.get('net_profit') or 0))}</b>\n"
+            f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>\n"
+            "📎 Подробный расчёт и все товары находятся в PDF."
+        )
+        sent = await _send_detail_pdf_document(
+            message,
+            kind="profit",
+            payload={
+                "shop_id": shop_id,
+                "generated_at": datetime.now(UZT).replace(tzinfo=None),
+                "period_label": _pdf_report_period_label(
+                    expense_from,
+                    expense_to,
+                ),
+                "summary": {
+                    "units": float(stats.get("units") or 0),
+                    "revenue": float(
+                        business_profit.get("calculation_revenue") or 0
+                    ),
+                    "payout": float(
+                        business_profit.get("calculation_payout") or 0
+                    ),
+                    "net_profit": float(
+                        business_profit.get("net_profit") or 0
+                    ),
+                    "coverage": coverage,
+                    "missing_count": int(
+                        summary_stats.get("missing_count") or 0
+                    ),
+                    "known_count": int(
+                        summary_stats.get("known_count") or 0
+                    ),
+                    "known_revenue": float(
+                        summary_stats.get("known_revenue") or 0
+                    ),
+                },
+                "business_profit": business_profit,
+                "rows": rows,
+            },
+            lang=lang,
+            caption=short_caption,
+            reply_markup=sales_menu_for_message(message),
+        )
+        if sent:
+            return
+        await answer_message(
+            message,
+            (
+                "⚠️ PDF faylini yaratib bo‘lmadi. Ma’lumotlarni chatda ko‘rsataman."
+                if lang == "uz"
+                else "⚠️ Не удалось сформировать PDF. Показываю данные в чате."
+            ),
+            reply_markup=sales_menu_for_message(message),
+        )
         title = (
             "💰 <b>30 kunlik sof foyda</b>" if complete_profit else "💰 <b>Ma’lum tannarx bo‘yicha hisob</b>"
         ) if lang == "uz" else (
@@ -32700,27 +32812,10 @@ def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "r
 
 
 def _fbo_pdf_font_paths() -> tuple[Path, Path]:
-    configured = str(os.getenv("PDF_FONT_PATH", "") or "").strip()
-    app_dir = Path(__file__).resolve().parent
-    regular_candidates = [
-        Path(configured) if configured else None,
-        app_dir / "DejaVuSans.ttf",
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        Path("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
-        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"),
-    ]
-    regular = next((path for path in regular_candidates if path and path.exists()), None)
-    if regular is None:
-        raise RuntimeError("Не найден Unicode-шрифт для PDF. Укажите PDF_FONT_PATH.")
-    bold_candidates = [
-        regular.with_name(regular.name.replace(".ttf", "-Bold.ttf")),
-        app_dir / "DejaVuSans-Bold.ttf",
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        Path("/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
-        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"),
-    ]
-    bold = next((path for path in bold_candidates if path.exists()), regular)
-    return regular, bold
+    return resolve_pdf_font_paths(
+        os.getenv("PDF_FONT_PATH", ""),
+        app_dir=Path(__file__).resolve().parent,
+    )
 
 
 def build_fbo_acceptance_pdf(
@@ -33296,6 +33391,7 @@ async def check_fbo_acceptance_once() -> None:
                     if summary.get("outcome") == "discrepancy":
                         try:
                             pdf_path = await asyncio.to_thread(build_fbo_acceptance_pdf, summary, lang=lang)
+                            validate_pdf_file(pdf_path)
                             safe_invoice = "".join(
                                 char if char.isalnum() else "_"
                                 for char in str(summary.get("invoice_number") or summary.get("invoice_id") or "invoice")
@@ -36174,7 +36270,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r34-audit-hardening"
+PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r35-report-reliability"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -37110,6 +37206,10 @@ async def main() -> None:
     logging.info("PREMIUM_UI_LOADED: compact main menu + guided sections + honest financial wording")
     logging.info("DEMO_FEATURE_GATING_LOADED: sales today + sale alerts + yesterday report")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
+    logging.info(
+        "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
+        "validated PDF/XLSX + detailed profit PDF"
+    )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
     logging.info("REPORT_RECONCILIATION_LOADED: historical purchasePrice + issued-date + cancelled quantity + tax/ROI")

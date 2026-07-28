@@ -12,6 +12,7 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from app.pdf_support import resolve_pdf_font_paths
 from app.security import excel_safe_data
 
 
@@ -742,21 +743,9 @@ def _pdf_fonts() -> tuple[str, str]:
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
 
-    app_dir = Path(__file__).resolve().parent
-    regular_candidates = [
-        app_dir / "DejaVuSans.ttf",
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-        Path("/usr/share/fonts/dejavu/DejaVuSans.ttf"),
-    ]
-    bold_candidates = [
-        app_dir / "DejaVuSans-Bold.ttf",
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-        Path("/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
-    ]
-    regular_path = next((item for item in regular_candidates if item.exists()), None)
-    bold_path = next((item for item in bold_candidates if item.exists()), regular_path)
-    if regular_path is None or bold_path is None:
-        raise RuntimeError("Unicode PDF font was not found")
+    regular_path, bold_path = resolve_pdf_font_paths(
+        app_dir=Path(__file__).resolve().parent,
+    )
     if "SellerProDaily" not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont("SellerProDaily", str(regular_path)))
     if "SellerProDailyBold" not in pdfmetrics.getRegisteredFontNames():
