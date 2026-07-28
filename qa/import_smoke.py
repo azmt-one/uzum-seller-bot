@@ -61,8 +61,64 @@ with sqlite3.connect(database_path) as legacy_connection:
 import main  # noqa: E402
 
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.07.28-premium-r35-report-reliability"
+assert main.PREMIUM_RELEASE_VERSION == "2026.07.28-premium-r36-menu-categories"
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
+
+
+def _keyboard_labels(markup: object) -> list[str]:
+    return [
+        str(button.text)
+        for row in getattr(markup, "keyboard", [])
+        for button in row
+    ]
+
+
+_menu_dependencies = {
+    "get_user_language": main.get_user_language,
+    "is_admin": main.is_admin,
+    "_user_has_uzum_connection": main._user_has_uzum_connection,
+    "subscription_access_level": main.subscription_access_level,
+    "default_connection_mode": main.default_connection_mode,
+}
+try:
+    main.get_user_language = lambda _telegram_id: "ru"
+    main.is_admin = lambda _telegram_id: False
+    main._user_has_uzum_connection = lambda _telegram_id: True
+    main.subscription_access_level = lambda _telegram_id: "paid"
+    main.default_connection_mode = (
+        lambda _telegram_id: main.CONNECTION_MODE_MANAGER
+    )
+    assert _keyboard_labels(main.main_menu_for_user(99001)) == [
+        "💰 Продажи",
+        "📦 Склад",
+        "📊 Отчёты",
+        "☰ Ещё",
+    ]
+    manager_more = _keyboard_labels(main.more_menu_for_user(99001))
+    assert "⭐ Отзывы" in manager_more
+    assert "📊 Отчёты" not in manager_more
+    assert "👑 Админ" not in manager_more
+
+    main.is_admin = lambda _telegram_id: True
+    assert "👑 Админ" in _keyboard_labels(main.more_menu_for_user(99001))
+    main.is_admin = lambda _telegram_id: False
+
+    main.default_connection_mode = lambda _telegram_id: main.CONNECTION_MODE_API
+    api_more = _keyboard_labels(main.more_menu_for_user(99001))
+    assert "🔒 Отзывы" in api_more
+    assert "⭐ Отзывы" not in api_more
+
+    main.get_user_language = lambda _telegram_id: "uz"
+    assert _keyboard_labels(main.main_menu_for_user(99001)) == [
+        "💰 Savdo",
+        "📦 Ombor",
+        "📊 Hisobotlar",
+        "☰ Yana",
+    ]
+finally:
+    for _name, _value in _menu_dependencies.items():
+        setattr(main, _name, _value)
+
 with main.db.connect() as connection:
     fbo_columns = {
         row[1]
@@ -925,11 +981,16 @@ assert actions[0]["priority"] == "critical"
 markup = main._business_center_markup(42, 123, actions)
 assert len(markup.inline_keyboard) == 1
 assert markup.inline_keyboard[0][0].text == "🔄 Проверить снова"
-assert len(main.SALES_MENU_RU.keyboard) == 4
-assert any(
-    button.text == "💰 Прибыль 30 дней"
-    for row in main.SALES_MENU_RU.keyboard
-    for button in row
-)
+sales_menu_labels = _keyboard_labels(main.SALES_MENU_RU)
+assert len(main.SALES_MENU_RU.keyboard) == 5
+for required_label in (
+    "📊 Сегодня",
+    "📆 Вчера",
+    "🛒 Заказы",
+    "💰 Прибыль 30 дней",
+    "✨ Ещё по продажам",
+    "🏠 Главное",
+):
+    assert required_label in sales_menu_labels
 
 print("MAIN_IMPORT_SMOKE_OK")

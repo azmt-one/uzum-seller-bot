@@ -1,4 +1,4 @@
-# Seller.pro.uz r35
+# Seller.pro.uz r36
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -8,16 +8,28 @@ control for multiple shops.
 
 The permanent menu has four clear destinations:
 
-- **📍 Сегодня** — revenue, known profit, unanswered reviews, critical stock
-  and current cancellations;
-- **📦 Товары** — stock, supply forecast, losses and product reports;
-- **⭐ Отзывы** — one prioritized review at a time, reply tone, alternate
-  suggestions, manual editing and explicit publication confirmation;
-- **☰ Ещё** — reports, supplies and slot search, subscription, help and
-  settings.
+- **💰 Продажи** — daily and period sales, orders, profit and analytics;
+- **📦 Склад** — stock, supply forecast, losses, defects, claims and labels;
+- **📊 Отчёты** — daily, PDF, Excel, yesterday and scheduled reports;
+- **☰ Ещё** — reviews, urgent checks, supplies and slot search, finance,
+  subscription, help and settings.
+
+API-only connections see reviews as a locked entry inside **☰ Ещё**. Full
+manager connections open the review queue there. The administrator button is
+also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r36 menu categories
+
+- the connected RU and UZ home screens use the same four stable categories;
+- reviews no longer occupy a permanent home-screen button;
+- orders are reachable from the sales section;
+- reports have their own home-screen category and are no longer duplicated
+  inside **☰ Ещё**;
+- all legacy button labels remain handled so already-open Telegram keyboards
+  continue to work.
 
 ## r35 report reliability
 
@@ -59,7 +71,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R35.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R36.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:
