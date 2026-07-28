@@ -9,7 +9,6 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
-
 _SENSITIVE_ASSIGNMENT = re.compile(
     r"(?i)\b(token|secret|password|authorization|api[_-]?key)\b"
     r"(\s*[:=]\s*)([^\s,;]+)"

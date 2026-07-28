@@ -9,11 +9,14 @@ import threading
 import time as monotonic_time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import date, datetime, time, timezone
-from typing import Any, Callable, ClassVar
+from typing import Any, ClassVar
 from urllib.parse import urlencode
 
 import httpx
+
+LOGGER = logging.getLogger(__name__)
 
 
 class CabinetApiError(RuntimeError):
@@ -412,7 +415,7 @@ class UzumCabinetClient:
         if response.status_code >= 400:
             try:
                 raw = response.json()
-            except Exception:
+            except ValueError:
                 raw = {}
             message, code = _message_from_error_payload(raw)
             for secret in (self.access_token, self.refresh_token):
@@ -435,7 +438,7 @@ class UzumCabinetClient:
             return {}
         try:
             return response.json()
-        except Exception:
+        except ValueError:
             return {}
 
     async def _refresh_async(self) -> None:
@@ -564,8 +567,10 @@ class UzumCabinetClient:
                         )
                         * 1000,
                     )
+                # Audit storage is intentionally best-effort and must never
+                # turn a completed cabinet request into a client failure.
                 except Exception:
-                    logging.exception(
+                    LOGGER.exception(
                         "Cabinet request audit failed endpoint=%s",
                         self._audit_endpoint(path),
                     )

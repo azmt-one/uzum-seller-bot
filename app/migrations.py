@@ -5,7 +5,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-
 MigrationBody = Callable[[sqlite3.Connection], None]
 
 

@@ -4,10 +4,10 @@ import json
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Callable
-
+from typing import Any
 
 ROLE_OWNER = "owner"
 ROLE_SECURITY = "security"

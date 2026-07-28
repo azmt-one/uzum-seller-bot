@@ -26,6 +26,14 @@ FORBIDDEN_NAMES = {
     "backup",
     "backups",
 }
+ACTION_SHA = re.compile(r"^[0-9a-f]{40}$")
+REQUIRED_TOOL_PINS = {
+    "pip==26.1.2",
+    "pip-audit==2.10.1",
+    "bandit==1.9.4",
+    "ruff==0.16.0",
+    "pyright@1.1.411",
+}
 
 
 def docker_copy_sources(dockerfile: str) -> set[str]:
@@ -39,6 +47,29 @@ def docker_copy_sources(dockerfile: str) -> set[str]:
         values = [token for token in tokens[1:] if not token.startswith("--")]
         sources.update(values[:-1])
     return sources
+
+
+def pinned_actions(workflow: str) -> list[str]:
+    actions: list[str] = []
+    unpinned: list[str] = []
+    for raw in workflow.splitlines():
+        line = raw.strip()
+        if not line.startswith(("uses:", "- uses:")):
+            continue
+        target = line.split("uses:", 1)[1].strip().split(maxsplit=1)[0]
+        if "@" not in target:
+            unpinned.append(target)
+            continue
+        action, revision = target.rsplit("@", 1)
+        actions.append(action)
+        if ACTION_SHA.fullmatch(revision) is None:
+            unpinned.append(target)
+    if unpinned:
+        raise SystemExit(
+            "GitHub Actions must be pinned to full commit SHAs: "
+            + ", ".join(unpinned)
+        )
+    return actions
 
 
 def main() -> None:
@@ -61,6 +92,16 @@ def main() -> None:
     if not requirements or any("--hash=sha256:" not in block for block in re.split(r"\n(?=[A-Za-z0-9])", lock)[1:]):
         raise SystemExit("requirements.lock contains an unhashed dependency")
 
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    actions = pinned_actions(workflow)
+    missing_pins = sorted(
+        pin for pin in REQUIRED_TOOL_PINS if pin not in workflow
+    )
+    if missing_pins:
+        raise SystemExit(
+            "CI tools must use explicit versions: " + ", ".join(missing_pins)
+        )
+
     for path in ROOT.iterdir():
         name = path.name.lower()
         if name in FORBIDDEN_NAMES or name.endswith(
@@ -69,7 +110,8 @@ def main() -> None:
             raise SystemExit(f"Forbidden release-context path: {path.name}")
     print(
         f"release context ok: {len(sources)} allowlisted COPY sources, "
-        f"{len(requirements)} locked requirements"
+        f"{len(requirements)} locked requirements, "
+        f"{len(actions)} SHA-pinned Actions"
     )
 
 
