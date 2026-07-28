@@ -568,6 +568,19 @@ class ReleaseTests(unittest.TestCase):
                 function_name,
             )
 
+    def test_fbs_order_watcher_respects_api_page_limit(self) -> None:
+        source = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("check_new_orders_once"),
+        )
+        self.assertIn("size=FBS_ORDER_WATCH_PAGE_SIZE", source)
+        self.assertIn(
+            "if len(page_items) < FBS_ORDER_WATCH_PAGE_SIZE",
+            source,
+        )
+        self.assertNotIn("size=100", source)
+        self.assertIn("FBS_ORDER_WATCH_PAGE_SIZE = 50", MAIN_SOURCE)
+
     def test_reviews_use_manager_session_not_seller_api_access_circuit(self) -> None:
         source = ast.get_source_segment(
             MAIN_SOURCE,
@@ -581,12 +594,13 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r36-menu-categories"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r37-fbs-order-watch"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
         self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)
         self.assertIn("MENU_CATEGORIES_R36_LOADED", MAIN_SOURCE)
+        self.assertIn("FBS_ORDER_WATCH_R37_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
