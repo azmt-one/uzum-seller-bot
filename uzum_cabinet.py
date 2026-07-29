@@ -164,6 +164,14 @@ class UzumCabinetClient:
         self._async_read_semaphore: asyncio.Semaphore | None = None
         self._async_write_semaphore: asyncio.Semaphore | None = None
 
+    @staticmethod
+    def _accept_language(value: str | None) -> str:
+        return (
+            "uz-UZ"
+            if str(value or "").strip().lower().startswith("uz")
+            else "ru-RU"
+        )
+
     def _decode_json(self, raw: bytes) -> Any:
         if not raw:
             return {}
@@ -180,11 +188,16 @@ class UzumCabinetClient:
         body: bytes | None = None,
         content_type: str = "application/json",
         authenticated: bool = True,
+        accept_language: str | None = None,
     ) -> Any:
         headers = {
             "Accept": "application/json",
             "User-Agent": "Seller.pro.uz Cabinet Assistant",
         }
+        if accept_language:
+            headers["Accept-Language"] = self._accept_language(
+                accept_language
+            )
         if body is not None:
             headers["Content-Type"] = content_type
         if authenticated and self.access_token:
@@ -266,7 +279,14 @@ class UzumCabinetClient:
         if self.token_saver is not None:
             self.token_saver(access_token, refresh_token)
 
-    def _request_sync(self, method: str, path: str, payload: Any | None = None) -> Any:
+    def _request_sync(
+        self,
+        method: str,
+        path: str,
+        payload: Any | None = None,
+        *,
+        accept_language: str | None = None,
+    ) -> Any:
         if not self.access_token:
             with self._refresh_lock:
                 if not self.access_token:
@@ -278,7 +298,10 @@ class UzumCabinetClient:
         )
         token_used = self.access_token
         try:
-            return self._open(method, path, body=body)
+            open_kwargs: dict[str, Any] = {"body": body}
+            if accept_language:
+                open_kwargs["accept_language"] = accept_language
+            return self._open(method, path, **open_kwargs)
         except CabinetApiError as error:
             if error.status != 401:
                 raise
@@ -286,7 +309,10 @@ class UzumCabinetClient:
             # Another request may already have rotated the shared session.
             if self.access_token == token_used:
                 self._refresh_sync()
-        return self._open(method, path, body=body)
+        open_kwargs = {"body": body}
+        if accept_language:
+            open_kwargs["accept_language"] = accept_language
+        return self._open(method, path, **open_kwargs)
 
     def _async_lock(self) -> asyncio.Lock:
         if self._async_refresh_lock is None:
@@ -389,11 +415,16 @@ class UzumCabinetClient:
         payload: Any | None = None,
         form: dict[str, Any] | None = None,
         authenticated: bool = True,
+        accept_language: str | None = None,
     ) -> Any:
         headers = {
             "Accept": "application/json",
             "User-Agent": "Seller.pro.uz Cabinet Assistant",
         }
+        if accept_language:
+            headers["Accept-Language"] = self._accept_language(
+                accept_language
+            )
         if authenticated and self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         try:
@@ -494,6 +525,8 @@ class UzumCabinetClient:
         method: str,
         path: str,
         payload: Any | None,
+        *,
+        accept_language: str | None = None,
     ) -> Any:
         if not self.access_token:
             async with self._async_lock():
@@ -501,14 +534,20 @@ class UzumCabinetClient:
                     await self._refresh_async()
         token_used = self.access_token
         try:
-            return await self._open_async(method, path, payload=payload)
+            open_kwargs: dict[str, Any] = {"payload": payload}
+            if accept_language:
+                open_kwargs["accept_language"] = accept_language
+            return await self._open_async(method, path, **open_kwargs)
         except CabinetApiError as error:
             if error.status != 401:
                 raise
         async with self._async_lock():
             if self.access_token == token_used:
                 await self._refresh_async()
-        return await self._open_async(method, path, payload=payload)
+        open_kwargs = {"payload": payload}
+        if accept_language:
+            open_kwargs["accept_language"] = accept_language
+        return await self._open_async(method, path, **open_kwargs)
 
     async def request(
         self,
@@ -517,6 +556,7 @@ class UzumCabinetClient:
         payload: Any | None = None,
         *,
         audit_shop_id: int | None = None,
+        accept_language: str | None = None,
     ) -> Any:
         operation_class = self._operation_class(method, path)
         semaphore = (
@@ -537,8 +577,14 @@ class UzumCabinetClient:
                         method,
                         path,
                         payload,
+                        accept_language=accept_language,
                     )
-                return await self._request_async(method, path, payload)
+                return await self._request_async(
+                    method,
+                    path,
+                    payload,
+                    accept_language=accept_language,
+                )
         except CabinetApiError as error:
             status_code = int(error.status)
             outcome = "error"
