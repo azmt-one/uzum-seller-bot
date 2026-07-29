@@ -1,4 +1,4 @@
-# Seller.pro.uz r38
+# Seller.pro.uz r39
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -20,6 +20,19 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r39 stock availability
+
+- current stock keeps three different values: physically stored, available to
+  sell and unavailable to sell;
+- blocked, archived, inactive, unmoderated and unconfirmed SKUs never count as
+  sellable stock, inventory value or replenishment candidates;
+- the stock screen, PDF, Excel, management report, forecasts, action center and
+  low-stock alerts use the same conservative availability rules;
+- a card becoming blocked triggers a stock-change notification even when its
+  physical quantity has not changed;
+- partial API failures are shown as “not checked” instead of zero, “nothing
+  found” or “everything is fine”.
 
 ## r38 review content and language
 
@@ -86,7 +99,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R38.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R39.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

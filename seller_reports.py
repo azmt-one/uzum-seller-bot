@@ -14,6 +14,11 @@ from openpyxl.utils import get_column_letter
 
 from app.pdf_support import resolve_pdf_font_paths
 from app.security import excel_safe_data
+from app.stock_availability import (
+    stock_availability_label,
+    stock_physical_quantity,
+    stock_sellable_quantity,
+)
 
 
 NAVY = "4F4F4F"
@@ -131,9 +136,16 @@ def prepare_stock_product_rows(
                 "fbo": 0.0,
                 "fbs": 0.0,
                 "total": 0.0,
+                "sellable_fbo": 0.0,
+                "sellable_fbs": 0.0,
+                "sellable_total": 0.0,
+                "unavailable_fbo": 0.0,
+                "unavailable_fbs": 0.0,
+                "unavailable_total": 0.0,
                 "price_min": None,
                 "price_max": None,
                 "_variants": set(),
+                "_availability_states": set(),
             },
         )
 
@@ -153,18 +165,60 @@ def prepare_stock_product_rows(
             continue
         variants.add(variant_key)
 
-        fbo_value = _num(source.get("fbo"))
-        fbs_value = _num(source.get("fbs"))
-        fbo = max(0.0, float(fbo_value or 0.0))
-        fbs = max(0.0, float(fbs_value or 0.0))
+        fbo_value = _num(source.get("physical_fbo"))
+        if fbo_value is None:
+            fbo_value = _num(source.get("fbo"))
+        fbs_value = _num(source.get("physical_fbs"))
+        if fbs_value is None:
+            fbs_value = _num(source.get("fbs"))
+        fbo = stock_physical_quantity(source, "fbo")
+        fbs = stock_physical_quantity(source, "fbs")
         if fbo_value is None and fbs_value is None:
-            total = max(0.0, float(_num(source.get("total")) or 0.0))
+            total = stock_physical_quantity(source, "total")
         else:
             total = fbo + fbs
+        has_availability_contract = any(
+            key in source
+            for key in (
+                "availability_state",
+                "sale_eligible",
+                "sellable_total",
+            )
+        )
+        if has_availability_contract:
+            sellable_fbo = stock_sellable_quantity(source, "fbo")
+            sellable_fbs = stock_sellable_quantity(source, "fbs")
+            sellable_total = stock_sellable_quantity(source, "total")
+            availability_state = str(
+                source.get("availability_state") or "unknown"
+            )
+        else:
+            # Compatibility for standalone report callers that predate the
+            # availability contract: their totals were already sellable.
+            sellable_fbo = fbo
+            sellable_fbs = fbs
+            sellable_total = total
+            availability_state = "sellable"
 
         entry["fbo"] = float(entry["fbo"]) + fbo
         entry["fbs"] = float(entry["fbs"]) + fbs
         entry["total"] = float(entry["total"]) + total
+        entry["sellable_fbo"] = float(entry["sellable_fbo"]) + sellable_fbo
+        entry["sellable_fbs"] = float(entry["sellable_fbs"]) + sellable_fbs
+        entry["sellable_total"] = float(entry["sellable_total"]) + sellable_total
+        entry["unavailable_fbo"] = float(entry["unavailable_fbo"]) + max(
+            0.0,
+            fbo - sellable_fbo,
+        )
+        entry["unavailable_fbs"] = float(entry["unavailable_fbs"]) + max(
+            0.0,
+            fbs - sellable_fbs,
+        )
+        entry["unavailable_total"] = float(entry["unavailable_total"]) + max(
+            0.0,
+            total - sellable_total,
+        )
+        entry["_availability_states"].add(availability_state)
 
         price = _num(source.get("price"))
         if price is not None and price > 0:
@@ -176,11 +230,35 @@ def prepare_stock_product_rows(
     result: list[dict[str, Any]] = []
     for entry in products.values():
         variants = entry.pop("_variants")
+        states = entry.pop("_availability_states")
         entry["variant_count"] = len(variants)
+        entry["availability_states"] = sorted(states)
+        entry["availability_state"] = (
+            "sellable"
+            if states == {"sellable"}
+            else "mixed"
+            if "sellable" in states
+            else next(
+                (
+                    state
+                    for state in (
+                        "blocked",
+                        "archived",
+                        "moderation",
+                        "inactive",
+                        "unknown",
+                    )
+                    if state in states
+                ),
+                "unknown",
+            )
+        )
         result.append(entry)
     result.sort(
         key=lambda item: (
-            -float(item.get("total") or 0.0),
+            0 if float(item.get("unavailable_total") or 0.0) > 0 else 1,
+            -float(item.get("unavailable_total") or 0.0),
+            -float(item.get("sellable_total") or 0.0),
             str(item.get("title") or "").casefold(),
         )
     )
@@ -753,6 +831,32 @@ def _pdf_fonts() -> tuple[str, str]:
     return "SellerProDaily", "SellerProDailyBold"
 
 
+def _product_availability_text(item: dict[str, Any], *, lang: str) -> str:
+    states = {
+        str(value)
+        for value in (item.get("availability_states") or [])
+        if str(value)
+    }
+    if not states:
+        states = {str(item.get("availability_state") or "unknown")}
+    uz = str(lang or "ru").lower().startswith("uz")
+    if "sellable" in states and len(states) > 1:
+        return "Qisman sotuvda" if uz else "Частично доступен"
+    ordered = [
+        state
+        for state in (
+            "blocked",
+            "archived",
+            "moderation",
+            "inactive",
+            "unknown",
+            "sellable",
+        )
+        if state in states
+    ]
+    return ", ".join(stock_availability_label(state, lang) for state in ordered)
+
+
 def build_stock_products_pdf(
     product_rows: Iterable[dict[str, Any]],
     output: str | Path | None = None,
@@ -774,6 +878,29 @@ def build_stock_products_pdf(
 
     normalized_mode = mode if mode in {"all", "fbo", "fbs"} else "all"
     rows = [dict(item) for item in product_rows if isinstance(item, dict)]
+    for item in rows:
+        has_availability_contract = any(
+            key in item
+            for key in (
+                "availability_state",
+                "availability_states",
+                "sellable_total",
+            )
+        )
+        if has_availability_contract:
+            continue
+        # Backward compatibility for direct report callers: before r39 these
+        # product totals already meant sellable stock.
+        item["sellable_fbo"] = max(0.0, float(_num(item.get("fbo")) or 0.0))
+        item["sellable_fbs"] = max(0.0, float(_num(item.get("fbs")) or 0.0))
+        item["sellable_total"] = max(
+            0.0,
+            float(_num(item.get("total")) or 0.0),
+        )
+        item["unavailable_fbo"] = 0.0
+        item["unavailable_fbs"] = 0.0
+        item["unavailable_total"] = 0.0
+        item["availability_state"] = "sellable"
     path = _resolve_output(output, "sellerpro_stock_products_", ".pdf")
     regular, bold = _pdf_fonts()
     uz = str(lang or "ru").lower() == "uz"
@@ -869,7 +996,45 @@ def build_stock_products_pdf(
     variant_count = sum(max(0, int(item.get("variant_count") or 0)) for item in rows)
     total_fbo = sum(max(0.0, float(_num(item.get("fbo")) or 0.0)) for item in rows)
     total_fbs = sum(max(0.0, float(_num(item.get("fbs")) or 0.0)) for item in rows)
-    total_units = sum(max(0.0, float(_num(item.get("total")) or 0.0)) for item in rows)
+    total_units = sum(
+        max(
+            0.0,
+            float(
+                _num(
+                    item.get("physical_total")
+                    if item.get("physical_total") is not None
+                    else item.get("total")
+                )
+                or 0.0
+            ),
+        )
+        for item in rows
+    )
+    sellable_fbo = sum(
+        max(0.0, float(_num(item.get("sellable_fbo")) or 0.0))
+        for item in rows
+    )
+    sellable_fbs = sum(
+        max(0.0, float(_num(item.get("sellable_fbs")) or 0.0))
+        for item in rows
+    )
+    sellable_units = sum(
+        max(0.0, float(_num(item.get("sellable_total")) or 0.0))
+        for item in rows
+    )
+    if normalized_mode == "fbo":
+        physical_mode_total = total_fbo
+        sellable_mode_total = sellable_fbo
+    elif normalized_mode == "fbs":
+        physical_mode_total = total_fbs
+        sellable_mode_total = sellable_fbs
+    else:
+        physical_mode_total = total_units
+        sellable_mode_total = sellable_units
+    unavailable_mode_total = max(
+        0.0,
+        physical_mode_total - sellable_mode_total,
+    )
 
     story: list[Any] = [
         Paragraph(f"Seller.pro.uz - {report_title}", title_style),
@@ -885,16 +1050,16 @@ def build_stock_products_pdf(
     ]
 
     kpi_labels = (
-        ["Tovarlar", "Variantlar", "FBO", "FBS/DBS", "Jami"]
+        ["Tovarlar", "Variantlar", "Omborda", "Sotuvga", "Mavjud emas"]
         if uz
-        else ["Товаров", "Вариантов", "FBO", "FBS/DBS", "Всего"]
+        else ["Товаров", "Вариантов", "На складе", "Доступно", "Недоступно"]
     )
     kpi_values = [
         str(product_count),
         str(variant_count if variant_count else max(0, int(sku_count))),
-        f"{total_fbo:g}",
-        f"{total_fbs:g}",
-        f"{total_units:g}",
+        f"{physical_mode_total:g}",
+        f"{sellable_mode_total:g}",
+        f"{unavailable_mode_total:g}",
     ]
     kpi_table = Table(
         [
@@ -920,10 +1085,14 @@ def build_stock_products_pdf(
 
     note = (
         "Bir xil tovar kartasidagi o'lcham va ranglar birlashtirildi. "
-        "'Variantlar' ustuni ularning sonini ko'rsatadi."
+        "«Omborda» — jismoniy qoldiq; «Sotuvga» — xaridor buyurtma bera "
+        "oladigan qoldiq. Bloklangan va moderatsiyadagi birliklar sotuvga "
+        "qo‘shilmaydi."
         if uz
         else "Размеры и цвета одной карточки объединены в один товар. "
-        "Колонка «Варианты» показывает их количество."
+        "«На складе» — физический остаток; «Доступно» — остаток, который "
+        "может купить клиент. Заблокированные и находящиеся на модерации "
+        "единицы в доступный остаток не входят."
     )
     story.extend([Paragraph(note, note_style), Spacer(1, 3 * mm)])
 
@@ -949,25 +1118,109 @@ def build_stock_products_pdf(
     else:
         if normalized_mode == "all":
             headers = (
-                ["#", "Tovar nomi", "Variantlar", "FBO", "FBS/DBS", "Jami", "Narx"]
+                [
+                    "#",
+                    "Tovar nomi",
+                    "Variant",
+                    "FBO omborda",
+                    "FBS omborda",
+                    "Sotuvga",
+                    "Mavjud emas",
+                    "Holat",
+                    "Narx",
+                ]
                 if uz
-                else ["#", "Название товара", "Варианты", "FBO", "FBS/DBS", "Всего", "Цена"]
+                else [
+                    "#",
+                    "Название товара",
+                    "Варианты",
+                    "FBO на складе",
+                    "FBS на складе",
+                    "Доступно",
+                    "Недоступно",
+                    "Статус",
+                    "Цена",
+                ]
             )
-            widths = [8 * mm, 137 * mm, 22 * mm, 22 * mm, 25 * mm, 22 * mm, 41 * mm]
+            widths = [
+                7 * mm,
+                92 * mm,
+                17 * mm,
+                20 * mm,
+                20 * mm,
+                22 * mm,
+                25 * mm,
+                42 * mm,
+                30 * mm,
+            ]
         elif normalized_mode == "fbo":
             headers = (
-                ["#", "Tovar nomi", "Variantlar", "FBO qoldiq", "Narx"]
+                [
+                    "#",
+                    "Tovar nomi",
+                    "Variant",
+                    "FBO omborda",
+                    "Sotuvga",
+                    "Mavjud emas",
+                    "Holat",
+                    "Narx",
+                ]
                 if uz
-                else ["#", "Название товара", "Варианты", "Остаток FBO", "Цена"]
+                else [
+                    "#",
+                    "Название товара",
+                    "Варианты",
+                    "FBO на складе",
+                    "Доступно",
+                    "Недоступно",
+                    "Статус",
+                    "Цена",
+                ]
             )
-            widths = [8 * mm, 174 * mm, 25 * mm, 30 * mm, 40 * mm]
+            widths = [
+                7 * mm,
+                100 * mm,
+                20 * mm,
+                25 * mm,
+                25 * mm,
+                28 * mm,
+                36 * mm,
+                30 * mm,
+            ]
         else:
             headers = (
-                ["#", "Tovar nomi", "Variantlar", "FBS/DBS qoldiq", "Narx"]
+                [
+                    "#",
+                    "Tovar nomi",
+                    "Variant",
+                    "FBS omborda",
+                    "Sotuvga",
+                    "Mavjud emas",
+                    "Holat",
+                    "Narx",
+                ]
                 if uz
-                else ["#", "Название товара", "Варианты", "Остаток FBS/DBS", "Цена"]
+                else [
+                    "#",
+                    "Название товара",
+                    "Варианты",
+                    "FBS/DBS на складе",
+                    "Доступно",
+                    "Недоступно",
+                    "Статус",
+                    "Цена",
+                ]
             )
-            widths = [8 * mm, 170 * mm, 25 * mm, 34 * mm, 40 * mm]
+            widths = [
+                7 * mm,
+                96 * mm,
+                20 * mm,
+                29 * mm,
+                25 * mm,
+                28 * mm,
+                36 * mm,
+                30 * mm,
+            ]
 
         data: list[list[Any]] = [[Paragraph(value, header_style) for value in headers]]
         for index, item in enumerate(rows, start=1):
@@ -984,18 +1237,35 @@ def build_stock_products_pdf(
                 Paragraph(xml_escape(_clean(item.get("title") or "Без названия")), cell_style),
                 Paragraph(str(max(0, int(item.get("variant_count") or 0))), cell_center),
             ]
+            availability_text = _product_availability_text(item, lang=lang)
             if normalized_mode == "all":
                 base.extend(
                     [
                         Paragraph(f"{float(item.get('fbo') or 0):g}", cell_center),
                         Paragraph(f"{float(item.get('fbs') or 0):g}", cell_center),
-                        Paragraph(f"{float(item.get('total') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('sellable_total') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('unavailable_total') or 0):g}", cell_center),
+                        Paragraph(xml_escape(availability_text), cell_style),
                     ]
                 )
             elif normalized_mode == "fbo":
-                base.append(Paragraph(f"{float(item.get('fbo') or 0):g}", cell_center))
+                base.extend(
+                    [
+                        Paragraph(f"{float(item.get('fbo') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('sellable_fbo') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('unavailable_fbo') or 0):g}", cell_center),
+                        Paragraph(xml_escape(availability_text), cell_style),
+                    ]
+                )
             else:
-                base.append(Paragraph(f"{float(item.get('fbs') or 0):g}", cell_center))
+                base.extend(
+                    [
+                        Paragraph(f"{float(item.get('fbs') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('sellable_fbs') or 0):g}", cell_center),
+                        Paragraph(f"{float(item.get('unavailable_fbs') or 0):g}", cell_center),
+                        Paragraph(xml_escape(availability_text), cell_style),
+                    ]
+                )
             base.append(Paragraph(price_text, cell_right))
             data.append(base)
 
@@ -1006,7 +1276,9 @@ def build_stock_products_pdf(
                 Paragraph(str(variant_count), total_style),
                 Paragraph(f"{total_fbo:g}", total_style),
                 Paragraph(f"{total_fbs:g}", total_style),
-                Paragraph(f"{total_units:g}", total_style),
+                Paragraph(f"{sellable_units:g}", total_style),
+                Paragraph(f"{max(0.0, total_units - sellable_units):g}", total_style),
+                "",
                 "",
             ]
         elif normalized_mode == "fbo":
@@ -1015,6 +1287,9 @@ def build_stock_products_pdf(
                 Paragraph("Umumiy" if uz else "Итого", total_style),
                 Paragraph(str(variant_count), total_style),
                 Paragraph(f"{total_fbo:g}", total_style),
+                Paragraph(f"{sellable_fbo:g}", total_style),
+                Paragraph(f"{max(0.0, total_fbo - sellable_fbo):g}", total_style),
+                "",
                 "",
             ]
         else:
@@ -1023,6 +1298,9 @@ def build_stock_products_pdf(
                 Paragraph("Umumiy" if uz else "Итого", total_style),
                 Paragraph(str(variant_count), total_style),
                 Paragraph(f"{total_fbs:g}", total_style),
+                Paragraph(f"{sellable_fbs:g}", total_style),
+                Paragraph(f"{max(0.0, total_fbs - sellable_fbs):g}", total_style),
+                "",
                 "",
             ]
         data.append(total_row)

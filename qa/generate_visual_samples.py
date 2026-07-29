@@ -119,18 +119,61 @@ def _compensation_rows(lang: str) -> list[dict]:
 
 
 def _stock_rows(lang: str) -> list[dict]:
-    return [
-        {
-            "title": row["product_title"],
-            "sku_count": 1,
-            "fbo": index % 7,
-            "fbs": index % 5,
-            "total": index % 7 + index % 5,
-            "sold_7": index % 4,
-            "days_left": max(1, index % 20),
-        }
-        for index, row in enumerate(_localized_rows(lang), start=1)
-    ]
+    result: list[dict] = []
+    for index, row in enumerate(_localized_rows(lang), start=1):
+        fbo = index % 7
+        fbs = index % 5
+        physical_total = fbo + fbs
+        blocked = index % 11 == 0
+        moderation = index % 13 == 0
+        unavailable = blocked or moderation
+        state = "blocked" if blocked else "moderation" if moderation else "sellable"
+        result.append(
+            {
+                "title": row["product_title"],
+                "sku_count": 1,
+                "variant_count": 1,
+                "fbo": fbo,
+                "fbs": fbs,
+                "physical_total": physical_total,
+                "total": 0 if unavailable else physical_total,
+                "sellable_fbo": 0 if unavailable else fbo,
+                "sellable_fbs": 0 if unavailable else fbs,
+                "sellable_total": 0 if unavailable else physical_total,
+                "unavailable_fbo": fbo if unavailable else 0,
+                "unavailable_fbs": fbs if unavailable else 0,
+                "unavailable_total": physical_total if unavailable else 0,
+                "availability_state": state,
+                "availability_states": [state],
+                "availability_ru": (
+                    "Заблокирован"
+                    if blocked
+                    else "Не продаётся: модерация"
+                    if moderation
+                    else "Доступен к продаже"
+                ),
+                "availability_uz": (
+                    "Bloklangan"
+                    if blocked
+                    else "Sotilmaydi: moderatsiya"
+                    if moderation
+                    else "Sotuvga mavjud"
+                ),
+                "sold_7": index % 4,
+                "days_left": None if unavailable else max(1, index % 20),
+                "action_ru": (
+                    "Проверить статус карточки"
+                    if unavailable
+                    else "Контроль не требуется"
+                ),
+                "action_uz": (
+                    "Kartochka holatini tekshirish"
+                    if unavailable
+                    else "Nazorat talab qilinmaydi"
+                ),
+            }
+        )
+    return result
 
 
 def _management_payload(lang: str) -> dict:
