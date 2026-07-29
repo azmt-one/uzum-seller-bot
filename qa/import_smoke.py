@@ -61,8 +61,9 @@ with sqlite3.connect(database_path) as legacy_connection:
 import main  # noqa: E402
 
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.07.28-premium-r37-fbs-order-watch"
+assert main.PREMIUM_RELEASE_VERSION == "2026.07.29-premium-r38-review-content-locale"
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
+assert callable(main._review_text_for_display)
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
 
 

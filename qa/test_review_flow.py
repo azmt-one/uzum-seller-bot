@@ -35,6 +35,7 @@ class FakeReplyCabinet:
             else response
         )
         self.calls: list[tuple[str, str, Any]] = []
+        self.languages: list[str | None] = []
 
     async def request(
         self,
@@ -43,8 +44,10 @@ class FakeReplyCabinet:
         payload: Any | None = None,
         *,
         audit_shop_id: int | None = None,
+        accept_language: str | None = None,
     ) -> dict[str, bool]:
         self.calls.append((method, path, payload))
+        self.languages.append(accept_language)
         if self.error is not None:
             raise self.error
         return self.response
@@ -64,6 +67,7 @@ def _review(review_id: str, text: str) -> dict[str, Any]:
 class ReviewFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         main.init_cabinet_review_tables()
+        main.init_language_tables()
         with main.db.connect() as connection:
             connection.execute("DELETE FROM cabinet_review_items")
             connection.execute("DELETE FROM cabinet_review_scopes")
@@ -141,6 +145,55 @@ class ReviewFlowTests(unittest.TestCase):
                 )
             ],
         )
+        self.assertEqual(fake.languages, ["ru"])
+
+    def test_disadvantages_are_visible_and_title_uses_user_language(
+        self,
+    ) -> None:
+        review = {
+            "reviewId": "33690548",
+            "rating": 4,
+            "comment": None,
+            "pros": None,
+            "cons": "ocilib ketvotti",
+            "productTitle": "Homiladorlar uchun 5 ta 1 da bandaj",
+            "productTitleRu": (
+                "Бандаж для беременных 5 в 1 дородовый "
+                "послеродовой поддерживающий пояс регулируемый"
+            ),
+            "productTitleUz": "Homiladorlar uchun 5 ta 1 da bandaj",
+            "customerName": "Dilyara",
+        }
+
+        text = main.build_review_notification(
+            review,
+            self.shop_id,
+            "ru",
+        )
+
+        self.assertIn("Бандаж для беременных 5 в 1", text)
+        self.assertNotIn("Homiladorlar uchun", text)
+        self.assertIn("<b>Недостатки:</b> ocilib ketvotti", text)
+        self.assertNotIn("Отзыв:\n—", text)
+
+    def test_review_text_keeps_all_buyer_sections(self) -> None:
+        review = {
+            "reviewId": "sectioned",
+            "rating": 3,
+            "advantages": "Мягкий материал",
+            "disadvantages": "Застёжка раскрывается",
+            "comment": "Размер подошёл",
+        }
+
+        plain = main._review_text_value(review)
+        html = main._review_text_for_display(review, "ru")
+
+        self.assertIn("Мягкий материал", plain)
+        self.assertIn("Застёжка раскрывается", plain)
+        self.assertIn("Размер подошёл", plain)
+        self.assertIn("<b>Достоинства:</b>", html)
+        self.assertIn("<b>Недостатки:</b>", html)
+        self.assertIn("<b>Комментарий:</b>", html)
 
     def test_first_scan_is_baseline_then_only_new_review_is_sent(self) -> None:
         snapshots = [

@@ -84,6 +84,7 @@ class AsyncProbeClient(UzumCabinetClient):
         self.active_writes = 0
         self.max_reads = 0
         self.max_writes = 0
+        self.accept_languages: list[str | None] = []
 
     async def _open_async(
         self,
@@ -93,7 +94,9 @@ class AsyncProbeClient(UzumCabinetClient):
         payload: Any | None = None,
         form: dict[str, Any] | None = None,
         authenticated: bool = True,
+        accept_language: str | None = None,
     ) -> Any:
+        self.accept_languages.append(accept_language)
         operation = self._operation_class(method, path)
         if operation == "write":
             self.active_writes += 1
@@ -112,6 +115,35 @@ class AsyncProbeClient(UzumCabinetClient):
 
 
 class CabinetClientTests(unittest.TestCase):
+    def test_request_propagates_per_call_language(self) -> None:
+        client = AsyncProbeClient()
+
+        async def scenario() -> None:
+            await client.request(
+                "POST",
+                "/seller/product-reviews?page=0&size=20",
+                {"shopIds": [5937], "filter": "ALL"},
+                accept_language="ru",
+            )
+            await client.request(
+                "POST",
+                "/seller/product-reviews?page=0&size=20",
+                {"shopIds": [5937], "filter": "ALL"},
+                accept_language="uz",
+            )
+
+        asyncio.run(scenario())
+
+        self.assertEqual(client.accept_languages, ["ru", "uz"])
+        self.assertEqual(
+            UzumCabinetClient._accept_language("ru"),
+            "ru-RU",
+        )
+        self.assertEqual(
+            UzumCabinetClient._accept_language("uz"),
+            "uz-UZ",
+        )
+
     def test_filters_slots_in_tashkent_date_and_time(self) -> None:
         slots = [
             {
