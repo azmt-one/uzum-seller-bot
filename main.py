@@ -94,6 +94,7 @@ from uzum_reviews import (
     extract_review_items,
     review_list_candidates,
     review_reply_candidates,
+    review_text_sections,
 )
 from app.access_control import AccessControl
 from app.analytics import product_metrics_snapshot, record_event
@@ -16678,18 +16679,70 @@ def _review_answer(review: Any) -> str:
     return str(pick(review, "answer", "reply", "sellerAnswer", "sellerReply", "response", "commentAnswer", default="—"))
 
 
+def _review_text_value(review: dict[str, Any]) -> str:
+    return "\n".join(
+        text
+        for _, text in review_text_sections(review)
+        if str(text or "").strip()
+    ).strip()
+
+
+def _review_text_for_display(
+    review: dict[str, Any],
+    lang: str,
+    *,
+    default: str = "—",
+    limit: int = 1600,
+) -> str:
+    sections = review_text_sections(review)
+    if not sections:
+        return safe(default)
+
+    max_length = max(1, int(limit))
+    if len(sections) == 1 and sections[0][0] == "comment":
+        text = sections[0][1]
+        if len(text) > max_length:
+            text = text[: max(1, max_length - 3)] + "..."
+        return safe(text)
+
+    labels = (
+        {
+            "advantages": "Afzalliklari",
+            "disadvantages": "Kamchiliklari",
+            "comment": "Izoh",
+        }
+        if normalize_lang(lang) == "uz"
+        else {
+            "advantages": "Достоинства",
+            "disadvantages": "Недостатки",
+            "comment": "Комментарий",
+        }
+    )
+    result: list[str] = []
+    used = 0
+    for kind, raw_text in sections:
+        remaining = max_length - used
+        if remaining <= 0:
+            break
+        text = raw_text
+        if len(text) > remaining:
+            text = text[: max(1, remaining - 3)] + "..."
+        result.append(
+            f"<b>{escape(labels.get(kind, labels['comment']))}:</b> "
+            f"{safe(text)}"
+        )
+        used += len(text)
+    return "\n".join(result) or safe(default)
+
+
 def format_review_line(review: Any, lang: str = "ru") -> str:
     review_id = _review_id(review)
     product = localized_product_title(review, lang, default="—")
     rating = pick(review, "rating", "stars", "mark", "grade", "score", default="—")
     author = pick(review, "customerName", "userName", "buyerName", "clientName", "author", default="—")
     created = pick(review, "createdAt", "date", "createdDate", "publishedAt", default="—")
-    text = pick(review, "text", "comment", "review", "content", "message", "description", default="—")
+    text_s = _review_text_for_display(review, lang, limit=600)
     answer = _review_answer(review)
-
-    text_s = safe(text)
-    if len(text_s) > 600:
-        text_s = text_s[:600] + "..."
 
     answer_part = ""
     if answer not in (None, "", "—"):
@@ -16790,6 +16843,7 @@ async def get_reviews_from_cabinet(
     page: int = 0,
     size: int = 20,
     rating: str = "ALL",
+    lang: str = "ru",
 ) -> tuple[list[dict[str, Any]], str | None, str | None, str | None]:
     if not CABINET_REVIEWS_ENABLED:
         return [], None, "cabinet_reviews_disabled", None
@@ -16829,6 +16883,7 @@ async def get_reviews_from_cabinet(
                 path,
                 request_payload,
                 audit_shop_id=int(shop_id),
+                accept_language=normalize_lang(lang),
             )
         except CabinetApiError as error:
             last_error = str(error)
@@ -16930,22 +16985,9 @@ def _review_short_line(review: dict[str, Any], number: int, lang: str) -> str:
     rating = safe(
         pick(review, "rating", "stars", "mark", "grade", "score", default="—")
     )
-    text = safe(
-        pick(
-            review,
-            "text",
-            "comment",
-            "review",
-            "content",
-            "message",
-            "description",
-            default="—",
-        )
-    )
+    text = _review_text_for_display(review, lang, limit=180)
     if len(product) > 70:
         product = product[:67] + "..."
-    if len(text) > 180:
-        text = text[:177] + "..."
     answered = _review_answer(review) not in (None, "", "—", "None")
     status = "✅" if answered else "🟠"
     return (
@@ -17144,6 +17186,7 @@ async def _load_and_store_reviews(
         int(shop_id),
         page=0,
         size=size,
+        lang=get_user_language(telegram_id),
     )
     if error:
         _record_cabinet_review_scope_error(
@@ -17311,22 +17354,6 @@ def _cabinet_review_record_by_external_id(
             (int(telegram_id), int(shop_id), str(review_id)),
         ).fetchone()
     return dict(row) if row else None
-
-
-def _review_text_value(review: dict[str, Any]) -> str:
-    return str(
-        pick(
-            review,
-            "text",
-            "comment",
-            "review",
-            "content",
-            "message",
-            "description",
-            default="",
-        )
-        or ""
-    ).strip()
 
 
 def _review_reply_topic(review: dict[str, Any]) -> str:
@@ -17919,20 +17946,11 @@ def _review_record_text(
             default="—",
         )
     )
-    review_text = safe(
-        pick(
-            review,
-            "text",
-            "comment",
-            "review",
-            "content",
-            "message",
-            "description",
-            default="—",
-        )
+    review_text = _review_text_for_display(
+        review,
+        lang,
+        limit=1600,
     )
-    if len(review_text) > 1600:
-        review_text = review_text[:1597] + "..."
     existing_answer = _review_answer(review)
     if str(row.get("reply_status") or "") == "sent":
         existing_answer = str(row.get("draft_text") or existing_answer)
@@ -18900,6 +18918,7 @@ async def reviews_check(message: Message) -> None:
         int(shop_id),
         page=0,
         size=5,
+        lang=lang,
     )
     if not error:
         await _load_and_store_reviews(
@@ -19018,9 +19037,7 @@ def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> st
     rating = safe(pick(review, "rating", "stars", "mark", "grade", "score", default="—"))
     author = safe(pick(review, "customerName", "userName", "buyerName", "clientName", "author", default="—"))
     created = safe(pick(review, "createdAt", "date", "createdDate", "publishedAt", default="—"))
-    text = safe(pick(review, "text", "comment", "review", "content", "message", "description", default="—"))
-    if len(text) > 700:
-        text = text[:700] + "..."
+    text = _review_text_for_display(review, lang, limit=700)
     if lang == "uz":
         return (
             "⭐ <b>Yangi sharh</b>\n\n"
@@ -19062,6 +19079,7 @@ async def check_new_reviews_once() -> None:
             shop_id,
             page=0,
             size=50,
+            lang=normalize_lang(str(group.get("lang") or "ru")),
         )
         if error:
             for telegram_id in telegram_ids:
@@ -36343,7 +36361,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r37-fbs-order-watch"
+PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r38-review-content-locale"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -37289,6 +37307,9 @@ async def main() -> None:
     logging.info(
         "FBS_ORDER_WATCH_R37_LOADED: /v2/fbs/orders page size capped at %s",
         FBS_ORDER_WATCH_PAGE_SIZE,
+    )
+    logging.info(
+        "REVIEW_CONTENT_LOCALE_R38_LOADED: sections + per-request language"
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
