@@ -26,10 +26,58 @@ REVIEW_ID_KEYS = (
 REVIEW_TEXT_KEYS = (
     "text",
     "comment",
+    "commentText",
     "review",
+    "reviewText",
+    "feedbackText",
     "content",
     "message",
     "description",
+    "body",
+    "advantages",
+    "advantage",
+    "pros",
+    "prosText",
+    "positiveText",
+    "disadvantages",
+    "disadvantage",
+    "cons",
+    "consText",
+    "negativeText",
+    "shortcomings",
+    "flaws",
+    "minuses",
+)
+REVIEW_COMMENT_KEYS = (
+    "text",
+    "comment",
+    "commentText",
+    "review",
+    "reviewText",
+    "feedbackText",
+    "content",
+    "message",
+    "description",
+    "body",
+)
+REVIEW_ADVANTAGE_KEYS = (
+    "advantages",
+    "advantage",
+    "pros",
+    "prosText",
+    "positiveText",
+    "merits",
+    "pluses",
+)
+REVIEW_DISADVANTAGE_KEYS = (
+    "disadvantages",
+    "disadvantage",
+    "cons",
+    "consText",
+    "negativeText",
+    "shortcomings",
+    "flaws",
+    "minuses",
 )
 REVIEW_RATING_KEYS = (
     "rating",
@@ -186,19 +234,155 @@ def _meaningful(value: Any) -> bool:
 
 
 def _first_present(value: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    lower_map = {str(key).casefold(): key for key in value}
     for key in keys:
-        if key in value:
-            return value.get(key)
+        actual = lower_map.get(key.casefold())
+        if actual is not None:
+            candidate = value.get(actual)
+            if _meaningful(candidate):
+                return candidate
     return None
 
 
-def _looks_like_review(value: Any) -> bool:
-    """Accept only real review rows, not pagination/summary/service objects.
+def _text_value(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        text = " ".join(value.split())
+        return "" if text.casefold() in {"", "none", "null", "—", "-"} else text
+    if isinstance(value, (int, float)):
+        return ""
+    if isinstance(value, dict):
+        lower_map = {str(key).casefold(): key for key in value}
+        for key in (
+            "text",
+            "value",
+            "content",
+            "comment",
+            "message",
+            "description",
+            "body",
+        ):
+            actual = lower_map.get(key.casefold())
+            if actual is None:
+                continue
+            text = _text_value(value.get(actual))
+            if text:
+                return text
+        return ""
+    if isinstance(value, (list, tuple)):
+        values = [_text_value(item) for item in value]
+        return "\n".join(item for item in values if item)
+    return ""
 
-    The cabinet can return dictionaries which contain review-shaped keys with
-    null values. Previously one such object was enough for the whole list to be
-    accepted, producing phantom "Без ответа" rows with empty rating/date/text.
+
+_REVIEW_TEXT_SKIP_CONTAINERS = {
+    "answer",
+    "reply",
+    "selleranswer",
+    "sellerreply",
+    "response",
+    "commentanswer",
+    "replytext",
+    "answertext",
+    "product",
+    "productdata",
+    "productinfo",
+    "sku",
+    "skudata",
+    "seller",
+    "author",
+    "customer",
+    "buyer",
+    "photos",
+    "photo",
+    "images",
+    "image",
+    "media",
+    "attachments",
+}
+
+
+def _review_text_mappings(
+    review: Any,
+    *,
+    max_depth: int = 4,
+) -> list[dict[str, Any]]:
+    if not isinstance(review, dict):
+        return []
+    mappings: list[dict[str, Any]] = []
+    queue: list[tuple[dict[str, Any], int]] = [(review, 0)]
+    visited: set[int] = set()
+    while queue:
+        mapping, depth = queue.pop(0)
+        identity = id(mapping)
+        if identity in visited:
+            continue
+        visited.add(identity)
+        mappings.append(mapping)
+        if depth >= max_depth:
+            continue
+        for key, nested in mapping.items():
+            normalized_key = "".join(
+                character
+                for character in str(key).casefold()
+                if character.isalnum()
+            )
+            if normalized_key in _REVIEW_TEXT_SKIP_CONTAINERS:
+                continue
+            if isinstance(nested, dict):
+                queue.append((nested, depth + 1))
+            elif isinstance(nested, list):
+                queue.extend(
+                    (item, depth + 1)
+                    for item in nested
+                    if isinstance(item, dict)
+                )
+    return mappings
+
+
+def _review_section_text(
+    mappings: list[dict[str, Any]],
+    keys: tuple[str, ...],
+) -> str:
+    for mapping in mappings:
+        value = _first_present(mapping, keys)
+        text = _text_value(value)
+        if text:
+            return text
+    return ""
+
+
+def review_text_sections(review: Any) -> list[tuple[str, str]]:
+    """Return all buyer-written review sections without seller replies.
+
+    Uzum can store a review in separate advantages/disadvantages fields while
+    the general comment is empty. Returning named sections prevents a real
+    complaint from being rendered as an em dash.
     """
+
+    mappings = _review_text_mappings(review)
+    raw_sections = (
+        ("advantages", _review_section_text(mappings, REVIEW_ADVANTAGE_KEYS)),
+        (
+            "disadvantages",
+            _review_section_text(mappings, REVIEW_DISADVANTAGE_KEYS),
+        ),
+        ("comment", _review_section_text(mappings, REVIEW_COMMENT_KEYS)),
+    )
+    sections: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for kind, text in raw_sections:
+        normalized = text.casefold()
+        if not text or normalized in seen:
+            continue
+        seen.add(normalized)
+        sections.append((kind, text))
+    return sections
+
+
+def _looks_like_review(value: Any) -> bool:
+    """Accept only real review rows, not pagination/summary/service objects."""
 
     if not isinstance(value, dict):
         return False
@@ -207,9 +391,8 @@ def _looks_like_review(value: Any) -> bool:
     if not _meaningful(review_id):
         return False
 
-    text = _first_present(value, REVIEW_TEXT_KEYS)
     rating = _first_present(value, REVIEW_RATING_KEYS)
-    return _meaningful(text) or _meaningful(rating)
+    return bool(review_text_sections(value)) or _meaningful(rating)
 
 
 def _answer_text(value: Any) -> str:
