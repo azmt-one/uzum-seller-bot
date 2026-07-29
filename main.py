@@ -1258,7 +1258,7 @@ def build_premium_workbook(
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.07.29-stock-availability-v2"
+APP_BUILD = "2026.07.29-active-moderation-stock-v1"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -37229,7 +37229,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r39-stock-availability"
+PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r40-active-moderation-stock"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -38181,6 +38181,9 @@ async def main() -> None:
     )
     logging.info(
         "STOCK_AVAILABILITY_R39_LOADED: physical + sellable + unavailable"
+    )
+    logging.info(
+        "ACTIVE_MODERATION_R40_LOADED: active unblocked SKUs remain sellable"
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
