@@ -114,17 +114,23 @@ def classify_stock_availability(row: Mapping[str, Any]) -> str:
         or (sku_blocked is not False and bool(blocking_reason or sku_block_reason))
     ):
         return "blocked"
-    if moderation_status in PENDING_MODERATION_STATUSES:
-        return "moderation"
-    if product_status in INACTIVE_PRODUCT_STATUSES:
-        return "inactive"
     if product_status in SALE_ELIGIBLE_PRODUCT_STATUSES:
+        # Uzum can keep the currently published SKU in sale while a card edit
+        # is being moderated.  In that case ProductStatus remains IN_STOCK
+        # (or another sale-eligible value), while moderationStatus temporarily
+        # becomes ON_MODERATION/ON_PREMODERATION/NOT_MODERATED.  The explicit
+        # SKU flags are authoritative: do not hide live stock merely because
+        # an update to the card has not finished moderation.
         # The product-level flag only says that at least one SKU is blocked.
         # If this SKU has no explicit boolean, its availability is ambiguous
         # and must not be silently counted as sellable.
         if has_any_sku_blocked is True and sku_blocked is None:
             return "unknown"
         return "sellable"
+    if moderation_status in PENDING_MODERATION_STATUSES:
+        return "moderation"
+    if product_status in INACTIVE_PRODUCT_STATUSES:
+        return "inactive"
     return "unknown"
 
 

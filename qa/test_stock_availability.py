@@ -120,13 +120,35 @@ class StockAvailabilityTests(unittest.TestCase):
         self.assertEqual(rows[0]["sellable_total"], 29)
         self.assertEqual(rows[0]["unavailable_total"], 0)
 
-    def test_moderation_and_unknown_status_are_conservative(self) -> None:
-        moderation = _normalized(
+    def test_active_sku_stays_sellable_while_card_edit_is_moderated(self) -> None:
+        row = _normalized(
             _catalog_product(
                 product_id=3,
                 sku_id=103,
-                quantity=8,
+                quantity=21,
                 status="IN_STOCK",
+                moderation="ON_MODERATION",
+                sku_blocked=False,
+            )
+        )[0]
+
+        self.assertEqual(row["availability_state"], "sellable")
+        self.assertEqual(row["sellable_total"], 21)
+        self.assertEqual(row["unavailable_total"], 0)
+        self.assertEqual(
+            stock_availability_label(row, "ru"),
+            "Доступен к продаже",
+        )
+
+    def test_unpublished_moderation_and_unknown_status_are_conservative(
+        self,
+    ) -> None:
+        moderation = _normalized(
+            _catalog_product(
+                product_id=30,
+                sku_id=130,
+                quantity=8,
+                status="NOT_READY_TO_SEND",
                 moderation="ON_MODERATION",
             )
         )[0]

@@ -632,7 +632,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r39-stock-availability"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r40-active-moderation-stock"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -641,6 +641,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("FBS_ORDER_WATCH_R37_LOADED", MAIN_SOURCE)
         self.assertIn("REVIEW_CONTENT_LOCALE_R38_LOADED", MAIN_SOURCE)
         self.assertIn("STOCK_AVAILABILITY_R39_LOADED", MAIN_SOURCE)
+        self.assertIn("ACTIVE_MODERATION_R40_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
