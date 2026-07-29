@@ -126,11 +126,33 @@ def _build_full_workbook(output: Path) -> Path:
                 "sku": "ЗЕЛЁНЫЙ",
                 "fbo": 2,
                 "fbs": 1,
+                "physical_total": 3,
                 "total": 3,
+                "sellable_total": 3,
+                "unavailable_total": 0,
                 "sold_7": 2,
                 "days_left": 10,
+                "availability_ru": "Доступен к продаже",
+                "availability_uz": "Sotuvga mavjud",
                 "action_ru": "Контроль не требуется",
-            }
+                "action_uz": "Nazorat talab qilinmaydi",
+            },
+            {
+                "title": "Бандаж для беременных 5 в 1",
+                "sku": "XXL",
+                "fbo": 43,
+                "fbs": 0,
+                "physical_total": 43,
+                "total": 0,
+                "sellable_total": 0,
+                "unavailable_total": 43,
+                "sold_7": 0,
+                "days_left": None,
+                "availability_ru": "Заблокирован",
+                "availability_uz": "Bloklangan",
+                "action_ru": "Проверить причину блокировки в Uzum",
+                "action_uz": "Uzum’da blok sababini tekshirish",
+            },
         ],
         "actions": [
             {
@@ -413,6 +435,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(all(not sheet._charts for sheet in wb.worksheets))
             self.assertEqual(wb["Сводка"]["B12"].value, "=B7-B8-B9-B10-B11")
             self.assertEqual(wb["Продажи"]["D4"].value[:13], "Универсальный")
+            self.assertEqual(wb["Склад"]["E5"].value, 43)
+            self.assertEqual(wb["Склад"]["F5"].value, 0)
+            self.assertEqual(wb["Склад"]["G5"].value, 43)
+            self.assertEqual(wb["Склад"]["J5"].value, "Заблокирован")
             wb.close()
 
     def test_empty_reports_do_not_create_circular_totals(self) -> None:
@@ -606,7 +632,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r38-review-content-locale"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r39-stock-availability"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -614,6 +640,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("MENU_CATEGORIES_R36_LOADED", MAIN_SOURCE)
         self.assertIn("FBS_ORDER_WATCH_R37_LOADED", MAIN_SOURCE)
         self.assertIn("REVIEW_CONTENT_LOCALE_R38_LOADED", MAIN_SOURCE)
+        self.assertIn("STOCK_AVAILABILITY_R39_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),

@@ -5,6 +5,14 @@ from html import escape
 from typing import Any
 
 from app.security import excel_safe_text
+from app.stock_availability import (
+    enum_code,
+    optional_bool,
+    stock_availability_label,
+    stock_physical_quantity,
+    stock_restriction_reason,
+    stock_sellable_quantity,
+)
 
 STATUS_KEYS = ("status", "state", "productStatus", "skuStatus", "availability")
 
@@ -358,16 +366,34 @@ def find_status(obj: Any) -> str | None:
     return None
 
 
-def status_display(value: Any) -> str:
+def status_display(value: Any, lang: str = "ru") -> str:
     value = normalize_value(value)
+    code = enum_code(value)
     mapping = {
-        "IN_STOCK": "в продаже",
-        "OUT_OF_STOCK": "нет в продаже",
-        "ACTIVE": "активен",
-        "INACTIVE": "неактивен",
-        "ON_MODERATION": "на модерации",
+        "NO_SKU": ("нет SKU", "SKU yo‘q"),
+        "IN_STOCK": ("в продаже", "sotuvda"),
+        "OUT_OF_STOCK": ("нет в наличии", "qoldiq yo‘q"),
+        "READY_TO_SEND": ("готовится к публикации", "nashrga tayyorlanmoqda"),
+        "SENT": ("отправлен на проверку", "tekshiruvga yuborilgan"),
+        "RUN_OUT": ("нет в наличии", "qoldiq yo‘q"),
+        "BLOCKED": ("заблокирован", "bloklangan"),
+        "SKU_BLOCKED": ("SKU заблокирован", "SKU bloklangan"),
+        "ARCHIVED": ("в архиве", "arxivda"),
+        "DELETED": ("удалён", "o‘chirilgan"),
+        "PERM_BANNED": ("заблокирован навсегда", "doimiy bloklangan"),
+        "NOT_READY_TO_SEND": ("не готов к публикации", "nashrga tayyor emas"),
+        "ACTIVE": ("активен", "faol"),
+        "INACTIVE": ("неактивен", "faol emas"),
+        "NOT_MODERATED": ("не прошёл модерацию", "moderatsiyadan o‘tmagan"),
+        "MODERATED": ("модерация пройдена", "moderatsiyadan o‘tgan"),
+        "ON_MODERATION": ("на модерации", "moderatsiyada"),
+        "HAS_COMPLAINTS": ("есть жалобы", "shikoyatlar bor"),
+        "ON_PREMODERATION": ("на премодерации", "dastlabki moderatsiyada"),
     }
-    return mapping.get(str(value).upper(), str(value))
+    labels = mapping.get(code)
+    if labels is None:
+        return str(value)
+    return labels[1] if str(lang or "ru").lower().startswith("uz") else labels[0]
 
 
 def first_number(obj: dict[str, Any], *keys: str) -> float | None:
@@ -403,7 +429,20 @@ def flatten_sku_rows(
             continue
         product_id = product.get("productId") or product.get("id")
         product_title = localized_product_title(product, lang)
-        product_status = find_status(product)
+        product_status_raw = product.get("status") or product.get("productStatus")
+        product_status = enum_code(product_status_raw) or find_status(product)
+        product_status_title = pick(product_status_raw, "title", default="")
+        product_status_description = pick(
+            product_status_raw,
+            "description",
+            default="",
+        )
+        moderation_raw = product.get("moderationStatus")
+        moderation_status = enum_code(moderation_raw)
+        moderation_status_title = pick(moderation_raw, "title", default="")
+        has_any_sku_blocked = optional_bool(
+            pick(moderation_raw, "hasAnySkuBlocked", default=None)
+        )
         category = pick(product, "category", default="—")
         product_commission = first_number(product, "commission")
         if product_commission is None and isinstance(product.get("commissionDto"), dict):
@@ -421,6 +460,7 @@ def flatten_sku_rows(
         for sku in sku_list:
             if not isinstance(sku, dict):
                 continue
+            sku_block_reason = sku.get("skuBlockReason")
             total = first_number(sku, "quantityAvailable", "quantityActive", "availableQuantity", "availableAmount", "quantity")
             active = first_number(sku, "quantityActive", "quantityAvailable")
             fbs = first_number(sku, "quantityFbs", "fbsQuantity", "quantityDbs", "dbsQuantity")
@@ -434,7 +474,9 @@ def flatten_sku_rows(
                 fbo = max(total_n - fbs_n, 0.0)
             else:
                 fbo = None
-            sku_status = find_status(sku) or product_status
+            sku_status = enum_code(sku.get("status") or sku.get("skuStatus"))
+            if not sku_status:
+                sku_status = product_status
             sku_product_title = _explicit_localized_text(
                 sku,
                 lang=lang,
@@ -496,6 +538,30 @@ def flatten_sku_rows(
                 "defected": first_number(sku, "quantityDefected"),
                 "pending": first_number(sku, "quantityPending"),
                 "status": sku_status,
+                "product_status": product_status,
+                "product_status_title": product_status_title,
+                "product_status_description": product_status_description,
+                "moderation_status": moderation_status,
+                "moderation_status_title": moderation_status_title,
+                "has_any_sku_blocked": has_any_sku_blocked,
+                "sku_blocked": optional_bool(sku.get("blocked")),
+                "archived": optional_bool(sku.get("archived")),
+                "blocking_reason": sku.get("blockingReason") or "",
+                "sku_block_reason_title": pick(
+                    sku_block_reason,
+                    "title",
+                    default="",
+                ),
+                "sku_block_reason_message": pick(
+                    sku_block_reason,
+                    "message",
+                    default="",
+                ),
+                "sku_block_reason_date": pick(
+                    sku_block_reason,
+                    "date",
+                    default="",
+                ),
                 "raw": sku,
             })
     return rows
@@ -537,35 +603,87 @@ def format_product_line(product: Any) -> str:
     )
 
 
-def format_sku_stock_line(row: dict[str, Any], mode: str = "all") -> str:
+def format_sku_stock_line(
+    row: dict[str, Any],
+    mode: str = "all",
+    *,
+    lang: str = "ru",
+) -> str:
+    uz = str(lang or "ru").lower().startswith("uz")
     sku_id = row.get("sku_id")
     title = str(row.get("product_title") or "—").strip()
     variant = str(row.get("sku_full_title") or row.get("sku_title") or "").strip()
     if variant.casefold() == title.casefold() or variant in {"-", "—"}:
         variant = ""
     price = row.get("price")
-    fbo = row.get("fbo")
-    fbs = row.get("fbs")
-    total = row.get("total")
-    active = row.get("active")
-    status = row.get("status")
+    fbo = stock_physical_quantity(row, "fbo")
+    fbs = stock_physical_quantity(row, "fbs")
+    total = stock_physical_quantity(row, "total")
+    sellable_fbo = stock_sellable_quantity(row, "fbo")
+    sellable_fbs = stock_sellable_quantity(row, "fbs")
+    sellable_total = stock_sellable_quantity(row, "total")
+    unavailable_total = max(0.0, total - sellable_total)
     if mode == "fbo":
-        stock_part = f"FBO: {safe(clean_num(fbo))}"
+        unavailable_display = max(0.0, fbo - sellable_fbo)
+        stock_part = (
+            f"FBO omborida: {safe(clean_num(fbo))} | Sotuvga: {safe(clean_num(sellable_fbo))}"
+            if uz
+            else f"На складе FBO: {safe(clean_num(fbo))} | Доступно: {safe(clean_num(sellable_fbo))}"
+        )
     elif mode == "fbs":
-        stock_part = f"FBS/DBS: {safe(clean_num(fbs))}"
+        unavailable_display = max(0.0, fbs - sellable_fbs)
+        stock_part = (
+            f"FBS/DBS omborida: {safe(clean_num(fbs))} | Sotuvga: {safe(clean_num(sellable_fbs))}"
+            if uz
+            else f"На складе FBS/DBS: {safe(clean_num(fbs))} | Доступно: {safe(clean_num(sellable_fbs))}"
+        )
     else:
-        stock_part = f"FBO: {safe(clean_num(fbo))} | FBS/DBS: {safe(clean_num(fbs))} | Итого: {safe(clean_num(total))}"
-    extra = f" | Активно: {safe(clean_num(active))}" if active is not None and active != total else ""
+        unavailable_display = unavailable_total
+        stock_part = (
+            f"Omborda: FBO {safe(clean_num(fbo))} | FBS/DBS {safe(clean_num(fbs))} | "
+            f"jami {safe(clean_num(total))}\n"
+            f"Sotuvga mavjud: <b>{safe(clean_num(sellable_total))}</b>"
+            if uz
+            else f"Физически на складе: FBO {safe(clean_num(fbo))} | FBS/DBS {safe(clean_num(fbs))} | "
+            f"всего {safe(clean_num(total))}\n"
+            f"Доступно к продаже: <b>{safe(clean_num(sellable_total))}</b>"
+        )
+    if unavailable_display > 0:
+        stock_part += (
+            f" | Sotuvga mavjud emas: <b>{safe(clean_num(unavailable_display))}</b>"
+            if uz
+            else f" | Недоступно к продаже: <b>{safe(clean_num(unavailable_display))}</b>"
+        )
     details = []
     if variant:
-        details.append(f"Вариант: {safe(variant)}")
+        details.append(
+            f"Variant: {safe(variant)}"
+            if uz
+            else f"Вариант: {safe(variant)}"
+        )
     if sku_id not in (None, "", "-", "—"):
         details.append(f"SKU ID: <code>{safe(sku_id)}</code>")
     details_line = ("\n" + " | ".join(details)) if details else ""
+    availability = stock_availability_label(row, lang)
+    reason = stock_restriction_reason(row)
+    reason_line = (
+        (
+            f"\nSabab: {safe(reason[:220])}"
+            if uz
+            else f"\nПричина: {safe(reason[:220])}"
+        )
+        if reason and unavailable_display > 0
+        else ""
+    )
     return (
         f"• <b>{safe(title)}</b>{details_line}\n"
-        f"{stock_part}{extra} | Цена: {format_money(price)} сум"
-        + (f" | Статус: {safe(status_display(status))}" if status else "")
+        f"{stock_part}\n"
+        + (
+            f"Holat: <b>{safe(availability)}</b> | Narx: {format_money(price)} so‘m"
+            if uz
+            else f"Статус: <b>{safe(availability)}</b> | Цена: {format_money(price)} сум"
+        )
+        + reason_line
     )
 
 

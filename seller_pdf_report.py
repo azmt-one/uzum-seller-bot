@@ -165,16 +165,26 @@ def _group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "title": title,
                 "fbo": 0.0,
                 "fbs": 0.0,
+                "physical_total": 0.0,
                 "total": 0.0,
+                "unavailable_total": 0.0,
                 "sold_7": 0.0,
                 "days_left": None,
                 "action_ru": "",
                 "action_uz": "",
+                "_availability_ru": set(),
+                "_availability_uz": set(),
             },
         )
         row["fbo"] += _num(item.get("fbo"))
         row["fbs"] += _num(item.get("fbs"))
+        row["physical_total"] += _num(
+            item.get("physical_total")
+            if item.get("physical_total") is not None
+            else _num(item.get("fbo")) + _num(item.get("fbs"))
+        )
         row["total"] += _num(item.get("total"))
+        row["unavailable_total"] += _num(item.get("unavailable_total"))
         row["sold_7"] += _num(item.get("sold_7"))
         days_left = item.get("days_left")
         if days_left is not None:
@@ -187,8 +197,30 @@ def _group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         if not row["action_ru"]:
             row["action_ru"] = _clean(item.get("action_ru"))
             row["action_uz"] = _clean(item.get("action_uz"))
+        availability_ru = _clean(item.get("availability_ru"))
+        availability_uz = _clean(item.get("availability_uz"))
+        if availability_ru:
+            row["_availability_ru"].add(availability_ru)
+        if availability_uz:
+            row["_availability_uz"].add(availability_uz)
+
+    result: list[dict[str, Any]] = []
+    for row in grouped.values():
+        ru_labels = row.pop("_availability_ru")
+        uz_labels = row.pop("_availability_uz")
+        row["availability_ru"] = (
+            "Частично доступен"
+            if len(ru_labels) > 1
+            else next(iter(ru_labels), "Доступность не подтверждена")
+        )
+        row["availability_uz"] = (
+            "Qisman sotuvda"
+            if len(uz_labels) > 1
+            else next(iter(uz_labels), "Sotuvga mavjudligi tasdiqlanmagan")
+        )
+        result.append(row)
     return sorted(
-        grouped.values(),
+        result,
         key=lambda item: (_num(item.get("total")), str(item.get("title"))),
     )
 
@@ -370,6 +402,80 @@ def build_seller_pdf_report(
         ],
     ]
     story.append(_table(summary_rows, [52 * mm, 43 * mm, 166 * mm]))
+    data_notes = set(payload.get("data_notes") or [])
+    note_messages = {
+        "finance_rows_truncated": _t(
+            normalized_lang,
+            "Finance достиг технического лимита строк; выбранный период может быть неполным.",
+            "Finance texnik qatorlar limitiga yetdi; tanlangan davr to‘liq bo‘lmasligi mumkin.",
+        ),
+        "comparison_unavailable": _t(
+            normalized_lang,
+            "Не удалось загрузить предыдущий период для сравнения.",
+            "Taqqoslash uchun oldingi davrni yuklab bo‘lmadi.",
+        ),
+        "sales_velocity_unavailable": _t(
+            normalized_lang,
+            "Не удалось проверить скорость продаж за 7 дней; прогноз остатка не рассчитан.",
+            "7 kunlik savdo tezligini tekshirib bo‘lmadi; qoldiq prognozi hisoblanmadi.",
+        ),
+        "stock_unavailable": _t(
+            normalized_lang,
+            "Раздел остатков не загрузился из Uzum.",
+            "Qoldiq bo‘limi Uzum’dan yuklanmadi.",
+        ),
+        "loss_data_unavailable": _t(
+            normalized_lang,
+            "Накопительные потери и брак не удалось проверить.",
+            "Jamlangan yo‘qotish va brakni tekshirib bo‘lmadi.",
+        ),
+        "loss_filters_unavailable": _t(
+            normalized_lang,
+            "Часть фильтров потерь Uzum была недоступна; раздел может быть неполным.",
+            "Uzum yo‘qotish filtrlarining bir qismi ishlamadi; bo‘lim to‘liq bo‘lmasligi mumkin.",
+        ),
+        "cost_data_stale": _t(
+            normalized_lang,
+            "Себестоимость не удалось обновить; результат не считается полной прибылью.",
+            "Tannarxni yangilab bo‘lmadi; natija to‘liq foyda hisoblanmaydi.",
+        ),
+        "expenses_unavailable": _t(
+            normalized_lang,
+            "Расходы Uzum не загрузились; итоговая прибыль неполная.",
+            "Uzum xarajatlari yuklanmadi; yakuniy foyda to‘liq emas.",
+        ),
+    }
+    visible_notes = [
+        note_messages[key]
+        for key in (
+            "finance_rows_truncated",
+            "comparison_unavailable",
+            "sales_velocity_unavailable",
+            "stock_unavailable",
+            "loss_data_unavailable",
+            "loss_filters_unavailable",
+            "cost_data_stale",
+            "expenses_unavailable",
+        )
+        if key in data_notes
+    ]
+    if visible_notes:
+        story.extend(
+            [
+                Spacer(1, 2 * mm),
+                Paragraph(
+                    "<b>"
+                    + _t(
+                        normalized_lang,
+                        "Ограничения данных:",
+                        "Ma’lumot cheklovlari:",
+                    )
+                    + "</b> "
+                    + " ".join(visible_notes),
+                    note_style,
+                ),
+            ]
+        )
     story.extend(
         [
             Spacer(1, 3 * mm),
@@ -503,11 +609,13 @@ def build_seller_pdf_report(
     stock_rows: list[list[Any]] = [
         [
             _paragraph(_t(normalized_lang, "Название товара", "Tovar nomi"), small_center, bold=True),
-            _paragraph(_t(normalized_lang, "Склад Uzum", "Uzum ombori"), small_center, bold=True),
-            _paragraph(_t(normalized_lang, "Ваш склад", "Sizning ombor"), small_center, bold=True),
-            _paragraph(_t(normalized_lang, "Итого", "Jami"), small_center, bold=True),
+            _paragraph(_t(normalized_lang, "На складе FBO/FBS", "Omborda FBO/FBS"), small_center, bold=True),
+            _paragraph(_t(normalized_lang, "Физически", "Jami omborda"), small_center, bold=True),
+            _paragraph(_t(normalized_lang, "Доступно", "Sotuvga"), small_center, bold=True),
+            _paragraph(_t(normalized_lang, "Недоступно", "Mavjud emas"), small_center, bold=True),
             _paragraph(_t(normalized_lang, "Продано за 7 дней", "7 kunda sotildi"), small_center, bold=True),
             _paragraph(_t(normalized_lang, "Хватит на дней", "Kun qoldi"), small_center, bold=True),
+            _paragraph(_t(normalized_lang, "Статус", "Holat"), small_center, bold=True),
             _paragraph(_t(normalized_lang, "Что сделать", "Nima qilish"), small_center, bold=True),
         ]
     ]
@@ -516,25 +624,57 @@ def build_seller_pdf_report(
         stock_rows.append(
             [
                 _paragraph(item.get("title"), small),
-                _paragraph(_qty(item.get("fbo")), small_right),
-                _paragraph(_qty(item.get("fbs")), small_right),
+                _paragraph(
+                    f"{_qty(item.get('fbo'))} / {_qty(item.get('fbs'))}",
+                    small_center,
+                ),
+                _paragraph(_qty(item.get("physical_total")), small_right),
                 _paragraph(_qty(item.get("total")), small_right),
+                _paragraph(_qty(item.get("unavailable_total")), small_right),
                 _paragraph(_qty(item.get("sold_7")), small_right),
                 _paragraph("—" if days is None else f"{float(days):.1f}", small_right),
+                _paragraph(
+                    item.get("availability_uz")
+                    if normalized_lang == "uz"
+                    else item.get("availability_ru"),
+                    small,
+                ),
                 _paragraph(item.get("action_uz") if normalized_lang == "uz" else item.get("action_ru"), small),
             ]
         )
     if len(stock_rows) == 1:
+        stock_data_available = bool(payload.get("stock_data_available", True))
         stock_rows.append(
             [
-                _paragraph(_t(normalized_lang, "Остатки не загрузились", "Qoldiq yuklanmadi"), small),
-                *[_paragraph("—", small_center) for _ in range(6)],
+                _paragraph(
+                    _t(
+                        normalized_lang,
+                        "Остатков на складе нет"
+                        if stock_data_available
+                        else "Не удалось загрузить остатки",
+                        "Omborda qoldiq yo‘q"
+                        if stock_data_available
+                        else "Qoldiqni yuklab bo‘lmadi",
+                    ),
+                    small,
+                ),
+                *[_paragraph("—", small_center) for _ in range(8)],
             ]
         )
     story.append(
         _table(
             stock_rows,
-            [99 * mm, 24 * mm, 24 * mm, 22 * mm, 30 * mm, 26 * mm, 42 * mm],
+            [
+                65 * mm,
+                34 * mm,
+                19 * mm,
+                19 * mm,
+                19 * mm,
+                22 * mm,
+                18 * mm,
+                34 * mm,
+                40 * mm,
+            ],
         )
     )
 
@@ -708,18 +848,28 @@ def build_seller_pdf_report(
             ]
         )
     if len(defect_rows) == 1:
+        loss_data_available = bool(payload.get("loss_data_available", True))
         defect_rows.append(
             [
                 _paragraph(
                     _t(
                         normalized_lang,
-                        "Брак не найден или данные временно недоступны",
-                        "Brak topilmadi yoki ma’lumot vaqtincha mavjud emas",
+                        "Брак не найден"
+                        if loss_data_available
+                        else "Не удалось проверить накопительный брак",
+                        "Brak topilmadi"
+                        if loss_data_available
+                        else "Jamlangan brakni tekshirib bo‘lmadi",
                     ),
                     small,
                 ),
-                _paragraph("0", small_right),
-                _paragraph(_money(0, normalized_lang), small_right),
+                _paragraph("0" if loss_data_available else "—", small_right),
+                _paragraph(
+                    _money(0, normalized_lang)
+                    if loss_data_available
+                    else "—",
+                    small_right,
+                ),
             ]
         )
     story.append(_table(defect_rows, [177 * mm, 42 * mm, 48 * mm]))

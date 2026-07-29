@@ -126,6 +126,15 @@ from app.security import (
     log_exception_with_id,
     redact_sensitive,
 )
+from app.stock_availability import (
+    annotate_stock_availability,
+    stock_availability_label,
+    stock_availability_rank,
+    stock_physical_quantity,
+    stock_restriction_reason,
+    stock_sale_eligible,
+    stock_sellable_quantity,
+)
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
 NAVY = "17365D"
@@ -797,6 +806,7 @@ def build_premium_workbook(
     stock = list(payload.get("stock") or [])
     actions = list(payload.get("actions") or [])
     lost = list(payload.get("lost") or [])
+    loss_data_available = bool(payload.get("loss_data_available", True))
     business = dict(payload.get("business_profit") or {})
     generated_at = payload.get("generated_at")
     shop_id = payload.get("shop_id") or "—"
@@ -1102,18 +1112,26 @@ def build_premium_workbook(
 
     # 4. Stock, one clear row per Uzum product/variant.
     ws = wb.create_sheet("Ombor" if uz else "Склад")
-    plain_title(ws, "Joriy qoldiq" if uz else "Текущие остатки", 8)
+    plain_title(
+        ws,
+        "Jismoniy va sotuvga mavjud qoldiq"
+        if uz
+        else "Физический и доступный остаток",
+        11,
+    )
     plain_header(
         ws,
         3,
         [
-            "Tovar nomi", "Variant", "Uzum ombori", "Sizning ombor",
-            "Jami", "7 kunda sotildi", "Kun qoldi", "Nima qilish",
+            "Tovar nomi", "Variant", "FBO omborda", "FBS omborda",
+            "Jami omborda", "Sotuvga", "Mavjud emas", "7 kunda sotildi",
+            "Kun qoldi", "Holat", "Nima qilish",
         ]
         if uz
         else [
-            "Название товара", "Вариант", "Склад Uzum", "Ваш склад",
-            "Итого", "Продано за 7 дней", "Хватит на дней", "Что сделать",
+            "Название товара", "Вариант", "FBO физически", "FBS физически",
+            "Всего на складе", "Доступно к продаже", "Недоступно",
+            "Продано за 7 дней", "Хватит на дней", "Статус", "Что сделать",
         ],
     )
     for item in stock:
@@ -1121,37 +1139,72 @@ def build_premium_workbook(
         variant = str(item.get("sku") or "").strip()
         if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
             variant = ""
+        physical_total = item.get("physical_total")
+        if physical_total is None:
+            physical_total = float(item.get("fbo") or 0) + float(
+                item.get("fbs") or 0
+            )
+        sellable_total = item.get("sellable_total")
+        if sellable_total is None:
+            sellable_total = item.get("total")
+        unavailable_total = item.get("unavailable_total")
+        if unavailable_total is None:
+            unavailable_total = max(
+                0.0,
+                float(physical_total or 0) - float(sellable_total or 0),
+            )
+        availability = (
+            item.get("availability_uz")
+            if uz
+            else item.get("availability_ru")
+        )
+        if not availability:
+            availability = (
+                "Sotuvga mavjud"
+                if uz and float(unavailable_total or 0) <= 0
+                else "Доступен к продаже"
+                if float(unavailable_total or 0) <= 0
+                else "Sotuvga qisman mavjud"
+                if uz
+                else "Частично доступен"
+            )
         ws.append([
             title,
             variant,
             float(item.get("fbo") or 0),
             float(item.get("fbs") or 0),
-            float(item.get("total") or 0),
+            float(physical_total or 0),
+            float(sellable_total or 0),
+            float(unavailable_total or 0),
             float(item.get("sold_7") or 0),
             item.get("days_left"),
+            availability,
             item.get("action_uz") if uz else item.get("action_ru"),
         ])
     if not stock:
         ws.append([
-            "Ma’lumot yuklanmadi" if uz else "Данные не загрузились",
+            "Omborda qoldiq yo‘q" if uz else "Остатков на складе нет",
             "",
             0,
             0,
             0,
             0,
+            0,
+            0,
             None,
+            "—",
             "Keyinroq qayta tekshiring" if uz else "Повторите проверку позже",
         ])
     stock_total = ws.max_row + 1
     ws.cell(stock_total, 1, "Umumiy" if uz else "Итого")
-    for column in (3, 4, 5, 6):
+    for column in (3, 4, 5, 6, 7, 8):
         letter = get_column_letter(column)
         ws.cell(stock_total, column, f"=SUM({letter}4:{letter}{stock_total - 1})")
-    plain_rows(ws, 4, stock_total, center_columns={3, 4, 5, 6, 7})
+    plain_rows(ws, 4, stock_total, center_columns={3, 4, 5, 6, 7, 8, 9})
     for cell in ws[stock_total]:
         cell.font = Font(name="Arial", size=9, bold=True)
         cell.fill = total_fill
-    finish_sheet(ws, [58, 28, 15, 15, 12, 16, 14, 44])
+    finish_sheet(ws, [52, 25, 14, 14, 16, 17, 15, 16, 14, 24, 44])
 
     # 5. Problems are kept separate so unlike sums are never added together.
     ws = wb.create_sheet("Muammolar" if uz else "Проблемы")
@@ -1181,7 +1234,15 @@ def build_premium_workbook(
             "—",
             "—",
             "—",
-            "Faol muammo topilmadi" if uz else "Активных проблем не найдено",
+            (
+                "Tekshirilgan bo‘limlarda faol muammo topilmadi"
+                if uz and loss_data_available
+                else "Tekshirilgan bo‘limlarda muammo topilmadi; yo‘qotishlar tekshirilmadi"
+                if uz
+                else "В проверенных разделах активных проблем не найдено"
+                if loss_data_available
+                else "В проверенных разделах проблем не найдено; потери не проверены"
+            ),
             "—",
             "Uzum API",
         ])
@@ -1197,7 +1258,7 @@ def build_premium_workbook(
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.07.17-stock-truth-forecast-v1"
+APP_BUILD = "2026.07.29-stock-availability-v2"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -9274,7 +9335,7 @@ def _normalize_current_stock_row(source: dict[str, Any]) -> dict[str, Any]:
         row["paid_storage_amount"] = _official_stock_number(raw, "paidStorageAmount")
     row["paid_storage"] = bool(row.get("paid_storage") or raw.get("pstorage"))
     row["duplicate_count"] = max(1, int(row.get("duplicate_count") or 1))
-    return row
+    return dict(annotate_stock_availability(row))
 
 
 def _normalize_current_stock_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -9312,6 +9373,33 @@ def _normalize_current_stock_rows(rows: list[dict[str, Any]]) -> list[dict[str, 
         "paid_storage_amount",
         "paid_storage",
         "status",
+        "product_status",
+        "product_status_title",
+        "product_status_description",
+        "moderation_status",
+        "moderation_status_title",
+        "has_any_sku_blocked",
+        "sku_blocked",
+        "archived",
+        "blocking_reason",
+        "sku_block_reason_title",
+        "sku_block_reason_message",
+        "sku_block_reason_date",
+    )
+    restriction_fields = (
+        "status",
+        "product_status",
+        "product_status_title",
+        "product_status_description",
+        "moderation_status",
+        "moderation_status_title",
+        "has_any_sku_blocked",
+        "sku_blocked",
+        "archived",
+        "blocking_reason",
+        "sku_block_reason_title",
+        "sku_block_reason_message",
+        "sku_block_reason_date",
     )
 
     for source in rows:
@@ -9335,11 +9423,20 @@ def _normalize_current_stock_rows(rows: list[dict[str, Any]]) -> list[dict[str, 
             if current.get(field) in (None, "", "—") and row.get(field) not in (None, "", "—"):
                 current[field] = row.get(field)
 
+        # Duplicate catalogue rows can carry different status snapshots.  A
+        # restrictive status must win so a stale active row never makes a
+        # blocked SKU look sellable.
+        if stock_availability_rank(row) > stock_availability_rank(current):
+            for field in restriction_fields:
+                if row.get(field) not in (None, "", "—"):
+                    current[field] = row.get(field)
+
         # Rebuild total from the two documented live-stock components.
         if current.get("stock_source") == "quantityActive + quantityFbs":
             current["total"] = max(0.0, float(current.get("fbo") or 0.0)) + max(
                 0.0, float(current.get("fbs") or 0.0)
             )
+        annotate_stock_availability(current)
 
     result = [merged[key] for key in ordered_keys]
     duplicate_rows = sum(max(0, int(row.get("duplicate_count") or 1) - 1) for row in result)
@@ -11323,9 +11420,51 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
             return
 
         product_rows = prepare_stock_product_rows(visible_rows)
-        total_fbo = sum(max(0.0, float(row.get("fbo") or 0)) for row in visible_rows)
-        total_fbs = sum(max(0.0, float(row.get("fbs") or 0)) for row in visible_rows)
-        total_units = sum(max(0.0, float(row.get("total") or 0)) for row in visible_rows)
+        total_fbo = sum(
+            stock_physical_quantity(row, "fbo")
+            for row in visible_rows
+        )
+        total_fbs = sum(
+            stock_physical_quantity(row, "fbs")
+            for row in visible_rows
+        )
+        physical_all_units = sum(
+            stock_physical_quantity(row)
+            for row in visible_rows
+        )
+        if safe_mode == "fbo":
+            physical_units = total_fbo
+            sellable_units = sum(
+                stock_sellable_quantity(row, "fbo")
+                for row in visible_rows
+            )
+            physical_line_uz = f"📦 FBO omborida: <b>{clean_num(physical_units)}</b>"
+            physical_line_ru = f"📦 Физически на складе FBO: <b>{clean_num(physical_units)}</b>"
+        elif safe_mode == "fbs":
+            physical_units = total_fbs
+            sellable_units = sum(
+                stock_sellable_quantity(row, "fbs")
+                for row in visible_rows
+            )
+            physical_line_uz = f"📦 FBS/DBS omborida: <b>{clean_num(physical_units)}</b>"
+            physical_line_ru = f"📦 Физически на складе FBS/DBS: <b>{clean_num(physical_units)}</b>"
+        else:
+            physical_units = physical_all_units
+            sellable_units = sum(
+                stock_sellable_quantity(row)
+                for row in visible_rows
+            )
+            physical_line_uz = (
+                f"📦 Omborda: FBO <b>{clean_num(total_fbo)}</b> · "
+                f"FBS/DBS <b>{clean_num(total_fbs)}</b> · "
+                f"jami <b>{clean_num(physical_units)}</b>"
+            )
+            physical_line_ru = (
+                f"📦 Физически на складе: FBO <b>{clean_num(total_fbo)}</b> · "
+                f"FBS/DBS <b>{clean_num(total_fbs)}</b> · "
+                f"всего <b>{clean_num(physical_units)}</b>"
+            )
+        unavailable_units = max(0.0, physical_units - sellable_units)
         pdf_path = await asyncio.to_thread(
             build_stock_products_pdf,
             product_rows,
@@ -11342,18 +11481,22 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
                 f"{uz_title}\n"
                 f"🏪 Do'kon: <code>{shop_id}</code>\n"
                 f"🛍 Tovarlar: <b>{len(product_rows)}</b> · Variantlar: <b>{len(visible_rows)}</b>\n"
-                f"📦 FBO: <b>{clean_num(total_fbo)}</b> · FBS/DBS: <b>{clean_num(total_fbs)}</b> · "
-                f"Jami: <b>{clean_num(total_units)}</b>\n\n"
-                "O'lcham va ranglar tovar nomi ostida birlashtirildi."
+                f"{physical_line_uz}\n"
+                f"✅ Sotuvga mavjud: <b>{clean_num(sellable_units)}</b>\n"
+                f"⛔ Sotuvga mavjud emas: <b>{clean_num(unavailable_units)}</b>\n\n"
+                "Bloklangan, arxivdagi va moderatsiyadagi qoldiq sotuvga "
+                "mavjud miqdorga qo‘shilmaydi."
             )
         else:
             caption = (
                 f"{ru_title}\n"
                 f"🏪 Магазин: <code>{shop_id}</code>\n"
                 f"🛍 Товаров: <b>{len(product_rows)}</b> · Вариантов: <b>{len(visible_rows)}</b>\n"
-                f"📦 FBO: <b>{clean_num(total_fbo)}</b> · FBS/DBS: <b>{clean_num(total_fbs)}</b> · "
-                f"Всего: <b>{clean_num(total_units)}</b>\n\n"
-                "Размеры и цвета объединены под названием товара."
+                f"{physical_line_ru}\n"
+                f"✅ Доступно к продаже: <b>{clean_num(sellable_units)}</b>\n"
+                f"⛔ Недоступно к продаже: <b>{clean_num(unavailable_units)}</b>\n\n"
+                "Заблокированный, архивный и находящийся на модерации остаток "
+                "не включается в доступное количество."
             )
 
         filename_mode = {"all": "all", "fbo": "fbo", "fbs": "fbs"}[safe_mode]
@@ -11418,18 +11561,50 @@ async def lowstock(message: Message) -> None:
             await answer_message(message, "SKU qoldiqlari topilmadi." if lang == "uz" else "SKU-остатки не найдены.", reply_markup=stock_menu_for_message(message))
             return
 
-        low = [r for r in rows if r.get("total") is not None and r["total"] <= threshold]
+        low = [
+            row
+            for row in rows
+            if stock_sale_eligible(row)
+            and stock_sellable_quantity(row) <= threshold
+        ]
+        unavailable_count = sum(
+            1
+            for row in rows
+            if not stock_sale_eligible(row)
+            and stock_physical_quantity(row) > 0
+        )
         if not low:
-            text = f"✅ Umumiy qoldiq ≤ {threshold} bo‘lgan SKU topilmadi." if lang == "uz" else f"✅ Товаров с общим остатком ≤ {threshold} не найдено."
+            text = (
+                f"✅ Sotuvga mavjud qoldig‘i ≤ {threshold} bo‘lgan SKU topilmadi."
+                if lang == "uz"
+                else f"✅ Товаров с доступным остатком ≤ {threshold} не найдено."
+            )
+            if unavailable_count:
+                text += (
+                    f"\n\n⛔ Omborda bor, ammo sotuvga mavjud emas: <b>{unavailable_count}</b> SKU."
+                    if lang == "uz"
+                    else f"\n\n⛔ Физически есть на складе, но недоступны к продаже: <b>{unavailable_count}</b> SKU."
+                )
             await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
-        items = [format_sku_stock_line(row, mode="all") for row in low]
+        items = [
+            format_sku_stock_line(row, mode="all", lang=lang)
+            for row in low
+        ]
         title = "⚠️ <b>Kam qoldiqdagi tovarlar</b>" if lang == "uz" else "⚠️ <b>Низкие остатки</b>"
         summary = [
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
-            f"📉 Chegara: ≤ <b>{threshold}</b> dona" if lang == "uz" else f"📉 Порог: ≤ <b>{threshold}</b> шт.",
+            f"📉 Sotuvga mavjud qoldiq: ≤ <b>{threshold}</b> dona" if lang == "uz" else f"📉 Доступный остаток: ≤ <b>{threshold}</b> шт.",
+            (
+                f"⛔ Sotuvga mavjud bo‘lmagan {unavailable_count} SKU bu ro‘yxatga kiritilmadi."
+                if lang == "uz" and unavailable_count
+                else f"⛔ {unavailable_count} недоступных к продаже SKU исключены из списка."
+                if unavailable_count
+                else ""
+            ),
         ]
+        summary = [line for line in summary if line]
         await send_paginated_list(message, kind="lowstock", title=title, summary=summary, items=items, section="stock", reply_markup=stock_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
@@ -12659,6 +12834,7 @@ async def _load_all_time_loss_rows_legacy(
                 row = dict(source_row)
                 raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
                 row["archived"] = product_archived or bool(raw.get("archived"))
+                row = _normalize_current_stock_row(row)
                 row["loss_all_time"] = True
                 row["loss_only"] = True
                 row["missing"] = _loss_qty(row, "missing")
@@ -12685,6 +12861,16 @@ async def _load_all_time_loss_rows_legacy(
                     "fbo",
                     "fbs",
                     "status",
+                    "product_status",
+                    "product_status_title",
+                    "product_status_description",
+                    "moderation_status",
+                    "moderation_status_title",
+                    "has_any_sku_blocked",
+                    "sku_blocked",
+                    "blocking_reason",
+                    "sku_block_reason_title",
+                    "sku_block_reason_message",
                     "product_id",
                     "sku_id",
                     "barcode",
@@ -12732,11 +12918,18 @@ def _split_long_message(text: str, limit: int = 3900) -> list[str]:
 def _format_lost_sku_line(row: dict[str, Any], idx: int, lang: str) -> str:
     missing = _loss_qty(row, "missing")
     defected = _loss_qty(row, "defected")
-    available = max(0, int(_num_from_value(row.get("total")) or 0))
+    physical = int(stock_physical_quantity(row))
+    sellable = int(stock_sellable_quantity(row))
     title = escape(_short_text(row.get("product_title") or "—"))
     sku_value = row.get("sku_id") or row.get("barcode") or row.get("seller_item_code") or row.get("sku_full_title") or "-"
     sku = escape(_short_text(sku_value, limit=90))
-    status_value = status_display(row.get("status")) if row.get("status") else "-"
+    status_value = (
+        stock_availability_label(row, lang)
+        if row.get("availability_state")
+        else status_display(row.get("status"), lang)
+        if row.get("status")
+        else "-"
+    )
     status = escape(str(status_value))
     price = _num_from_value(row.get("price")) or 0
     approx = (missing + defected) * price
@@ -12747,7 +12940,7 @@ def _format_lost_sku_line(row: dict[str, Any], idx: int, lang: str) -> str:
             f"{idx}. <b>{title}</b>\n"
             f"SKU: <code>{sku}</code>\n"
             f"Yo‘qolgan: <b>{missing} dona</b> | Yaroqsiz: <b>{defected} dona</b>\n"
-            f"Qoldiq: {available} dona | Holat: {status}"
+            f"Omborda: {physical} dona | Sotuvga: {sellable} dona | Holat: {status}"
         )
         if archived:
             line += " | Arxivda"
@@ -12759,7 +12952,7 @@ def _format_lost_sku_line(row: dict[str, Any], idx: int, lang: str) -> str:
         f"{idx}. <b>{title}</b>\n"
         f"SKU: <code>{sku}</code>\n"
         f"Потеряно: <b>{missing} шт.</b> | Брак: <b>{defected} шт.</b>\n"
-        f"Остаток: {available} шт. | Статус: {status}"
+        f"Физически на складе: {physical} шт. | Доступно: {sellable} шт. | Статус: {status}"
     )
     if archived:
         line += " | В архиве"
@@ -16090,6 +16283,15 @@ FBS_STATUS_LABELS: dict[str, str] = {
     "CANCELED": "Отменён",
     "RETURNED": "Возврат",
 }
+FBS_STATUS_LABELS_UZ: dict[str, str] = {
+    "CREATED": "Yaratilgan",
+    "PACKING": "Yig‘ilmoqda",
+    "PENDING_DELIVERY": "Yetkazishni kutmoqda",
+    "DELIVERING": "Yetkazilmoqda",
+    "COMPLETED": "Yakunlangan",
+    "CANCELED": "Bekor qilingan",
+    "RETURNED": "Qaytarilgan",
+}
 
 # Минимальный набор статусов для сводки, чтобы не ловить 429 Too Many Requests.
 # Полную детализацию статусов добавим позже, когда подберём лимиты Uzum API.
@@ -16158,33 +16360,84 @@ async def _fbs_order_count(
     return _extract_count(data)
 
 
-async def _orders_counts_for_days(client: UzumClient, shop_id: int, days: int) -> dict[str, int]:
+async def _orders_counts_for_days(
+    client: UzumClient,
+    shop_id: int,
+    days: int,
+) -> dict[str, int | None]:
     date_from, date_to = _today_range_ms() if days == 1 else _days_range_ms(days)
-    counts: dict[str, int] = {}
+    counts: dict[str, int | None] = {}
     for status in FBS_SUMMARY_STATUSES:
         try:
             counts[status] = await _fbs_order_count(
                 client, shop_id, status, date_from_ms=date_from, date_to_ms=date_to
             )
         except Exception as e:
-            # Если Uzum вернул 429/403 по одному статусу, не валим всю сводку.
+            # A failed status is unknown, never zero.  Otherwise a partial
+            # 429/403 response looks exactly like "orders not found".
             logging.warning("FBS count failed status=%s days=%s: %s", status, days, e)
-            counts[status] = 0
+            counts[status] = None
 
         # Маленькая пауза, чтобы не упираться в лимиты Uzum API.
         await asyncio.sleep(max(0.0, ORDER_SUMMARY_REQUEST_DELAY_SECONDS))
     return counts
 
 
-def _format_orders_counts(title: str, counts: dict[str, int]) -> str:
-    useful = {k: v for k, v in counts.items() if v}
-    if not useful:
-        return f"<b>{escape(title)}</b>\n• Заказов по основным статусам не найдено"
+def _format_orders_counts(
+    title: str,
+    counts: dict[str, int | None],
+    *,
+    lang: str = "ru",
+) -> str:
+    uz = normalize_lang(lang) == "uz"
+    useful = {
+        key: int(value)
+        for key, value in counts.items()
+        if value is not None and int(value) > 0
+    }
+    unavailable = [
+        status
+        for status, value in counts.items()
+        if value is None
+    ]
+    if not useful and not unavailable:
+        return (
+            f"<b>{escape(title)}</b>\n• Asosiy holatlarda buyurtmalar topilmadi"
+            if uz
+            else f"<b>{escape(title)}</b>\n• Заказов по основным статусам не найдено"
+        )
     lines = [f"<b>{escape(title)}</b>"]
     for status, count in useful.items():
-        label = FBS_STATUS_LABELS.get(status, status)
+        label = (
+            FBS_STATUS_LABELS_UZ.get(status, status)
+            if uz
+            else FBS_STATUS_LABELS.get(status, status)
+        )
         lines.append(f"• {escape(label)}: <b>{count}</b>")
-    lines.append(f"• Итого: <b>{sum(useful.values())}</b>")
+    if useful:
+        lines.append(
+            f"• Ma’lum jami: <b>{sum(useful.values())}</b>"
+            if uz and unavailable
+            else f"• Итого по доступным статусам: <b>{sum(useful.values())}</b>"
+            if unavailable
+            else f"• Jami: <b>{sum(useful.values())}</b>"
+            if uz
+            else f"• Итого: <b>{sum(useful.values())}</b>"
+        )
+    if unavailable:
+        labels = ", ".join(
+            (
+                FBS_STATUS_LABELS_UZ.get(status, status)
+                if uz
+                else FBS_STATUS_LABELS.get(status, status)
+            )
+            for status in unavailable
+        )
+        lines.append(
+            f"⚠️ Tekshirilmadi: {escape(labels)}"
+            if uz
+            else f"⚠️ Не удалось проверить: {escape(labels)}"
+        )
     return "\n".join(lines)
 
 
@@ -16198,6 +16451,13 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     total_units = 0.0
     fbo_units = 0.0
     fbs_units = 0.0
+    physical_units = 0.0
+    physical_fbo_units = 0.0
+    physical_fbs_units = 0.0
+    unavailable_units = 0.0
+    unavailable_count = 0
+    blocked_count = 0
+    unknown_count = 0
     low_count = 0
     zero_count = 0
     with_stock_count = 0
@@ -16205,23 +16465,38 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     active_count = 0
 
     for r in rows:
-        total = _num_from_value(r.get("total")) or 0.0
-        fbo = _num_from_value(r.get("fbo")) or 0.0
-        fbs = _num_from_value(r.get("fbs")) or 0.0
+        physical_total = stock_physical_quantity(r)
+        physical_fbo = stock_physical_quantity(r, "fbo")
+        physical_fbs = stock_physical_quantity(r, "fbs")
+        total = stock_sellable_quantity(r)
+        fbo = stock_sellable_quantity(r, "fbo")
+        fbs = stock_sellable_quantity(r, "fbs")
         price = _num_from_value(r.get("price")) or 0.0
-        status = str(status_display(r.get("status")) if r.get("status") else r.get("status") or "").upper()
 
         total_units += total
         fbo_units += fbo
         fbs_units += fbs
+        physical_units += physical_total
+        physical_fbo_units += physical_fbo
+        physical_fbs_units += physical_fbs
+        unavailable_units += max(0.0, physical_total - total)
         stock_value += max(0.0, total) * max(0.0, price)
+        if not stock_sale_eligible(r):
+            if physical_total > 0:
+                unavailable_count += 1
+            state = str(r.get("availability_state") or "unknown")
+            if state == "blocked":
+                blocked_count += 1
+            if state == "unknown":
+                unknown_count += 1
+            continue
         if total <= 0:
             zero_count += 1
         else:
             with_stock_count += 1
             if total <= LOW_STOCK_THRESHOLD:
                 low_count += 1
-        if "RUN_OUT" not in status and total > 0:
+        if total > 0:
             active_count += 1
 
     return {
@@ -16230,6 +16505,13 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         "total_units": total_units,
         "fbo_units": fbo_units,
         "fbs_units": fbs_units,
+        "physical_units": physical_units,
+        "physical_fbo_units": physical_fbo_units,
+        "physical_fbs_units": physical_fbs_units,
+        "unavailable_units": unavailable_units,
+        "unavailable_count": unavailable_count,
+        "blocked_count": blocked_count,
+        "unknown_count": unknown_count,
         "with_stock_count": with_stock_count,
         "low_count": low_count,
         "zero_count": zero_count,
@@ -16243,19 +16525,42 @@ async def orders_summary(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
-    await answer_message(message, "⏳ Считаю заказы по статусам...", reply_markup=menu_for_message(message))
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
+    await answer_message(
+        message,
+        "⏳ Buyurtmalar holati hisoblanmoqda..."
+        if lang == "uz"
+        else "⏳ Считаю заказы по статусам...",
+        reply_markup=menu_for_message(message),
+    )
     try:
         today = await _orders_counts_for_days(client, shop_id, 1)
         week = await _orders_counts_for_days(client, shop_id, 7)
         month = await _orders_counts_for_days(client, shop_id, 30)
-        await answer_message(message, 
-            f"📊 <b>Сводка заказов</b>\nМагазин: <code>{shop_id}</code>\n\n"
-            + _format_orders_counts("Сегодня", today)
+        await answer_message(message,
+            (
+                f"📊 <b>Buyurtmalar xulosasi</b>\nDo‘kon: <code>{shop_id}</code>\n\n"
+                if lang == "uz"
+                else f"📊 <b>Сводка заказов</b>\nМагазин: <code>{shop_id}</code>\n\n"
+            )
+            + _format_orders_counts(
+                "Bugun" if lang == "uz" else "Сегодня",
+                today,
+                lang=lang,
+            )
             + "\n\n"
-            + _format_orders_counts("7 дней", week)
+            + _format_orders_counts(
+                "7 kun" if lang == "uz" else "7 дней",
+                week,
+                lang=lang,
+            )
             + "\n\n"
-            + _format_orders_counts("30 дней", month),
+            + _format_orders_counts(
+                "30 kun" if lang == "uz" else "30 дней",
+                month,
+                lang=lang,
+            ),
             reply_markup=menu_for_message(message),
         )
     except Exception as e:
@@ -16276,32 +16581,43 @@ async def dashboard(message: Message) -> None:
         rows = await load_sku_rows(client, shop_id, max_pages=50)
         st = _build_stock_stats(rows)
 
-        active_orders = sum(counts_7.get(s, 0) for s in ("CREATED", "PACKING"))
-        completed_7 = counts_7.get("COMPLETED", 0)
-        canceled_7 = counts_7.get("CANCELED", 0)
-        returned_7 = counts_7.get("RETURNED", 0)
+        active_parts = [counts_7.get(status) for status in ("CREATED", "PACKING")]
+        active_orders = (
+            sum(int(value or 0) for value in active_parts)
+            if all(value is not None for value in active_parts)
+            else None
+        )
+        completed_7 = counts_7.get("COMPLETED")
+        canceled_7 = counts_7.get("CANCELED")
+
+        def display_count(value: int | None) -> str:
+            return str(int(value)) if value is not None else "— (не удалось проверить)"
 
         await answer_message(message, 
             f"📈 <b>Сводка магазина</b>\n"
             f"Магазин: <code>{shop_id}</code>\n\n"
             f"💰 <b>Продажи Finance API</b>\n"
             f"• 7 дней: <b>{_format_money(float(sales_7['revenue']))}</b> / строк: <b>{sales_7['active_rows']}</b>\n"
+            f"• Возвращено за 7 дней: <b>{float(sales_7.get('returns') or 0):.0f} шт.</b>\n"
             f"• 30 дней: <b>{_format_money(float(sales_30['revenue']))}</b> / строк: <b>{sales_30['active_rows']}</b>\n\n"
             f"🛒 <b>Заказы FBS/DBS за 7 дней</b>\n"
-            f"• Активные статусы: <b>{active_orders}</b>\n"
-            f"• Завершено: <b>{completed_7}</b>\n"
-            f"• Отменено: <b>{canceled_7}</b>\n"
-            f"• Возвраты: <b>{returned_7}</b>\n\n"
+            f"• Активные статусы: <b>{display_count(active_orders)}</b>\n"
+            f"• Завершено: <b>{display_count(completed_7)}</b>\n"
+            f"• Отменено: <b>{display_count(canceled_7)}</b>\n"
+            "• Возвраты: <b>см. данные Finance выше</b>\n\n"
             f"📦 <b>Остатки</b>\n"
             f"• Карточек / SKU-вариантов: <b>{int(st['total_products'])} / {int(st['total_skus'])}</b>\n"
             f"• Доступно к продаже: <b>{float(st['total_units']):.0f} шт.</b>\n"
-            f"• Склад Uzum: <b>{float(st['fbo_units']):.0f}</b> шт. / ваш склад FBS/DBS: <b>{float(st['fbs_units']):.0f}</b> шт.\n"
-            f"• SKU с остатком: <b>{int(st['with_stock_count'])}</b>\n"
+            f"• Физически на складах: <b>{float(st['physical_units']):.0f} шт.</b> "
+            f"(FBO {float(st['physical_fbo_units']):.0f} / FBS/DBS {float(st['physical_fbs_units']):.0f})\n"
+            f"• Недоступно к продаже: <b>{float(st['unavailable_units']):.0f} шт.</b> "
+            f"в {int(st['unavailable_count'])} SKU; заблокировано SKU: <b>{int(st['blocked_count'])}</b>\n"
+            f"• SKU с доступным остатком: <b>{int(st['with_stock_count'])}</b>\n"
             f"• Заканчиваются ≤ {LOW_STOCK_THRESHOLD}: <b>{int(st['low_count'])}</b>\n"
             f"• Нет в наличии: <b>{int(st['zero_count'])}</b>\n"
             f"• Примерная стоимость доступного остатка: <b>{_format_money(float(st['stock_value']))}</b>\n\n"
-            "ℹ️ <i>Это сумма штук по всем SKU, а не количество карточек. "
-            "Ожидающие товары, брак и потери сюда не входят.</i>\n\n"
+            "ℹ️ <i>Заблокированные, архивные и находящиеся на модерации "
+            "товары не входят в доступный остаток, но остаются в физическом.</i>\n\n"
             "Подробнее: <b>💰 Продажи</b>, <b>📦 Склад</b>, "
             "<b>📊 Отчёты</b> или <b>☰ Ещё</b>.",
             reply_markup=menu_for_message(message),
@@ -22391,6 +22707,7 @@ async def export_products(message: Message) -> None:
     if req is None:
         return
     telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
 
     try:
         rows = await load_sku_rows(client, shop_id, max_pages=50)
@@ -22409,6 +22726,7 @@ async def export_products(message: Message) -> None:
                 _write_stock_export_workbook,
                 rows,
                 filename,
+                lang=lang,
             )
             validate_xlsx_file(filename)
             enforce_private_file(filename)
@@ -22426,38 +22744,47 @@ async def export_products(message: Message) -> None:
 def _write_stock_export_workbook(
     rows: list[dict[str, Any]],
     filename: str | Path,
+    *,
+    lang: str = "ru",
 ) -> Path:
     """Build the potentially large stock workbook outside the event loop."""
 
     wb = Workbook()
     try:
         ws = wb.active
-        ws.title = "Stocks"
-        ws.append([
-            "Product ID",
-            "SKU ID",
-            "Barcode",
-            "Seller code",
-            "Category",
-            "Product title",
-            "SKU title",
-            "Цена продажи",
-            "Себестоимость Uzum",
-            "ИКПУ / МХИК",
-            "Платное хранение",
-            "Тариф хранения / SKU",
-            "Начислено хранения",
-            "FBO / склад Uzum",
-            "FBS/DBS / склад продавца",
-            "Итого доступно",
-            "Активно",
-            "Продано",
-            "Возвраты",
-            "Недостача",
-            "Брак",
-            "Ожидает",
-            "Статус",
-        ])
+        uz = normalize_lang(lang) == "uz"
+        ws.title = "Qoldiq" if uz else "Остатки"
+        ws.append(
+            [
+                "Product ID",
+                "SKU ID",
+                "Barcode",
+                "Seller code",
+                "Toifa" if uz else "Категория",
+                "Tovar nomi" if uz else "Название товара",
+                "SKU nomi" if uz else "Название SKU",
+                "Sotuv narxi" if uz else "Цена продажи",
+                "Uzum tannarxi" if uz else "Себестоимость Uzum",
+                "ИКПУ / МХИК",
+                "Pullik saqlash" if uz else "Платное хранение",
+                "Saqlash tarifi / SKU" if uz else "Тариф хранения / SKU",
+                "Saqlash hisoblandi" if uz else "Начислено хранения",
+                "FBO / Uzum omborida" if uz else "FBO / физически на складе Uzum",
+                "FBS/DBS / seller omborida" if uz else "FBS/DBS / физически на складе продавца",
+                "Jami omborda" if uz else "Итого физически на складе",
+                "Sotuvga mavjud" if uz else "Доступно к продаже",
+                "Sotuvga mavjud emas" if uz else "Недоступно к продаже",
+                "Sotuv holati" if uz else "Статус доступности",
+                "Kartochka holati" if uz else "Статус карточки",
+                "Moderatsiya" if uz else "Модерация",
+                "Cheklov sababi" if uz else "Причина ограничения",
+                "Sotilgan" if uz else "Продано",
+                "Qaytarilgan" if uz else "Возвраты",
+                "Yetishmovchilik" if uz else "Недостача",
+                "Yaroqsiz" if uz else "Брак",
+                "Kutilmoqda" if uz else "Ожидает",
+            ]
+        )
 
         for r in excel_safe_data(rows):
             ws.append([
@@ -22471,19 +22798,35 @@ def _write_stock_export_workbook(
                 excel_value(r.get("price")),
                 excel_value(r.get("purchase_price")),
                 excel_value(r.get("ikpu")),
-                "Да" if r.get("paid_storage") else "Нет",
+                ("Ha" if uz else "Да")
+                if r.get("paid_storage")
+                else ("Yo‘q" if uz else "Нет"),
                 excel_value(r.get("paid_storage_price_item")),
                 excel_value(r.get("paid_storage_amount")),
-                excel_value(r.get("fbo")),
-                excel_value(r.get("fbs")),
-                excel_value(r.get("total")),
-                excel_value(r.get("active")),
+                excel_value(stock_physical_quantity(r, "fbo")),
+                excel_value(stock_physical_quantity(r, "fbs")),
+                excel_value(stock_physical_quantity(r)),
+                excel_value(stock_sellable_quantity(r)),
+                excel_value(
+                    max(
+                        0.0,
+                        stock_physical_quantity(r)
+                        - stock_sellable_quantity(r),
+                    )
+                ),
+                excel_value(stock_availability_label(r, lang)),
+                excel_value(status_display(r.get("status"), lang) if r.get("status") else ""),
+                excel_value(
+                    status_display(r.get("moderation_status"), lang)
+                    if r.get("moderation_status")
+                    else ""
+                ),
+                excel_value(stock_restriction_reason(r)),
                 excel_value(r.get("sold")),
                 excel_value(r.get("returned")),
                 excel_value(r.get("missing")),
                 excel_value(r.get("defected")),
                 excel_value(r.get("pending")),
-                excel_value(status_display(r.get("status")) if r.get("status") else ""),
             ])
 
         for column in ws.columns:
@@ -22644,16 +22987,48 @@ def _build_stock_report_rows(
     normalized: list[dict[str, Any]] = []
     lost: list[dict[str, Any]] = []
     for row, row_keys in zip(stock_rows, unique_keys_by_row):
-        total = float(_num_any(row.get("total")))
-        fbo = float(_num_any(row.get("fbo")))
-        fbs = float(_num_any(row.get("fbs")))
+        physical_total = stock_physical_quantity(row)
+        fbo = stock_physical_quantity(row, "fbo")
+        fbs = stock_physical_quantity(row, "fbs")
+        total = stock_sellable_quantity(row)
+        sellable_fbo = stock_sellable_quantity(row, "fbo")
+        sellable_fbs = stock_sellable_quantity(row, "fbs")
+        unavailable_total = max(0.0, physical_total - total)
+        availability_state = str(
+            row.get("availability_state") or "unknown"
+        )
+        sale_eligible = stock_sale_eligible(row)
         price = float(_num_any(row.get("price")))
         missing = float(_num_any(row.get("missing")))
         defected = float(_num_any(row.get("defected")))
         qty_7 = max([sold_qty.get(key, 0.0) for key in row_keys] or [0.0])
         avg_day = qty_7 / 7.0
-        days_left = round(total / avg_day, 1) if avg_day > 0 and total > 0 else None
-        if total <= 0:
+        days_left = (
+            round(total / avg_day, 1)
+            if sale_eligible and avg_day > 0 and total > 0
+            else None
+        )
+        if availability_state == "blocked":
+            action_ru, action_uz = (
+                "Устранить причину блокировки и запросить разблокировку",
+                "Blok sababini bartaraf etib, blokdan chiqarishni so‘rash",
+            )
+        elif availability_state == "archived":
+            action_ru, action_uz = (
+                "Проверить физический остаток архивной карточки",
+                "Arxiv kartasidagi jismoniy qoldiqni tekshirish",
+            )
+        elif availability_state == "moderation":
+            action_ru, action_uz = (
+                "Дождаться модерации; не планировать продажи по этому остатку",
+                "Moderatsiyani kutish; bu qoldiq bo‘yicha savdoni rejalamaslik",
+            )
+        elif availability_state in {"inactive", "unknown"}:
+            action_ru, action_uz = (
+                "Проверить статус карточки в кабинете Uzum",
+                "Uzum kabinetida kartochka holatini tekshirish",
+            )
+        elif total <= 0:
             action_ru, action_uz = "Пополнить остаток или скрыть карточку", "Qoldiqni to‘ldirish yoki kartani yashirish"
         elif missing > 0 or defected > 0:
             action_ru, action_uz = "Сверить склад, акт и компенсацию Uzum", "Ombor, dalolatnoma va Uzum kompensatsiyasini tekshirish"
@@ -22679,12 +23054,24 @@ def _build_stock_report_rows(
             "paid_storage_amount": row.get("paid_storage_amount"),
             "fbo": fbo,
             "fbs": fbs,
+            "physical_total": physical_total,
             "total": total,
+            "sellable_fbo": sellable_fbo,
+            "sellable_fbs": sellable_fbs,
+            "sellable_total": total,
+            "unavailable_total": unavailable_total,
+            "availability_state": availability_state,
+            "availability_ru": stock_availability_label(row, "ru"),
+            "availability_uz": stock_availability_label(row, "uz"),
+            "restriction_reason": stock_restriction_reason(row),
+            "sale_eligible": sale_eligible,
             "sold_7": qty_7,
             "days_left": days_left,
             "missing": missing,
             "defected": defected,
             "status": status_display(row.get("status")) if row.get("status") else "",
+            "product_status": row.get("product_status") or row.get("status"),
+            "moderation_status": row.get("moderation_status"),
             "archived": bool(row.get("archived")),
             "loss_all_time": bool(row.get("loss_all_time")),
             "loss_only": bool(row.get("loss_only")),
@@ -22754,7 +23141,78 @@ def _build_premium_actions(
                 "Dalolatnoma, qoldiq va kompensatsiyani tekshiring.",
                 price * (missing + defected), "Products API — накопительно" if all_time else "Остатки",
             )
-        if item.get("loss_only") or item.get("archived"):
+        if item.get("loss_only"):
+            continue
+        availability_state = str(
+            item.get("availability_state") or "sellable"
+        )
+        physical_total = float(
+            item.get("physical_total")
+            if item.get("physical_total") is not None
+            else item.get("total")
+            or 0
+        )
+        if availability_state != "sellable":
+            if physical_total > 0:
+                availability_ru = str(
+                    item.get("availability_ru")
+                    or stock_availability_label(availability_state, "ru")
+                )
+                availability_uz = str(
+                    item.get("availability_uz")
+                    or stock_availability_label(availability_state, "uz")
+                )
+                reason = str(item.get("restriction_reason") or "").strip()
+                problem_ru = (
+                    f"{availability_ru}: физически на складе {physical_total:.0f} шт., "
+                    "но к продаже доступно 0."
+                )
+                problem_uz = (
+                    f"{availability_uz}: omborda {physical_total:.0f} dona bor, "
+                    "ammo sotuvga 0 dona mavjud."
+                )
+                if reason:
+                    problem_ru += f" Причина Uzum: {reason}."
+                    problem_uz += f" Uzum sababi: {reason}."
+                recommendation_by_state = {
+                    "blocked": (
+                        "Устранить причину и добиваться разблокировки карточки.",
+                        "Sababni bartaraf etib, kartani blokdan chiqarishni so‘rang.",
+                    ),
+                    "archived": (
+                        "Сверить остаток и решить возврат или восстановление карточки.",
+                        "Qoldiqni tekshirib, qaytarish yoki kartani tiklashni hal qiling.",
+                    ),
+                    "moderation": (
+                        "Проверить модерацию; не включать этот остаток в план продаж.",
+                        "Moderatsiyani tekshiring; bu qoldiqni savdo rejasiga qo‘shmang.",
+                    ),
+                    "inactive": (
+                        "Проверить, почему карточка не активна для продажи.",
+                        "Kartochka nega sotuv uchun faol emasligini tekshiring.",
+                    ),
+                    "unknown": (
+                        "Сверить статус в кабинете Uzum: API не подтвердил доступность.",
+                        "Uzum kabinetida holatni tekshiring: API mavjudlikni tasdiqlamadi.",
+                    ),
+                }
+                recommendation_ru, recommendation_uz = recommendation_by_state.get(
+                    availability_state,
+                    recommendation_by_state["unknown"],
+                )
+                add(
+                    "critical" if availability_state == "blocked" else "warning",
+                    "Недоступно к продаже",
+                    "Sotuvga mavjud emas",
+                    title,
+                    sku,
+                    problem_ru,
+                    problem_uz,
+                    recommendation_ru,
+                    recommendation_uz,
+                    price * physical_total,
+                    "Статусы Product API",
+                )
             continue
         if total <= 0:
             recommended = int(item.get("recommended_qty") or 0)
@@ -22999,6 +23457,7 @@ async def _build_full_excel_report(
         "stock": stock_rows,
         "actions": actions,
         "lost": lost_rows,
+        "loss_data_available": loss_data_available,
         "notes": notes,
     }
     if output is None:
@@ -23133,15 +23592,52 @@ def _pdf_management_actions(
     defect_events: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     actions: list[dict[str, Any]] = []
+    unavailable_rows = [
+        row
+        for row in stock_rows
+        if not row.get("loss_only")
+        and str(row.get("availability_state") or "sellable") != "sellable"
+        and float(row.get("physical_total") or 0) > 0
+    ]
+    blocked_rows = [
+        row
+        for row in unavailable_rows
+        if str(row.get("availability_state") or "") == "blocked"
+    ]
+    unavailable_units = sum(
+        float(row.get("unavailable_total") or 0)
+        for row in unavailable_rows
+    )
+    if unavailable_rows:
+        actions.append({
+            "priority": "critical" if blocked_rows else "warning",
+            "title_ru": "Разобрать недоступный остаток",
+            "title_uz": "Sotuvga mavjud bo‘lmagan qoldiqni tekshirish",
+            "body_ru": (
+                f"Физически на складе, но недоступно к продаже: "
+                f"{unavailable_units:g} шт. в {len(unavailable_rows)} SKU; "
+                f"заблокировано SKU: {len(blocked_rows)}. Проверьте статус и "
+                "причину в кабинете Uzum."
+            ),
+            "body_uz": (
+                f"Omborda bor, ammo sotuvga mavjud emas: "
+                f"{unavailable_units:g} dona, {len(unavailable_rows)} SKU; "
+                f"bloklangan SKU: {len(blocked_rows)}. Uzum kabinetida holat "
+                "va sababni tekshiring."
+            ),
+        })
     zero_count = sum(
         1
         for row in stock_rows
-        if not row.get("loss_only") and float(row.get("total") or 0) <= 0
+        if not row.get("loss_only")
+        and str(row.get("availability_state") or "sellable") == "sellable"
+        and float(row.get("total") or 0) <= 0
     )
     low_count = sum(
         1
         for row in stock_rows
-        if float(row.get("total") or 0) > 0
+        if str(row.get("availability_state") or "sellable") == "sellable"
+        and float(row.get("total") or 0) > 0
         and (
             float(row.get("total") or 0)
             <= float(row.get("low_stock_threshold") or 5)
@@ -23195,7 +23691,9 @@ def _pdf_management_actions(
     no_sales_count = sum(
         1
         for row in stock_rows
-        if float(row.get("total") or 0) > 0 and float(row.get("sold_7") or 0) <= 0
+        if str(row.get("availability_state") or "sellable") == "sellable"
+        and float(row.get("total") or 0) > 0
+        and float(row.get("sold_7") or 0) <= 0
     )
     if no_sales_count and len(actions) < 4:
         actions.append({
@@ -23243,6 +23741,7 @@ async def _collect_seller_pdf_payload(
             period_key,
         )
 
+    sales_velocity_available = True
     if period_key == "7d":
         sales_7 = rows
     else:
@@ -23256,6 +23755,7 @@ async def _collect_seller_pdf_payload(
                 week_to,
             )
         except Exception:
+            sales_velocity_available = False
             sales_7 = []
             logging.exception(
                 "PDF report: seven-day stock velocity unavailable user=%s shop=%s",
@@ -23359,6 +23859,8 @@ async def _collect_seller_pdf_payload(
         data_notes.append("loss_filters_unavailable")
     if not comparison_available:
         data_notes.append("comparison_unavailable")
+    if not sales_velocity_available:
+        data_notes.append("sales_velocity_unavailable")
     if not stock_data_available:
         data_notes.append("stock_unavailable")
     if not loss_data_available:
@@ -23377,6 +23879,7 @@ async def _collect_seller_pdf_payload(
         "stats": stats,
         "previous_stats": previous_stats,
         "comparison_available": comparison_available,
+        "sales_velocity_available": sales_velocity_available,
         "profit": profit,
         "business_profit": business_profit,
         "finance_settings": finance_settings,
@@ -23647,6 +24150,24 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
                 if lang == "uz"
                 else "\n⚠️ Сравнение с предыдущим периодом временно недоступно."
             )
+        if "sales_velocity_unavailable" in data_notes:
+            quality_note += (
+                "\n⚠️ 7 kunlik savdo tezligini tekshirib bo‘lmadi; qoldiq prognozi ko‘rsatilmaydi."
+                if lang == "uz"
+                else "\n⚠️ Не удалось проверить скорость продаж за 7 дней; прогноз остатков не показан."
+            )
+        if "cost_data_stale" in data_notes:
+            quality_note += (
+                "\n⚠️ Tannarx keshi yangilanmadi; foyda to‘liq deb belgilanmagan."
+                if lang == "uz"
+                else "\n⚠️ Себестоимость не удалось обновить; прибыль не отмечена как полная."
+            )
+        if "expenses_unavailable" in data_notes:
+            quality_note += (
+                "\n⚠️ Uzum xarajatlari olinmadi; yakuniy foyda to‘liq emas."
+                if lang == "uz"
+                else "\n⚠️ Расходы Uzum не загрузились; итоговая прибыль неполная."
+            )
         await callback.message.answer_document(
             FSInputFile(str(filename), filename=public_name),
             caption=(
@@ -23894,6 +24415,7 @@ async def low_stock_watch_loop() -> None:
 @dp.message(Command("lowstock_notify_status"))
 async def lowstock_notify_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
     req = await require_connection(message)
     if req is None:
         return
@@ -23906,15 +24428,28 @@ async def lowstock_notify_status(message: Message) -> None:
         _load_stock_watch_snapshot(telegram_id, watched_shop_id, "low") is not None
         for watched_shop_id in shop_ids
     )
-    await answer_message(message, 
-        "📉 <b>Уведомления о низких остатках</b>\n\n"
-        f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
-        f"Активный в меню: <code>{shop_id}</code>\n"
-        f"Порог: ≤ <b>{threshold}</b> шт.\n"
-        f"Проверка каждые: <b>{max(300, LOW_STOCK_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
-        f"Состояние: {'остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
-        "Бот уведомит, когда товар впервые опустится до порога или ниже.",
+    await answer_message(message,
+        (
+            "📉 <b>Kam qoldiq xabarnomalari</b>\n\n"
+            f"Holat: {'✅ yoqilgan' if enabled else '❌ o‘chirilgan'}\n"
+            f"Kuzatuvdagi do‘konlar: <b>{len(shop_ids) or 1}</b>\n"
+            f"Menyudagi faol do‘kon: <code>{shop_id}</code>\n"
+            f"Sotuvga mavjud qoldiq chegarasi: ≤ <b>{threshold}</b> dona\n"
+            f"Tekshiruv: har <b>{max(300, LOW_STOCK_CHECK_INTERVAL_SECONDS)}</b> soniyada\n"
+            f"Holat: {'qoldiq eslab qolingan' if initialized else 'keyingi tekshiruvda boshlanadi'}\n\n"
+            "Bloklangan va sotuvga mavjud bo‘lmagan SKUlar kam qoldiq "
+            "xabarnomasiga kiritilmaydi."
+            if lang == "uz"
+            else "📉 <b>Уведомления о низких остатках</b>\n\n"
+            f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
+            f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
+            f"Активный в меню: <code>{shop_id}</code>\n"
+            f"Порог доступного остатка: ≤ <b>{threshold}</b> шт.\n"
+            f"Проверка каждые: <b>{max(300, LOW_STOCK_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
+            f"Состояние: {'остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
+            "Заблокированные и другие недоступные к продаже SKU не вызывают "
+            "уведомление о низком остатке."
+        ),
         reply_markup=menu_for_message(message),
     )
 
@@ -23948,6 +24483,7 @@ async def out_of_stock_watch_loop() -> None:
 @dp.message(Command("outofstock_notify_status"))
 async def outofstock_notify_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
+    lang = get_user_language(telegram_id)
     req = await require_connection(message)
     if req is None:
         return
@@ -23958,14 +24494,26 @@ async def outofstock_notify_status(message: Message) -> None:
         _load_stock_watch_snapshot(telegram_id, watched_shop_id, "zero") is not None
         for watched_shop_id in shop_ids
     )
-    await answer_message(message, 
-        "❌ <b>Уведомления о нулевых остатках</b>\n\n"
-        f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
-        f"Активный в меню: <code>{shop_id}</code>\n"
-        f"Проверка каждые: <b>{max(300, OUT_OF_STOCK_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
-        f"Состояние: {'нулевые остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
-        "Бот уведомит, когда товар впервые опустится до остатка <b>0</b>.",
+    await answer_message(message,
+        (
+            "❌ <b>Qoldiq tugashi xabarnomalari</b>\n\n"
+            f"Holat: {'✅ yoqilgan' if enabled else '❌ o‘chirilgan'}\n"
+            f"Kuzatuvdagi do‘konlar: <b>{len(shop_ids) or 1}</b>\n"
+            f"Menyudagi faol do‘kon: <code>{shop_id}</code>\n"
+            f"Tekshiruv: har <b>{max(300, OUT_OF_STOCK_CHECK_INTERVAL_SECONDS)}</b> soniyada\n"
+            f"Holat: {'nol qoldiq eslab qolingan' if initialized else 'keyingi tekshiruvda boshlanadi'}\n\n"
+            "Bot faqat sotuvga faol SKUning mavjud qoldig‘i 0 ga tushganda "
+            "xabar beradi. Bloklanish qoldiq tugashi deb hisoblanmaydi."
+            if lang == "uz"
+            else "❌ <b>Уведомления о нулевых остатках</b>\n\n"
+            f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
+            f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
+            f"Активный в меню: <code>{shop_id}</code>\n"
+            f"Проверка каждые: <b>{max(300, OUT_OF_STOCK_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
+            f"Состояние: {'нулевые остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
+            "Бот уведомляет, когда доступный остаток активного SKU падает до "
+            "0. Блокировка карточки не считается окончанием товара."
+        ),
         reply_markup=menu_for_message(message),
     )
 
@@ -24128,28 +24676,122 @@ def _stock_change_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, An
     return snapshot
 
 
-def _format_stock_change_line(key: str, before: dict[str, Any], after: dict[str, Any]) -> str:
+def _format_stock_change_line(
+    key: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    lang: str = "ru",
+) -> str:
+    uz = normalize_lang(lang) == "uz"
     title = escape(str(after.get("title") or before.get("title") or key))
-    old_total = int(before.get("total") or 0)
-    new_total = int(after.get("total") or 0)
+    old_total = int(
+        before.get("physical_total")
+        if before.get("physical_total") is not None
+        else before.get("total")
+        or 0
+    )
+    new_total = int(
+        after.get("physical_total")
+        if after.get("physical_total") is not None
+        else after.get("total")
+        or 0
+    )
     old_fbo = int(before.get("fbo") or 0)
     new_fbo = int(after.get("fbo") or 0)
     old_fbs = int(before.get("fbs") or 0)
     new_fbs = int(after.get("fbs") or 0)
+    old_sellable = int(
+        before.get("sellable_total")
+        if before.get("sellable_total") is not None
+        else before.get("total")
+        or 0
+    )
+    new_sellable = int(
+        after.get("sellable_total")
+        if after.get("sellable_total") is not None
+        else after.get("total")
+        or 0
+    )
+    old_state = str(before.get("availability_state") or "")
+    new_state = str(after.get("availability_state") or "")
 
     parts = []
     if old_total != new_total:
-        parts.append(f"Итого: <b>{old_total}</b> → <b>{new_total}</b>")
+        parts.append(
+            f"Jami omborda: <b>{old_total}</b> → <b>{new_total}</b>"
+            if uz
+            else f"Физически всего: <b>{old_total}</b> → <b>{new_total}</b>"
+        )
     if old_fbo != new_fbo:
         parts.append(f"FBO: <b>{old_fbo}</b> → <b>{new_fbo}</b>")
     if old_fbs != new_fbs:
         parts.append(f"FBS/DBS: <b>{old_fbs}</b> → <b>{new_fbs}</b>")
+    if old_sellable != new_sellable:
+        parts.append(
+            f"Sotuvga: <b>{old_sellable}</b> → <b>{new_sellable}</b>"
+            if uz
+            else f"Доступно: <b>{old_sellable}</b> → <b>{new_sellable}</b>"
+        )
+    if old_state and new_state and old_state != new_state:
+        parts.append(
+            (
+                "Holat: "
+                f"<b>{escape(stock_availability_label(old_state, lang))}</b> → "
+                f"<b>{escape(stock_availability_label(new_state, lang))}</b>"
+            )
+            if uz
+            else (
+                "Статус: "
+                f"<b>{escape(stock_availability_label(old_state, lang))}</b> → "
+                f"<b>{escape(stock_availability_label(new_state, lang))}</b>"
+            )
+        )
     if not parts:
-        parts.append("остаток изменился")
+        parts.append("qoldiq o‘zgardi" if uz else "физический остаток изменился")
 
     delta = new_total - old_total
-    delta_text = f" | Разница: <b>{delta}</b> шт" if delta else ""
+    delta_text = (
+        (
+            f" | Farq: <b>{delta}</b> dona"
+            if uz
+            else f" | Разница: <b>{delta}</b> шт."
+        )
+        if delta
+        else ""
+    )
     return f"• <b>{title}</b>\n  " + " | ".join(parts) + delta_text
+
+
+def _stock_change_requires_notice(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> bool:
+    physical_decreased = (
+        int(
+            after.get("physical_total")
+            if after.get("physical_total") is not None
+            else after.get("total")
+            or 0
+        )
+        < int(
+            before.get("physical_total")
+            if before.get("physical_total") is not None
+            else before.get("total")
+            or 0
+        )
+        or int(after.get("fbo") or 0) < int(before.get("fbo") or 0)
+        or int(after.get("fbs") or 0) < int(before.get("fbs") or 0)
+    )
+    # Old snapshots did not contain availability_state.  Requiring the field
+    # on both sides prevents a deployment-wide burst on the first r39 scan.
+    availability_changed = (
+        "availability_state" in before
+        and "availability_state" in after
+        and str(before.get("availability_state") or "")
+        != str(after.get("availability_state") or "")
+    )
+    return physical_decreased or availability_changed
 
 
 
@@ -24235,8 +24877,16 @@ async def _build_attention_summary(message: Message) -> str | None:
     stock_rows = await load_sku_rows(client, shop_id, max_pages=50)
     low_count = 0
     zero_count = 0
+    unavailable_count = 0
+    unavailable_units = 0
     for row in stock_rows:
-        total = _stock_row_total(row)
+        if not stock_sale_eligible(row):
+            physical = int(stock_physical_quantity(row))
+            if physical > 0:
+                unavailable_count += 1
+                unavailable_units += physical
+            continue
+        total = int(stock_sellable_quantity(row))
         if total <= 0:
             zero_count += 1
         elif total <= LOW_STOCK_THRESHOLD:
@@ -24245,9 +24895,14 @@ async def _build_attention_summary(message: Message) -> str | None:
     # 2) Накопительные потери и брак по всем SKU, включая архивные карточки
     try:
         loss_rows, _ = await _load_all_time_loss_rows(client, shop_id)
-        missing_count = len(loss_rows)
+        missing_count: int | None = len(loss_rows)
     except Exception:
-        missing_count = 0
+        missing_count = None
+        logging.exception(
+            "Attention summary: loss section unavailable user=%s shop=%s",
+            telegram_id,
+            shop_id,
+        )
 
     # 3) Продажи/отмены сегодня и товары без продаж за DEAD_STOCK_DAYS
     date_today_from, date_today_to = _today_range_ms()
@@ -24262,7 +24917,9 @@ async def _build_attention_summary(message: Message) -> str | None:
             sold_keys.update(_sale_match_keys(item))
     dead_count = 0
     for row in stock_rows:
-        if _stock_row_total(row) <= 0:
+        if not stock_sale_eligible(row):
+            continue
+        if stock_sellable_quantity(row) <= 0:
             continue
         keys = _stock_match_keys(row)
         if keys and not keys.intersection(sold_keys):
@@ -24271,44 +24928,87 @@ async def _build_attention_summary(message: Message) -> str | None:
     # 4) Юнит-экономика: нет себестоимости и низкая маржа
     try:
         unit_rows, _stats, _saved_costs = await _unit_economy_for_shop(client, telegram_id, shop_id, days=30)
+        unit_data_available = True
     except Exception:
         unit_rows = []
-    missing_cost = sum(1 for r in unit_rows if r.get("cost_per_unit") is None)
-    low_margin = sum(
-        1
-        for r in unit_rows
-        if r.get("cost_per_unit") is not None
-        and r.get("profit") is not None
-        and float(r.get("margin") or 0) < LOW_MARGIN_THRESHOLD_PERCENT
+        unit_data_available = False
+        logging.exception(
+            "Attention summary: unit economy unavailable user=%s shop=%s",
+            telegram_id,
+            shop_id,
+        )
+    missing_cost = (
+        sum(1 for r in unit_rows if r.get("cost_per_unit") is None)
+        if unit_data_available
+        else None
+    )
+    low_margin = (
+        sum(
+            1
+            for r in unit_rows
+            if r.get("cost_per_unit") is not None
+            and r.get("profit") is not None
+            and float(r.get("margin") or 0) < LOW_MARGIN_THRESHOLD_PERCENT
+        )
+        if unit_data_available
+        else None
     )
 
     if lang == "uz":
-        rec = _attention_recommendation_uz(low_count, zero_count, dead_count, missing_cost, low_margin, cancels_today)
+        rec = _attention_recommendation_uz(
+            low_count,
+            zero_count,
+            dead_count,
+            int(missing_cost or 0),
+            int(low_margin or 0),
+            cancels_today,
+        )
+        if unavailable_count:
+            rec = (
+                "Avval omborda bor, ammo sotuvga mavjud bo‘lmagan tovarlar "
+                "holati va blok sababini tekshiring."
+            )
         return (
             "🧠 <b>Nimani tekshirish kerak</b>\n\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n\n"
             f"⚠️ Tez tugayotgan tovarlar: <b>{low_count}</b>\n"
             f"❌ Qoldig‘i tugagan: <b>{zero_count}</b>\n"
+            f"⛔ Omborda bor, sotuvga mavjud emas: <b>{unavailable_count}</b> SKU · "
+            f"<b>{unavailable_units}</b> dona\n"
             f"🐢 {DEAD_STOCK_DAYS} kun sotilmagan: <b>{dead_count}</b>\n"
-            f"🧾 Tannarxi kiritilmagan: <b>{missing_cost}</b>\n"
-            f"📉 Past marja: <b>{low_margin}</b>\n"
+            f"🧾 Tannarxi kiritilmagan: <b>{missing_cost if missing_cost is not None else 'tekshirilmadi'}</b>\n"
+            f"📉 Past marja: <b>{low_margin if low_margin is not None else 'tekshirilmadi'}</b>\n"
             f"❌ Bugungi bekor qilishlar: <b>{cancels_today}</b>\n"
-            f"🧭 Yo‘qolganlar: <b>{missing_count}</b>\n\n"
+            f"🧭 Yo‘qolganlar: <b>{missing_count if missing_count is not None else 'tekshirilmadi'}</b>\n\n"
             f"💡 <b>Tavsiya:</b> {escape(rec)}\n\n"
             "Pastdagi tugmalar orqali kerakli bo‘limni oching 👇"
         )
 
-    rec = _attention_recommendation_ru(low_count, zero_count, dead_count, missing_cost, low_margin, cancels_today)
+    rec = _attention_recommendation_ru(
+        low_count,
+        zero_count,
+        dead_count,
+        int(missing_cost or 0),
+        int(low_margin or 0),
+        cancels_today,
+    )
+    if unavailable_count:
+        rec = (
+            "Сначала проверьте статус и причину блокировки товаров, которые "
+            "физически есть на складе, но недоступны покупателям."
+        )
     return (
         "🧠 <b>Что требует внимания</b>\n\n"
         f"🏪 Магазин: <code>{shop_id}</code>\n\n"
         f"⚠️ Скоро закончится: <b>{low_count}</b>\n"
         f"❌ Закончились: <b>{zero_count}</b>\n"
+        f"⛔ Есть на складе, но недоступно: <b>{unavailable_count}</b> SKU · "
+        f"<b>{unavailable_units}</b> шт.\n"
         f"🐢 Без продаж {DEAD_STOCK_DAYS} дней: <b>{dead_count}</b>\n"
-        f"🧾 Без себестоимости: <b>{missing_cost}</b>\n"
-        f"📉 Низкая маржа: <b>{low_margin}</b>\n"
+        f"🧾 Без себестоимости: <b>{missing_cost if missing_cost is not None else 'не удалось проверить'}</b>\n"
+        f"📉 Низкая маржа: <b>{low_margin if low_margin is not None else 'не удалось проверить'}</b>\n"
         f"❌ Отмены сегодня: <b>{cancels_today}</b>\n"
-        f"🧭 Потерянные: <b>{missing_count}</b>\n\n"
+        f"🧭 Потерянные: <b>{missing_count if missing_count is not None else 'не удалось проверить'}</b>\n\n"
         f"💡 <b>Рекомендация:</b> {escape(rec)}\n\n"
         "Ниже можете сразу открыть нужный раздел 👇"
     )
@@ -24437,6 +25137,7 @@ def _today_dashboard_text(telegram_id: int) -> str:
     refreshed_at: str | None = None
     zero_count: int | None = None
     low_count: int | None = None
+    unavailable_stock_count = 0
     review_pending = 0
     review_critical = 0
     fbs_today = 0
@@ -24473,10 +25174,29 @@ def _today_dashboard_text(telegram_id: int) -> str:
                 snapshot = json.loads(str(stock["snapshot_json"] or "{}"))
                 if isinstance(snapshot, dict):
                     totals = [
-                        int((item or {}).get("total") or 0)
+                        int(
+                            (item or {}).get("sellable_total")
+                            if (item or {}).get("sellable_total") is not None
+                            else (item or {}).get("total")
+                            or 0
+                        )
                         for item in snapshot.values()
                         if isinstance(item, dict)
+                        and bool(item.get("sale_eligible", True))
                     ]
+                    unavailable_stock_count = sum(
+                        1
+                        for item in snapshot.values()
+                        if isinstance(item, dict)
+                        and not bool(item.get("sale_eligible", True))
+                        and int(
+                            item.get("physical_total")
+                            if item.get("physical_total") is not None
+                            else item.get("total")
+                            or 0
+                        )
+                        > 0
+                    )
                     zero_count = sum(1 for value in totals if value <= 0)
                     low_count = sum(
                         1
@@ -24561,9 +25281,23 @@ def _today_dashboard_text(telegram_id: int) -> str:
         if zero_count is None and lang == "uz"
         else "📦 Остатки: <b>ожидается проверка</b>"
         if zero_count is None
-        else f"📦 Tugagan: <b>{zero_count}</b> · tez tugaydi: <b>{low_count}</b>"
+        else (
+            f"📦 Tugagan: <b>{zero_count}</b> · tez tugaydi: <b>{low_count}</b>"
+            + (
+                f" · sotuvga mavjud emas: <b>{unavailable_stock_count}</b>"
+                if unavailable_stock_count
+                else ""
+            )
+        )
         if lang == "uz"
-        else f"📦 Закончились: <b>{zero_count}</b> · мало: <b>{low_count}</b>"
+        else (
+            f"📦 Закончились: <b>{zero_count}</b> · мало: <b>{low_count}</b>"
+            + (
+                f" · недоступны: <b>{unavailable_stock_count}</b>"
+                if unavailable_stock_count
+                else ""
+            )
+        )
     )
     age = _fmt_dt(refreshed_at) if refreshed_at else "—"
     if lang == "uz":
@@ -25323,10 +26057,10 @@ async def sku_label_items_received(message: Message, state: FSMContext) -> None:
         await answer_message(message, 
             (
                 "Etiketka o‘lchami saqlanmadi. "
-                "<b>📦 Tovarlar → 🏷 Etiketkalar</b> bo‘limini qayta oching."
+                "<b>📦 Ombor → 🏷 Etiketkalar</b> bo‘limini qayta oching."
                 if normalize_lang(lang) == "uz"
                 else "Размер этикетки не сохранился. Снова откройте "
-                "<b>📦 Товары → 🏷 Этикетки</b>."
+                "<b>📦 Склад → 🏷 Этикетки</b>."
             ),
             reply_markup=stock_menu_for_message(message),
         )
@@ -26440,7 +27174,9 @@ async def dead_stock(message: Message) -> None:
         stock_rows = await load_sku_rows(client, shop_id, max_pages=50)
         candidates: list[dict[str, Any]] = []
         for row in stock_rows:
-            total = _stock_row_total(row)
+            if not stock_sale_eligible(row):
+                continue
+            total = int(stock_sellable_quantity(row))
             if total <= 0:
                 continue
             keys = _stock_match_keys(row)
@@ -26466,9 +27202,9 @@ async def dead_stock(message: Message) -> None:
             sku = escape(_short_text(_stock_row_sku(row), 60))
             sku_line = f"\n🔖 SKU: <code>{sku}</code>" if sku else ""
             if lang == "uz":
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Qoldiq: <b>{int(item['total'])} dona</b> | 💵 Narx: {_format_money(float(item['price']))} | 💰 Summa: <b>{_format_money(float(item['value']))}</b>")
+                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Sotuvga mavjud: <b>{int(item['total'])} dona</b> | 💵 Narx: {_format_money(float(item['price']))} | 💰 Summa: <b>{_format_money(float(item['value']))}</b>")
             else:
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Остаток: <b>{int(item['total'])} шт.</b> | 💵 Цена: {_format_money(float(item['price']))} | 💰 Сумма: <b>{_format_money(float(item['value']))}</b>")
+                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Доступный остаток: <b>{int(item['total'])} шт.</b> | 💵 Цена: {_format_money(float(item['price']))} | 💰 Сумма: <b>{_format_money(float(item['value']))}</b>")
         await send_paginated_list(message, kind="dead", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
@@ -26517,7 +27253,9 @@ def build_replenishment_plan(
     plan: list[dict[str, Any]] = []
 
     for row, keys in zip(stock_rows, unique_keys_by_row):
-        total = max(0, _stock_row_total(row))
+        if not stock_sale_eligible(row):
+            continue
+        total = max(0, int(stock_sellable_quantity(row)))
         quantities = {
             day: max([velocity.get(key, {}).get(day, 0.0) for key in keys] or [0.0])
             for day in (7, 14, 30)
@@ -30740,11 +31478,13 @@ async def _collect_business_control_data(
             })
 
     loss_filters: list[str] = []
+    loss_data_available = True
     try:
         loss_raw, loss_filters = await _load_all_time_loss_rows(client, shop_id)
         _, lost_rows = _build_stock_report_rows(loss_raw, sales_7)
     except Exception:
         logging.exception("Control center: all-time losses failed user=%s shop=%s", telegram_id, shop_id)
+        loss_data_available = False
         lost_rows = []
 
     stock_for_actions = [{**row, "missing": 0, "defected": 0} for row in stock_rows]
@@ -30760,6 +31500,7 @@ async def _collect_business_control_data(
         "lost": lost_rows,
         "source_info": source_info,
         "loss_filters": loss_filters,
+        "loss_data_available": loss_data_available,
         "generated_at": datetime.now(UZT),
     }
 
@@ -30785,7 +31526,7 @@ def _business_center_text(
             "Quyida muammolar va nima qilish kerakligi oddiy tartibda ko‘rsatilgan.",
         ]
         if not actions:
-            lines.extend(["", "✅ Hozir faol muammo topilmadi yoki ular vaqtincha yashirilgan."])
+            lines.extend(["", "✅ Tekshirilgan bo‘limlarda faol muammo topilmadi yoki ular vaqtincha yashirilgan."])
         else:
             lines.extend(["", "<b>Avval nima qilish kerak:</b>"])
             for index, action in enumerate(actions[:5], start=1):
@@ -30796,6 +31537,11 @@ def _business_center_text(
                     f"⚠️ {escape(str(action.get('problem_uz') or ''))}",
                     f"➡️ {escape(str(action.get('recommendation_uz') or ''))}",
                 ])
+        if not bool(data.get("loss_data_available", True)):
+            lines.extend([
+                "",
+                "⚠️ Yo‘qotish va brak bo‘limini tekshirib bo‘lmadi. Bu natija nol deb hisoblanmadi.",
+            ])
         lines.extend(["", "🔄 Ma’lumotlarni qayta tekshirish uchun pastdagi tugmani bosing."])
         return "\n".join(lines)
 
@@ -30808,7 +31554,7 @@ def _business_center_text(
         "Ниже — проблемы и конкретные действия без смешивания разных сумм.",
     ]
     if not actions:
-        lines.extend(["", "✅ Активных проблем сейчас не найдено либо они временно отложены."])
+        lines.extend(["", "✅ В проверенных разделах активных проблем не найдено либо они временно отложены."])
     else:
         lines.extend(["", "<b>Что сделать в первую очередь:</b>"])
         for index, action in enumerate(actions[:5], start=1):
@@ -30819,6 +31565,11 @@ def _business_center_text(
                 f"⚠️ {escape(str(action.get('problem_ru') or ''))}",
                 f"➡️ {escape(str(action.get('recommendation_ru') or ''))}",
             ])
+    if not bool(data.get("loss_data_available", True)):
+        lines.extend([
+            "",
+            "⚠️ Раздел потерь и брака проверить не удалось. Это не подменено нулевым результатом.",
+        ])
     lines.extend(["", "🔄 Нажмите кнопку ниже, чтобы заново проверить данные Uzum."])
     return "\n".join(lines)
 
@@ -32441,7 +33192,7 @@ def build_loss_defect_notification(
         if len(changes) > len(shown):
             lines.extend(["", f"Yana o‘zgarishlar: <b>{len(changes) - len(shown)}</b>"])
         lines.extend(
-            ["", "Barcha yo‘qotishlar: <b>📦 Tovarlar → 🧭 Yo‘qolganlar</b>"]
+            ["", "Barcha yo‘qotishlar: <b>📦 Ombor → 🧭 Yo‘qolganlar</b>"]
         )
         return "\n".join(lines)
 
@@ -32477,7 +33228,7 @@ def build_loss_defect_notification(
             )
     if len(changes) > len(shown):
         lines.extend(["", f"Ещё изменений: <b>{len(changes) - len(shown)}</b>"])
-    lines.extend(["", "Все потери: <b>📦 Товары → 🧭 Потерянные</b>"])
+    lines.extend(["", "Все потери: <b>📦 Склад → 🧭 Потерянные</b>"])
     return "\n".join(lines)
 
 
@@ -35794,9 +36545,18 @@ def _minimal_stock_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, A
     for row in rows:
         key = stock_row_key(row)
         result[key] = {
-            "total": int(float(row.get("total") or 0)),
-            "fbo": int(float(row.get("fbo") or 0)),
-            "fbs": int(float(row.get("fbs") or 0)),
+            # ``total`` remains the sellable counter for compatibility with
+            # existing dashboard snapshots.  Physical movement is stored
+            # separately and used only by the warehouse-change watcher.
+            "total": int(stock_sellable_quantity(row)),
+            "sellable_total": int(stock_sellable_quantity(row)),
+            "physical_total": int(stock_physical_quantity(row)),
+            "fbo": int(stock_physical_quantity(row, "fbo")),
+            "fbs": int(stock_physical_quantity(row, "fbs")),
+            "sale_eligible": bool(stock_sale_eligible(row)),
+            "availability_state": str(
+                row.get("availability_state") or "unknown"
+            ),
         }
     return result
 
@@ -35893,6 +36653,7 @@ async def check_low_stock_once() -> None:
         if _watcher_access_is_paused(watcher_name, group):
             continue
         shop_id = int(group["shop_id"])
+        lang = normalize_lang(str(group.get("lang") or "ru"))
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
@@ -35930,6 +36691,8 @@ async def check_low_stock_once() -> None:
 
             event_rows: list[dict[str, Any]] = []
             for key, after in current.items():
+                if not bool(after.get("sale_eligible")):
+                    continue
                 total = int(after.get("total") or 0)
                 before_total = int((previous.get(key) or {}).get("total") or 0)
                 if 0 < total <= threshold and (
@@ -35941,16 +36704,39 @@ async def check_low_stock_once() -> None:
 
             delivered = True
             if event_rows:
-                lines = [format_sku_stock_line(row, mode="all") for row in event_rows[:10]]
-                more = "" if len(event_rows) <= 10 else f"\n\nЕщё позиций: {len(event_rows) - 10}"
+                lines = [
+                    format_sku_stock_line(row, mode="all", lang=lang)
+                    for row in event_rows[:10]
+                ]
+                more = (
+                    ""
+                    if len(event_rows) <= 10
+                    else (
+                        f"\n\nYana: {len(event_rows) - 10} ta"
+                        if lang == "uz"
+                        else f"\n\nЕщё позиций: {len(event_rows) - 10}"
+                    )
+                )
                 text = (
-                    "📉 <b>Товар заканчивается</b>\n"
-                    f"Магазин: <code>{shop_id}</code>\n"
-                    f"Порог: от 1 до <b>{threshold}</b> шт.\n"
-                    f"Новых позиций: <b>{len(event_rows)}</b>\n\n"
-                    + "\n\n".join(lines)
-                    + more
-                    + "\n\nВсе позиции: <b>📦 Товары → 📦 Все остатки</b>"
+                    (
+                        "📉 <b>Tovar tugab bormoqda</b>\n"
+                        f"Do‘kon: <code>{shop_id}</code>\n"
+                        f"Sotuvga mavjud qoldiq: 1 dan <b>{threshold}</b> donagacha\n"
+                        f"Yangi pozitsiyalar: <b>{len(event_rows)}</b>\n\n"
+                    )
+                    if lang == "uz"
+                    else (
+                        "📉 <b>Товар заканчивается</b>\n"
+                        f"Магазин: <code>{shop_id}</code>\n"
+                        f"Доступный остаток: от 1 до <b>{threshold}</b> шт.\n"
+                        f"Новых позиций: <b>{len(event_rows)}</b>\n\n"
+                    )
+                )
+                text += "\n\n".join(lines) + more
+                text += (
+                    "\n\nBarcha pozitsiyalar: <b>📦 Ombor → 📦 Barcha qoldiq</b>"
+                    if lang == "uz"
+                    else "\n\nВсе позиции: <b>📦 Склад → 📦 Все остатки</b>"
                 )
                 try:
                     await send_bot_message(
@@ -35980,6 +36766,7 @@ async def check_out_of_stock_once() -> None:
         if _watcher_access_is_paused(watcher_name, group):
             continue
         shop_id = int(group["shop_id"])
+        lang = normalize_lang(str(group.get("lang") or "ru"))
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
@@ -36011,6 +36798,8 @@ async def check_out_of_stock_once() -> None:
 
             event_rows: list[dict[str, Any]] = []
             for key, after in current.items():
+                if not bool(after.get("sale_eligible")):
+                    continue
                 total = int(after.get("total") or 0)
                 before = previous.get(key)
                 before_total = int((before or {}).get("total") or 0)
@@ -36021,15 +36810,39 @@ async def check_out_of_stock_once() -> None:
 
             delivered = True
             if event_rows:
-                lines = [format_sku_stock_line(row, mode="all") for row in event_rows[:10]]
-                more = "" if len(event_rows) <= 10 else f"\n\nЕщё позиций: {len(event_rows) - 10}"
+                lines = [
+                    format_sku_stock_line(row, mode="all", lang=lang)
+                    for row in event_rows[:10]
+                ]
+                more = (
+                    ""
+                    if len(event_rows) <= 10
+                    else (
+                        f"\n\nYana: {len(event_rows) - 10} ta"
+                        if lang == "uz"
+                        else f"\n\nЕщё позиций: {len(event_rows) - 10}"
+                    )
+                )
                 text = (
-                    "❌ <b>Товар закончился</b>\n"
-                    f"Магазин: <code>{shop_id}</code>\n"
-                    f"Новых позиций с остатком 0: <b>{len(event_rows)}</b>\n\n"
-                    + "\n\n".join(lines)
-                    + more
-                    + "\n\nОстатки: <b>📦 Товары → 📦 Все остатки</b>"
+                    (
+                        "❌ <b>Tovar qoldig‘i tugadi</b>\n"
+                        f"Do‘kon: <code>{shop_id}</code>\n"
+                        f"Sotuvga mavjud qoldig‘i 0 bo‘lgan yangi pozitsiyalar: "
+                        f"<b>{len(event_rows)}</b>\n\n"
+                    )
+                    if lang == "uz"
+                    else (
+                        "❌ <b>Товар закончился</b>\n"
+                        f"Магазин: <code>{shop_id}</code>\n"
+                        f"Новых позиций с доступным остатком 0: "
+                        f"<b>{len(event_rows)}</b>\n\n"
+                    )
+                )
+                text += "\n\n".join(lines) + more
+                text += (
+                    "\n\nQoldiq: <b>📦 Ombor → 📦 Barcha qoldiq</b>"
+                    if lang == "uz"
+                    else "\n\nОстатки: <b>📦 Склад → 📦 Все остатки</b>"
                 )
                 try:
                     await send_bot_message(
@@ -36059,6 +36872,7 @@ async def check_stock_change_once() -> None:
         if _watcher_access_is_paused(watcher_name, group):
             continue
         shop_id = int(group["shop_id"])
+        lang = normalize_lang(str(group.get("lang") or "ru"))
         encrypted_token = group["uzum_token_encrypted"]
         telegram_ids = [int(value) for value in group["telegram_ids"]]
         try:
@@ -36093,11 +36907,7 @@ async def check_stock_change_once() -> None:
                 before = previous.get(key)
                 if not before:
                     continue
-                if (
-                    int(after.get("total") or 0) < int(before.get("total") or 0)
-                    or int(after.get("fbo") or 0) < int(before.get("fbo") or 0)
-                    or int(after.get("fbs") or 0) < int(before.get("fbs") or 0)
-                ):
+                if _stock_change_requires_notice(before, after):
                     source_row = rows_by_key.get(key)
                     before_display = {
                         **before,
@@ -36112,17 +36922,41 @@ async def check_stock_change_once() -> None:
             delivered = True
             if decreased:
                 lines = [
-                    _format_stock_change_line(key, before, after)
+                    _format_stock_change_line(
+                        key,
+                        before,
+                        after,
+                        lang=lang,
+                    )
                     for key, before, after in decreased[:10]
                 ]
-                more = "" if len(decreased) <= 10 else f"\n\nЕщё изменений: {len(decreased) - 10}"
+                more = (
+                    ""
+                    if len(decreased) <= 10
+                    else (
+                        f"\n\nYana o‘zgarishlar: {len(decreased) - 10}"
+                        if lang == "uz"
+                        else f"\n\nЕщё изменений: {len(decreased) - 10}"
+                    )
+                )
                 text = (
-                    "📦 <b>Изменение остатков</b>\n"
-                    f"Магазин: <code>{shop_id}</code>\n"
-                    "Уменьшился остаток товара.\n\n"
-                    + "\n\n".join(lines)
-                    + more
-                    + "\n\nПроверить: <b>📦 Товары → 📦 Все остатки</b>"
+                    (
+                        "📦 <b>Qoldiq yoki sotuv holati o‘zgardi</b>\n"
+                        f"Do‘kon: <code>{shop_id}</code>\n"
+                        "Jismoniy qoldiq kamaydi yoki tovarning sotuv holati o‘zgardi.\n\n"
+                    )
+                    if lang == "uz"
+                    else (
+                        "📦 <b>Изменение остатка или доступности</b>\n"
+                        f"Магазин: <code>{shop_id}</code>\n"
+                        "Физический остаток уменьшился или изменился статус продажи.\n\n"
+                    )
+                )
+                text += "\n\n".join(lines) + more
+                text += (
+                    "\n\nTekshirish: <b>📦 Ombor → 📦 Barcha qoldiq</b>"
+                    if lang == "uz"
+                    else "\n\nПроверить: <b>📦 Склад → 📦 Все остатки</b>"
                 )
                 try:
                     await send_bot_message(
@@ -36250,6 +37084,16 @@ async def _load_all_time_loss_rows(
                     "fbo",
                     "fbs",
                     "status",
+                    "product_status",
+                    "product_status_title",
+                    "product_status_description",
+                    "moderation_status",
+                    "moderation_status_title",
+                    "has_any_sku_blocked",
+                    "sku_blocked",
+                    "blocking_reason",
+                    "sku_block_reason_title",
+                    "sku_block_reason_message",
                     "product_id",
                     "sku_id",
                     "barcode",
@@ -36257,6 +37101,7 @@ async def _load_all_time_loss_rows(
                 ):
                     if current.get(field) in (None, "", "—") and row.get(field) not in (None, "", "—"):
                         current[field] = row.get(field)
+                annotate_stock_availability(current)
 
     if successful_filters == 0 and first_error is not None:
         raise first_error
@@ -36308,17 +37153,40 @@ def _attach_current_stock_to_losses(
                 current = by_key[key]
                 break
         if current is not None:
-            for field in ("total", "active", "fbo", "fbs", "status"):
+            for field in (
+                "total",
+                "active",
+                "fbo",
+                "fbs",
+                "physical_total",
+                "physical_fbo",
+                "physical_fbs",
+                "sellable_total",
+                "sellable_fbo",
+                "sellable_fbs",
+                "unavailable_total",
+                "availability_state",
+                "sale_eligible",
+                "status",
+                "product_status",
+                "moderation_status",
+                "sku_blocked",
+                "archived",
+                "blocking_reason",
+                "sku_block_reason_title",
+                "sku_block_reason_message",
+            ):
                 updated[field] = current.get(field)
             if current.get("price") not in (None, "", "—"):
                 updated["price"] = current.get("price")
             updated["current_stock_found"] = True
         else:
-            # Archived/loss-only SKU: no current active stock row exists.
-            updated["total"] = 0
-            updated["fbo"] = 0
-            updated["fbs"] = 0
+            # The SKU is absent from the current ALL response.  Preserve any
+            # physical counters returned by ARCHIVE/DEFECTED, but do not call
+            # them sellable.
+            updated["archived"] = True
             updated["current_stock_found"] = False
+        annotate_stock_availability(updated)
         result.append(updated)
     return result
 
@@ -36361,7 +37229,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r38-review-content-locale"
+PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r39-stock-availability"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -37310,6 +38178,9 @@ async def main() -> None:
     )
     logging.info(
         "REVIEW_CONTENT_LOCALE_R38_LOADED: sections + per-request language"
+    )
+    logging.info(
+        "STOCK_AVAILABILITY_R39_LOADED: physical + sellable + unavailable"
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
