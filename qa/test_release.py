@@ -589,18 +589,31 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("get_reviews_from_cabinet", source)
         self.assertIn("_cabinet_review_scope_initialized", source)
         self.assertIn("_mark_cabinet_review_notified", source)
+        self.assertIn(
+            'lang=normalize_lang(str(group.get("lang") or "ru"))',
+            source,
+        )
+        loader = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("get_reviews_from_cabinet"),
+        )
+        self.assertIn(
+            "accept_language=normalize_lang(lang)",
+            loader,
+        )
         self.assertNotIn("_handle_watcher_api_failure", source)
         self.assertNotIn("get_reviews_from_uzum", source)
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.28-premium-r37-fbs-order-watch"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r38-review-content-locale"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
         self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)
         self.assertIn("MENU_CATEGORIES_R36_LOADED", MAIN_SOURCE)
         self.assertIn("FBS_ORDER_WATCH_R37_LOADED", MAIN_SOURCE)
+        self.assertIn("REVIEW_CONTENT_LOCALE_R38_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
