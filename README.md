@@ -1,4 +1,4 @@
-# Seller.pro.uz r40
+# Seller.pro.uz r41
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -20,6 +20,16 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r41 FBS order wording
+
+- the FBS order button remains available and is explicitly named
+  **🛒 Заказы FBS** / **🛒 FBS buyurtmalar**;
+- an empty queue now says that there are no new FBS orders to assemble and
+  never exposes the internal `CREATED` API code;
+- returned order statuses are localized into client-facing RU/UZ wording;
+- legacy **🛒 Заказы** / **🛒 Buyurtmalar** buttons remain handled for
+  already-open Telegram keyboards.
 
 ## r40 active products under moderation
 

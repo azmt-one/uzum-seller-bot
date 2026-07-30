@@ -188,6 +188,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["product_title"], "Название товара из Uzum")
         self.assertEqual(rows[0]["sku_title"], "КРАСНЫЙ")
 
+    def test_fbs_order_ui_is_explicit_localized_and_non_technical(self) -> None:
+        order = {
+            "orderId": 12345,
+            "status": "CREATED",
+            "createdAt": "2026-07-30 12:00",
+            "totalPrice": 250000,
+        }
+        ru_line = formatters.format_order_line(order, lang="ru")
+        uz_line = formatters.format_order_line(order, lang="uz")
+        self.assertIn("Ожидает сборки", ru_line)
+        self.assertIn("Yig‘ish kutilmoqda", uz_line)
+        self.assertNotIn("CREATED", ru_line)
+        self.assertNotIn("CREATED", uz_line)
+
+        source = ast.get_source_segment(MAIN_SOURCE, _main_function("orders"))
+        self.assertIn("Новых FBS-заказов для сборки нет", source)
+        self.assertIn("Yig‘ish uchun yangi FBS buyurtmalar yo‘q", source)
+        self.assertNotIn("Заказы со статусом", source)
+        self.assertNotIn("Заказы {escape(status)}", source)
+
     def test_product_titles_follow_selected_language(self) -> None:
         product = {
             "productId": 10,
@@ -632,7 +652,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r40-active-moderation-stock"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r41-fbs-orders-ui"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -642,6 +662,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("REVIEW_CONTENT_LOCALE_R38_LOADED", MAIN_SOURCE)
         self.assertIn("STOCK_AVAILABILITY_R39_LOADED", MAIN_SOURCE)
         self.assertIn("ACTIVE_MODERATION_R40_LOADED", MAIN_SOURCE)
+        self.assertIn("FBS_ORDER_UI_R41_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
@@ -1235,6 +1256,8 @@ class ReleaseTests(unittest.TestCase):
             "⭐ Sharhlar": "button_reviews",
             "🔒 Отзывы": "manager_connection_button",
             "🔒 Sharhlar": "manager_connection_button",
+            "🛒 Заказы FBS": "button_today_orders",
+            "🛒 FBS buyurtmalar": "button_today_orders",
             "🛒 Заказы": "button_today_orders",
             "🛒 Buyurtmalar": "button_today_orders",
             "🚨 Важно сейчас": "button_important_now",
