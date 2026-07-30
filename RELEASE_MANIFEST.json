@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.07.30-premium-r41-fbs-orders-ui",
-  "built_at": "2026-07-30T12:28:15+05:00",
-  "source_revision": "tree-sha256:a6922424831f96e29fbf4ec1283b282c557896c66a7b65d4915891d3a0c1c048",
+  "release_version": "2026.07.30-premium-r42-earlier-slot-intercept",
+  "built_at": "2026-07-30T14:12:28+05:00",
+  "source_revision": "tree-sha256:34e7d7a3cd8cfdfb20b8281bbb42edbebb208f45bf121e8d97be92d5ed6a2c10",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "23c9931dfbf812dc53bd650d7f25bda867fd0a5c66823f310740e053de113d38",
@@ -15,7 +15,7 @@
     3404
   ],
   "validation": {
-    "unit_regression_integration_tests": 129,
+    "unit_regression_integration_tests": 137,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -33,6 +33,7 @@
   },
   "safety_defaults": {
     "fbo_live_booking": false,
+    "fbo_reschedule": false,
     "web_nonce_ttl_max_seconds": 60,
     "container_user": "10001:10001",
     "container_read_only_root": true

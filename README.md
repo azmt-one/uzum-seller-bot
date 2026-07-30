@@ -110,6 +110,8 @@ as compatibility shortcuts and for operational administration.
   progress, retry state and explicit confirmation;
 - live FBO booking is disabled unless two independent safety switches are
   deliberately set.
+- replacement of an existing FBO slot has a separate r42 acknowledgement,
+  preserves the reserve until success and stops after one confirmed move.
 
 The container uses an immutable base-image digest, a non-root user, an
 allowlisted build context, a read-only root filesystem and hash-locked Python
@@ -118,7 +120,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R40.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R42.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

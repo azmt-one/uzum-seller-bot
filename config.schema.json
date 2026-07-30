@@ -289,6 +289,22 @@
       "type": "string",
       "x-value-type": "integer-string"
     },
+    "FBO_RESCHEDULE_ACK": {
+      "default": "",
+      "description": "Exact r42 acknowledgement required before an existing FBO slot may be replaced.",
+      "type": "string",
+      "x-value-type": "string"
+    },
+    "FBO_RESCHEDULE_ENABLED": {
+      "default": "0",
+      "description": "Enable one-shot earlier-slot replacement only with the r42 acknowledgement.",
+      "enum": [
+        "0",
+        "1"
+      ],
+      "type": "string",
+      "x-value-type": "boolean-string"
+    },
     "FBO_SERVICE_PHONE": {
       "default": "",
       "description": "Seller.pro.uz runtime setting.",
@@ -310,6 +326,12 @@
     "FBO_SLOT_MAX_REQUESTS_PER_CYCLE": {
       "default": "20",
       "description": "Seller.pro.uz runtime setting.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "FBO_SLOT_URGENT_INTERVAL_SECONDS": {
+      "default": "12",
+      "description": "Polling interval for an approved earlier-slot interception; clamped to 10-30 seconds.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -980,6 +1002,7 @@
     "TOKEN"
   ],
   "x-live-booking-ack": "R34-I-ACCEPT-LIVE-BOOKING-RISK",
+  "x-reschedule-ack": "R42-I-ACCEPT-ONE-TIMESLOT-CHANGE",
   "x-sensitive": [
     "ENCRYPTION_KEY",
     "ENCRYPTION_KEYS",

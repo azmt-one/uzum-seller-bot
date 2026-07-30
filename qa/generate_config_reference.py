@@ -62,6 +62,9 @@ DESCRIPTIONS = {
     "OWNER_IDS": "Comma-separated Telegram IDs with irreversible owner privileges.",
     "FBO_BOOKING_LIVE_ENABLED": "First live-booking safety switch; keep 0 outside an approved pilot.",
     "FBO_BOOKING_LIVE_ACK": "Second live-booking acknowledgement. Required exact value is documented.",
+    "FBO_RESCHEDULE_ENABLED": "Enable one-shot earlier-slot replacement only with the r42 acknowledgement.",
+    "FBO_RESCHEDULE_ACK": "Exact r42 acknowledgement required before an existing FBO slot may be replaced.",
+    "FBO_SLOT_URGENT_INTERVAL_SECONDS": "Polling interval for an approved earlier-slot interception; clamped to 10-30 seconds.",
     "FBS_INITIAL_LOOKBACK_MINUTES": "Fresh-order recovery window used when the durable FBS cursor is initialized.",
     "UZUM_API_MIN_INTERVAL_SECONDS": "Minimum per-token interval enforced by the shared priority scheduler.",
     "UZUM_API_MAX_CONCURRENT": "Global cap for concurrent Uzum Seller API requests.",
@@ -146,6 +149,7 @@ def schema_for(values: dict[str, str]) -> dict[str, Any]:
         "x-sensitive": sorted(SENSITIVE),
         "x-legacy-aliases": sorted(LEGACY_ALIASES),
         "x-live-booking-ack": "R34-I-ACCEPT-LIVE-BOOKING-RISK",
+        "x-reschedule-ack": "R42-I-ACCEPT-ONE-TIMESLOT-CHANGE",
     }
 
 

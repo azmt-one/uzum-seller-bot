@@ -83,6 +83,26 @@ FBO_BOOKING_LIVE_ACK=R34-I-ACCEPT-LIVE-BOOKING-RISK
 Do this only in a separately approved pilot. Review lookup and slot search do
 not require live booking.
 
+Replacing an existing FBO reservation with an earlier slot has an independent
+r42 guard. It remains off unless live booking is already enabled and both
+values are set deliberately:
+
+```text
+FBO_RESCHEDULE_ENABLED=1
+FBO_RESCHEDULE_ACK=R42-I-ACCEPT-ONE-TIMESLOT-CHANGE
+```
+
+The urgent request cadence is configured separately:
+
+```text
+FBO_SLOT_CHECK_INTERVAL_SECONDS=30
+FBO_SLOT_URGENT_INTERVAL_SECONDS=12
+```
+
+The urgent value is clamped to 10–30 seconds. A reschedule request preserves
+the current reservation until Uzum accepts a replacement, stops after one
+confirmed change, and never repeats an ambiguous write.
+
 ## Database and files
 
 - `SQLITE_BUSY_TIMEOUT_MS=10000` is applied to every connection.
