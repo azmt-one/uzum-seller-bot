@@ -687,9 +687,35 @@ def format_sku_stock_line(
     )
 
 
-def format_order_line(order: Any) -> str:
+def format_order_line(order: Any, *, lang: str = "ru") -> str:
     order_id = pick(order, "id", "orderId", "customerOrderId", "number")
     status = pick(order, "status", "orderStatus")
     created_at = pick(order, "createdAt", "creationDate", "date", "dateCreated")
     total = pick(order, "total", "totalPrice", "price", "amount", default="—")
-    return f"• Заказ `{safe(order_id)}` | {safe(status)} | {safe(created_at)} | {format_money(total)} сум"
+    uz = str(lang).lower().startswith("uz")
+    status_code = str(normalize_value(status) or "").strip().upper()
+    status_labels = {
+        "CREATED": ("Ожидает сборки", "Yig‘ish kutilmoqda"),
+        "PACKING": ("Собирается", "Yig‘ilmoqda"),
+        "DELIVERING": ("Передаётся Uzum", "Uzum’ga topshirilmoqda"),
+        "DELIVERED": ("Передан Uzum", "Uzum’ga topshirildi"),
+        "COMPLETED": ("Завершён", "Yakunlandi"),
+        "CANCELED": ("Отменён", "Bekor qilindi"),
+        "CANCELLED": ("Отменён", "Bekor qilindi"),
+        "RETURNED": ("Возвращён", "Qaytarildi"),
+    }
+    status_ru, status_uz = status_labels.get(
+        status_code,
+        (safe(status), safe(status)),
+    )
+    if uz:
+        return (
+            f"• Buyurtma <code>{safe(order_id)}</code>\n"
+            f"  Holat: <b>{status_uz}</b> | Yaratildi: {safe(created_at)} | "
+            f"Summa: {format_money(total)} so‘m"
+        )
+    return (
+        f"• Заказ <code>{safe(order_id)}</code>\n"
+        f"  Статус: <b>{status_ru}</b> | Создан: {safe(created_at)} | "
+        f"Сумма: {format_money(total)} сум"
+    )

@@ -61,7 +61,7 @@ with sqlite3.connect(database_path) as legacy_connection:
 import main  # noqa: E402
 
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.07.29-premium-r40-active-moderation-stock"
+assert main.PREMIUM_RELEASE_VERSION == "2026.07.30-premium-r41-fbs-orders-ui"
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert callable(main._review_text_for_display)
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
@@ -988,7 +988,7 @@ assert len(main.SALES_MENU_RU.keyboard) == 5
 for required_label in (
     "📊 Сегодня",
     "📆 Вчера",
-    "🛒 Заказы",
+    "🛒 Заказы FBS",
     "💰 Прибыль 30 дней",
     "✨ Ещё по продажам",
     "🏠 Главное",

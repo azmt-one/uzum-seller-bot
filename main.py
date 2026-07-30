@@ -6560,7 +6560,7 @@ TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
 
 TODAY_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Обновить продажи"), KeyboardButton(text="🛒 Заказы")],
+        [KeyboardButton(text="📊 Обновить продажи"), KeyboardButton(text="🛒 Заказы FBS")],
         [KeyboardButton(text="🚨 Важно сейчас"), KeyboardButton(text="📆 Вчера")],
         [KeyboardButton(text="🏠 Главное")],
     ],
@@ -6570,7 +6570,7 @@ TODAY_MENU_RU = ReplyKeyboardMarkup(
 
 TODAY_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📊 Savdoni yangilash"), KeyboardButton(text="🛒 Buyurtmalar")],
+        [KeyboardButton(text="📊 Savdoni yangilash"), KeyboardButton(text="🛒 FBS buyurtmalar")],
         [KeyboardButton(text="🚨 Hozir muhim"), KeyboardButton(text="📆 Kecha")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
@@ -6604,24 +6604,24 @@ SALES_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📆 Вчера")],
         [KeyboardButton(text="🗓 Продажи 7 дней"), KeyboardButton(text="📅 Продажи 30 дней")],
-        [KeyboardButton(text="🛒 Заказы"), KeyboardButton(text="💰 Прибыль 30 дней")],
+        [KeyboardButton(text="🛒 Заказы FBS"), KeyboardButton(text="💰 Прибыль 30 дней")],
         [KeyboardButton(text="✨ Ещё по продажам")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Продажи и заказы",
+    input_field_placeholder="Продажи и FBS-заказы",
 )
 
 SALES_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Bugun"), KeyboardButton(text="📆 Kecha")],
         [KeyboardButton(text="🗓 7 kunlik savdo"), KeyboardButton(text="📅 30 kunlik savdo")],
-        [KeyboardButton(text="🛒 Buyurtmalar"), KeyboardButton(text="💰 30 kunlik foyda")],
+        [KeyboardButton(text="🛒 FBS buyurtmalar"), KeyboardButton(text="💰 30 kunlik foyda")],
         [KeyboardButton(text="✨ Yana savdo tahlili")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
-    input_field_placeholder="Savdo va buyurtmalar",
+    input_field_placeholder="Savdo va FBS buyurtmalar",
 )
 
 SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
@@ -11615,20 +11615,54 @@ async def orders(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
     status = parse_args(message.text or "").upper() or "CREATED"
 
     try:
         data = await client.get_fbs_orders(shop_id, status=status, page=0, size=10)
         items = extract_items(data)
         if not items:
-            await answer_message(message, f"Заказы со статусом <code>{escape(status)}</code> не найдены.", reply_markup=menu_for_message(message))
+            default_queue = status == "CREATED"
+            await answer_message(
+                message,
+                (
+                    (
+                        "📭 Yig‘ish uchun yangi FBS buyurtmalar yo‘q."
+                        if default_queue
+                        else "📭 Tanlangan holatdagi FBS buyurtmalar topilmadi."
+                    )
+                    if lang == "uz"
+                    else (
+                        "📭 Новых FBS-заказов для сборки нет."
+                        if default_queue
+                        else "📭 FBS-заказы с выбранным статусом не найдены."
+                    )
+                ),
+                reply_markup=menu_for_message(message),
+            )
             return
 
-        lines = [format_order_line(item) for item in items[:10]]
-        await answer_message(message, 
-            f"🛒 <b>Заказы {escape(status)} для магазина</b> <code>{shop_id}</code>:\n\n"
-            + "\n".join(lines),
+        lines = [format_order_line(item, lang=lang) for item in items[:10]]
+        default_queue = status == "CREATED"
+        title = (
+            (
+                "🛒 <b>Yig‘ish uchun FBS buyurtmalar</b>\n"
+                if default_queue
+                else "🛒 <b>FBS buyurtmalar</b>\n"
+            )
+            + f"🏪 Do‘kon: <code>{shop_id}</code>"
+            if lang == "uz"
+            else (
+                "🛒 <b>FBS-заказы для сборки</b>\n"
+                if default_queue
+                else "🛒 <b>FBS-заказы</b>\n"
+            )
+            + f"🏪 Магазин: <code>{shop_id}</code>"
+        )
+        await answer_message(
+            message,
+            title + ":\n\n" + "\n".join(lines),
             reply_markup=menu_for_message(message),
         )
     except Exception as e:
@@ -25384,7 +25418,17 @@ async def button_refresh_today_sales(message: Message) -> None:
     await today_sales(message)
 
 
-@dp.message(F.text.in_({"🛒 Заказы", "🛒 Buyurtmalar"}))
+@dp.message(
+    F.text.in_(
+        {
+            "🛒 Заказы FBS",
+            "🛒 FBS buyurtmalar",
+            # Совместимость со старыми клавиатурами, уже открытыми в Telegram.
+            "🛒 Заказы",
+            "🛒 Buyurtmalar",
+        }
+    )
+)
 async def button_today_orders(message: Message) -> None:
     await orders(message)
 
@@ -37229,7 +37273,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.29-premium-r40-active-moderation-stock"
+PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r41-fbs-orders-ui"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -38184,6 +38228,9 @@ async def main() -> None:
     )
     logging.info(
         "ACTIVE_MODERATION_R40_LOADED: active unblocked SKUs remain sellable"
+    )
+    logging.info(
+        "FBS_ORDER_UI_R41_LOADED: explicit FBS labels + client-facing status text"
     )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
