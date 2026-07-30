@@ -56,12 +56,59 @@ with sqlite3.connect(database_path) as legacy_connection:
                   '2026-07-25T00:00:00+00:00')
         """
     )
+    legacy_connection.execute(
+        """
+        CREATE TABLE fbo_slot_requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telegram_id INTEGER NOT NULL,
+            shop_id INTEGER NOT NULL,
+            invoice_id INTEGER NOT NULL,
+            invoice_number TEXT NOT NULL,
+            stock_id INTEGER NOT NULL,
+            pool_source TEXT NOT NULL,
+            date_from TEXT NOT NULL,
+            date_to TEXT NOT NULL,
+            time_from TEXT NOT NULL,
+            time_to TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            status TEXT NOT NULL,
+            selected_slot_json TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            consecutive_errors INTEGER NOT NULL DEFAULT 0,
+            next_check_at TEXT,
+            found_notified_at TEXT,
+            booked_at TEXT,
+            cancelled_at TEXT,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    legacy_connection.execute(
+        """
+        INSERT INTO fbo_slot_requests (
+            telegram_id, shop_id, invoice_id, invoice_number,
+            stock_id, pool_source, date_from, date_to,
+            time_from, time_to, mode, status, created_at, updated_at
+        ) VALUES (
+            41999, 8999, 776, 'LEGACY-BOOKING',
+            55, 'FBO', '2026-07-30', '2026-08-01',
+            '08:00', '17:00', 'auto', 'booking',
+            '2026-07-30T00:00:00+00:00',
+            '2026-07-30T00:00:00+00:00'
+        )
+        """
+    )
     legacy_connection.commit()
 
 import main  # noqa: E402
 
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.07.30-premium-r41-fbs-orders-ui"
+assert (
+    main.PREMIUM_RELEASE_VERSION
+    == "2026.07.30-premium-r42-earlier-slot-intercept"
+)
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert callable(main._review_text_for_display)
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
@@ -155,11 +202,28 @@ with main.db.connect() as connection:
             """
         ).fetchall()
     }
+    booking_columns = {
+        row[1]
+        for row in connection.execute(
+            "PRAGMA table_info(fbo_slot_requests)"
+        ).fetchall()
+    }
+    interrupted_booking = connection.execute(
+        """
+        SELECT status, last_error, write_attempts
+        FROM fbo_slot_requests
+        WHERE invoice_id = 776
+        """
+    ).fetchone()
 assert booking_tables == {
     "fbo_cabinet_session",
     "fbo_slot_requests",
     "fbo_slot_audit",
 }
+assert {"original_slot_json", "write_attempts"} <= booking_columns
+assert interrupted_booking["status"] == "verification_required"
+assert interrupted_booking["last_error"] == "restart_during_write"
+assert interrupted_booking["write_attempts"] == 0
 main.init_cabinet_review_tables()
 with main.db.connect() as connection:
     review_tables = {

@@ -27,16 +27,16 @@ os.environ["FBO_CABINET_ACCESS_TOKEN"] = "flow-access"
 os.environ["FBO_CABINET_REFRESH_TOKEN"] = "flow-refresh"
 
 import main  # noqa: E402
-from uzum_cabinet import CabinetApiError  # noqa: E402
+from uzum_cabinet import CabinetApiError, SlotUnavailableError  # noqa: E402
 
 
-def _slot(hour: int = 9) -> dict[str, int]:
+def _slot(hour: int = 9, *, days_ahead: int = 1) -> dict[str, int]:
     start = datetime.now(timezone.utc).astimezone(main.UZT).replace(
         hour=hour,
         minute=0,
         second=0,
         microsecond=0,
-    )
+    ) + timedelta(days=max(0, int(days_ahead)))
     if start <= datetime.now(main.UZT) + timedelta(hours=1):
         start += timedelta(days=1)
     end = start + timedelta(hours=1)
@@ -46,8 +46,14 @@ def _slot(hour: int = 9) -> dict[str, int]:
     }
 
 
-def _new_request(invoice_id: int, *, mode: str = "notify") -> dict[str, Any]:
-    selected = _slot()
+def _new_request(
+    invoice_id: int,
+    *,
+    mode: str = "notify",
+    original_slot: dict[str, Any] | None = None,
+    criteria_slot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    selected = criteria_slot or _slot()
     local = datetime.fromtimestamp(selected["timeFrom"] / 1000, main.UZT)
     row, created = main.create_fbo_slot_request(
         telegram_id=700001,
@@ -61,6 +67,7 @@ def _new_request(invoice_id: int, *, mode: str = "notify") -> dict[str, Any]:
         time_from="08:00",
         time_to="17:00",
         mode=mode,
+        original_slot=original_slot,
     )
     if not created:
         raise AssertionError("fresh request was not created")
@@ -82,14 +89,23 @@ class FakeCabinet:
         slots: list[dict[str, Any]] | None = None,
         verify_booking: bool = False,
         write_error: Exception | None = None,
+        write_errors: list[Exception | None] | None = None,
         read_error: Exception | None = None,
+        initial_reservation: dict[str, Any] | None = None,
     ) -> None:
         self.slots = list(slots or [])
         self.verify_booking = verify_booking
         self.write_error = write_error
+        self.write_errors = list(write_errors or [])
         self.read_error = read_error
+        self.initial_reservation = (
+            dict(initial_reservation)
+            if initial_reservation is not None
+            else None
+        )
         self.get_invoice_calls = 0
         self.set_calls = 0
+        self.last_set_time: Any = None
 
     async def get_invoice(self, shop_id: int, invoice_id: int) -> dict[str, Any]:
         self.get_invoice_calls += 1
@@ -101,8 +117,21 @@ class FakeCabinet:
             "invoiceStatus": {"value": "CREATED"},
             "stock": {"id": 55, "poolSource": "FBO"},
         }
+        reservation = self.initial_reservation
         if self.verify_booking and self.set_calls:
-            invoice["timeSlotReservation"] = dict(self.slots[0])
+            reservation = next(
+                (
+                    slot
+                    for slot in self.slots
+                    if main.same_slot_time(
+                        slot.get("timeFrom"),
+                        self.last_set_time,
+                    )
+                ),
+                self.slots[0],
+            )
+        if reservation is not None:
+            invoice["timeSlotReservation"] = dict(reservation)
         return invoice
 
     async def get_time_slots(
@@ -124,6 +153,11 @@ class FakeCabinet:
         time_from: Any,
     ) -> dict[str, bool]:
         self.set_calls += 1
+        self.last_set_time = time_from
+        if self.write_errors:
+            error = self.write_errors.pop(0)
+            if error is not None:
+                raise error
         if self.write_error is not None:
             raise self.write_error
         return {"success": True}
@@ -140,6 +174,7 @@ class FboBookingFlowTests(unittest.TestCase):
         )
         self.original_bot = main.bot
         self.original_live = main.FBO_BOOKING_LIVE_ENABLED
+        self.original_reschedule = main.FBO_RESCHEDULE_ENABLED
         self.original_client = main._FBO_CABINET_CLIENT
         self.original_paid = main.has_paid_subscription
         self.original_seller_client = main.get_uzum_for_user
@@ -149,10 +184,12 @@ class FboBookingFlowTests(unittest.TestCase):
         main.has_paid_subscription = lambda telegram_id: True
         main.get_uzum_for_user = lambda telegram_id: object()
         main._fbo_user_has_shop = lambda telegram_id, shop_id: True
+        main.FBO_RESCHEDULE_ENABLED = True
 
     def tearDown(self) -> None:
         main.bot = self.original_bot
         main.FBO_BOOKING_LIVE_ENABLED = self.original_live
+        main.FBO_RESCHEDULE_ENABLED = self.original_reschedule
         main._FBO_CABINET_CLIENT = self.original_client
         main.has_paid_subscription = self.original_paid
         main.get_uzum_for_user = self.original_seller_client
@@ -306,6 +343,157 @@ class FboBookingFlowTests(unittest.TestCase):
         self.assertEqual(
             main.get_fbo_slot_request(row["id"])["status"],
             "failed",
+        )
+
+    def test_earlier_mode_moves_existing_reservation_once(self) -> None:
+        target = _slot(9, days_ahead=1)
+        original = _slot(9, days_ahead=3)
+        row = _new_request(
+            82001,
+            mode="earlier",
+            original_slot=original,
+            criteria_slot=target,
+        )
+        fake = FakeCabinet(
+            slots=[target],
+            initial_reservation=original,
+            verify_booking=True,
+        )
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+
+        asyncio.run(main._process_fbo_slot_request(row))
+
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["status"], "booked")
+        self.assertEqual(latest["write_attempts"], 1)
+        self.assertEqual(fake.set_calls, 1)
+        self.assertEqual(
+            main._fbo_selected_slot(latest)["timeFrom"],
+            target["timeFrom"],
+        )
+        self.assertIn("перенесён раньше", self.fake_bot.messages[0][1])
+
+    def test_earlier_mode_keeps_reserve_while_no_target_exists(self) -> None:
+        target = _slot(9, days_ahead=1)
+        original = _slot(9, days_ahead=3)
+        row = _new_request(
+            82002,
+            mode="earlier",
+            original_slot=original,
+            criteria_slot=target,
+        )
+        fake = FakeCabinet(
+            slots=[],
+            initial_reservation=original,
+        )
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+
+        asyncio.run(main._process_fbo_slot_request(row))
+
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["status"], "searching")
+        self.assertEqual(latest["write_attempts"], 0)
+        self.assertEqual(fake.set_calls, 0)
+        self.assertIsNotNone(latest["next_check_at"])
+
+    def test_external_reservation_change_stops_without_second_move(self) -> None:
+        target = _slot(9, days_ahead=1)
+        original = _slot(9, days_ahead=4)
+        externally_changed = _slot(10, days_ahead=3)
+        row = _new_request(
+            82003,
+            mode="earlier",
+            original_slot=original,
+            criteria_slot=target,
+        )
+        fake = FakeCabinet(
+            slots=[target],
+            initial_reservation=externally_changed,
+        )
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+
+        asyncio.run(main._process_fbo_slot_request(row))
+
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["status"], "failed")
+        self.assertEqual(
+            latest["last_error"],
+            "reservation_changed_outside_bot",
+        )
+        self.assertEqual(fake.set_calls, 0)
+
+    def test_ambiguous_reschedule_write_is_not_repeated(self) -> None:
+        target = _slot(9, days_ahead=1)
+        original = _slot(9, days_ahead=3)
+        row = _new_request(
+            82004,
+            mode="earlier",
+            original_slot=original,
+            criteria_slot=target,
+        )
+        fake = FakeCabinet(
+            slots=[target],
+            initial_reservation=original,
+            write_error=CabinetApiError(
+                0,
+                "network timeout",
+                code="network_error",
+                retryable=True,
+            ),
+        )
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+
+        asyncio.run(main._process_fbo_slot_request(row))
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["status"], "verification_required")
+        self.assertEqual(latest["write_attempts"], 1)
+        self.assertEqual(fake.set_calls, 1)
+
+        asyncio.run(main._process_fbo_slot_request(latest))
+        self.assertEqual(fake.set_calls, 1)
+
+    def test_earlier_mode_requires_durable_original_reservation(self) -> None:
+        with self.assertRaisesRegex(ValueError, "original slot"):
+            _new_request(82005, mode="earlier")
+
+    def test_definitive_conflict_tries_next_returned_slot_immediately(self) -> None:
+        first = _slot(9, days_ahead=1)
+        second = _slot(10, days_ahead=1)
+        original = _slot(9, days_ahead=3)
+        row = _new_request(
+            82006,
+            mode="earlier",
+            original_slot=original,
+            criteria_slot=first,
+        )
+        fake = FakeCabinet(
+            slots=[first, second],
+            initial_reservation=original,
+            verify_booking=True,
+            write_errors=[
+                SlotUnavailableError(
+                    409,
+                    "slot already taken",
+                    code="slot_unavailable",
+                ),
+                None,
+            ],
+        )
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+
+        asyncio.run(main._process_fbo_slot_request(row))
+
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["status"], "booked")
+        self.assertEqual(fake.set_calls, 2)
+        self.assertEqual(
+            main._fbo_selected_slot(latest)["timeFrom"],
+            second["timeFrom"],
         )
 
 

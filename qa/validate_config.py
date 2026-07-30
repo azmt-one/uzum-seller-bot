@@ -91,6 +91,8 @@ def main() -> None:
         )
     if example.get("FBO_BOOKING_LIVE_ENABLED") != "0":
         raise SystemExit("Live FBO booking must default to 0")
+    if example.get("FBO_RESCHEDULE_ENABLED") != "0":
+        raise SystemExit("Live FBO rescheduling must default to 0")
     print(
         f"configuration ok: {len(properties)} documented, "
         f"{len(example)} canonical examples"

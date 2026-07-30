@@ -652,7 +652,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r41-fbs-orders-ui"',
+            'PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r42-earlier-slot-intercept"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -663,6 +663,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("STOCK_AVAILABILITY_R39_LOADED", MAIN_SOURCE)
         self.assertIn("ACTIVE_MODERATION_R40_LOADED", MAIN_SOURCE)
         self.assertIn("FBS_ORDER_UI_R41_LOADED", MAIN_SOURCE)
+        self.assertIn("FBO_EARLIER_SLOT_R42_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
@@ -697,7 +698,7 @@ class ReleaseTests(unittest.TestCase):
             booking.index("await client.set_time_slot"),
         )
 
-    def test_fbo_booking_does_not_change_existing_reservations(self) -> None:
+    def test_primary_fbo_booking_does_not_change_existing_reservations(self) -> None:
         process = ast.get_source_segment(
             MAIN_SOURCE,
             _main_function("_process_fbo_slot_request"),
@@ -705,6 +706,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("_fbo_cabinet_reservation", process)
         self.assertIn("_finish_fbo_as_existing_booking", process)
         self.assertNotIn("remainingAmountOfUpdates", process)
+
+    def test_earlier_slot_intercept_has_independent_guards(self) -> None:
+        self.assertIn("FBO_RESCHEDULE_ENABLED", MAIN_SOURCE)
+        self.assertIn("R42-I-ACCEPT-ONE-TIMESLOT-CHANGE", MAIN_SOURCE)
+        self.assertIn("FBO_SLOT_URGENT_INTERVAL_SECONDS", MAIN_SOURCE)
+        self.assertIn("original_slot_json TEXT", MAIN_SOURCE)
+        self.assertIn("write_attempts INTEGER NOT NULL DEFAULT 0", MAIN_SOURCE)
+        execute = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("_execute_fbo_reschedule"),
+        )
+        self.assertIn("claim_fbo_slot_write", execute)
+        self.assertIn("verification_required", execute)
+        self.assertIn("await client.set_time_slot", execute)
+        self.assertLess(
+            execute.index("await client.get_time_slots"),
+            execute.index("await client.set_time_slot"),
+        )
+
+    def test_earlier_slot_intercept_is_visible_and_preserves_reserve(self) -> None:
+        callback = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("fbo_slot_callback"),
+        )
+        self.assertIn('action == "earlier"', callback)
+        self.assertIn("Перехватить более ранний таймслот", callback)
+        self.assertIn("original_slot=reservation", callback)
+        process = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("_process_fbo_reschedule_request"),
+        )
+        self.assertIn("_fbo_original_slot", process)
+        self.assertIn("_fbo_slot_is_earlier", process)
+        self.assertIn("_stop_fbo_reschedule", process)
 
     def test_today_slot_and_reviews_are_available_without_commands(self) -> None:
         self.assertIn('"📍 Bugun" if uz else "📍 Сегодня"', MAIN_SOURCE)
