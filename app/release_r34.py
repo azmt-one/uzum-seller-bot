@@ -81,6 +81,7 @@ def _migration_3401(connection: sqlite3.Connection) -> None:
             tone TEXT NOT NULL DEFAULT 'warm',
             signature TEXT NOT NULL DEFAULT '',
             ai_personalization_enabled INTEGER NOT NULL DEFAULT 0,
+            auto_reply_enabled INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (telegram_id, shop_id)
         );
@@ -217,6 +218,58 @@ def _migration_3404(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migration_3405(connection: sqlite3.Connection) -> None:
+    """Add opt-in local review replies and a shop-wide write guard."""
+
+    preference_columns = _column_names(connection, "review_reply_preferences")
+    if "auto_reply_enabled" not in preference_columns:
+        connection.execute(
+            "ALTER TABLE review_reply_preferences "
+            "ADD COLUMN auto_reply_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+
+    review_table_exists = connection.execute(
+        """
+        SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'cabinet_review_items'
+        """
+    ).fetchone()
+    if review_table_exists:
+        review_columns = _column_names(connection, "cabinet_review_items")
+        if "auto_reply_attempts" not in review_columns:
+            connection.execute(
+                "ALTER TABLE cabinet_review_items "
+                "ADD COLUMN auto_reply_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+        if "auto_reply_attempted_at" not in review_columns:
+            connection.execute(
+                "ALTER TABLE cabinet_review_items "
+                "ADD COLUMN auto_reply_attempted_at TEXT"
+            )
+
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS review_auto_reply_claims (
+            shop_id INTEGER NOT NULL,
+            review_key TEXT NOT NULL,
+            telegram_id INTEGER NOT NULL,
+            record_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            reply_text TEXT,
+            reply_language TEXT,
+            source TEXT,
+            last_error TEXT,
+            claimed_at TEXT NOT NULL,
+            completed_at TEXT,
+            PRIMARY KEY (shop_id, review_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_review_auto_reply_claims_status
+        ON review_auto_reply_claims (status, claimed_at);
+        """
+    )
+
+
 R34_MIGRATIONS = (
     Migration(
         3401,
@@ -237,6 +290,11 @@ R34_MIGRATIONS = (
         3404,
         "r34 subscription non-renewal feedback",
         _migration_3404,
+    ),
+    Migration(
+        3405,
+        "automatic local review replies with idempotent writes",
+        _migration_3405,
     ),
 )
 

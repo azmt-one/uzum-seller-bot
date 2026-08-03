@@ -23,6 +23,7 @@ os.environ["NEW_ORDER_NOTIFICATIONS"] = "0"
 os.environ["SALE_NOTIFICATIONS"] = "0"
 os.environ["FBO_CABINET_ACCESS_TOKEN"] = "qa-access-secret"
 os.environ["FBO_CABINET_REFRESH_TOKEN"] = "qa-refresh-secret"
+os.environ.pop("LOSS_DEFECT_CHECK_INTERVAL_SECONDS", None)
 
 with sqlite3.connect(database_path) as legacy_connection:
     legacy_connection.execute(
@@ -107,9 +108,10 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.07.30-premium-r42-earlier-slot-intercept"
+    == "2026.08.04-premium-r43-auto-access-review-losses"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
+assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
 assert callable(main._review_text_for_display)
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
 
@@ -724,6 +726,204 @@ try:
 finally:
     main.load_products = original_load_products
 assert loss_filter_calls == [main.LOSS_REPORT_FILTERS[0]]
+
+
+async def _loss_products_with_archived_missing(
+    client,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    missing = 2 if product_filter == "ARCHIVE" else 0
+    return [{
+        "productId": 551,
+        "title": "QA loss product",
+        "skuList": [{
+            "skuId": 552,
+            "barcode": 1000000000552,
+            "price": 100000,
+            "commission": 10,
+            "quantityMissing": missing,
+            "quantityDefected": 0,
+        }],
+    }]
+
+
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_with_archived_missing
+try:
+    loss_client = main.UzumClient("loss-data-token")
+    loss_rows, unavailable = asyncio.run(
+        main._load_all_time_loss_rows(
+            loss_client,
+            9902,
+            force_refresh=True,
+        )
+    )
+    loss_status = main._loss_report_scan_status(loss_client, 9902)
+finally:
+    main.load_products = original_load_products
+assert not unavailable
+assert len(loss_rows) == 1
+assert loss_rows[0]["missing"] == 2
+assert loss_status["missing_data_available"] is True
+
+
+async def _loss_products_without_missing_field(
+    client,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    return [{
+        "productId": 561,
+        "title": "QA deprecated field",
+        "skuList": [{
+            "skuId": 562,
+            "quantityActive": 5,
+            "quantityDefected": 0,
+        }],
+    }]
+
+
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_without_missing_field
+try:
+    unavailable_client = main.UzumClient("loss-unavailable-token")
+    unavailable_rows, _ = asyncio.run(
+        main._load_all_time_loss_rows(
+            unavailable_client,
+            9903,
+            force_refresh=True,
+        )
+    )
+    unavailable_status = main._loss_report_scan_status(
+        unavailable_client,
+        9903,
+    )
+finally:
+    main.load_products = original_load_products
+assert unavailable_rows == []
+assert unavailable_status["missing_data_available"] is False
+assert unavailable_status["defected_data_available"] is True
+
+complete_zero_calls = []
+
+
+async def _loss_products_with_complete_zeroes(
+    client,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    complete_zero_calls.append(product_filter)
+    return [{
+        "productId": 571,
+        "title": "QA zero loss product",
+        "skuList": [{
+            "skuId": 572,
+            "quantityMissing": 0,
+            "quantityDefected": 0,
+        }],
+    }]
+
+
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_with_complete_zeroes
+try:
+    zero_client = main.UzumClient("loss-zero-token")
+    zero_rows, _ = asyncio.run(
+        main._load_all_time_loss_rows(
+            zero_client,
+            9905,
+            force_refresh=True,
+        )
+    )
+    cached_zero_rows, _ = asyncio.run(
+        main._load_all_time_loss_rows(zero_client, 9905)
+    )
+finally:
+    main.load_products = original_load_products
+assert zero_rows == []
+assert cached_zero_rows == []
+assert complete_zero_calls == list(main.LOSS_REPORT_FILTERS)
+
+loss_watch_user = 43991
+loss_watch_shop = 9904
+main.ensure_subscription(loss_watch_user)
+main.ensure_product_settings(loss_watch_user)
+main.set_user_language(loss_watch_user, "ru")
+loss_watch_group = {
+    "watch_key": "qa-loss-notification",
+    "shop_id": loss_watch_shop,
+    "lang": "ru",
+    "token_fingerprint": main.hashlib.sha256(b"qa-loss-watch").hexdigest(),
+    "uzum_token_encrypted": main.cipher.encrypt("qa-loss-watch"),
+    "telegram_ids": [loss_watch_user],
+}
+loss_watch_quantity = {"value": 1}
+loss_watch_messages = []
+
+
+async def _loss_watch_rows(client, shop_id, *, force_refresh=False):
+    assert force_refresh is True
+    main._LOSS_REPORT_STATUS[
+        main._watch_stock_cache_key(client, shop_id)
+    ] = {
+        "missing_data_available": True,
+        "defected_data_available": True,
+        "truncated_filters": [],
+        "sku_rows_scanned": 1,
+    }
+    return ([{
+        "product_title": "QA watched loss",
+        "sku_id": 99041,
+        "barcode": 1000000099041,
+        "missing": loss_watch_quantity["value"],
+        "defected": 0,
+        "price": 100000,
+    }], [])
+
+
+async def _capture_loss_watch_message(chat_id, text, **kwargs):
+    loss_watch_messages.append((chat_id, text))
+
+
+original_connected_watch_groups = main.connected_watch_groups
+original_loss_loader = main._load_all_time_loss_rows
+original_access_paused = main._watcher_access_is_paused
+original_access_resume = main._watcher_access_resume
+original_send_bot_message = main.send_bot_message
+main.connected_watch_groups = lambda *fields, **kwargs: [loss_watch_group]
+main._load_all_time_loss_rows = _loss_watch_rows
+main._watcher_access_is_paused = lambda *args, **kwargs: False
+main._watcher_access_resume = lambda *args, **kwargs: None
+main.send_bot_message = _capture_loss_watch_message
+try:
+    asyncio.run(main.check_loss_defect_once())
+    assert loss_watch_messages == []
+    loss_watch_quantity["value"] = 2
+    asyncio.run(main.check_loss_defect_once())
+    asyncio.run(main.check_loss_defect_once())
+finally:
+    main.connected_watch_groups = original_connected_watch_groups
+    main._load_all_time_loss_rows = original_loss_loader
+    main._watcher_access_is_paused = original_access_paused
+    main._watcher_access_resume = original_access_resume
+    main.send_bot_message = original_send_bot_message
+assert len(loss_watch_messages) == 1
+assert loss_watch_messages[0][0] == loss_watch_user
+assert "Новые потери" in loss_watch_messages[0][1]
+assert "Потеряно: <b>+1</b>" in loss_watch_messages[0][1]
 
 fbo_user = 44001
 fbo_shop = 91001

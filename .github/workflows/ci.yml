@@ -48,13 +48,13 @@ jobs:
       - name: Dependency vulnerability audit
         run: pip-audit -r requirements.lock
       - name: Security lint for extracted modules
-        run: bandit -q -lll -r app db.py uzum_client.py uzum_cabinet.py
+        run: bandit -q -lll -r app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
       - name: Lint extracted modules
-        run: ruff check app db.py uzum_client.py uzum_cabinet.py
+        run: ruff check app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
       - name: Type-check extracted modules
         run: |
           PYTHONPATH=qa/stubs:. npx --yes pyright@1.1.411 --level error \
-            app db.py uzum_client.py uzum_cabinet.py
+            app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
 
   image:
     runs-on: ubuntu-latest

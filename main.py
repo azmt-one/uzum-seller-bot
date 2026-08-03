@@ -48,6 +48,19 @@ from seller_reports import (
     prepare_compensation_rows,
     prepare_stock_product_rows,
 )
+from review_auto_reply import (
+    apply_review_reply_tone,
+    build_review_auto_reply_notification,
+    detect_review_language,
+    load_review_reply_preferences,
+    reconcile_stale_review_auto_reply_publish,
+    recent_review_reply_texts,
+    review_auto_reply_claim_is_stale,
+    review_has_negative_cue,
+    review_reply_is_near_duplicate,
+    review_reply_is_safe,
+    review_reply_topic,
+)
 from subscription_automation import (
     build_reminder_draft,
     parse_reminder_days,
@@ -68,6 +81,10 @@ from formatters import (
     pick,
     safe,
     status_display,
+)
+from loss_monitoring import (
+    observe_loss_quantities,
+    preserve_unavailable_quantities,
 )
 from uzum_client import UzumClient
 from uzum_cabinet import (
@@ -103,6 +120,7 @@ from app.artifacts import (
     enforce_private_file,
     private_artifact_workspace,
 )
+from app.connection_notifications import build_connection_admin_notice
 from app.metrics import ApiMetrics
 from app.observability import BackgroundSupervisor, persist_worker_state
 from app.pdf_support import (
@@ -1258,7 +1276,7 @@ def build_premium_workbook(
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.07.29-active-moderation-stock-v1"
+APP_BUILD = "2026.08.04-auto-access-review-losses-v2"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1340,7 +1358,7 @@ STOCK_CHANGE_CHECK_INTERVAL_SECONDS = int(
     os.getenv("STOCK_CHANGE_CHECK_INTERVAL_SECONDS", "900") or "900"
 )
 LOSS_DEFECT_CHECK_INTERVAL_SECONDS = int(
-    os.getenv("LOSS_DEFECT_CHECK_INTERVAL_SECONDS", "900") or "900"
+    os.getenv("LOSS_DEFECT_CHECK_INTERVAL_SECONDS", "1800") or "1800"
 )
 FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS = int(
     os.getenv("FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS", "600") or "600"
@@ -8721,41 +8739,93 @@ def manager_connection_review_markup(request_id: int) -> InlineKeyboardMarkup:
     )
 
 
-async def notify_admins_manager_connection_request(
-    message: Message,
-    request_row: dict[str, Any],
+def _connection_admin_subscription_text(telegram_id: int) -> str:
+    level = subscription_access_level(int(telegram_id))
+    row = ensure_subscription(int(telegram_id))
+    if level == "paid":
+        return f"✅ Платная до {_fmt_dt(row.get('subscription_until'))}"
+    if level == "trial":
+        return f"🎁 Демо до {_fmt_dt(row.get('trial_until'))}"
+    return {
+        "admin": "👑 Администратор",
+        "pending": "⏳ Демо ещё не запущено",
+        "blocked": "🚫 Заблокирован",
+        "expired": "⛔ Доступ закончился",
+    }.get(level, str(level or "—"))
+
+
+async def _notify_admins_connection_success(
+    telegram_id: int,
+    *,
+    connection_kind: str,
+    shops: Iterable[Any],
+    default_shop_id: int | None,
+    event_key: str,
+    full_flow: bool = False,
 ) -> None:
-    telegram_id = int(request_row["telegram_id"])
-    shop_id = int(request_row["shop_id"])
-    user = message.from_user
-    username = f"@{user.username}" if user and user.username else "—"
-    first_name = user.first_name if user and user.first_name else "—"
-    text = (
-        "👤 <b>Заявка на полное подключение</b>\n\n"
-        f"Пользователь: {escape(first_name)} {escape(username)}\n"
-        f"Telegram ID: <code>{telegram_id}</code>\n"
-        f"Shop ID: <code>{shop_id}</code>\n"
-        f"Магазин: <b>{escape(str(request_row.get('shop_title') or '—'))}</b>\n"
-        f"Подписка: {subscription_status_text(telegram_id)}\n\n"
-        "✅ Служебная менеджерская сессия уже видит этот магазин.\n"
-        "Подтвердите только после сверки клиента и Shop ID. До подтверждения "
-        "данные магазина пользователю не выдаются."
+    recipients = sorted(
+        admin_id
+        for admin_id in all_admin_ids()
+        if has_admin_permission(admin_id, "connections.view")
     )
-    for admin_id in all_admin_ids():
-        try:
-            await send_bot_message(
-                int(admin_id),
-                text,
-                reply_markup=manager_connection_review_markup(
-                    int(request_row["id"])
-                ),
+    if not recipients:
+        logging.warning(
+            "Connection succeeded but no connection admins are configured user=%s kind=%s",
+            telegram_id,
+            connection_kind,
+        )
+        return
+    user = db.get_user(int(telegram_id))
+    normalized_shops = []
+    for shop in shops:
+        shop_id = _shop_id_from_obj(shop)
+        if shop_id is not None:
+            normalized_shops.append(
+                (shop_id, _shop_title_from_obj(shop, shop_id))
             )
-            await asyncio.sleep(0.1)
+    text = build_connection_admin_notice(
+        connection_kind=connection_kind,
+        telegram_id=int(telegram_id),
+        first_name=str(user["first_name"] or "—") if user else "—",
+        username=str(user["username"] or "") if user else "",
+        shops=normalized_shops,
+        default_shop_id=default_shop_id,
+        subscription_text=_connection_admin_subscription_text(telegram_id),
+        client_language=get_user_language(telegram_id),
+        full_flow=full_flow,
+    )
+    for admin_id in recipients:
+        try:
+            await send_critical_client_message(
+                admin_id,
+                text,
+                event_key=f"admin:{event_key}",
+            )
         except Exception:
             logging.exception(
-                "Failed to notify admin about manager connection request=%s",
-                request_row.get("id"),
+                "Failed to notify connection admin=%s user=%s kind=%s",
+                admin_id,
+                telegram_id,
+                connection_kind,
             )
+
+
+async def notify_admins_connection_success(
+    telegram_id: int, *, connection_kind: str, shops: Iterable[Any],
+    default_shop_id: int | None, event_key: str, full_flow: bool = False,
+) -> None:
+    try:
+        await _notify_admins_connection_success(
+            telegram_id, connection_kind=connection_kind, shops=shops,
+            default_shop_id=default_shop_id, event_key=event_key,
+            full_flow=full_flow,
+        )
+    except Exception:
+        logging.exception(
+            "Connection admin notification failed user=%s kind=%s",
+            telegram_id,
+            connection_kind,
+        )
 
 
 async def _cabinet_shop_visible(shop_id: int) -> dict[str, Any] | None:
@@ -9011,64 +9081,90 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
         if state:
             await state.clear()
 
-        if is_admin(telegram_id):
+        # Both independent ownership checks have already succeeded:
+        # the seller's personal OpenAPI token covers this Shop ID and the
+        # isolated service-manager session sees the same shop. Re-run them in
+        # ``finalize_manager_connection`` immediately and grant the scoped
+        # manager mode without an administrator becoming a runtime bottleneck.
+        try:
             result = await finalize_manager_connection(
                 telegram_id,
                 shop_id,
-                verified_by=telegram_id,
+                verified_by=0,
             )
+        except Exception as error:
             update_manager_connection_request(
                 int(request_row["id"]),
-                "approved",
-                reviewed_by=telegram_id,
+                "failed",
+                reviewed_by=0,
+                error=str(error),
             )
-            demo_activation = result["demo"]
-            if lang == "uz":
-                text_ok = (
-                    "✅ <b>To‘liq ulanish tayyor</b>\n\n"
-                    f"Shop ID: <code>{shop_id}</code>\n"
-                    "Savdo, qoldiq va hisobotlar bilan birga sharhlar hamda "
-                    "taymslotlar ham ochildi."
-                )
-            else:
-                text_ok = (
-                    "✅ <b>Полное подключение готово</b>\n\n"
-                    f"Shop ID: <code>{shop_id}</code>\n"
-                    "Доступны продажи, остатки и отчёты, а также отзывы "
-                    "и таймслоты."
-                )
-            if demo_activation["status"] == "active":
-                text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
-            elif demo_activation["status"] in {"already_used", "expired"}:
-                text_ok += (
-                    "\n\n⛔ Demo qayta berilmaydi. "
-                    "<b>💳 Tarifni tanlash</b> tugmasini bosing."
-                    if lang == "uz"
-                    else "\n\n⛔ Демо повторно не выдаётся. "
-                    "Нажмите <b>💳 Выбрать тариф</b>."
-                )
-            await answer_message(message, text_ok, reply_markup=menu_for_message(message))
-            return
+            raise
 
-        await notify_admins_manager_connection_request(message, request_row)
+        if not update_manager_connection_request(
+            int(request_row["id"]),
+            "approved",
+            reviewed_by=0,
+        ):
+            raise RuntimeError("manager_request_state_changed")
+
+        access_control.audit(
+            actor_id=0,
+            action="connection.auto_approved",
+            target_type="manager_connection_request",
+            target_id=str(int(request_row["id"])),
+            details={"telegram_id": telegram_id, "shop_id": shop_id},
+        )
+        logging.info(
+            "Manager connection auto-approved request=%s user=%s shop=%s",
+            request_row.get("id"),
+            telegram_id,
+            shop_id,
+        )
+        await notify_admins_connection_success(
+            telegram_id,
+            connection_kind="manager_connected",
+            shops=[{"id": shop_id, "title": result.get("shop_title")}],
+            default_shop_id=shop_id,
+            event_key=f"connection:manager:{int(request_row['id'])}",
+        )
+
+        demo_activation = dict(result.get("demo") or {})
         if lang == "uz":
             text_ok = (
-                "🕐 <b>Ulanish tekshiruvga yuborildi</b>\n\n"
+                "✅ <b>To‘liq ulanish avtomatik tasdiqlandi</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Bot xizmat menejeri do‘konni ko‘rayotganini tasdiqladi. "
-                "Xavfsizlik uchun administrator Shop ID ni tekshiradi.\n\n"
-                "Tasdiqlangandan keyin bot sizga xabar beradi va barcha "
-                "imkoniyatlarni ochadi."
+                "Shaxsiy API-kalit va xizmat menejeri bir xil do‘konni "
+                "ko‘rayotgani tekshirildi.\n\n"
+                "Savdo, qoldiq va hisobotlar bilan birga sharhlar hamda "
+                "taymslotlar ham ochildi."
             )
         else:
             text_ok = (
-                "🕐 <b>Подключение отправлено на проверку</b>\n\n"
+                "✅ <b>Полное подключение подтверждено автоматически</b>\n\n"
                 f"Shop ID: <code>{shop_id}</code>\n"
-                "Бот уже подтвердил, что служебный менеджер видит магазин. "
-                "Для безопасности администратор сверит Shop ID.\n\n"
-                "После подтверждения бот пришлёт сообщение и откроет все функции."
+                "Бот проверил, что личный API-ключ и служебный менеджер "
+                "видят один и тот же магазин.\n\n"
+                "Доступны продажи, остатки и отчёты, а также отзывы "
+                "и таймслоты."
             )
-        await answer_message(message, text_ok, reply_markup=menu_for_message(message))
+        if demo_activation.get("status") == "active":
+            text_ok += "\n\n" + demo_status_banner(telegram_id, lang)
+        elif demo_activation.get("status") in {"already_used", "expired"}:
+            text_ok += (
+                "\n\n⛔ Demo qayta berilmaydi. "
+                "<b>💳 Tarifni tanlash</b> tugmasini bosing."
+                if lang == "uz"
+                else "\n\n⛔ Демо повторно не выдаётся. "
+                "Нажмите <b>💳 Выбрать тариф</b>."
+            )
+        await answer_message(
+            message,
+            text_ok,
+            reply_markup=menu_for_message(message),
+        )
+        if demo_activation.get("started"):
+            mark_trial_notice_sent(telegram_id, "connected")
 
     except Exception as e:
         save_staff_shop_status(telegram_id, shop_id, "no_access", str(e))
@@ -9731,6 +9827,7 @@ async def connect_token(
     message: Message, token: str, state: FSMContext | None = None
 ) -> None:
     telegram_id = upsert_from_message(message)
+    had_api_connection = db.has_uzum_connection(telegram_id)
     state_data = await state.get_data() if state is not None else {}
     continue_full_connection = (
         str(state_data.get("connection_target") or "").strip().lower() == "full"
@@ -9820,10 +9917,30 @@ async def connect_token(
                 shop_id=default_shop_id,
             )
 
+        # Remove the message containing the seller's API key as soon as the
+        # verified encrypted connection is durable. Admin notifications must
+        # never keep the plaintext key visible longer than necessary.
         try:
             await message.delete()
         except Exception as suppressed_error:
-            logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
+            logging.debug(
+                "Best-effort operation skipped error=%s",
+                type(suppressed_error).__name__,
+            )
+
+        await notify_admins_connection_success(
+            telegram_id,
+            connection_kind=(
+                "api_updated" if had_api_connection else "api_connected"
+            ),
+            shops=shops,
+            default_shop_id=default_shop_id,
+            event_key=(
+                f"connection:api:{telegram_id}:"
+                f"{_demo_token_fingerprint(token)[:24]}"
+            ),
+            full_flow=continue_full_connection,
+        )
 
         lang = get_user_language(telegram_id)
         if demo_activation["status"] == "active":
@@ -12921,113 +13038,6 @@ def _loss_row_key(row: dict[str, Any]) -> str:
     )
 
 
-async def _load_all_time_loss_rows_legacy(
-    client: UzumClient,
-    shop_id: int,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Накопительные недостачи и брак по всем доступным карточкам магазина.
-
-    Uzum хранит quantityMissing/quantityDefected внутри skuList. Один и тот же
-    SKU может прийти в ALL, ARCHIVE и DEFECTED, поэтому строки объединяются, а
-    счётчики берутся по максимальному значению, чтобы не задвоить потери.
-    """
-    merged: dict[str, dict[str, Any]] = {}
-    unavailable_filters: list[str] = []
-    first_error: Exception | None = None
-    successful_filters = 0
-
-    for product_filter in LOSS_PRODUCT_FILTERS:
-        try:
-            products = await load_products(
-                client,
-                shop_id,
-                max_pages=LOSS_REPORT_MAX_PAGES,
-                page_size=100,
-                product_filter=product_filter,
-            )
-            successful_filters += 1
-        except Exception as exc:
-            if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
-                raise
-            first_error = first_error or exc
-            unavailable_filters.append(product_filter)
-            logging.warning(
-                "Loss report: Uzum filter %s unavailable for shop=%s: %s",
-                product_filter,
-                shop_id,
-                exc,
-            )
-            continue
-
-        for product in products:
-            if not isinstance(product, dict):
-                continue
-            product_archived = bool(product.get("archived")) or product_filter == "ARCHIVE"
-            for source_row in flatten_sku_rows(
-                [product],
-                lang=getattr(client, "language", "ru"),
-            ):
-                row = dict(source_row)
-                raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
-                row["archived"] = product_archived or bool(raw.get("archived"))
-                row = _normalize_current_stock_row(row)
-                row["loss_all_time"] = True
-                row["loss_only"] = True
-                row["missing"] = _loss_qty(row, "missing")
-                row["defected"] = _loss_qty(row, "defected")
-                if row["missing"] <= 0 and row["defected"] <= 0:
-                    continue
-
-                key = _loss_row_key(row)
-                current = merged.get(key)
-                if current is None:
-                    row["source_filters"] = {product_filter}
-                    merged[key] = row
-                    continue
-
-                current["missing"] = max(_loss_qty(current, "missing"), row["missing"])
-                current["defected"] = max(_loss_qty(current, "defected"), row["defected"])
-                current["archived"] = bool(current.get("archived")) or bool(row.get("archived"))
-                current.setdefault("source_filters", set()).add(product_filter)
-                for field in (
-                    "price",
-                    "commission",
-                    "total",
-                    "active",
-                    "fbo",
-                    "fbs",
-                    "status",
-                    "product_status",
-                    "product_status_title",
-                    "product_status_description",
-                    "moderation_status",
-                    "moderation_status_title",
-                    "has_any_sku_blocked",
-                    "sku_blocked",
-                    "blocking_reason",
-                    "sku_block_reason_title",
-                    "sku_block_reason_message",
-                    "product_id",
-                    "sku_id",
-                    "barcode",
-                    "seller_item_code",
-                ):
-                    if current.get(field) in (None, "", "—") and row.get(field) not in (None, "", "—"):
-                        current[field] = row.get(field)
-
-    if successful_filters == 0 and first_error is not None:
-        raise first_error
-
-    rows = list(merged.values())
-    rows.sort(
-        key=lambda row: (
-            -(_loss_qty(row, "missing") + _loss_qty(row, "defected")),
-            str(row.get("product_title") or ""),
-        )
-    )
-    return rows, unavailable_filters
-
-
 def _short_text(value: Any, limit: int = 70) -> str:
     text = " ".join(str(value or "-").split())
     if len(text) <= limit:
@@ -13051,126 +13061,54 @@ def _split_long_message(text: str, limit: int = 3900) -> list[str]:
     return parts
 
 
-def _format_lost_sku_line(row: dict[str, Any], idx: int, lang: str) -> str:
-    missing = _loss_qty(row, "missing")
-    defected = _loss_qty(row, "defected")
-    physical = int(stock_physical_quantity(row))
-    sellable = int(stock_sellable_quantity(row))
-    title = escape(_short_text(row.get("product_title") or "—"))
-    sku_value = row.get("sku_id") or row.get("barcode") or row.get("seller_item_code") or row.get("sku_full_title") or "-"
-    sku = escape(_short_text(sku_value, limit=90))
-    status_value = (
-        stock_availability_label(row, lang)
-        if row.get("availability_state")
-        else status_display(row.get("status"), lang)
-        if row.get("status")
-        else "-"
+def _empty_loss_report_text(
+    *,
+    kind: str,
+    shop_id: int,
+    lang: str,
+    status: dict[str, Any],
+    unavailable_filters: list[str],
+) -> str:
+    uz = normalize_lang(lang) == "uz"
+    loss = kind == "loss"
+    available = bool(
+        status.get("missing_data_available" if loss else "defected_data_available")
     )
-    status = escape(str(status_value))
-    price = _num_from_value(row.get("price")) or 0
-    approx = (missing + defected) * price
-    archived = bool(row.get("archived"))
-
-    if lang == "uz":
-        line = (
-            f"{idx}. <b>{title}</b>\n"
-            f"SKU: <code>{sku}</code>\n"
-            f"Yo‘qolgan: <b>{missing} dona</b> | Yaroqsiz: <b>{defected} dona</b>\n"
-            f"Omborda: {physical} dona | Sotuvga: {sellable} dona | Holat: {status}"
+    scanned = int(status.get("sku_rows_scanned") or 0)
+    if not available and loss:
+        detail = (
+            "Uzum API yo‘qotish sonini bermadi. quantityMissing maydoni Uzum Swagger’da "
+            "eskirgan deb belgilangan. Bu yo‘qotish yo‘q degani emas; ma’lumotni "
+            "o‘ylab topmaslik uchun Excel yaratilmadi."
+            if uz
+            else "Uzum API не передал количество потерь. Поле quantityMissing в актуальном "
+            "Swagger Uzum помечено как устаревшее. Это не означает, что потерь нет; "
+            "Excel не создан, чтобы не выдумывать данные."
         )
-        if archived:
-            line += " | Arxivda"
-        if price:
-            line += f"\nSotuv narxi: {_format_money(price)} | Taxminiy qiymat: <b>{_format_money(approx)}</b>"
-        return line
-
-    line = (
-        f"{idx}. <b>{title}</b>\n"
-        f"SKU: <code>{sku}</code>\n"
-        f"Потеряно: <b>{missing} шт.</b> | Брак: <b>{defected} шт.</b>\n"
-        f"Физически на складе: {physical} шт. | Доступно: {sellable} шт. | Статус: {status}"
-    )
-    if archived:
-        line += " | В архиве"
-    if price:
-        line += f"\nЦена продажи: {_format_money(price)} | Ориентировочная стоимость: <b>{_format_money(approx)}</b>"
-    return line
-
-
-async def _lost_goods_legacy(message: Message) -> None:
-    req = await require_connection(message)
-    if req is None:
-        return
-    _, client, shop_id = req
-    telegram_id = message.from_user.id if message.from_user else 0
-    lang = get_user_language(telegram_id)
-
-    await answer_message(message, 
-        "⌛ Barcha davr uchun yo‘qolgan va yaroqsiz tovarlar tekshirilmoqda..."
-        if lang == "uz"
-        else "⌛ Проверяю потерянные товары и брак за весь период...",
-        reply_markup=stock_menu_for_message(message),
-    )
-    try:
-        rows, unavailable_filters = await _load_all_time_loss_rows(
-            client,
-            shop_id,
-            force_refresh=True,
+    elif not available:
+        detail = (
+            "Uzum API yaroqsiz tovarlar sonini bermadi; Excel yaratilmadi."
+            if uz
+            else "Uzum API не передал количество брака; Excel не создан."
         )
-
-        if not rows:
-            text = (
-                f"🧭 <b>Barcha davrdagi yo‘qotishlar</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\n"
-                "Uzum API yo‘qolgan yoki yaroqsiz SKUlarni qaytarmadi."
-                if lang == "uz"
-                else f"🧭 <b>Потерянные товары за весь период</b>\n🏪 Магазин: <code>{shop_id}</code>\n\n"
-                "Uzum API не вернул SKU с накопленной недостачей или браком."
-            )
-            if unavailable_filters:
-                filters_text = ", ".join(unavailable_filters)
-                text += (
-                    f"\n\n⚠️ Ayrim filtrlar vaqtincha ishlamadi: <code>{escape(filters_text)}</code>. "
-                    "Natija to‘liq bo‘lmasligi mumkin."
-                    if lang == "uz"
-                    else f"\n\n⚠️ Часть фильтров временно недоступна: <code>{escape(filters_text)}</code>. "
-                    "Нельзя достоверно утверждать, что потерь нет."
-                )
-            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
-            return
-
-        total_missing = sum(_loss_qty(row, "missing") for row in rows)
-        total_defected = sum(_loss_qty(row, "defected") for row in rows)
-        approx_value = sum(
-            (_loss_qty(row, "missing") + _loss_qty(row, "defected"))
-            * (_num_from_value(row.get("price")) or 0)
-            for row in rows
+    else:
+        field = "quantityMissing" if loss else "quantityDefected"
+        detail = (
+            f"{scanned} ta SKU tekshirildi: API {field}=0 qaytardi. Kabinetda qiymat bor "
+            "bo‘lsa, Shop ID va skrinshotni yordam xizmatiga yuboring."
+            if uz
+            else f"Проверено SKU: {scanned}. API вернул {field}=0. Если в кабинете есть "
+            "потери, отправьте в поддержку Shop ID и скриншот — данные кабинета и API расходятся."
         )
-        if lang == "uz":
-            title = "🧭 <b>Barcha davrdagi yo‘qotishlar</b>"
-            summary = [
-                f"🏪 Do‘kon: <code>{shop_id}</code>",
-                f"Yo‘qotishli SKU: <b>{len(rows)}</b>",
-                f"Yo‘qolgan: <b>{total_missing}</b> dona | Yaroqsiz: <b>{total_defected}</b> dona",
-                f"Sotuv narxi bo‘yicha taxminiy qiymat: <b>{_format_money(approx_value)}</b>",
-                "ℹ️ Uzum alohida yo‘qotish sanalarini bermaydi; ko‘rsatkichlar SKU bo‘yicha jamlangan.",
-            ]
-            if unavailable_filters:
-                summary.append("⚠️ Uzum ayrim arxiv filtrlarini vaqtincha bermadi; ro‘yxat to‘liq bo‘lmasligi mumkin.")
-        else:
-            title = "🧭 <b>Потерянные товары за весь период</b>"
-            summary = [
-                f"🏪 Магазин: <code>{shop_id}</code>",
-                f"SKU с потерями: <b>{len(rows)}</b>",
-                f"Потеряно: <b>{total_missing}</b> шт. | Брак: <b>{total_defected}</b> шт.",
-                f"Ориентировочная стоимость по цене продажи: <b>{_format_money(approx_value)}</b>",
-                "ℹ️ Uzum не передаёт даты отдельных потерь; показаны накопительные показатели по SKU.",
-            ]
-            if unavailable_filters:
-                summary.append("⚠️ Часть архивных фильтров Uzum временно недоступна; список может быть неполным.")
-        items = [_format_lost_sku_line(row, idx, lang) for idx, row in enumerate(rows, start=1)]
-        await send_paginated_list(message, kind="lost", title=title, summary=summary, items=items, section="stock", reply_markup=stock_menu_for_message(message))
-    except Exception as e:
-        await send_api_error(message, e)
+    notes = [
+        f"🏪 {'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
+        detail,
+    ]
+    if unavailable_filters:
+        notes.append("⚠️ Ayrim filtrlar ishlamadi." if uz else "⚠️ Часть фильтров Uzum недоступна.")
+    if status.get("truncated_filters"):
+        notes.append("⚠️ Sahifalar limiti tugadi; tekshiruv to‘liq emas." if uz else "⚠️ Достигнут лимит страниц; проверка неполная.")
+    return "\n\n".join(notes)
 
 
 async def _send_compensation_register(message: Message, *, kind: str) -> None:
@@ -13203,19 +13141,16 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
             shop_id,
             force_refresh=True,
         )
+        scan_status = _loss_report_scan_status(client, shop_id)
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
         if not rows:
-            text = (
-                f"Uzum API {label} bo‘yicha pozitsiyalarni qaytarmadi."
-                if uz
-                else f"Uzum API не вернул позиции в разделе «{label}»."
+            text = _empty_loss_report_text(
+                kind=kind,
+                shop_id=shop_id,
+                lang=lang,
+                status=scan_status,
+                unavailable_filters=unavailable_filters,
             )
-            if unavailable_filters:
-                text += (
-                    " Ayrim filtrlar vaqtincha ishlamadi; natijani keyinroq qayta tekshiring."
-                    if uz
-                    else " Часть фильтров временно недоступна; повторите проверку позже."
-                )
             await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
         stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
@@ -13248,6 +13183,12 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                     "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
                     if uz
                     else "\n⚠️ Часть фильтров Uzum временно недоступна; отчёт может быть неполным."
+                )
+            if scan_status.get("truncated_filters"):
+                caption += (
+                    "\n⚠️ Sahifalar limiti tugadi; hisobot to‘liq bo‘lmasligi mumkin."
+                    if uz
+                    else "\n⚠️ Достигнут лимит страниц; отчёт может быть неполным."
                 )
             missing_values = int(summary.get("missing_compensation") or 0)
             if missing_values:
@@ -13325,7 +13266,8 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             shop_id,
             force_refresh=True,
         )
-        if unavailable_filters:
+        scan_status = _loss_report_scan_status(client, shop_id)
+        if unavailable_filters or scan_status.get("truncated_filters"):
             await answer_message(message, 
                 (
                     "⚠️ Uzum barcha kerakli filtrlarni qaytarmadi. Noto‘liq pretenziya "
@@ -13340,17 +13282,13 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
         loss_rows, loss_summary = prepare_compensation_rows(stock_rows, kind="loss")
         damage_rows, damage_summary = prepare_compensation_rows(stock_rows, kind="damage")
         if not loss_rows and not damage_rows:
-            text = (
-                "Uzum API yo‘qolgan yoki yaroqsiz tovarlarni qaytarmadi."
-                if lang == "uz"
-                else "Uzum API не вернул потерянные или повреждённые товары."
+            text = _empty_loss_report_text(
+                kind="loss",
+                shop_id=shop_id,
+                lang=lang,
+                status=scan_status,
+                unavailable_filters=unavailable_filters,
             )
-            if unavailable_filters:
-                text += (
-                    " Ayrim filtrlar ishlamadi, natija to‘liq bo‘lmasligi mumkin."
-                    if lang == "uz"
-                    else " Часть фильтров недоступна, поэтому результат может быть неполным."
-                )
             await answer_message(message, text, reply_markup=stock_menu_for_message(message))
             return
 
@@ -13426,6 +13364,12 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 f"\n⚠️ {missing_values} ta SKU bo‘yicha Uzum aniq komissiya yoki narx bermadi; summa bo‘sh qoldirildi."
                 if lang == "uz"
                 else f"\n⚠️ По {missing_values} SKU Uzum не передал точную комиссию или цену; сумма оставлена пустой."
+            )
+        if not scan_status.get("missing_data_available"):
+            caption += (
+                "\n⚠️ Uzum API yo‘qotish hisoblagichini bermadi; yo‘qotish hujjati yaratilmagan."
+                if lang == "uz"
+                else "\n⚠️ Uzum API не передал счётчик потерь; документ по потерям не создан."
             )
         await answer_message(message, caption, reply_markup=stock_menu_for_message(message))
         for path in paths:
@@ -17777,6 +17721,17 @@ REVIEW_CHECK_INTERVAL_SECONDS = max(
     60,
     int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "600") or "600"),
 )
+REVIEW_AUTO_REPLY_ENABLED = (
+    os.getenv("REVIEW_AUTO_REPLY_ENABLED", "0").strip().lower()
+    in {"1", "true", "yes", "on", "да"}
+)
+REVIEW_AUTO_REPLY_MAX_PER_CYCLE = max(
+    1,
+    min(
+        25,
+        int(os.getenv("REVIEW_AUTO_REPLY_MAX_PER_CYCLE", "10") or "10"),
+    ),
+)
 
 _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 
@@ -17813,6 +17768,8 @@ def init_cabinet_review_tables() -> None:
                 draft_text TEXT,
                 reply_status TEXT,
                 replied_at TEXT,
+                auto_reply_attempts INTEGER NOT NULL DEFAULT 0,
+                auto_reply_attempted_at TEXT,
                 last_error TEXT,
                 UNIQUE (telegram_id, shop_id, review_key)
             )
@@ -17829,6 +17786,40 @@ def init_cabinet_review_tables() -> None:
                 "ALTER TABLE cabinet_review_items "
                 "ADD COLUMN draft_source TEXT"
             )
+        if "auto_reply_attempts" not in review_columns:
+            conn.execute(
+                "ALTER TABLE cabinet_review_items "
+                "ADD COLUMN auto_reply_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+        if "auto_reply_attempted_at" not in review_columns:
+            conn.execute(
+                "ALTER TABLE cabinet_review_items "
+                "ADD COLUMN auto_reply_attempted_at TEXT"
+            )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_auto_reply_claims (
+                shop_id INTEGER NOT NULL,
+                review_key TEXT NOT NULL,
+                telegram_id INTEGER NOT NULL,
+                record_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                reply_text TEXT,
+                reply_language TEXT,
+                source TEXT,
+                last_error TEXT,
+                claimed_at TEXT NOT NULL,
+                completed_at TEXT,
+                PRIMARY KEY (shop_id, review_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_review_auto_reply_claims_status
+            ON review_auto_reply_claims (status, claimed_at)
+            """
+        )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_cabinet_review_pending
@@ -18161,31 +18152,6 @@ def _review_text_for_display(
     return "\n".join(result) or safe(default)
 
 
-def format_review_line(review: Any, lang: str = "ru") -> str:
-    review_id = _review_id(review)
-    product = localized_product_title(review, lang, default="—")
-    rating = pick(review, "rating", "stars", "mark", "grade", "score", default="—")
-    author = pick(review, "customerName", "userName", "buyerName", "clientName", "author", default="—")
-    created = pick(review, "createdAt", "date", "createdDate", "publishedAt", default="—")
-    text_s = _review_text_for_display(review, lang, limit=600)
-    answer = _review_answer(review)
-
-    answer_part = ""
-    if answer not in (None, "", "—"):
-        answer_s = safe(answer)
-        if len(answer_s) > 300:
-            answer_s = answer_s[:300] + "..."
-        answer_part = f"\n💬 Ответ продавца: {answer_s}"
-
-    return (
-        f"• ID отзыва: <code>{safe(review_id)}</code>\n"
-        f"Товар: {safe(product)}\n"
-        f"Оценка: {safe(rating)} | Клиент: {safe(author)} | Дата: {safe(created)}\n"
-        f"Отзыв: {text_s}"
-        f"{answer_part}"
-    )
-
-
 def _cabinet_shop_rows(payload: Any) -> list[dict[str, Any]]:
     rows = extract_items(payload)
     if rows:
@@ -18406,22 +18372,6 @@ async def _send_cabinet_review_reply(
     return "failed", last_error or "review_reply_endpoint_not_found", last_path
 
 
-def _review_short_line(review: dict[str, Any], number: int, lang: str) -> str:
-    product = safe(localized_product_title(review, lang, default="—"))
-    rating = safe(
-        pick(review, "rating", "stars", "mark", "grade", "score", default="—")
-    )
-    text = _review_text_for_display(review, lang, limit=180)
-    if len(product) > 70:
-        product = product[:67] + "..."
-    answered = _review_answer(review) not in (None, "", "—", "None")
-    status = "✅" if answered else "🟠"
-    return (
-        f"{number}. {status} ⭐ <b>{rating}</b> · {product}\n"
-        f"   {text}"
-    )
-
-
 def _review_rating_value(review: dict[str, Any]) -> int:
     try:
         return int(
@@ -18544,6 +18494,14 @@ def _reviews_menu_markup(
     critical_count = len(_review_queue_records(records, "critical"))
     answered_count = len(_review_queue_records(records, "answered"))
     enabled = product_setting_enabled(telegram_id, "notify_reviews")
+    shop_id = (
+        int(records[0]["shop_id"])
+        if records
+        else db.get_default_shop_id(telegram_id)
+    )
+    preferences = _review_reply_preferences(telegram_id, shop_id)
+    auto_enabled = bool(int(preferences.get("auto_reply_enabled") or 0))
+    auto_available = bool(REVIEW_AUTO_REPLY_ENABLED and shop_id is not None)
     rows = [
         [
             InlineKeyboardButton(
@@ -18585,6 +18543,28 @@ def _reviews_menu_markup(
                     )
                 ),
                 callback_data="review:toggle",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    (
+                        "✍️ O‘chirib, o‘zim javob beraman"
+                        if auto_enabled
+                        else "🤖 Avtojavoblarni yoqish"
+                    )
+                    if uz and auto_available
+                    else "🤖 Avtojavoblar: mavjud emas"
+                    if uz
+                    else (
+                        "✍️ Отключить и отвечать самому"
+                        if auto_enabled
+                        else "🤖 Включить автоответы"
+                    )
+                    if auto_available
+                    else "🤖 Автоответы: недоступны"
+                ),
+                callback_data="review:auto",
             )
         ],
         [
@@ -18716,12 +18696,27 @@ async def _render_reviews_menu(
         pending_count = len(pending_records)
         critical_count = len(_review_queue_records(stored_records, "critical"))
         answered_count = len(_review_queue_records(stored_records, "answered"))
+        auto_enabled = bool(
+            int(
+                _review_reply_preferences(
+                    telegram_id,
+                    int(shop_id),
+                ).get("auto_reply_enabled")
+                or 0
+            )
+        )
+        auto_line = (
+            f"🤖 Avtojavoblar: <b>{'yoqilgan' if auto_enabled else 'o‘chiq'}</b>\n"
+            if uz
+            else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
+        )
         text = (
             "⭐ <b>Sharhlar</b>\n\n"
             f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
             f"🟠 Javob kutilmoqda: <b>{pending_count}</b>\n"
             f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
             f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
+            f"{auto_line}\n"
             "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
             if uz
             else "⭐ <b>Отзывы</b>\n\n"
@@ -18729,6 +18724,7 @@ async def _render_reviews_menu(
             f"🟠 Ждут ответа: <b>{pending_count}</b>\n"
             f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
             f"✅ С ответом: <b>{answered_count}</b>\n\n"
+            f"{auto_line}\n"
             "Отзывы без ответа закончились. Выберите историю или фильтр."
         )
     markup = _reviews_menu_markup(telegram_id, stored_records)
@@ -18783,133 +18779,23 @@ def _cabinet_review_record_by_external_id(
 
 
 def _review_reply_topic(review: dict[str, Any]) -> str:
-    text = _review_text_value(review).casefold().replace("’", "'").replace("‘", "'")
-    topics = (
-        (
-            "size",
-            (
-                "размер",
-                "маломер",
-                "большемер",
-                "подош",
-                "сидит",
-                "o'lcham",
-                "olcham",
-                "razmer",
-                "mos keldi",
-                "tor ekan",
-                "keng ekan",
-            ),
-        ),
-        (
-            "quality",
-            (
-                "качест",
-                "материал",
-                "ткан",
-                "шов",
-                "брак",
-                "слом",
-                "sifat",
-                "material",
-                "mato",
-                "tikuv",
-                "yirtil",
-                "buzil",
-            ),
-        ),
-        (
-            "packaging",
-            (
-                "упаков",
-                "короб",
-                "помят",
-                "поврежд",
-                "qadoq",
-                "quti",
-                "ezil",
-                "shikast",
-            ),
-        ),
-        (
-            "delivery",
-            (
-                "достав",
-                "курьер",
-                "быстр",
-                "задерж",
-                "yetkaz",
-                "kuryer",
-                "tez keldi",
-                "kechik",
-            ),
-        ),
-        (
-            "appearance",
-            (
-                "цвет",
-                "вид",
-                "фото",
-                "красив",
-                "rang",
-                "ko'rin",
-                "rasm",
-                "chiroy",
-            ),
-        ),
-        (
-            "use",
-            (
-                "работ",
-                "эффект",
-                "помог",
-                "удоб",
-                "ishla",
-                "natija",
-                "yordam",
-                "qulay",
-            ),
-        ),
+    disadvantages = " ".join(
+        text
+        for kind, text in review_text_sections(review)
+        if kind == "disadvantages" and str(text or "").strip()
     )
-    for topic, keywords in topics:
-        if any(keyword in text for keyword in keywords):
-            return topic
-    return "general"
+    if disadvantages:
+        return review_reply_topic(disadvantages)
+    return review_reply_topic(_review_text_value(review))
 
 
 def _review_has_negative_cue(review: dict[str, Any]) -> bool:
-    text = _review_text_value(review).casefold().replace("’", "'").replace("‘", "'")
-    negative_cues = (
-        "не подош",
-        "не понрав",
-        "не работает",
-        "не помог",
-        "не соответствует",
-        "не такой",
-        "плох",
-        "ужас",
-        "разочар",
-        "маломер",
-        "большемер",
-        "слом",
-        "брак",
-        "поврежд",
-        "помят",
-        "неудоб",
-        "mos kelmadi",
-        "yoqmadi",
-        "ishlamaydi",
-        "yordam bermadi",
-        "boshqacha",
-        "yomon",
-        "hafsalam",
-        "buzil",
-        "brak",
-        "shikast",
-        "ezil",
-        "noqulay",
-    )
-    return any(cue in text for cue in negative_cues)
+    if any(
+        kind == "disadvantages" and str(text or "").strip()
+        for kind, text in review_text_sections(review)
+    ):
+        return True
+    return review_has_negative_cue(_review_text_value(review))
 
 
 def _review_reply_suggestions(
@@ -18922,12 +18808,13 @@ def _review_reply_suggestions(
     positive = rating >= 4 and not _review_has_negative_cue(review)
     product = " ".join(
         str(localized_product_title(review, lang, default="") or "").split()
-    )[:70]
+    )[:70].replace("<", "").replace(">", "")
     if product in {"", "—"}:
         product = ""
 
     if uz and positive:
         context = {
+            "completeness": "To‘plam to‘liq yetib borgani va xaridingiz sizga yoqqanidan xursandmiz. ",
             "size": "O‘lcham mos kelgani va xaridingiz sizga yoqqanidan xursandmiz. ",
             "quality": "Tovarning sifati sizga manzur bo‘lganidan xursandmiz. ",
             "packaging": "Buyurtma yaxshi qadoqlangan holda yetib borganidan xursandmiz. ",
@@ -18955,12 +18842,14 @@ def _review_reply_suggestions(
             "Do‘konimizni tanlaganingiz uchun rahmat!",
         ]
         return [
-            openings[index] + context + endings[index]
-            for index in range(len(openings))
+            opening + context + ending
+            for opening in openings
+            for ending in endings
         ]
 
     if uz:
         context = {
+            "completeness": "to‘plamda kerakli qism yetishmaganidan afsusdamiz. Komplekt haqida aniq yozganingiz uchun rahmat. ",
             "size": "o‘lcham sizga mos kelmaganidan afsusdamiz. O‘lcham haqidagi aniq fikringiz boshqa xaridorlarga tanlashda yordam beradi. ",
             "quality": "tovar sifati sizni xafa qilganidan afsusdamiz. Kamchilikni aniq yozganingiz uchun rahmat. ",
             "packaging": "buyurtma qadoqlanishi siz kutgandek bo‘lmaganidan afsusdamiz. Qadoq holati haqida yozganingiz uchun rahmat. ",
@@ -18988,12 +18877,14 @@ def _review_reply_suggestions(
             "Noqulay holat uchun uzr so‘raymiz.",
         ]
         return [
-            openings[index] + context + endings[index]
-            for index in range(len(openings))
+            opening + context + ending
+            for opening in openings
+            for ending in endings
         ]
 
     if positive:
         context = {
+            "completeness": "Рады, что комплект пришёл полностью и покупка вам понравилась. ",
             "size": "Очень рады, что размер подошёл и покупка вам понравилась. ",
             "quality": "Рады, что вы отметили качество товара. ",
             "packaging": "Рады, что заказ пришёл аккуратно упакованным. ",
@@ -19021,11 +18912,13 @@ def _review_reply_suggestions(
             "Спасибо, что выбрали наш магазин!",
         ]
         return [
-            openings[index] + context + endings[index]
-            for index in range(len(openings))
+            opening + context + ending
+            for opening in openings
+            for ending in endings
         ]
 
     context = {
+        "completeness": "Нам жаль, что в комплекте не оказалось нужной части. Спасибо, что точно указали, чего не хватило. ",
         "size": "Нам жаль, что размер вам не подошёл. Спасибо, что точно описали посадку — это поможет другим покупателям с выбором. ",
         "quality": "Нам жаль, что качество товара вас разочаровало. Спасибо, что конкретно описали недостаток. ",
         "packaging": "Нам жаль, что заказ пришёл в неподходящей упаковке. Спасибо, что сообщили о состоянии упаковки. ",
@@ -19053,31 +18946,16 @@ def _review_reply_suggestions(
         "Приносим извинения за неприятное впечатление.",
     ]
     return [
-        openings[index] + context + endings[index]
-        for index in range(len(openings))
+        opening + context + ending
+        for opening in openings
+        for ending in endings
     ]
 
 
 def _review_reply_preferences(
-    telegram_id: int | None,
-    shop_id: int | None,
+    telegram_id: int | None, shop_id: int | None,
 ) -> dict[str, Any]:
-    if telegram_id is None or shop_id is None:
-        return {"tone": "warm", "signature": ""}
-    with db.connect() as connection:
-        row = connection.execute(
-            """
-            SELECT tone, signature, ai_personalization_enabled
-            FROM review_reply_preferences
-            WHERE telegram_id = ? AND shop_id = ?
-            """,
-            (int(telegram_id), int(shop_id)),
-        ).fetchone()
-    return dict(row) if row else {
-        "tone": "warm",
-        "signature": "",
-        "ai_personalization_enabled": 0,
-    }
+    return load_review_reply_preferences(db.connect, telegram_id, shop_id)
 
 
 def _set_review_reply_tone(
@@ -19105,32 +18983,51 @@ def _set_review_reply_tone(
         connection.commit()
 
 
-def _recent_review_replies(
-    telegram_id: int | None,
-    shop_id: int | None,
-    *,
-    limit: int = 12,
-) -> set[str]:
-    if telegram_id is None or shop_id is None:
-        return set()
+def _set_review_auto_reply(
+    telegram_id: int,
+    shop_id: int,
+    enabled: bool,
+) -> None:
+    now_text = _dt_to_db(_utc_now()) or ""
+    value = 1 if enabled else 0
     with db.connect() as connection:
-        rows = connection.execute(
+        connection.execute(
             """
-            SELECT draft_text
-            FROM cabinet_review_items
-            WHERE telegram_id = ? AND shop_id = ?
-              AND reply_status = 'sent'
-              AND draft_text IS NOT NULL
-            ORDER BY replied_at DESC, id DESC
-            LIMIT ?
+            INSERT INTO review_reply_preferences (
+                telegram_id, shop_id, tone, signature,
+                ai_personalization_enabled, auto_reply_enabled, updated_at
+            ) VALUES (?, ?, 'warm', '', 0, ?, ?)
+            ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
+                ai_personalization_enabled = 0,
+                auto_reply_enabled = excluded.auto_reply_enabled,
+                updated_at = excluded.updated_at
             """,
-            (int(telegram_id), int(shop_id), max(1, int(limit))),
-        ).fetchall()
-    return {
-        " ".join(str(row["draft_text"] or "").casefold().split())
-        for row in rows
-        if str(row["draft_text"] or "").strip()
-    }
+            (
+                int(telegram_id),
+                int(shop_id),
+                value,
+                now_text,
+            ),
+        )
+        connection.commit()
+
+
+def _review_auto_reply_enabled(
+    telegram_id: int,
+    shop_id: int,
+) -> bool:
+    if not REVIEW_AUTO_REPLY_ENABLED:
+        return False
+    preferences = _review_reply_preferences(telegram_id, shop_id)
+    return bool(int(preferences.get("auto_reply_enabled") or 0))
+
+
+def _recent_review_reply_texts(
+    telegram_id: int | None, shop_id: int | None, *, limit: int = 12,
+) -> list[str]:
+    return recent_review_reply_texts(
+        db.connect, telegram_id, shop_id, limit=limit,
+    )
 
 
 def _manual_review_reply_templates(
@@ -19216,36 +19113,6 @@ def _remember_manual_review_reply(
             connection.commit()
 
 
-def _apply_review_reply_tone(
-    text: str,
-    *,
-    lang: str,
-    tone: str,
-    signature: str = "",
-) -> str:
-    normalized = str(tone or "warm").lower()
-    result = str(text or "").strip()
-    if normalized == "brief":
-        sentences = [
-            part.strip()
-            for part in result.replace("!", ".").split(".")
-            if part.strip()
-        ]
-        result = ". ".join(sentences[:2]).strip()
-        if result and not result.endswith((".", "!", "?")):
-            result += "."
-    elif normalized == "formal":
-        if normalize_lang(lang) == "uz":
-            result = "Hurmatli xaridor, " + result[:1].lower() + result[1:]
-        else:
-            result = "Уважаемый покупатель, " + result[:1].lower() + result[1:]
-        result = result.replace("!", ".")
-    clean_signature = " ".join(str(signature or "").split())[:80]
-    if clean_signature:
-        result = f"{result}\n\n{clean_signature}"
-    return result
-
-
 def _review_reply_suggestion(
     review: dict[str, Any],
     lang: str,
@@ -19253,22 +19120,32 @@ def _review_reply_suggestion(
     variant_offset: int = 0,
     telegram_id: int | None = None,
     shop_id: int | None = None,
+    include_personal_templates: bool = True,
+    include_signature: bool = True,
 ) -> str:
     suggestions = _review_reply_suggestions(review, lang)
-    personal_templates = _manual_review_reply_templates(
-        telegram_id,
-        shop_id,
-        lang=lang,
-        topic=_review_reply_topic(review),
+    personal_templates = (
+        _manual_review_reply_templates(
+            telegram_id,
+            shop_id,
+            lang=lang,
+            topic=_review_reply_topic(review),
+        )
+        if include_personal_templates
+        else []
     )
     suggestions = list(
         dict.fromkeys([*personal_templates, *suggestions])
     )
     preferences = _review_reply_preferences(telegram_id, shop_id)
     tone = str(preferences.get("tone") or "warm")
-    signature = str(preferences.get("signature") or "")
+    signature = (
+        str(preferences.get("signature") or "")
+        if include_signature
+        else ""
+    )
     suggestions = [
-        _apply_review_reply_tone(
+        apply_review_reply_tone(
             suggestion,
             lang=lang,
             tone=tone,
@@ -19282,13 +19159,12 @@ def _review_reply_suggestion(
     )
     digest = hashlib.sha256(fingerprint.encode("utf-8")).digest()
     start_index = int.from_bytes(digest[:4], "big") % len(suggestions)
-    recent = _recent_review_replies(telegram_id, shop_id)
+    recent = _recent_review_reply_texts(telegram_id, shop_id)
     for step in range(len(suggestions)):
         candidate = suggestions[
             (start_index + int(variant_offset) + step) % len(suggestions)
         ]
-        normalized = " ".join(candidate.casefold().split())
-        if normalized not in recent:
+        if not review_reply_is_near_duplicate(candidate, recent):
             return candidate
     return suggestions[(start_index + int(variant_offset)) % len(suggestions)]
 
@@ -19320,6 +19196,385 @@ def _next_review_reply_suggestion(
         telegram_id=telegram_id,
         shop_id=shop_id,
     )
+
+
+def _review_auto_reply_claim(
+    row: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """Claim one physical shop/review write across every Telegram account."""
+
+    init_cabinet_review_tables()
+    record_id = int(row["id"])
+    telegram_id = int(row["telegram_id"])
+    shop_id = int(row["shop_id"])
+    review_key = str(row.get("review_key") or "").strip()
+    if not review_key:
+        return "invalid", None
+    now_text = _dt_to_db(_utc_now()) or ""
+    with db.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        stored = connection.execute(
+            "SELECT * FROM cabinet_review_items WHERE id = ?",
+            (record_id,),
+        ).fetchone()
+        if stored is None:
+            connection.rollback()
+            return "missing", None
+        stored_row = dict(stored)
+        if _review_record_is_answered(stored_row):
+            connection.rollback()
+            return "answered", None
+        existing = connection.execute(
+            """
+            SELECT * FROM review_auto_reply_claims
+            WHERE shop_id = ? AND review_key = ?
+            """,
+            (shop_id, review_key),
+        ).fetchone()
+        if existing is not None:
+            existing_row = dict(existing)
+            if (
+                str(existing_row.get("status") or "") == "processing"
+                and review_auto_reply_claim_is_stale(existing_row)
+            ):
+                # No cabinet write starts before a claim moves to
+                # ``publishing``. A stale ``processing`` claim is therefore
+                # safe to resume after a worker restart.
+                connection.execute(
+                    """
+                    UPDATE review_auto_reply_claims
+                    SET telegram_id = ?, record_id = ?, claimed_at = ?,
+                        last_error = NULL, completed_at = NULL
+                    WHERE shop_id = ? AND review_key = ?
+                      AND status = 'processing'
+                    """,
+                    (
+                        telegram_id,
+                        record_id,
+                        now_text,
+                        shop_id,
+                        review_key,
+                    ),
+                )
+                connection.execute(
+                    """
+                    UPDATE cabinet_review_items
+                    SET reply_status = 'auto_processing',
+                        draft_source = 'local_rules',
+                        auto_reply_attempts = COALESCE(auto_reply_attempts, 0) + 1,
+                        auto_reply_attempted_at = ?,
+                        last_error = NULL
+                    WHERE id = ?
+                    """,
+                    (now_text, record_id),
+                )
+                refreshed = connection.execute(
+                    """
+                    SELECT * FROM review_auto_reply_claims
+                    WHERE shop_id = ? AND review_key = ?
+                    """,
+                    (shop_id, review_key),
+                ).fetchone()
+                connection.commit()
+                return "claimed", dict(refreshed) if refreshed else None
+            connection.rollback()
+            return "existing", existing_row
+        reply_status = str(stored_row.get("reply_status") or "").strip()
+        if reply_status not in {"", "cancelled"}:
+            connection.rollback()
+            return "busy", None
+        connection.execute(
+            """
+            INSERT INTO review_auto_reply_claims (
+                shop_id, review_key, telegram_id, record_id, status,
+                claimed_at
+            ) VALUES (?, ?, ?, ?, 'processing', ?)
+            """,
+            (shop_id, review_key, telegram_id, record_id, now_text),
+        )
+        connection.execute(
+            """
+            UPDATE cabinet_review_items
+            SET reply_status = 'auto_processing',
+                draft_source = 'local_rules',
+                auto_reply_attempts = COALESCE(auto_reply_attempts, 0) + 1,
+                auto_reply_attempted_at = ?,
+                last_error = NULL
+            WHERE id = ?
+            """,
+            (now_text, record_id),
+        )
+        claim = connection.execute(
+            """
+            SELECT * FROM review_auto_reply_claims
+            WHERE shop_id = ? AND review_key = ?
+            """,
+            (shop_id, review_key),
+        ).fetchone()
+        connection.commit()
+    return "claimed", dict(claim) if claim else None
+
+
+def _update_review_auto_reply_claim(
+    row: dict[str, Any],
+    *,
+    status: str,
+    reply_text: str | None = None,
+    reply_language: str | None = None,
+    source: str | None = None,
+    last_error: str | None = None,
+    completed: bool = False,
+) -> None:
+    review_key = str(row.get("review_key") or "").strip()
+    if not review_key:
+        return
+    assignments = ["status = ?", "last_error = ?"]
+    values: list[Any] = [
+        str(status)[:80],
+        str(last_error or "")[:500] or None,
+    ]
+    if reply_text is not None:
+        assignments.append("reply_text = ?")
+        values.append(str(reply_text)[:1000])
+    if reply_language is not None:
+        assignments.append("reply_language = ?")
+        values.append(str(reply_language)[:10])
+    if source is not None:
+        assignments.append("source = ?")
+        values.append(str(source)[:80])
+    if completed:
+        assignments.append("completed_at = ?")
+        values.append(_dt_to_db(_utc_now()) or "")
+    values.extend([int(row["shop_id"]), review_key])
+    with db.connect() as connection:
+        connection.execute(
+            f"""
+            UPDATE review_auto_reply_claims
+            SET {', '.join(assignments)}
+            WHERE shop_id = ? AND review_key = ?
+            """,
+            tuple(values),
+        )
+        connection.commit()
+
+
+def _sync_existing_review_auto_reply_claim(
+    row: dict[str, Any],
+    claim: dict[str, Any],
+) -> dict[str, Any]:
+    status = str(claim.get("status") or "")
+    reply_text = str(claim.get("reply_text") or "").strip()
+    source = str(claim.get("source") or "auto_shared")
+    if status == "sent" and reply_text:
+        _update_cabinet_review_reply(
+            int(row["id"]),
+            draft_text=reply_text,
+            draft_source=source,
+            reply_status="sent",
+            replied=True,
+        )
+        return {
+            "status": "sent",
+            "text": reply_text,
+            "language": str(claim.get("reply_language") or ""),
+            "source": source,
+            "shared_claim": True,
+        }
+    if status in {"verification_required", "failed"}:
+        _update_cabinet_review_reply(
+            int(row["id"]),
+            draft_text=reply_text,
+            draft_source=source,
+            reply_status=status,
+            last_error=str(claim.get("last_error") or ""),
+        )
+    return {
+        "status": status or "busy",
+        "text": reply_text,
+        "language": str(claim.get("reply_language") or ""),
+        "source": source,
+        "shared_claim": True,
+        "error": str(claim.get("last_error") or ""),
+    }
+
+
+async def _generate_contextual_review_reply(
+    row: dict[str, Any],
+) -> tuple[str, str, str]:
+    telegram_id = int(row["telegram_id"])
+    shop_id = int(row["shop_id"])
+    review = _cabinet_review_payload(row)
+    review_text = _review_text_value(review)
+    ui_lang = get_user_language(telegram_id)
+    language_hint = detect_review_language(review_text, ui_lang)
+    reply_text = _review_reply_suggestion(
+        review,
+        language_hint,
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        include_personal_templates=False,
+        include_signature=False,
+    )
+    if not review_reply_is_safe(reply_text, language_hint):
+        raise ValueError("local_review_reply_failed_safety_check")
+    return reply_text, language_hint, "local_rules"
+
+
+async def _auto_publish_cabinet_review_reply(
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    telegram_id = int(row["telegram_id"])
+    shop_id = int(row["shop_id"])
+    if not _review_auto_reply_enabled(telegram_id, shop_id):
+        return {"status": "disabled"}
+    if _review_record_is_answered(row):
+        return {"status": "answered"}
+    claim_status, claim = _review_auto_reply_claim(row)
+    if claim_status == "existing" and claim is not None:
+        if (
+            str(claim.get("status") or "") == "publishing"
+            and review_auto_reply_claim_is_stale(claim)
+        ):
+            return await reconcile_stale_review_auto_reply_publish(
+                row,
+                claim,
+                answer_visible=_cabinet_review_answer_visible,
+                update_record=_update_cabinet_review_reply,
+                update_claim=_update_review_auto_reply_claim,
+            )
+        return _sync_existing_review_auto_reply_claim(row, claim)
+    if claim_status != "claimed":
+        return {"status": claim_status}
+
+    try:
+        reply_text, reply_language, source = (
+            await _generate_contextual_review_reply(row)
+        )
+    except Exception as error:
+        error_id = log_exception_with_id(
+            "Automatic review reply generation failed",
+            error,
+            user_id=telegram_id,
+            shop_id=shop_id,
+        )
+        _update_cabinet_review_reply(
+            int(row["id"]),
+            reply_status="failed",
+            last_error=error_id,
+        )
+        _update_review_auto_reply_claim(
+            row,
+            status="failed",
+            last_error=error_id,
+            completed=True,
+        )
+        return {"status": "failed", "error": error_id}
+
+    _update_cabinet_review_reply(
+        int(row["id"]),
+        draft_text=reply_text,
+        draft_source=source,
+        reply_status="auto_ready",
+    )
+    _update_review_auto_reply_claim(
+        row,
+        status="publishing",
+        reply_text=reply_text,
+        reply_language=reply_language,
+        source=source,
+    )
+    latest = _cabinet_review_record(
+        int(row["id"]),
+        telegram_id=telegram_id,
+    ) or row
+    outcome, error, path = await _send_cabinet_review_reply(
+        latest,
+        reply_text,
+    )
+    if outcome == "sent":
+        _update_cabinet_review_reply(
+            int(row["id"]),
+            reply_status="sent",
+            replied=True,
+        )
+        _update_review_auto_reply_claim(
+            row,
+            status="sent",
+            reply_text=reply_text,
+            reply_language=reply_language,
+            source=source,
+            completed=True,
+        )
+        access_control.audit(
+            actor_id=0,
+            action="review.auto_reply.published",
+            target_type="cabinet_review",
+            target_id=str(row.get("review_id") or row["id"]),
+            details={
+                "telegram_id": telegram_id,
+                "shop_id": shop_id,
+                "language": reply_language,
+                "source": source,
+            },
+        )
+        track_product_event(
+            telegram_id,
+            "review.auto_reply.published",
+            shop_id=shop_id,
+            first_value=True,
+        )
+        logging.info(
+            "Cabinet review auto-reply sent user=%s shop=%s review=%s "
+            "language=%s source=%s path=%s",
+            telegram_id,
+            shop_id,
+            str(row.get("review_id") or "")[:80],
+            reply_language,
+            source,
+            str(path or "")[:300],
+        )
+        return {
+            "status": "sent",
+            "text": reply_text,
+            "language": reply_language,
+            "source": source,
+        }
+    final_status = (
+        "verification_required"
+        if outcome == "verification_required"
+        else "failed"
+    )
+    _update_cabinet_review_reply(
+        int(row["id"]),
+        reply_status=final_status,
+        last_error=error,
+    )
+    _update_review_auto_reply_claim(
+        row,
+        status=final_status,
+        reply_text=reply_text,
+        reply_language=reply_language,
+        source=source,
+        last_error=error,
+        completed=True,
+    )
+    logging.warning(
+        "Cabinet review auto-reply not confirmed user=%s shop=%s review=%s "
+        "status=%s path=%s error=%s",
+        telegram_id,
+        shop_id,
+        str(row.get("review_id") or "")[:80],
+        final_status,
+        str(path or "")[:300],
+        str(error or "")[:300],
+    )
+    return {
+        "status": final_status,
+        "text": reply_text,
+        "language": reply_language,
+        "source": source,
+        "error": str(error or ""),
+    }
 
 
 def _review_record_is_answered(row: dict[str, Any]) -> bool:
@@ -19792,6 +20047,83 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             else None
         )
         return
+    if action == "auto":
+        shop_id = db.get_default_shop_id(telegram_id)
+        if shop_id is None:
+            await callback.answer(
+                "Faol do‘kon tanlanmagan"
+                if uz
+                else "Активный магазин не выбран",
+                show_alert=True,
+            )
+            return
+        if not REVIEW_AUTO_REPLY_ENABLED:
+            await callback.answer(
+                "Avtojavoblar serverda hali yoqilmagan"
+                if uz
+                else "Автоответы пока не включены на сервере",
+                show_alert=True,
+            )
+            return
+        current = bool(
+            int(
+                _review_reply_preferences(
+                    telegram_id,
+                    int(shop_id),
+                ).get("auto_reply_enabled")
+                or 0
+            )
+        )
+        if not current:
+            _, error = await _load_and_store_reviews(
+                telegram_id,
+                int(shop_id),
+                mark_seen=True,
+                size=50,
+            )
+            if error:
+                await callback.answer(
+                    "Avval sharhlarga kirishni tekshiring"
+                    if uz
+                    else "Сначала проверьте доступ к отзывам",
+                    show_alert=True,
+                )
+                return
+        _set_review_auto_reply(
+            telegram_id,
+            int(shop_id),
+            not current,
+        )
+        track_product_event(
+            telegram_id,
+            (
+                "review.auto_reply.enabled"
+                if not current
+                else "review.auto_reply.disabled"
+            ),
+            shop_id=int(shop_id),
+            first_value=not current,
+        )
+        await _render_reviews_menu(
+            callback.message,
+            telegram_id,
+            int(shop_id),
+            edit=True,
+        )
+        await callback.answer(
+            (
+                "Avtojavoblar barcha yangi sharhlar uchun yoqildi"
+                if not current
+                else "Avtojavoblar o‘chirildi — endi o‘zingiz javob berasiz"
+            )
+            if uz
+            else (
+                "Автоответы включены для всех новых отзывов (1–5⭐)"
+                if not current
+                else "Автоответы выключены — теперь отвечаете вручную"
+            )
+        )
+        return
     if action == "style":
         shop_id = db.get_default_shop_id(telegram_id)
         if shop_id is None:
@@ -19810,15 +20142,15 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             (
                 "⚙️ <b>Javob uslubi</b>\n\n"
                 f"Hozirgi uslub: <b>{escape(tone)}</b>\n"
-                "Tayyor javob baho, sharh mavzusi va yaqindagi javoblarni "
-                "hisobga oladi. Matn tashqi AI xizmatiga yuborilmaydi. "
-                "Hech narsa tasdiqsiz nashr qilinmaydi."
+                "Javob baho, sharh mavzusi va yaqindagi javoblarni hisobga "
+                "oladi. Sharh matni tashqi AI xizmatiga yuborilmaydi. "
+                "Avtojavob yoqilgan bo‘lsa, tayyor matn avtomatik nashr qilinadi."
                 if uz
                 else "⚙️ <b>Стиль готовых ответов</b>\n\n"
                 f"Сейчас: <b>{labels.get(tone, tone)}</b>\n"
                 "Ответ учитывает оценку, тему отзыва и недавние ответы. "
-                "Текст не передаётся внешнему AI-сервису. "
-                "Публикация всегда требует подтверждения."
+                "Текст отзыва не передаётся внешнему AI-сервису. При включённых "
+                "автоответах локальный вариант публикуется для всех оценок 1–5⭐."
             ),
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -20426,11 +20758,22 @@ async def reviews_notify_status(message: Message) -> None:
         )
         return
     enabled = product_setting_enabled(telegram_id, "notify_reviews")
+    auto_enabled = bool(
+        shop_id is not None
+        and int(
+            _review_reply_preferences(
+                telegram_id,
+                int(shop_id),
+            ).get("auto_reply_enabled")
+            or 0
+        )
+    )
     session_ready = bool(fbo_cabinet_session_info().get("configured"))
     if lang == "uz":
         text = (
             "⭐ <b>Sharhlar xabarnomalari</b>\n\n"
             f"Holat: {'✅ yoqilgan' if enabled else '❌ o‘chirilgan'}\n"
+            f"Avtojavoblar: {'✅ yoqilgan' if auto_enabled else '❌ o‘chirilgan'}\n"
             f"Menejer sessiyasi: {'✅ ulangan' if session_ready else '❌ ulanmagan'}\n"
             f"Tekshiruv har <b>{REVIEW_CHECK_INTERVAL_SECONDS}</b> soniya\n\n"
             "Birinchi tekshiruv mavjud sharhlarni eslab qoladi; keyin faqat "
@@ -20440,6 +20783,7 @@ async def reviews_notify_status(message: Message) -> None:
         text = (
             "⭐ <b>Уведомления о новых отзывах</b>\n\n"
             f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
+            f"Автоответы: {'✅ включены' if auto_enabled else '❌ выключены'}\n"
             f"Сессия менеджера: {'✅ подключена' if session_ready else '❌ не подключена'}\n"
             f"Проверка каждые <b>{REVIEW_CHECK_INTERVAL_SECONDS}</b> сек.\n\n"
             "Первая проверка запоминает существующие отзывы; затем бот "
@@ -20492,12 +20836,16 @@ def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> st
 async def check_new_reviews_once() -> None:
     if not CABINET_REVIEWS_ENABLED or get_fbo_cabinet_client() is None:
         return
-    for group in connected_watch_groups("notify_reviews"):
+    for group in connected_watch_groups():
         shop_id = int(group["shop_id"])
         telegram_ids = [
             int(value)
             for value in group["telegram_ids"]
             if manager_features_enabled_for_shop(int(value), shop_id)
+            and (
+                product_setting_enabled(int(value), "notify_reviews")
+                or _review_auto_reply_enabled(int(value), shop_id)
+            )
         ]
         if not telegram_ids:
             continue
@@ -20556,16 +20904,59 @@ async def check_new_reviews_once() -> None:
             pending = _cabinet_review_pending_records(
                 telegram_id,
                 shop_id,
-                limit=10,
+                limit=max(10, REVIEW_AUTO_REPLY_MAX_PER_CYCLE),
             )
+            auto_processed = 0
             for row in pending:
+                notify_enabled = product_setting_enabled(
+                    telegram_id,
+                    "notify_reviews",
+                )
+                auto_result: dict[str, Any] | None = None
+                auto_enabled = _review_auto_reply_enabled(
+                    telegram_id,
+                    shop_id,
+                )
+                if auto_enabled and auto_processed >= REVIEW_AUTO_REPLY_MAX_PER_CYCLE:
+                    break
+                if auto_enabled:
+                    auto_result = await _auto_publish_cabinet_review_reply(row)
+                    if str(auto_result.get("status") or "") not in {
+                        "disabled",
+                        "answered",
+                        "busy",
+                        "processing",
+                        "publishing",
+                    }:
+                        auto_processed += 1
+                    if str(auto_result.get("status") or "") in {
+                        "busy",
+                        "processing",
+                        "publishing",
+                    }:
+                        continue
+                if not notify_enabled:
+                    _mark_cabinet_review_notified(int(row["id"]))
+                    continue
                 try:
                     await send_bot_message(
                         telegram_id,
-                        build_review_notification(
-                            _cabinet_review_payload(row),
-                            shop_id=shop_id,
-                            lang=get_user_language(telegram_id),
+                        (
+                            build_review_auto_reply_notification(
+                                build_review_notification(
+                                    _cabinet_review_payload(row),
+                                    shop_id=shop_id,
+                                    lang=get_user_language(telegram_id),
+                                ),
+                                get_user_language(telegram_id),
+                                auto_result,
+                            )
+                            if auto_result
+                            else build_review_notification(
+                                _cabinet_review_payload(row),
+                                shop_id=shop_id,
+                                lang=get_user_language(telegram_id),
+                            )
                         ),
                         reply_markup=_review_notification_markup(
                             int(row["id"]),
@@ -22209,6 +22600,13 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
         target_id=str(request_id),
         details={"telegram_id": telegram_id, "shop_id": shop_id},
     )
+    await notify_admins_connection_success(
+        telegram_id,
+        connection_kind="manager_connected",
+        shops=[{"id": shop_id, "title": result.get("shop_title")}],
+        default_shop_id=shop_id,
+        event_key=f"connection:manager:{request_id}",
+    )
     demo_activation = dict(result.get("demo") or {})
     lang = get_user_language(telegram_id)
     client_text = (
@@ -23133,6 +23531,46 @@ async def admin_unblock(message: Message) -> None:
 _BROADCAST_AUDIENCES = {"active", "trial", "inactive", "all"}
 _BROADCAST_LANGUAGES = {"all", "ru", "uz"}
 
+# A standalone marker becomes a button for the existing ``conn:api`` flow.
+_BROADCAST_API_BUTTON_MARKERS = (
+    "🔗 Подключить API",
+    "🔗 API’ni ulash",
+    "🔗 API'ni ulash",
+    "🔗 APIʼni ulash",
+    "🔗 APIʻni ulash",
+    "🔗 API ni ulash",
+)
+
+
+def _broadcast_api_button_markup(
+    target_language: str,
+    body: str,
+) -> InlineKeyboardMarkup | None:
+    body_lines = {line.strip() for line in str(body or "").splitlines()}
+    if not any(marker in body_lines for marker in _BROADCAST_API_BUTTON_MARKERS):
+        return None
+    uz = normalize_lang(target_language) == "uz"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔗 API’ni ulash" if uz else "🔗 Подключить API",
+                    callback_data="conn:api",
+                )
+            ]
+        ]
+    )
+
+
+def _broadcast_body_for_delivery(body: str) -> str:
+    """Remove the CTA marker because it is delivered as a real button."""
+    lines = []
+    for line in str(body or "").splitlines():
+        if line.strip() in _BROADCAST_API_BUTTON_MARKERS:
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
 
 def _broadcast_candidates(audience: str, language: str) -> list[int]:
     normalized_audience = (
@@ -23307,16 +23745,25 @@ def _broadcast_preview_text(campaign: dict[str, Any]) -> str:
     }
     language_labels = {"all": "RU + UZ", "ru": "RU", "uz": "UZ"}
     count = len(_broadcast_candidates(audience, language))
+    ru_body = str(campaign.get("body_ru") or campaign.get("body") or "")
+    uz_body = str(campaign.get("body_uz") or campaign.get("body") or "")
+    ru_cta = _broadcast_api_button_markup("ru", ru_body) is not None
+    uz_cta = _broadcast_api_button_markup("uz", uz_body) is not None
+    api_cta = (
+        f"\nКнопка подключения API: RU {'✅' if ru_cta else '❌'} · UZ {'✅' if uz_cta else '❌'}"
+        if ru_cta or uz_cta else ""
+    )
     return (
         "📢 <b>Предпросмотр рассылки</b>\n\n"
         f"Аудитория: <b>{escape(audience_labels.get(audience, audience))}</b>\n"
         f"Язык интерфейса: <b>{escape(language_labels.get(language, language))}</b>\n"
         f"Получателей сейчас: <b>{count}</b>\n\n"
         "<b>RU:</b>\n"
-        f"{escape(str(campaign.get('body_ru') or campaign.get('body') or ''))}"
+        f"{escape(ru_body)}"
         "\n\n"
         "<b>UZ:</b>\n"
-        f"{escape(str(campaign.get('body_uz') or campaign.get('body') or ''))}"
+        f"{escape(uz_body)}"
+        f"{api_cta}"
         "\n\n"
         "До нажатия «Подтвердить отправку» сообщения не отправляются."
     )
@@ -23644,10 +24091,17 @@ async def _process_broadcast_campaign(campaign_id: int) -> None:
                 if target_language == "uz"
                 else campaign.get("body_ru")
             ) or campaign.get("body")
+            body_text = str(body or "")
+            action_markup = _broadcast_api_button_markup(
+                target_language,
+                body_text,
+            )
             await send_bot_message(
                 target,
-                header + "\n\n" + escape(str(body or "")),
-                reply_markup=main_menu_for_user(target),
+                header
+                + "\n\n"
+                + escape(_broadcast_body_for_delivery(body_text)),
+                reply_markup=action_markup or main_menu_for_user(target),
             )
         except (TelegramForbiddenError, TelegramBadRequest) as error:
             retry = attempts < 3 and not isinstance(error, TelegramForbiddenError)
@@ -24509,6 +24963,9 @@ async def _build_full_excel_report(
             client,
             shop_id,
         )
+        loss_data_available = bool(
+            _loss_report_scan_status(client, shop_id).get("missing_data_available")
+        )
         _, lost_rows = _build_stock_report_rows(
             loss_raw,
             finance_by_period.get("7d", []),
@@ -24933,6 +25390,9 @@ async def _collect_seller_pdf_payload(
         loss_raw, unavailable_loss_filters = await _load_all_time_loss_rows(
             client,
             shop_id,
+        )
+        loss_data_available = bool(
+            _loss_report_scan_status(client, shop_id).get("missing_data_available")
         )
         _, cumulative_losses = _build_stock_report_rows(loss_raw, sales_7)
         cumulative_defects = [
@@ -26005,7 +26465,11 @@ async def _build_attention_summary(message: Message) -> str | None:
     # 2) Накопительные потери и брак по всем SKU, включая архивные карточки
     try:
         loss_rows, _ = await _load_all_time_loss_rows(client, shop_id)
-        missing_count: int | None = len(loss_rows)
+        missing_count: int | None = (
+            sum(1 for row in loss_rows if _loss_qty(row, "missing") > 0)
+            if _loss_report_scan_status(client, shop_id).get("missing_data_available")
+            else None
+        )
     except Exception:
         missing_count = None
         logging.exception(
@@ -32079,7 +32543,16 @@ async def loss_defect_notification_status(message: Message) -> None:
     telegram_id, _, shop_id = req
     settings = ensure_product_settings(telegram_id)
     lang = get_user_language(telegram_id)
-    initialized = operational_watcher_initialized(telegram_id, shop_id, "loss_defect")
+    loss_initialized = operational_watcher_initialized(
+        telegram_id, shop_id, "loss_quantity_v2"
+    )
+    defect_initialized = operational_watcher_initialized(
+        telegram_id, shop_id, "defect_quantity_v2"
+    )
+    initialized = (
+        (not int(settings.get("notify_losses") or 0) or loss_initialized)
+        and (not int(settings.get("notify_defects") or 0) or defect_initialized)
+    )
     if lang == "uz":
         text = (
             "🧭 <b>Yo‘qotish va yaroqsiz tovar xabarnomalari</b>\n\n"
@@ -32088,7 +32561,8 @@ async def loss_defect_notification_status(message: Message) -> None:
             f"Yaroqsiz: {_toggle_icon(settings.get('notify_defects'))}\n"
             f"Tekshiruv: har <b>{max(300, LOSS_DEFECT_CHECK_INTERVAL_SECONDS)}</b> soniyada\n"
             f"Holat: {'boshlang‘ich ma’lumot saqlangan' if initialized else 'keyingi tekshiruvda boshlanadi'}\n\n"
-            "Bot quantityMissing va quantityDefected oshganda xabar beradi."
+            "Birinchi tekshiruv xabarsiz saqlanadi. Keyin Uzum API hisoblagichlarni "
+            "berganda bot faqat yangi o‘sish haqida xabar beradi."
         )
     else:
         text = (
@@ -32098,7 +32572,8 @@ async def loss_defect_notification_status(message: Message) -> None:
             f"Брак: {_toggle_icon(settings.get('notify_defects'))}\n"
             f"Проверка каждые: <b>{max(300, LOSS_DEFECT_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
             f"Состояние: {'исходные значения сохранены' if initialized else 'инициализация при следующей проверке'}\n\n"
-            "Бот уведомит при увеличении quantityMissing или quantityDefected."
+            "Первая проверка сохраняется без сообщения. Затем бот уведомляет только "
+            "о новых увеличениях, если Uzum API передаёт счётчики."
         )
     await answer_message(message, text, reply_markup=notify_menu_for_message(message))
 
@@ -32601,6 +33076,9 @@ async def _collect_business_control_data(
     loss_data_available = True
     try:
         loss_raw, loss_filters = await _load_all_time_loss_rows(client, shop_id)
+        loss_data_available = bool(
+            _loss_report_scan_status(client, shop_id).get("missing_data_available")
+        )
         _, lost_rows = _build_stock_report_rows(loss_raw, sales_7)
     except Exception:
         logging.exception("Control center: all-time losses failed user=%s shop=%s", telegram_id, shop_id)
@@ -34963,51 +35441,54 @@ async def check_loss_defect_once() -> None:
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
             client = _uzum_client_for_group(token, group)
-            rows, unavailable_filters = await _load_all_time_loss_rows(client, shop_id)
+            rows, unavailable_filters = await _load_all_time_loss_rows(
+                client,
+                shop_id,
+                force_refresh=True,
+            )
             current = _loss_watch_snapshot(rows)
+            scan_status = _loss_report_scan_status(client, shop_id)
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
-        for telegram_id in telegram_ids:
-            initialized = operational_watcher_initialized(
-                telegram_id,
+        missing_available = bool(scan_status.get("missing_data_available"))
+        defected_available = bool(scan_status.get("defected_data_available"))
+        truncated = bool(scan_status.get("truncated_filters"))
+        if not missing_available and not defected_available:
+            logging.warning(
+                "Loss/defect watcher skipped shop=%s: quantity fields unavailable",
                 shop_id,
-                "loss_defect",
             )
+            continue
+
+        for telegram_id in telegram_ids:
             previous = load_product_loss_snapshot(telegram_id, shop_id)
-            if not initialized:
-                save_product_loss_snapshot(
-                    telegram_id,
-                    shop_id,
-                    current,
-                    reset_absent=not unavailable_filters,
-                )
-                mark_operational_watcher_initialized(
-                    telegram_id,
-                    shop_id,
-                    "loss_defect",
-                )
-                logging.info(
-                    "Loss/defect watcher initialized user=%s shop=%s skus=%s",
-                    telegram_id,
-                    shop_id,
-                    len(current),
-                )
-                continue
+            effective_current = preserve_unavailable_quantities(
+                previous,
+                current,
+                missing_available=missing_available,
+                defected_available=defected_available,
+            )
+            loss_initialized = operational_watcher_initialized(
+                telegram_id, shop_id, "loss_quantity_v2"
+            )
+            defect_initialized = operational_watcher_initialized(
+                telegram_id, shop_id, "defect_quantity_v2"
+            )
 
             all_changes = calculate_loss_defect_changes(
                 previous,
-                current,
-                notify_losses=True,
-                notify_defects=True,
+                effective_current,
+                notify_losses=missing_available and loss_initialized,
+                notify_defects=defected_available and defect_initialized,
             )
             changes = calculate_loss_defect_changes(
                 previous,
-                current,
-                notify_losses=product_setting_enabled(telegram_id, "notify_losses"),
-                notify_defects=product_setting_enabled(telegram_id, "notify_defects"),
+                effective_current,
+                notify_losses=(missing_available and loss_initialized and product_setting_enabled(telegram_id, "notify_losses")),
+                notify_defects=(defected_available and defect_initialized and product_setting_enabled(telegram_id, "notify_defects")),
             )
             delivered = not changes
             if changes:
@@ -35058,9 +35539,17 @@ async def check_loss_defect_once() -> None:
                 save_product_loss_snapshot(
                     telegram_id,
                     shop_id,
-                    current,
-                    reset_absent=not unavailable_filters,
+                    effective_current,
+                    reset_absent=(not unavailable_filters and not truncated and missing_available and defected_available),
                 )
+                if missing_available and not loss_initialized:
+                    mark_operational_watcher_initialized(
+                        telegram_id, shop_id, "loss_quantity_v2"
+                    )
+                if defected_available and not defect_initialized:
+                    mark_operational_watcher_initialized(
+                        telegram_id, shop_id, "defect_quantity_v2"
+                    )
         await asyncio.sleep(0.5)
 
 
@@ -35878,7 +36367,7 @@ LOSS_REPORT_CACHE_SECONDS = max(
     60, min(86400, int(os.getenv("LOSS_REPORT_CACHE_SECONDS", "3600") or "3600"))
 )
 LOSS_REPORT_MAX_REQUESTS = max(
-    2, min(100, int(os.getenv("LOSS_REPORT_MAX_REQUESTS", "40") or "40"))
+    3, min(300, int(os.getenv("LOSS_REPORT_MAX_REQUESTS", "150") or "150"))
 )
 LOSS_REPORT_FILTERS = tuple(
     value.strip().upper()
@@ -38101,6 +38590,13 @@ async def check_stock_change_once() -> None:
 
 
 _LOSS_REPORT_CACHE: dict[str, tuple[float, list[dict[str, Any]], list[str]]] = {}
+_LOSS_REPORT_STATUS: dict[str, dict[str, Any]] = {}
+
+
+def _loss_report_scan_status(client: UzumClient, shop_id: int) -> dict[str, Any]:
+    return dict(
+        _LOSS_REPORT_STATUS.get(_watch_stock_cache_key(client, shop_id)) or {}
+    )
 
 
 async def _load_all_time_loss_rows(
@@ -38130,7 +38626,17 @@ async def _load_all_time_loss_rows(
     first_error: Exception | None = None
     successful_filters = 0
     filters = LOSS_REPORT_FILTERS
-    pages_per_filter = max(1, LOSS_REPORT_MAX_REQUESTS // max(1, len(filters)))
+    pages_per_filter = min(
+        LOSS_REPORT_MAX_PAGES,
+        max(1, LOSS_REPORT_MAX_REQUESTS // max(1, len(filters))),
+    )
+    scan_status: dict[str, Any] = {
+        "products_scanned": 0,
+        "sku_rows_scanned": 0,
+        "missing_data_available": False,
+        "defected_data_available": False,
+        "truncated_filters": [],
+    }
 
     for product_filter in filters:
         try:
@@ -38142,6 +38648,9 @@ async def _load_all_time_loss_rows(
                 product_filter=product_filter,
             )
             successful_filters += 1
+            scan_status["products_scanned"] += len(products)
+            if len(products) >= pages_per_filter * 100:
+                scan_status["truncated_filters"].append(product_filter)
             logging.info(
                 "Loss report scan shop=%s filter=%s products=%s max_pages=%s",
                 shop_id,
@@ -38174,6 +38683,14 @@ async def _load_all_time_loss_rows(
             ):
                 row = dict(source_row)
                 raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+                observation = observe_loss_quantities(raw)
+                scan_status["sku_rows_scanned"] += 1
+                if observation.missing is not None:
+                    scan_status["missing_data_available"] = True
+                    row["missing"] = observation.missing
+                if observation.defected is not None:
+                    scan_status["defected_data_available"] = True
+                    row["defected"] = observation.defected
                 row["archived"] = product_archived or bool(raw.get("archived"))
                 row["loss_all_time"] = True
                 row["loss_only"] = True
@@ -38226,6 +38743,8 @@ async def _load_all_time_loss_rows(
     if successful_filters == 0 and first_error is not None:
         raise first_error
 
+    _LOSS_REPORT_STATUS[cache_key] = scan_status
+
     rows = list(merged.values())
     rows.sort(
         key=lambda row: (
@@ -38234,16 +38753,31 @@ async def _load_all_time_loss_rows(
         )
     )
     logging.info(
-        "Loss report completed shop=%s filters=%s rows=%s unavailable_filters=%s force_refresh=%s",
+        "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
+        "missing_available=%s defected_available=%s truncated_filters=%s "
+        "unavailable_filters=%s force_refresh=%s",
         shop_id,
         ",".join(filters),
         len(rows),
+        int(scan_status["sku_rows_scanned"]),
+        bool(scan_status["missing_data_available"]),
+        bool(scan_status["defected_data_available"]),
+        ",".join(scan_status["truncated_filters"]) or "none",
         ",".join(unavailable_filters) or "none",
         force_refresh,
     )
-    # Не сохраняем пустой или частичный результат: временный ответ Uzum не
-    # должен превращаться в ложное «потерь нет» на весь срок кэша.
-    if rows and not unavailable_filters:
+    # A complete scan whose official counters are present is safe to cache
+    # even when every value is zero. This avoids repeating up to 150 Product
+    # API requests every watcher cycle for a shop with no current losses.
+    # Partial positive results remain cacheable as before, while an empty
+    # partial/unavailable response is always rechecked.
+    complete_zero_scan = bool(
+        not unavailable_filters
+        and not scan_status["truncated_filters"]
+        and scan_status["missing_data_available"]
+        and scan_status["defected_data_available"]
+    )
+    if not unavailable_filters and (rows or complete_zero_scan):
         import copy
         _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
@@ -38349,7 +38883,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r42-earlier-slot-intercept"
+PREMIUM_RELEASE_VERSION = "2026.08.04-premium-r43-auto-access-review-losses"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39314,6 +39848,18 @@ async def main() -> None:
         FBO_RESCHEDULE_ENABLED,
         FBO_SLOT_URGENT_INTERVAL_SECONDS,
     )
+    logging.info(
+        "AUTO_REVIEW_R43_LOADED: manager_auto_approval=True "
+        "review_auto_global=%s generator=local_rules external_ai=False "
+        "shop_wide_guard=True",
+        REVIEW_AUTO_REPLY_ENABLED,
+    )
+    logging.info(
+        "LOSS_MONITOR_R43_LOADED: new_loss_alerts=True report_pages=%s "
+        "request_budget=%s deprecated_field_guard=True",
+        LOSS_REPORT_MAX_PAGES,
+        LOSS_REPORT_MAX_REQUESTS,
+    )
     logging.info("STABILITY_SECURITY_LOADED: stock routes + watcher settings + safe backup + bounded Excel import")
     logging.info("UZUM_FINANCE_LOADED: purchasePrice-only cost + expense ledger + IKPU audit")
     logging.info("REPORT_RECONCILIATION_LOADED: historical purchasePrice + issued-date + cancelled quantity + tax/ROI")
@@ -39340,7 +39886,7 @@ async def main() -> None:
     )
     logging.info(
         "CONNECTION_CHOICE_R34_LOADED: api=True full_requires_personal_api=True "
-        "manager_enabled=%s service_phone=%s manager_session=%s approval_required=True",
+        "manager_enabled=%s service_phone=%s manager_session=%s approval_required=False",
         STAFF_CONNECT_ENABLED,
         bool(FBO_SERVICE_PHONE),
         bool(fbo_cabinet_session_info().get("configured")),
@@ -39354,10 +39900,12 @@ async def main() -> None:
     )
     logging.info(
         "CABINET_REVIEWS_R34_LOADED: enabled=%s notifications=%s "
-        "manager_session=%s confirmation_required=True interval=%ss",
+        "manager_session=%s auto_reply_global=%s generator=local_rules "
+        "external_ai=False interval=%ss",
         CABINET_REVIEWS_ENABLED,
         REVIEW_NOTIFICATIONS,
         bool(fbo_cabinet_session_info().get("configured")),
+        REVIEW_AUTO_REPLY_ENABLED,
         REVIEW_CHECK_INTERVAL_SECONDS,
     )
     logging.info(

@@ -24,6 +24,9 @@ sys.path.insert(0, str(ROOT / "qa" / "stubs"))
 from uzum_client import UzumClient
 
 MAIN_SOURCE = (ROOT / "main.py").read_text(encoding="utf-8")
+REVIEW_AUTO_REPLY_SOURCE = (
+    ROOT / "review_auto_reply.py"
+).read_text(encoding="utf-8")
 
 
 def _main_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -652,7 +655,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.07.30-premium-r42-earlier-slot-intercept"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.04-premium-r43-auto-access-review-losses"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -817,7 +820,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('callback_data="conn:api"', markup)
         self.assertIn('callback_data="conn:manager"', markup)
 
-    def test_manager_connection_is_shop_scoped_and_admin_approved(self) -> None:
+    def test_manager_connection_is_shop_scoped_and_auto_approved(self) -> None:
         self.assertIn(
             "CREATE TABLE IF NOT EXISTS shop_connection_modes",
             MAIN_SOURCE,
@@ -838,12 +841,30 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("CONNECTION_MODE_MANAGER", finalize)
         self.assertNotIn("db.save_connection", finalize)
         self.assertNotIn("STAFF_UZUM_TOKEN", finalize)
-        review = ast.get_source_segment(
+        connect = ast.get_source_segment(
             MAIN_SOURCE,
-            _main_function("notify_admins_manager_connection_request"),
+            _main_function("connect_shop_by_staff"),
         )
-        self.assertIn("manager_connection_review_markup", review)
-        self.assertIn("До подтверждения", review)
+        self.assertIn("_verify_openapi_shop_access", connect)
+        self.assertIn("_cabinet_shop_visible", connect)
+        self.assertIn("finalize_manager_connection", connect)
+        self.assertIn("verified_by=0", connect)
+        self.assertIn('"connection.auto_approved"', connect)
+        self.assertIn('"approved"', connect)
+        self.assertNotIn("notify_admins_manager_connection_request", connect)
+        self.assertNotIn("is_admin(telegram_id)", connect)
+
+    def test_review_auto_replies_use_only_local_rules(self) -> None:
+        generator = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("_generate_contextual_review_reply"),
+        )
+        self.assertIn("_review_reply_suggestion", generator)
+        self.assertIn('"local_rules"', generator)
+        self.assertIn("review_reply_is_safe", generator)
+        self.assertNotIn("OPENAI_API_KEY", MAIN_SOURCE)
+        self.assertNotIn("api.openai", REVIEW_AUTO_REPLY_SOURCE)
+        self.assertNotIn("httpx", REVIEW_AUTO_REPLY_SOURCE)
 
     def test_full_connection_shop_upsert_matches_production_schema(self) -> None:
         upsert = ast.get_source_segment(

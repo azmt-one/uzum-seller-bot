@@ -65,7 +65,7 @@ def main() -> None:
             connection.commit()
 
         applied = apply_release_migrations(database.connect)
-        if applied != [3402, 3403, 3404]:
+        if applied != [3402, 3403, 3404, 3405]:
             raise SystemExit(f"Unexpected migrations: {applied}")
         if apply_release_migrations(database.connect) != []:
             raise SystemExit("Release migrations are not idempotent")
@@ -93,13 +93,13 @@ def main() -> None:
                 for row in connection.execute(
                     """
                     SELECT version FROM schema_migrations
-                    WHERE version BETWEEN 3401 AND 3404
+                    WHERE version BETWEEN 3401 AND 3405
                     """
                 ).fetchall()
             }
         if campaign is None or set(campaign) != {"Существующий текст"}:
             raise SystemExit("Localized broadcast migration lost legacy content")
-        if integrity != "ok" or migrations != {3401, 3402, 3403, 3404}:
+        if integrity != "ok" or migrations != {3401, 3402, 3403, 3404, 3405}:
             raise SystemExit("Database integrity or migration history is invalid")
 
         for worker_name in DEFAULT_REQUIRED_WORKERS:
@@ -146,7 +146,7 @@ def main() -> None:
                 raise SystemExit("Restored SQLite backup failed integrity check")
             if connection.execute(
                 "SELECT COUNT(*) FROM schema_migrations"
-            ).fetchone()[0] < 4:
+            ).fetchone()[0] < 5:
                 raise SystemExit("Restored SQLite backup lost migration history")
 
     print(

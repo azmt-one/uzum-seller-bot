@@ -83,6 +83,31 @@ FBO_BOOKING_LIVE_ACK=R34-I-ACCEPT-LIVE-BOOKING-RISK
 Do this only in a separately approved pilot. Review lookup and slot search do
 not require live booking.
 
+## Automatic review replies
+
+Automatic publication is disabled by default. Configure the server:
+
+```text
+REVIEW_AUTO_REPLY_ENABLED=1
+REVIEW_AUTO_REPLY_MAX_PER_CYCLE=10
+```
+
+Each paid seller then enables **🤖 Включить автоответы** separately for each
+fully connected `API + manager` shop. Enabling the option records the current
+review list as a baseline; existing reviews are never mass-answered. All new
+ratings from 1 to 5 are covered, including reviews without text and high-rated
+reviews that still contain a complaint.
+
+Review text stays inside Seller.pro.uz. A local Russian/Uzbek rules engine
+selects a reply by rating, language and topic; no external AI service or API
+key is used. The result is rejected if it contains contact details,
+unsupported promises or wording too similar to recent replies. A shop-wide
+durable claim prevents two Telegram accounts from replying to the same
+physical review. Disabling `REVIEW_AUTO_REPLY_ENABLED` stops all automatic
+publications without changing per-shop preferences. A seller can instead use
+**✍️ Отключить и отвечать самому** for one shop; manual reply tools remain
+available and already published answers are not removed.
+
 Replacing an existing FBO reservation with an earlier slot has an independent
 r42 guard. It remains off unless live booking is already enabled and both
 values are set deliberately:
@@ -121,7 +146,7 @@ confirmed change, and never repeats an ambiguous write.
 - `SOURCE_REVISION` must match `RELEASE_MANIFEST.json`;
 - `RELEASE_ARTIFACT_SHA256` must match the delivered archive `.sha256`.
 
-Docker health verifies SQLite integrity, migrations `3401`–`3404` and every
+Docker health verifies SQLite integrity, migrations `3401`–`3405` and every
 required worker heartbeat. `/health` additionally shows outbox/dead-letter,
 Uzum queue depth, error rate and p95 timings. `/product_metrics` shows the
 onboarding funnel, first value, trial-to-paid, retention, feature use,

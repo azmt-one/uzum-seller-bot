@@ -106,7 +106,7 @@ class OperationalR34Tests(unittest.TestCase):
         self._record_all_healthy()
         with self.connect() as connection:
             connection.execute(
-                "DELETE FROM schema_migrations WHERE version = 3404"
+                "DELETE FROM schema_migrations WHERE version = 3405"
             )
             connection.commit()
         self.assertEqual(self._health(), 1)
