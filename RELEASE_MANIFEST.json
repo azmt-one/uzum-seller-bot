@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "release_version": "2026.08.05-premium-r44-loss-cabinet-fallback",
-  "built_at": "2026-08-05T02:43:28+05:00",
-  "source_revision": "tree-sha256:86ae15a75201873d571e8b3ddd0fbfa713141f4c1c06fa51615ae80d1146fc4e",
+  "built_at": "2026-08-05T02:50:25+05:00",
+  "source_revision": "tree-sha256:c7800abd3a24ddc1b797454513914be03012d0d2f4dd7204260bb5a3c8ba1481",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
