@@ -83,7 +83,10 @@ from formatters import (
     status_display,
 )
 from loss_monitoring import (
-    observe_loss_quantities,
+    empty_loss_report_text as _empty_loss_report_text,
+    loss_rows_from_snapshot as _loss_rows_from_snapshot,
+    merge_loss_products,
+    new_loss_scan_status,
     preserve_unavailable_quantities,
 )
 from uzum_client import UzumClient
@@ -9451,6 +9454,43 @@ async def load_products(
     return all_products
 
 
+async def load_cabinet_loss_products(
+    cabinet: UzumCabinetClient,
+    shop_id: int,
+    *,
+    max_pages: int,
+    page_size: int = 100,
+    product_filter: str = "ALL",
+) -> list[Any]:
+    """Load the product shape used by the authenticated seller cabinet."""
+
+    all_products: list[Any] = []
+    for page in range(max(1, int(max_pages))):
+        data = await cabinet.get_loss_products_page(
+            shop_id,
+            page=page,
+            size=page_size,
+            product_filter=product_filter,
+        )
+        items = extract_items(data)
+        if not items:
+            break
+        all_products.extend(items)
+        total_products: int | None = None
+        raw_total = data.get("totalProductsAmount") if isinstance(data, dict) else None
+        try:
+            if raw_total is not None:
+                total_products = max(0, int(raw_total))
+        except (TypeError, ValueError):
+            total_products = None
+        if total_products is not None and total_products > 0:
+            if len(all_products) >= total_products:
+                break
+        elif len(items) < page_size:
+            break
+    return all_products
+
+
 def _official_stock_number(raw: dict[str, Any], *names: str) -> float | None:
     """Read a numeric stock field without confusing it with another quantity.
 
@@ -13061,56 +13101,6 @@ def _split_long_message(text: str, limit: int = 3900) -> list[str]:
     return parts
 
 
-def _empty_loss_report_text(
-    *,
-    kind: str,
-    shop_id: int,
-    lang: str,
-    status: dict[str, Any],
-    unavailable_filters: list[str],
-) -> str:
-    uz = normalize_lang(lang) == "uz"
-    loss = kind == "loss"
-    available = bool(
-        status.get("missing_data_available" if loss else "defected_data_available")
-    )
-    scanned = int(status.get("sku_rows_scanned") or 0)
-    if not available and loss:
-        detail = (
-            "Uzum API yo‘qotish sonini bermadi. quantityMissing maydoni Uzum Swagger’da "
-            "eskirgan deb belgilangan. Bu yo‘qotish yo‘q degani emas; ma’lumotni "
-            "o‘ylab topmaslik uchun Excel yaratilmadi."
-            if uz
-            else "Uzum API не передал количество потерь. Поле quantityMissing в актуальном "
-            "Swagger Uzum помечено как устаревшее. Это не означает, что потерь нет; "
-            "Excel не создан, чтобы не выдумывать данные."
-        )
-    elif not available:
-        detail = (
-            "Uzum API yaroqsiz tovarlar sonini bermadi; Excel yaratilmadi."
-            if uz
-            else "Uzum API не передал количество брака; Excel не создан."
-        )
-    else:
-        field = "quantityMissing" if loss else "quantityDefected"
-        detail = (
-            f"{scanned} ta SKU tekshirildi: API {field}=0 qaytardi. Kabinetda qiymat bor "
-            "bo‘lsa, Shop ID va skrinshotni yordam xizmatiga yuboring."
-            if uz
-            else f"Проверено SKU: {scanned}. API вернул {field}=0. Если в кабинете есть "
-            "потери, отправьте в поддержку Shop ID и скриншот — данные кабинета и API расходятся."
-        )
-    notes = [
-        f"🏪 {'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
-        detail,
-    ]
-    if unavailable_filters:
-        notes.append("⚠️ Ayrim filtrlar ishlamadi." if uz else "⚠️ Часть фильтров Uzum недоступна.")
-    if status.get("truncated_filters"):
-        notes.append("⚠️ Sahifalar limiti tugadi; tekshiruv to‘liq emas." if uz else "⚠️ Достигнут лимит страниц; проверка неполная.")
-    return "\n\n".join(notes)
-
-
 async def _send_compensation_register(message: Message, *, kind: str) -> None:
     req = await require_connection(message)
     if req is None:
@@ -13142,6 +13132,18 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
             force_refresh=True,
         )
         scan_status = _loss_report_scan_status(client, shop_id)
+        if (
+            kind == "loss"
+            and not scan_status.get("missing_data_available")
+        ):
+            snapshot_rows = _loss_rows_from_snapshot(
+                load_product_loss_snapshot(telegram_id, shop_id)
+            )
+            if snapshot_rows:
+                stock_rows = snapshot_rows
+                scan_status["missing_data_available"] = True
+                scan_status["missing_source"] = "last_known_snapshot"
+                scan_status["missing_data_stale"] = True
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
         if not rows:
             text = _empty_loss_report_text(
@@ -13178,6 +13180,18 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 else f"✅ {label.capitalize()}: {summary['quantity']} шт. "
                 "В первой строке названия столбцов, внизу итог."
             )
+            if kind == "loss" and scan_status.get("missing_source") == "manager_cabinet":
+                caption += (
+                    "\nℹ️ Ma’lumot kabinetning menejer API’sidan olindi."
+                    if uz
+                    else "\nℹ️ Потери получены через менеджерский API кабинета."
+                )
+            elif kind == "loss" and scan_status.get("missing_data_stale"):
+                caption += (
+                    "\n⚠️ Bu oxirgi tasdiqlangan qiymatlar; Uzum hozir joriy sonni bermayapti."
+                    if uz
+                    else "\n⚠️ Это последние подтверждённые значения; текущий счётчик Uzum не передал."
+                )
             if unavailable_filters:
                 caption += (
                     "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
@@ -38630,13 +38644,7 @@ async def _load_all_time_loss_rows(
         LOSS_REPORT_MAX_PAGES,
         max(1, LOSS_REPORT_MAX_REQUESTS // max(1, len(filters))),
     )
-    scan_status: dict[str, Any] = {
-        "products_scanned": 0,
-        "sku_rows_scanned": 0,
-        "missing_data_available": False,
-        "defected_data_available": False,
-        "truncated_filters": [],
-    }
+    scan_status = new_loss_scan_status()
 
     for product_filter in filters:
         try:
@@ -38648,19 +38656,17 @@ async def _load_all_time_loss_rows(
                 product_filter=product_filter,
             )
             successful_filters += 1
-            scan_status["products_scanned"] += len(products)
             if len(products) >= pages_per_filter * 100:
                 scan_status["truncated_filters"].append(product_filter)
             logging.info(
-                "Loss report scan shop=%s filter=%s products=%s max_pages=%s",
+                "Loss report scan shop=%s source=seller_openapi filter=%s "
+                "products=%s max_pages=%s",
                 shop_id,
                 product_filter,
                 len(products),
                 pages_per_filter,
             )
         except Exception as exc:
-            # Access is common to every filter. Continuing with ARCHIVE and
-            # DEFECTED would only repeat the same 403 and delay every shop.
             if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
                 raise
             first_error = first_error or exc
@@ -38672,77 +38678,87 @@ async def _load_all_time_loss_rows(
                 exc,
             )
             continue
-
-        for product in products:
-            if not isinstance(product, dict):
-                continue
-            product_archived = bool(product.get("archived")) or product_filter == "ARCHIVE"
-            for source_row in flatten_sku_rows(
-                [product],
-                lang=getattr(client, "language", "ru"),
-            ):
-                row = dict(source_row)
-                raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
-                observation = observe_loss_quantities(raw)
-                scan_status["sku_rows_scanned"] += 1
-                if observation.missing is not None:
-                    scan_status["missing_data_available"] = True
-                    row["missing"] = observation.missing
-                if observation.defected is not None:
-                    scan_status["defected_data_available"] = True
-                    row["defected"] = observation.defected
-                row["archived"] = product_archived or bool(raw.get("archived"))
-                row["loss_all_time"] = True
-                row["loss_only"] = True
-                row["missing"] = _loss_qty(row, "missing")
-                row["defected"] = _loss_qty(row, "defected")
-                if row["missing"] <= 0 and row["defected"] <= 0:
-                    continue
-
-                key = _loss_row_key(row)
-                current = merged.get(key)
-                if current is None:
-                    row["source_filters"] = [product_filter]
-                    merged[key] = row
-                    continue
-
-                current["missing"] = max(_loss_qty(current, "missing"), row["missing"])
-                current["defected"] = max(_loss_qty(current, "defected"), row["defected"])
-                current["archived"] = bool(current.get("archived")) or bool(row.get("archived"))
-                source_filters = list(current.get("source_filters") or [])
-                if product_filter not in source_filters:
-                    source_filters.append(product_filter)
-                current["source_filters"] = source_filters
-                for field in (
-                    "price",
-                    "commission",
-                    "total",
-                    "active",
-                    "fbo",
-                    "fbs",
-                    "status",
-                    "product_status",
-                    "product_status_title",
-                    "product_status_description",
-                    "moderation_status",
-                    "moderation_status_title",
-                    "has_any_sku_blocked",
-                    "sku_blocked",
-                    "blocking_reason",
-                    "sku_block_reason_title",
-                    "sku_block_reason_message",
-                    "product_id",
-                    "sku_id",
-                    "barcode",
-                    "seller_item_code",
-                ):
-                    if current.get(field) in (None, "", "—") and row.get(field) not in (None, "", "—"):
-                        current[field] = row.get(field)
-                annotate_stock_availability(current)
+        merge_loss_products(
+            products,
+            product_filter,
+            source="seller_openapi",
+            language=getattr(client, "language", "ru"),
+            merged=merged,
+            scan_status=scan_status,
+            row_key=_loss_row_key,
+            quantity=_loss_qty,
+        )
 
     if successful_filters == 0 and first_error is not None:
         raise first_error
 
+    if not scan_status["missing_data_available"]:
+        cabinet = get_fbo_cabinet_client()
+        if cabinet is None:
+            scan_status["cabinet_fallback_error"] = "manager_session_missing"
+        else:
+            scan_status["cabinet_fallback_attempted"] = True
+            for cabinet_filter in ("ALL", "ARCHIVED"):
+                try:
+                    products = await load_cabinet_loss_products(
+                        cabinet,
+                        shop_id,
+                        max_pages=pages_per_filter,
+                        page_size=100,
+                        product_filter=cabinet_filter,
+                    )
+                    if len(products) >= pages_per_filter * 100:
+                        scan_status["truncated_filters"].append(
+                            f"CABINET_{cabinet_filter}"
+                        )
+                    logging.info(
+                        "Loss report scan shop=%s source=manager_cabinet filter=%s "
+                        "products=%s max_pages=%s",
+                        shop_id,
+                        cabinet_filter,
+                        len(products),
+                        pages_per_filter,
+                    )
+                    merge_loss_products(
+                        products,
+                        cabinet_filter,
+                        source="manager_cabinet",
+                        language=getattr(client, "language", "ru"),
+                        merged=merged,
+                        scan_status=scan_status,
+                        row_key=_loss_row_key,
+                        quantity=_loss_qty,
+                    )
+                except CabinetApiError as error:
+                    scan_status["cabinet_fallback_error"] = (
+                        f"cabinet_{error.status}_{error.code or 'error'}"
+                    )
+                    unavailable_filter = f"CABINET_{cabinet_filter}"
+                    if unavailable_filter not in unavailable_filters:
+                        unavailable_filters.append(unavailable_filter)
+                    logging.warning(
+                        "Loss report cabinet fallback unavailable shop=%s "
+                        "filter=%s status=%s code=%s",
+                        shop_id,
+                        cabinet_filter,
+                        error.status,
+                        error.code or "none",
+                    )
+                    if error.status in {401, 403, 404}:
+                        break
+                except Exception as error:
+                    scan_status["cabinet_fallback_error"] = type(error).__name__
+                    unavailable_filter = f"CABINET_{cabinet_filter}"
+                    if unavailable_filter not in unavailable_filters:
+                        unavailable_filters.append(unavailable_filter)
+                    logging.warning(
+                        "Loss report cabinet fallback failed shop=%s filter=%s "
+                        "error_type=%s",
+                        shop_id,
+                        cabinet_filter,
+                        type(error).__name__,
+                    )
+                    break
     _LOSS_REPORT_STATUS[cache_key] = scan_status
 
     rows = list(merged.values())
@@ -38754,30 +38770,27 @@ async def _load_all_time_loss_rows(
     )
     logging.info(
         "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
-        "missing_available=%s defected_available=%s truncated_filters=%s "
-        "unavailable_filters=%s force_refresh=%s",
+        "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
+        "missing_source=%s defected_available=%s truncated_filters=%s "
+        "unavailable_filters=%s cabinet_error=%s force_refresh=%s",
         shop_id,
         ",".join(filters),
         len(rows),
         int(scan_status["sku_rows_scanned"]),
+        int(scan_status["cabinet_sku_rows_scanned"]),
+        bool(scan_status["missing_field_present"]),
         bool(scan_status["missing_data_available"]),
+        str(scan_status["missing_source"]),
         bool(scan_status["defected_data_available"]),
         ",".join(scan_status["truncated_filters"]) or "none",
         ",".join(unavailable_filters) or "none",
+        str(scan_status["cabinet_fallback_error"] or "none"),
         force_refresh,
     )
-    # A complete scan whose official counters are present is safe to cache
-    # even when every value is zero. This avoids repeating up to 150 Product
-    # API requests every watcher cycle for a shop with no current losses.
-    # Partial positive results remain cacheable as before, while an empty
-    # partial/unavailable response is always rechecked.
-    complete_zero_scan = bool(
-        not unavailable_filters
-        and not scan_status["truncated_filters"]
-        and scan_status["missing_data_available"]
-        and scan_status["defected_data_available"]
-    )
-    if not unavailable_filters and (rows or complete_zero_scan):
+    # quantityMissing=0 is not cacheable proof of no losses because Uzum marks
+    # that field as deprecated. Positive rows remain cacheable, while an empty
+    # result is rechecked instead of becoming a long-lived false negative.
+    if not unavailable_filters and rows:
         import copy
         _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
@@ -38883,7 +38896,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.04-premium-r43-auto-access-review-losses"
+PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r44-loss-cabinet-fallback"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39855,8 +39868,9 @@ async def main() -> None:
         REVIEW_AUTO_REPLY_ENABLED,
     )
     logging.info(
-        "LOSS_MONITOR_R43_LOADED: new_loss_alerts=True report_pages=%s "
-        "request_budget=%s deprecated_field_guard=True",
+        "LOSS_MONITOR_R44_LOADED: manager_cabinet_fallback=True "
+        "zero_missing_is_not_authoritative=True report_pages=%s "
+        "request_budget=%s",
         LOSS_REPORT_MAX_PAGES,
         LOSS_REPORT_MAX_REQUESTS,
     )
