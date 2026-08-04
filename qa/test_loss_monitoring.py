@@ -3,13 +3,14 @@ from __future__ import annotations
 import unittest
 
 from loss_monitoring import (
+    missing_quantity_is_reportable,
     observe_loss_quantities,
     preserve_unavailable_quantities,
 )
 
 
 class LossMonitoringTests(unittest.TestCase):
-    def test_official_zero_is_available_data(self) -> None:
+    def test_deprecated_zero_is_observed_but_not_reportable(self) -> None:
         observed = observe_loss_quantities(
             {"quantityMissing": 0, "quantityDefected": 2}
         )
@@ -17,6 +18,11 @@ class LossMonitoringTests(unittest.TestCase):
         self.assertTrue(observed.defected_available)
         self.assertEqual(observed.missing, 0)
         self.assertEqual(observed.defected, 2)
+        self.assertFalse(missing_quantity_is_reportable(observed))
+
+    def test_positive_deprecated_value_remains_reportable(self) -> None:
+        observed = observe_loss_quantities({"quantityMissing": 3})
+        self.assertTrue(missing_quantity_is_reportable(observed))
 
     def test_compatibility_aliases_are_supported(self) -> None:
         observed = observe_loss_quantities(
