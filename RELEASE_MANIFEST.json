@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.04-premium-r43-auto-access-review-losses",
-  "built_at": "2026-08-04T04:49:16+05:00",
-  "source_revision": "tree-sha256:29d1f13cc0d25ab9887170944291798dd3350b259da3cb33b378f6863c1259f1",
+  "release_version": "2026.08.05-premium-r44-loss-cabinet-fallback",
+  "built_at": "2026-08-05T02:43:28+05:00",
+  "source_revision": "tree-sha256:86ae15a75201873d571e8b3ddd0fbfa713141f4c1c06fa51615ae80d1146fc4e",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 158,
+    "unit_regression_integration_tests": 160,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -30,7 +30,8 @@
     "configuration_guard": "passed",
     "release_context_guard": "passed",
     "pyright_errors": 0,
-    "pip_check": "passed"
+    "pip_check": "passed",
+    "manager_cabinet_loss_fallback": "passed"
   },
   "safety_defaults": {
     "fbo_live_booking": false,
