@@ -181,6 +181,42 @@ class CabinetClientTests(unittest.TestCase):
         )
         self.assertEqual(matches, [])
 
+    def test_loss_products_use_current_cabinet_endpoint(self) -> None:
+        response = {
+            "payload": {
+                "productList": [
+                    {
+                        "productId": 10,
+                        "skuList": [{"skuId": 20, "quantityMissing": 3}],
+                    }
+                ],
+                "totalProductsAmount": 1,
+            }
+        }
+        client = CaptureClient(response)
+        result = asyncio.run(
+            client.get_loss_products_page(
+                41000,
+                page=0,
+                product_filter="ARCHIVE",
+            )
+        )
+        self.assertEqual(result, response["payload"])
+        self.assertEqual(len(client.calls), 1)
+        method, path, payload = client.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIsNone(payload)
+        self.assertTrue(
+            path.startswith(
+                "/seller/shop/41000/product/getProducts?"
+            )
+        )
+        self.assertIn("page=0", path)
+        self.assertIn("size=100", path)
+        self.assertIn("filter=ARCHIVED", path)
+        self.assertIn("sortBy=id", path)
+        self.assertIn("order=descending", path)
+
     def test_get_slots_uses_current_batch_endpoint_and_exact_values(self) -> None:
         response = {
             "payload": {

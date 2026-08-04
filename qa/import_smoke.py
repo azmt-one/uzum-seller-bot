@@ -108,7 +108,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.04-premium-r43-auto-access-review-losses"
+    == "2026.08.05-premium-r44-loss-cabinet-fallback"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -814,9 +814,10 @@ assert unavailable_status["missing_data_available"] is False
 assert unavailable_status["defected_data_available"] is True
 
 complete_zero_calls = []
+cabinet_loss_calls = []
 
 
-async def _loss_products_with_complete_zeroes(
+async def _loss_products_with_deprecated_zeroes(
     client,
     shop_id,
     *,
@@ -836,26 +837,123 @@ async def _loss_products_with_complete_zeroes(
     }]
 
 
+async def _cabinet_products_with_archived_loss(
+    cabinet,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    cabinet_loss_calls.append(product_filter)
+    missing = 3 if product_filter == "ARCHIVED" else 0
+    return [{
+        "productId": 571,
+        "title": "QA cabinet loss product",
+        "skuList": [{
+            "skuId": 572,
+            "quantityMissing": missing,
+            "quantityDefected": 0,
+        }],
+    }]
+
+
+original_get_fbo_cabinet_client = main.get_fbo_cabinet_client
+original_load_cabinet_loss_products = main.load_cabinet_loss_products
 main._LOSS_REPORT_CACHE.clear()
 main._LOSS_REPORT_STATUS.clear()
-main.load_products = _loss_products_with_complete_zeroes
+main.load_products = _loss_products_with_deprecated_zeroes
+main.get_fbo_cabinet_client = lambda: object()
+main.load_cabinet_loss_products = _cabinet_products_with_archived_loss
 try:
     zero_client = main.UzumClient("loss-zero-token")
-    zero_rows, _ = asyncio.run(
+    fallback_rows, unavailable = asyncio.run(
         main._load_all_time_loss_rows(
             zero_client,
             9905,
             force_refresh=True,
         )
     )
-    cached_zero_rows, _ = asyncio.run(
+    cached_fallback_rows, _ = asyncio.run(
         main._load_all_time_loss_rows(zero_client, 9905)
+    )
+    fallback_status = main._loss_report_scan_status(zero_client, 9905)
+finally:
+    main.load_products = original_load_products
+    main.get_fbo_cabinet_client = original_get_fbo_cabinet_client
+    main.load_cabinet_loss_products = original_load_cabinet_loss_products
+assert unavailable == []
+assert complete_zero_calls == list(main.LOSS_REPORT_FILTERS)
+assert cabinet_loss_calls == ["ALL", "ARCHIVED"]
+assert len(fallback_rows) == 1
+assert fallback_rows[0]["missing"] == 3
+assert fallback_rows[0]["missing_source"] == "manager_cabinet"
+assert cached_fallback_rows == fallback_rows
+assert fallback_status["missing_data_available"] is True
+assert fallback_status["missing_source"] == "manager_cabinet"
+
+
+untrusted_zero_calls = []
+
+
+async def _loss_products_with_untrusted_zeroes(
+    client,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    untrusted_zero_calls.append(product_filter)
+    return [{
+        "productId": 581,
+        "title": "QA untrusted zero product",
+        "skuList": [{
+            "skuId": 582,
+            "quantityMissing": 0,
+            "quantityDefected": 0,
+        }],
+    }]
+
+
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_with_untrusted_zeroes
+main.get_fbo_cabinet_client = lambda: None
+try:
+    untrusted_client = main.UzumClient("loss-untrusted-zero-token")
+    untrusted_rows, _ = asyncio.run(
+        main._load_all_time_loss_rows(
+            untrusted_client,
+            9906,
+            force_refresh=True,
+        )
+    )
+    repeated_untrusted_rows, _ = asyncio.run(
+        main._load_all_time_loss_rows(untrusted_client, 9906)
+    )
+    untrusted_status = main._loss_report_scan_status(
+        untrusted_client,
+        9906,
     )
 finally:
     main.load_products = original_load_products
-assert zero_rows == []
-assert cached_zero_rows == []
-assert complete_zero_calls == list(main.LOSS_REPORT_FILTERS)
+    main.get_fbo_cabinet_client = original_get_fbo_cabinet_client
+assert untrusted_rows == []
+assert repeated_untrusted_rows == []
+assert untrusted_zero_calls == list(main.LOSS_REPORT_FILTERS) * 2
+assert untrusted_status["missing_field_present"] is True
+assert untrusted_status["missing_data_available"] is False
+untrusted_text = main._empty_loss_report_text(
+    kind="loss",
+    shop_id=9906,
+    lang="ru",
+    status=untrusted_status,
+    unavailable_filters=[],
+)
+assert "не подтверждает отсутствие потерь" in untrusted_text
+assert "потерь нет" not in untrusted_text.lower()
+
 
 loss_watch_user = 43991
 loss_watch_shop = 9904

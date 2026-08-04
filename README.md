@@ -1,4 +1,4 @@
-# Seller.pro.uz r43
+# Seller.pro.uz r44
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -20,6 +20,17 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r44 reliable lost-goods source
+
+- a deprecated `quantityMissing = 0` value no longer proves that a shop has no
+  lost goods and is never cached as an authoritative zero;
+- when Seller OpenAPI has no positive loss counters, the bot checks the same
+  read-only product endpoint used by the authenticated seller cabinet;
+- active and archived cabinet products are scanned and merged by SKU without
+  double counting;
+- if neither source provides a positive counter, the bot preserves the last
+  confirmed snapshot and clearly reports that current loss data is unavailable.
 
 ## r43 automatic access and local contextual review replies
 
