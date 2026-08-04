@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import unittest
+from datetime import timedelta
 from typing import Any
+from unittest.mock import patch
 
 import main
 from uzum_cabinet import CabinetApiError
@@ -73,6 +75,7 @@ class ReviewFlowTests(unittest.TestCase):
             connection.execute("DELETE FROM cabinet_review_scopes")
             connection.execute("DELETE FROM review_reply_preferences")
             connection.execute("DELETE FROM review_reply_templates")
+            connection.execute("DELETE FROM review_auto_reply_claims")
             connection.commit()
         self.telegram_id = 790001
         self.shop_id = 5937
@@ -81,6 +84,12 @@ class ReviewFlowTests(unittest.TestCase):
             self.shop_id,
             main.CONNECTION_MODE_MANAGER,
             verified_by=self.telegram_id,
+        )
+        main.ensure_product_settings(self.telegram_id)
+        main.update_product_setting(
+            self.telegram_id,
+            "notify_reviews",
+            1,
         )
         self.original_bot = main.bot
         self.original_groups = main.connected_watch_groups
@@ -227,6 +236,282 @@ class ReviewFlowTests(unittest.TestCase):
 
         asyncio.run(main.check_new_reviews_once())
         self.assertEqual(len(self.fake_bot.messages), 1)
+
+    def test_new_uzbek_review_is_auto_replied_once_without_confirmation(self) -> None:
+        snapshots = [
+            [_review("old-auto", "Старый отзыв")],
+            [
+                {
+                    **_review(
+                        "new-auto-uz",
+                        "O‘lchami mos, ishlatish juda qulay ekan",
+                    ),
+                    "productTitle": "Homiladorlar uchun bandaj",
+                },
+                _review("old-auto", "Старый отзыв"),
+            ],
+            [
+                {
+                    **_review(
+                        "new-auto-uz",
+                        "O‘lchami mos, ishlatish juda qulay ekan",
+                    ),
+                    "productTitle": "Homiladorlar uchun bandaj",
+                },
+                _review("old-auto", "Старый отзыв"),
+            ],
+        ]
+
+        async def loader(*args: Any, **kwargs: Any):
+            return snapshots.pop(0), "/seller/product-reviews", None, "42"
+
+        cabinet = FakeReplyCabinet()
+        main._FBO_CABINET_CLIENT = cabinet
+        main.get_fbo_cabinet_client = lambda: cabinet
+        main.get_reviews_from_cabinet = loader
+        main.update_product_setting(
+            self.telegram_id,
+            "notify_reviews",
+            0,
+        )
+        main._set_review_auto_reply(
+            self.telegram_id,
+            self.shop_id,
+            True,
+        )
+
+        with patch.object(main, "REVIEW_AUTO_REPLY_ENABLED", True):
+            asyncio.run(main.check_new_reviews_once())
+            self.assertEqual(cabinet.calls, [])
+
+            asyncio.run(main.check_new_reviews_once())
+            self.assertEqual(len(cabinet.calls), 1)
+            self.assertEqual(
+                cabinet.calls[0][1],
+                "/seller/product-reviews/reply/create",
+            )
+            self.assertEqual(cabinet.calls[0][2][0]["reviewId"], "new-auto-uz")
+            self.assertIn("O‘lcham", cabinet.calls[0][2][0]["content"])
+
+            asyncio.run(main.check_new_reviews_once())
+            self.assertEqual(len(cabinet.calls), 1)
+
+        stored = main._cabinet_review_record_by_external_id(
+            self.telegram_id,
+            self.shop_id,
+            "new-auto-uz",
+        )
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored["reply_status"], "sent")
+        self.assertEqual(stored["draft_source"], "local_rules")
+        self.assertEqual(self.fake_bot.messages, [])
+
+    def test_auto_reply_covers_positive_negative_mixed_and_empty_reviews(
+        self,
+    ) -> None:
+        reviews = [
+            _review("all-5-positive", "Отличный товар, всё понравилось"),
+            {**_review("all-1-empty", ""), "rating": 1},
+            {
+                **_review(
+                    "all-5-mixed",
+                    "Размер подошёл, но застёжка постоянно раскрывается",
+                ),
+                "rating": 5,
+            },
+            {
+                **_review(
+                    "all-3-uz",
+                    "Komplektda bitta qism yetishmaydi",
+                ),
+                "rating": 3,
+            },
+        ]
+        records = [
+            main._upsert_cabinet_review_record(
+                self.telegram_id,
+                self.shop_id,
+                review,
+                seller_id="42",
+                source_path="/seller/product-reviews",
+                mark_seen=False,
+            )[0]
+            for review in reviews
+        ]
+        cabinet = FakeReplyCabinet()
+        main._FBO_CABINET_CLIENT = cabinet
+        main.get_fbo_cabinet_client = lambda: cabinet
+        main._set_review_auto_reply(self.telegram_id, self.shop_id, True)
+
+        with patch.object(main, "REVIEW_AUTO_REPLY_ENABLED", True):
+            results = [
+                asyncio.run(main._auto_publish_cabinet_review_reply(record))
+                for record in records
+            ]
+
+        self.assertEqual([result["status"] for result in results], ["sent"] * 4)
+        answers = {
+            call[2][0]["reviewId"]: call[2][0]["content"]
+            for call in cabinet.calls
+        }
+        self.assertIn("высокую оценку", answers["all-5-positive"])
+        self.assertIn("Нам жаль", answers["all-1-empty"])
+        self.assertIn("качество", answers["all-5-mixed"].lower())
+        self.assertIn("to‘plamda", answers["all-3-uz"].lower())
+
+    def test_auto_reply_switch_off_leaves_manual_reply_available(self) -> None:
+        record, _ = main._upsert_cabinet_review_record(
+            self.telegram_id,
+            self.shop_id,
+            _review("manual-after-off", "Хочу ответ продавца"),
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=False,
+        )
+        cabinet = FakeReplyCabinet()
+        main._FBO_CABINET_CLIENT = cabinet
+        main.get_fbo_cabinet_client = lambda: cabinet
+        main._set_review_auto_reply(self.telegram_id, self.shop_id, False)
+
+        with patch.object(main, "REVIEW_AUTO_REPLY_ENABLED", True):
+            result = asyncio.run(main._auto_publish_cabinet_review_reply(record))
+        self.assertEqual(result["status"], "disabled")
+        self.assertEqual(cabinet.calls, [])
+
+        outcome, error, _ = asyncio.run(
+            main._send_cabinet_review_reply(record, "Спасибо за ваш отзыв.")
+        )
+        self.assertEqual((outcome, error), ("sent", None))
+        self.assertEqual(len(cabinet.calls), 1)
+
+    def test_auto_reply_claim_is_shop_wide_across_telegram_users(self) -> None:
+        review = _review("shared-review", "Качество отличное")
+        first, _ = main._upsert_cabinet_review_record(
+            self.telegram_id,
+            self.shop_id,
+            review,
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=False,
+        )
+        second, _ = main._upsert_cabinet_review_record(
+            self.telegram_id + 1,
+            self.shop_id,
+            review,
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=False,
+        )
+
+        status, _ = main._review_auto_reply_claim(first)
+        self.assertEqual(status, "claimed")
+        main._update_review_auto_reply_claim(
+            first,
+            status="sent",
+            reply_text="Спасибо, что отметили качество товара.",
+            reply_language="ru",
+            source="local_rules",
+            completed=True,
+        )
+        other_status, claim = main._review_auto_reply_claim(second)
+        self.assertEqual(other_status, "existing")
+        synced = main._sync_existing_review_auto_reply_claim(second, claim or {})
+        self.assertEqual(synced["status"], "sent")
+        second_latest = main._cabinet_review_record(int(second["id"]))
+        self.assertEqual(second_latest["reply_status"], "sent")
+
+    def test_stale_processing_claim_is_safely_recovered(self) -> None:
+        record, _ = main._upsert_cabinet_review_record(
+            self.telegram_id,
+            self.shop_id,
+            _review("stale-processing", "Хороший товар"),
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=False,
+        )
+        status, _ = main._review_auto_reply_claim(record)
+        self.assertEqual(status, "claimed")
+        with main.db.connect() as connection:
+            connection.execute(
+                """
+                UPDATE review_auto_reply_claims
+                SET claimed_at = ?
+                WHERE shop_id = ? AND review_key = ?
+                """,
+                (
+                    main._dt_to_db(main._utc_now() - timedelta(hours=1)),
+                    self.shop_id,
+                    record["review_key"],
+                ),
+            )
+            connection.commit()
+
+        recovered, _ = main._review_auto_reply_claim(record)
+
+        self.assertEqual(recovered, "claimed")
+        latest = main._cabinet_review_record(int(record["id"]))
+        self.assertEqual(int(latest["auto_reply_attempts"]), 2)
+        with main.db.connect() as connection:
+            claim_count = connection.execute(
+                """
+                SELECT COUNT(*) FROM review_auto_reply_claims
+                WHERE shop_id = ? AND review_key = ?
+                """,
+                (self.shop_id, record["review_key"]),
+            ).fetchone()[0]
+        self.assertEqual(claim_count, 1)
+
+    def test_stale_publishing_claim_is_checked_without_resend(self) -> None:
+        record, _ = main._upsert_cabinet_review_record(
+            self.telegram_id,
+            self.shop_id,
+            _review("stale-publishing", "Хороший товар"),
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=False,
+        )
+        main._set_review_auto_reply(self.telegram_id, self.shop_id, True)
+        status, _ = main._review_auto_reply_claim(record)
+        self.assertEqual(status, "claimed")
+        main._update_review_auto_reply_claim(
+            record,
+            status="publishing",
+            reply_text="Спасибо за отзыв о товаре.",
+            reply_language="ru",
+            source="local_rules",
+        )
+        with main.db.connect() as connection:
+            connection.execute(
+                """
+                UPDATE review_auto_reply_claims
+                SET claimed_at = ?
+                WHERE shop_id = ? AND review_key = ?
+                """,
+                (
+                    main._dt_to_db(main._utc_now() - timedelta(hours=1)),
+                    self.shop_id,
+                    record["review_key"],
+                ),
+            )
+            connection.commit()
+
+        cabinet = FakeReplyCabinet()
+        main._FBO_CABINET_CLIENT = cabinet
+        main.get_fbo_cabinet_client = lambda: cabinet
+
+        async def invisible(_shop_id: int, _review_id: str) -> bool:
+            return False
+
+        main._cabinet_review_answer_visible = invisible
+        with patch.object(main, "REVIEW_AUTO_REPLY_ENABLED", True):
+            result = asyncio.run(
+                main._auto_publish_cabinet_review_reply(record)
+            )
+
+        self.assertEqual(result["status"], "verification_required")
+        self.assertEqual(cabinet.calls, [])
+        latest = main._cabinet_review_record(int(record["id"]))
+        self.assertEqual(latest["reply_status"], "verification_required")
 
     def test_ambiguous_reply_is_not_retried(self) -> None:
         record, _ = main._upsert_cabinet_review_record(
@@ -435,7 +720,7 @@ class ReviewFlowTests(unittest.TestCase):
         ]
         callbacks = [str(button.callback_data) for button in buttons]
 
-        self.assertLessEqual(len(buttons), 6)
+        self.assertLessEqual(len(buttons), 7)
         self.assertFalse(any(value.startswith("review:open:") for value in callbacks))
         self.assertIn("review:queue:pending", callbacks)
         self.assertIn("review:queue:critical", callbacks)
@@ -446,6 +731,18 @@ class ReviewFlowTests(unittest.TestCase):
             if button.callback_data == "review:queue:pending"
         )
         self.assertIn("9", pending_button.text)
+        with patch.object(main, "REVIEW_AUTO_REPLY_ENABLED", True):
+            off_markup = main._reviews_menu_markup(self.telegram_id, stored)
+            self.assertIn(
+                "🤖 Включить автоответы",
+                [button.text for row in off_markup.inline_keyboard for button in row],
+            )
+            main._set_review_auto_reply(self.telegram_id, self.shop_id, True)
+            on_markup = main._reviews_menu_markup(self.telegram_id, stored)
+            self.assertIn(
+                "✍️ Отключить и отвечать самому",
+                [button.text for row in on_markup.inline_keyboard for button in row],
+            )
 
 
 if __name__ == "__main__":

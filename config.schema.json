@@ -402,32 +402,32 @@
       "x-value-type": "integer-string"
     },
     "LOSS_DEFECT_CHECK_INTERVAL_SECONDS": {
-      "default": "900",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "1800",
+      "description": "Interval between checks for new loss and defect counter increases.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOSS_REPORT_CACHE_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "Cache lifetime for manual loss reports; background loss checks always request fresh data.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOSS_REPORT_FILTERS": {
       "default": "ALL,ARCHIVE,DEFECTED",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "Product API filters scanned for cumulative loss and defect counters.",
       "type": "string",
       "x-value-type": "string"
     },
     "LOSS_REPORT_MAX_PAGES": {
       "default": "50",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "Maximum Product API pages checked for each loss-report filter.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOSS_REPORT_MAX_REQUESTS": {
-      "default": "40",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "150",
+      "description": "Total Product API request budget shared by ALL, ARCHIVE and DEFECTED scans.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -605,6 +605,22 @@
       "description": "Expected SHA-256 of the installed release artifact.",
       "type": "string",
       "x-value-type": "string"
+    },
+    "REVIEW_AUTO_REPLY_ENABLED": {
+      "default": "0",
+      "description": "Global safety switch for per-shop automatic review replies.",
+      "enum": [
+        "0",
+        "1"
+      ],
+      "type": "string",
+      "x-value-type": "boolean-string"
+    },
+    "REVIEW_AUTO_REPLY_MAX_PER_CYCLE": {
+      "default": "10",
+      "description": "Maximum automatic review writes per shop/user watcher cycle.",
+      "type": "string",
+      "x-value-type": "integer-string"
     },
     "REVIEW_CHECK_INTERVAL_SECONDS": {
       "default": "600",

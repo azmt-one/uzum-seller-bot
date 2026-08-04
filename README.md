@@ -1,4 +1,4 @@
-# Seller.pro.uz r41
+# Seller.pro.uz r43
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -20,6 +20,35 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
+
+## r43 automatic access and local contextual review replies
+
+- a full `API + manager` connection is approved automatically only after the
+  personal Seller API key and the isolated service-manager session both see
+  the same Shop ID;
+- opted-in shops can publish review replies without per-review confirmation;
+- each reply is generated from the review meaning, rating and product, in the
+  buyer's Russian or Uzbek language;
+- review text is processed locally and is never sent to an external AI
+  service;
+- recent replies are compared for near-duplicates instead of checking only an
+  exact text match;
+- unsafe promises, contact details and non-contextual output are rejected;
+- one durable shop-wide claim prevents duplicate replies when the same shop is
+  connected to more than one Telegram account;
+- the first scan is always a baseline, so existing reviews are not mass-answered.
+
+## r43 new-loss alerts and reliable loss reports
+
+- the first complete loss scan is a quiet baseline; later increases generate
+  one RU/UZ notification with the shop, SKU, delta and cumulative quantity;
+- loss counters remain durable when Uzum temporarily omits a quantity field,
+  preventing false resets and duplicate alerts;
+- manual reports scan active, archived and defected product filters up to the
+  configured page limit instead of stopping after roughly 1,300 cards;
+- an absent deprecated `quantityMissing` field is reported as unavailable data,
+  never as proof that the seller has no losses;
+- the Excel register is generated only from counters actually returned by Uzum.
 
 ## r41 FBS order wording
 
@@ -101,8 +130,9 @@ as compatibility shortcuts and for operational administration.
 - Uzum requests share connection pools and a fair per-token priority
   scheduler with `Retry-After` handling;
 - roles are separated into owner, security, billing, operations and support;
-- critical payment and manager-access actions require a second one-time
-  confirmation and are written to an audit log;
+- critical payment actions require a second one-time confirmation; automatic
+  manager connections and automatic review publications are written to an
+  audit log;
 - API tokens support a `NEW,OLD` rotation key ring and are never included in
   web payloads;
 - Excel exports neutralize formula injection;
@@ -120,7 +150,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R42.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R43.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

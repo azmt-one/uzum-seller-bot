@@ -61,6 +61,265 @@ def _last_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
 
 
 class R34HardeningTests(unittest.TestCase):
+    def test_full_manager_connection_auto_approves_after_both_checks(self) -> None:
+        telegram_id = 934001
+        shop_id = 934101
+        calls: list[tuple[str, int, int | None]] = []
+        answers: list[str] = []
+        admin_notices: list[dict[str, object]] = []
+
+        class FakeUser:
+            id = telegram_id
+            username = "auto-manager-test"
+            first_name = "Auto"
+
+        class FakeMessage:
+            from_user = FakeUser()
+
+        async def verify_openapi(_client: object, checked_shop_id: int) -> None:
+            calls.append(("openapi", int(checked_shop_id), None))
+
+        async def cabinet_visible(checked_shop_id: int) -> dict[str, object]:
+            calls.append(("manager", int(checked_shop_id), None))
+            return {"id": int(checked_shop_id), "title": "Auto shop"}
+
+        async def finalize(
+            checked_telegram_id: int,
+            checked_shop_id: int,
+            *,
+            verified_by: int,
+        ) -> dict[str, object]:
+            calls.append(
+                (
+                    "finalize",
+                    int(checked_shop_id),
+                    int(verified_by),
+                )
+            )
+            self.assertEqual(int(checked_telegram_id), telegram_id)
+            return {
+                "demo": {"status": "paid", "started": False},
+                "base_access": "personal_api_plus_manager",
+            }
+
+        async def answer(_message: object, text: str, **_kwargs: object) -> None:
+            answers.append(str(text))
+
+        async def notify_admins(
+            checked_telegram_id: int,
+            **kwargs: object,
+        ) -> None:
+            admin_notices.append(
+                {"telegram_id": int(checked_telegram_id), **kwargs}
+            )
+
+        with (
+            patch.object(main, "STAFF_CONNECT_ENABLED", True),
+            patch.object(main, "FBO_SERVICE_PHONE", "+998919977717"),
+            patch.object(main, "upsert_from_message", return_value=telegram_id),
+            patch.object(main, "get_user_language", return_value="ru"),
+            patch.object(main, "get_fbo_cabinet_client", return_value=object()),
+            patch.object(main, "subscription_access_level", return_value="paid"),
+            patch.object(main, "_saved_user_token", return_value="personal-token"),
+            patch.object(main, "UzumClient", return_value=object()),
+            patch.object(main, "_verify_openapi_shop_access", verify_openapi),
+            patch.object(main, "_cabinet_shop_visible", cabinet_visible),
+            patch.object(main, "finalize_manager_connection", finalize),
+            patch.object(main, "answer_message", answer),
+            patch.object(main, "menu_for_message", return_value=None),
+            patch.object(
+                main,
+                "notify_admins_connection_success",
+                notify_admins,
+            ),
+        ):
+            asyncio.run(
+                main.connect_shop_by_staff(
+                    FakeMessage(),
+                    str(shop_id),
+                )
+            )
+
+        approved = [
+            row
+            for row in main.list_manager_connection_requests("approved", 200)
+            if int(row["telegram_id"]) == telegram_id
+            and int(row["shop_id"]) == shop_id
+        ]
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(int(approved[0]["reviewed_by"]), 0)
+        self.assertEqual(
+            calls,
+            [
+                ("openapi", shop_id, None),
+                ("manager", shop_id, None),
+                ("finalize", shop_id, 0),
+            ],
+        )
+        self.assertTrue(
+            any("подтверждено автоматически" in text for text in answers)
+        )
+        self.assertEqual(len(admin_notices), 1)
+        self.assertEqual(admin_notices[0]["telegram_id"], telegram_id)
+        self.assertEqual(
+            admin_notices[0]["connection_kind"],
+            "manager_connected",
+        )
+        self.assertEqual(admin_notices[0]["default_shop_id"], shop_id)
+
+    def test_verified_api_connection_notifies_admins(self) -> None:
+        telegram_id = 934002
+        shop_id = 934102
+        notices: list[dict[str, object]] = []
+        answers: list[str] = []
+        events: list[str] = []
+        saved = {"connected": False}
+
+        class FakeUser:
+            id = telegram_id
+            username = "api-client"
+            first_name = "API Client"
+
+        class FakeMessage:
+            from_user = FakeUser()
+
+            async def delete(self) -> None:
+                events.append("deleted")
+
+        class FakeState:
+            async def get_data(self) -> dict[str, str]:
+                return {"connection_target": "api"}
+
+            async def clear(self) -> None:
+                return None
+
+        class FakeClient:
+            async def get_shops(self) -> list[dict[str, object]]:
+                return [{"id": shop_id, "title": "Verified API shop"}]
+
+        async def notify_admins(
+            checked_telegram_id: int,
+            **kwargs: object,
+        ) -> None:
+            events.append("notified")
+            notices.append({"telegram_id": checked_telegram_id, **kwargs})
+
+        async def answer(_message: object, text: str, **_kwargs: object) -> None:
+            answers.append(str(text))
+
+        def save_connection(
+            checked_telegram_id: int,
+            _encrypted: str,
+            _shops: list[dict[str, object]],
+        ) -> int:
+            self.assertEqual(checked_telegram_id, telegram_id)
+            saved["connected"] = True
+            return shop_id
+
+        with (
+            patch.object(main, "upsert_from_message", return_value=telegram_id),
+            patch.object(main, "UzumClient", return_value=FakeClient()),
+            patch.object(
+                main.db,
+                "has_uzum_connection",
+                side_effect=lambda _telegram_id: saved["connected"],
+                create=True,
+            ),
+            patch.object(
+                main.db,
+                "save_connection",
+                side_effect=save_connection,
+                create=True,
+            ),
+            patch.object(main, "get_user_language", return_value="ru"),
+            patch.object(main, "activate_demo_after_connection", return_value={
+                "status": "paid",
+                "started": False,
+            }),
+            patch.object(main, "_clear_verified_uzum_access"),
+            patch.object(main, "track_product_event"),
+            patch.object(main, "notify_admins_connection_success", notify_admins),
+            patch.object(main, "answer_message", answer),
+            patch.object(main, "menu_for_message", return_value=None),
+        ):
+            asyncio.run(
+                main.connect_token(
+                    FakeMessage(),
+                    "verified-api-token-longer-than-twenty",
+                    FakeState(),
+                )
+            )
+
+        self.assertTrue(saved["connected"])
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0]["telegram_id"], telegram_id)
+        self.assertEqual(notices[0]["connection_kind"], "api_connected")
+        self.assertEqual(notices[0]["default_shop_id"], shop_id)
+        self.assertFalse(bool(notices[0]["full_flow"]))
+        self.assertEqual(events, ["deleted", "notified"])
+        self.assertTrue(any("Магазин подключён" in text for text in answers))
+
+    def test_connection_notice_contains_client_shop_and_no_secrets(self) -> None:
+        telegram_id = 934003
+        delivered: list[tuple[int, str, str]] = []
+
+        async def deliver(
+            admin_id: int,
+            text: str,
+            *,
+            event_key: str,
+            **_kwargs: object,
+        ) -> bool:
+            delivered.append((admin_id, text, event_key))
+            return True
+
+        with (
+            patch.object(main, "all_admin_ids", return_value={700001, 700002}),
+            patch.object(
+                main.db,
+                "get_user",
+                return_value={
+                    "username": "seller_test",
+                    "first_name": "Seller <Test>",
+                },
+                create=True,
+            ),
+            patch.object(
+                main,
+                "has_admin_permission",
+                side_effect=lambda admin_id, permission: (
+                    admin_id == 700001 and permission == "connections.view"
+                ),
+            ),
+            patch.object(main, "subscription_access_level", return_value="trial"),
+            patch.object(main, "ensure_subscription", return_value={
+                "trial_until": "2026-08-07T12:00:00+00:00",
+            }),
+            patch.object(main, "get_user_language", return_value="uz"),
+            patch.object(main, "send_critical_client_message", deliver),
+        ):
+            asyncio.run(
+                main.notify_admins_connection_success(
+                    telegram_id,
+                    connection_kind="manager_connected",
+                    shops=[{"id": 55123, "title": "Mama & Baby"}],
+                    default_shop_id=55123,
+                    event_key="connection:manager:77",
+                )
+            )
+
+        self.assertEqual(len(delivered), 1)
+        admin_id, text, event_key = delivered[0]
+        self.assertEqual(admin_id, 700001)
+        self.assertEqual(event_key, "admin:connection:manager:77")
+        self.assertIn("Seller &lt;Test&gt;", text)
+        self.assertIn("@seller_test", text)
+        self.assertIn("Mama &amp; Baby", text)
+        self.assertIn("<code>55123</code>", text)
+        self.assertIn("Язык клиента: <b>UZ</b>", text)
+        self.assertNotIn("API-ключ:", text)
+        self.assertNotIn("token", text.lower())
+
     def test_private_report_paths_never_collide_under_parallel_load(self) -> None:
         paths: list[str] = []
         modes: list[int] = []
@@ -579,6 +838,65 @@ print("ok")
         self.assertIn("body_ru", create)
         self.assertIn("body_uz", create)
         self.assertIn('target_language == "uz"', process)
+
+    def test_api_broadcast_cta_reuses_existing_connection_flow(self) -> None:
+        helper = ast.get_source_segment(
+            MAIN_SOURCE,
+            _last_function("_broadcast_api_button_markup"),
+        ) or ""
+        process = ast.get_source_segment(
+            MAIN_SOURCE,
+            _last_function("_process_broadcast_campaign"),
+        ) or ""
+
+        self.assertIn('callback_data="conn:api"', helper)
+        self.assertIn("🔗 Подключить API", helper)
+        self.assertIn("🔗 API’ni ulash", helper)
+        self.assertIn("_broadcast_body_for_delivery", process)
+        self.assertIn("action_markup", process)
+
+        ru_markup = main._broadcast_api_button_markup(
+            "ru",
+            "Текст рассылки\n\n🔗 Подключить API",
+        )
+        self.assertIsNotNone(ru_markup)
+        ru_button = ru_markup.inline_keyboard[0][0]
+        self.assertEqual(ru_button.callback_data, "conn:api")
+        self.assertEqual(ru_button.text, "🔗 Подключить API")
+        self.assertNotIn(
+            "🔗 Подключить API",
+            main._broadcast_body_for_delivery("Текст\n🔗 Подключить API"),
+        )
+
+        uz_markup = main._broadcast_api_button_markup(
+            "uz",
+            "Eslatma\n\n🔗 API’ni ulash",
+        )
+        self.assertIsNotNone(uz_markup)
+        uz_button = uz_markup.inline_keyboard[0][0]
+        self.assertEqual(uz_button.callback_data, "conn:api")
+        self.assertEqual(uz_button.text, "🔗 API’ni ulash")
+        self.assertIsNotNone(
+            main._broadcast_api_button_markup("uz", "🔗 APIʼni ulash")
+        )
+        self.assertIsNone(
+            main._broadcast_api_button_markup(
+                "ru",
+                "Нажмите 🔗 Подключить API, чтобы продолжить",
+            )
+        )
+        self.assertIsNone(main._broadcast_api_button_markup("ru", "Обычная рассылка"))
+
+        with patch.object(main, "_broadcast_candidates", return_value=[]):
+            preview = main._broadcast_preview_text(
+                {
+                    "body_ru": "Текст\n🔗 Подключить API",
+                    "body_uz": "Matn\n🔗 API’ni ulash",
+                    "audience": "all",
+                    "language": "all",
+                }
+            )
+        self.assertIn("Кнопка подключения API: RU ✅ · UZ ✅", preview)
 
     def test_top_level_definitions_are_not_shadowed(self) -> None:
         tree = ast.parse(MAIN_SOURCE)

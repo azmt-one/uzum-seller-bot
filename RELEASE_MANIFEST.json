@@ -1,21 +1,22 @@
 {
   "schema_version": 1,
-  "release_version": "2026.07.30-premium-r42-earlier-slot-intercept",
-  "built_at": "2026-07-30T14:12:28+05:00",
-  "source_revision": "tree-sha256:34e7d7a3cd8cfdfb20b8281bbb42edbebb208f45bf121e8d97be92d5ed6a2c10",
+  "release_version": "2026.08.04-premium-r43-auto-access-review-losses",
+  "built_at": "2026-08-04T04:49:16+05:00",
+  "source_revision": "tree-sha256:29d1f13cc0d25ab9887170944291798dd3350b259da3cb33b378f6863c1259f1",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
-  "requirements_lock_sha256": "23c9931dfbf812dc53bd650d7f25bda867fd0a5c66823f310740e053de113d38",
+  "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
   "python": "3.11",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba",
   "database_migrations": [
     3401,
     3402,
     3403,
-    3404
+    3404,
+    3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 137,
+    "unit_regression_integration_tests": 158,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -34,6 +35,7 @@
   "safety_defaults": {
     "fbo_live_booking": false,
     "fbo_reschedule": false,
+    "review_auto_reply": false,
     "web_nonce_ttl_max_seconds": 60,
     "container_user": "10001:10001",
     "container_read_only_root": true
