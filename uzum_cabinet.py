@@ -646,6 +646,51 @@ class UzumCabinetClient:
         """Return shops visible to the connected service manager."""
         return await self.request("GET", "/seller/shop/")
 
+    async def get_loss_products_page(
+        self,
+        shop_id: int,
+        *,
+        page: int,
+        size: int = 100,
+        product_filter: str = "ALL",
+        search_query: str = "",
+        sort_by: str = "id",
+        order: str = "descending",
+    ) -> dict[str, Any]:
+        """Read the current product page used by the authenticated cabinet UI."""
+
+        normalized_filter = str(product_filter or "ALL").strip().upper()
+        if normalized_filter == "ARCHIVE":
+            normalized_filter = "ARCHIVED"
+        query = urlencode(
+            {
+                "page": max(0, int(page)),
+                "size": max(1, min(100, int(size))),
+                "filter": normalized_filter,
+                "sortBy": str(sort_by or "id"),
+                "searchQuery": str(search_query or ""),
+                "order": str(order or "descending").lower(),
+            }
+        )
+        response = await self.request(
+            "GET",
+            f"/seller/shop/{int(shop_id)}/product/getProducts?{query}",
+        )
+        payload = _unwrap_payload(response)
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("data"), dict)
+            and "productList" not in payload
+        ):
+            payload = payload["data"]
+        if not isinstance(payload, dict):
+            raise CabinetApiError(
+                502,
+                "product response has an unexpected format",
+                code="invalid_products",
+            )
+        return payload
+
     async def get_time_slots(
         self,
         shop_id: int,
