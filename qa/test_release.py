@@ -655,7 +655,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.04-premium-r43-auto-access-review-losses"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r44-loss-cabinet-fallback"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
