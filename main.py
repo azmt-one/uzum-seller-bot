@@ -13145,6 +13145,17 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 scan_status["missing_source"] = "last_known_snapshot"
                 scan_status["missing_data_stale"] = True
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
+        logging.info(
+            "Compensation report prepared shop=%s kind=%s rows=%s units=%s "
+            "known_total=%s missing_values=%s source=%s",
+            shop_id,
+            kind,
+            int(summary.get("rows") or 0),
+            int(summary.get("quantity") or 0),
+            int(round(float(summary.get("known_total") or 0))),
+            int(summary.get("missing_compensation") or 0),
+            str(scan_status.get("missing_source") or "unavailable"),
+        )
         if not rows:
             text = _empty_loss_report_text(
                 kind=kind,
@@ -13185,6 +13196,17 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                     "\nℹ️ Ma’lumot kabinetning menejer API’sidan olindi."
                     if uz
                     else "\nℹ️ Потери получены через менеджерский API кабинета."
+                )
+            elif kind == "loss" and scan_status.get("missing_source") in {
+                "seller_openapi_stock_balance",
+                "mixed",
+            }:
+                caption += (
+                    "\nℹ️ Yo‘qotishlar SKU bo‘yicha to‘liq FBO qoldiq "
+                    "solishtiruvi orqali aniqlandi."
+                    if uz
+                    else "\nℹ️ Потери определены полной сверкой FBO-баланса "
+                    "по каждому SKU."
                 )
             elif kind == "loss" and scan_status.get("missing_data_stale"):
                 caption += (
@@ -13373,6 +13395,17 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             if lang == "uz"
             else "📑 Документы готовы · " + ", ".join(summary_parts)
         )
+        if loss_rows and scan_status.get("missing_source") in {
+            "seller_openapi_stock_balance",
+            "mixed",
+        }:
+            caption += (
+                "\nℹ️ Yo‘qotishlar SKU bo‘yicha to‘liq FBO qoldiq "
+                "solishtiruvi orqali aniqlandi."
+                if lang == "uz"
+                else "\nℹ️ Потери определены полной сверкой FBO-баланса "
+                "по каждому SKU."
+            )
         if missing_values:
             caption += (
                 f"\n⚠️ {missing_values} ta SKU bo‘yicha Uzum aniq komissiya yoki narx bermadi; summa bo‘sh qoldirildi."
@@ -38762,6 +38795,33 @@ async def _load_all_time_loss_rows(
     _LOSS_REPORT_STATUS[cache_key] = scan_status
 
     rows = list(merged.values())
+    stock_balance_rows = [
+        row
+        for row in rows
+        if row.get("missing_source") == "seller_openapi_stock_balance"
+        and _loss_qty(row, "missing") > 0
+    ]
+    scan_status["stock_balance_candidate_rows"] = len(stock_balance_rows)
+    scan_status["stock_balance_candidate_units"] = sum(
+        _loss_qty(row, "missing") for row in stock_balance_rows
+    )
+    for row in stock_balance_rows[:20]:
+        logging.info(
+            "Loss balance candidate shop=%s sku=%s barcode=%s created=%s "
+            "accounted=%s missing=%s",
+            shop_id,
+            str(row.get("sku_id") or "none"),
+            str(row.get("barcode") or "none"),
+            int(row.get("quantity_created") or 0),
+            int(row.get("quantity_accounted") or 0),
+            _loss_qty(row, "missing"),
+        )
+    if len(stock_balance_rows) > 20:
+        logging.info(
+            "Loss balance candidates truncated in log shop=%s hidden=%s",
+            shop_id,
+            len(stock_balance_rows) - 20,
+        )
     rows.sort(
         key=lambda row: (
             -(_loss_qty(row, "missing") + _loss_qty(row, "defected")),
@@ -38771,7 +38831,9 @@ async def _load_all_time_loss_rows(
     logging.info(
         "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
-        "missing_source=%s defected_available=%s truncated_filters=%s "
+        "missing_source=%s balance_complete=%s balance_candidates=%s "
+        "balance_units=%s balance_inconsistent=%s defected_available=%s "
+        "truncated_filters=%s "
         "unavailable_filters=%s cabinet_error=%s force_refresh=%s",
         shop_id,
         ",".join(filters),
@@ -38781,6 +38843,10 @@ async def _load_all_time_loss_rows(
         bool(scan_status["missing_field_present"]),
         bool(scan_status["missing_data_available"]),
         str(scan_status["missing_source"]),
+        int(scan_status["stock_balance_complete_rows"]),
+        int(scan_status["stock_balance_candidate_rows"]),
+        int(scan_status["stock_balance_candidate_units"]),
+        int(scan_status["stock_balance_inconsistent_rows"]),
         bool(scan_status["defected_data_available"]),
         ",".join(scan_status["truncated_filters"]) or "none",
         ",".join(unavailable_filters) or "none",
@@ -38896,7 +38962,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r44-loss-cabinet-fallback"
+PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r45-loss-stock-balance"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39868,8 +39934,9 @@ async def main() -> None:
         REVIEW_AUTO_REPLY_ENABLED,
     )
     logging.info(
-        "LOSS_MONITOR_R44_LOADED: manager_cabinet_fallback=True "
-        "zero_missing_is_not_authoritative=True report_pages=%s "
+        "LOSS_MONITOR_R45_LOADED: sku_stock_balance=True "
+        "manager_cabinet_fallback=True zero_missing_is_not_authoritative=True "
+        "report_pages=%s "
         "request_budget=%s",
         LOSS_REPORT_MAX_PAGES,
         LOSS_REPORT_MAX_REQUESTS,
