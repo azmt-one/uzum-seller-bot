@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import tempfile
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from html import escape as xml_escape
 from pathlib import Path
 from typing import Any, Iterable
@@ -284,7 +285,7 @@ def prepare_compensation_rows(
     rows: list[dict[str, Any]] = []
     missing_compensation = 0
     total_qty = 0
-    total_value = 0.0
+    total_value = 0
 
     for source in stock_rows:
         qty = _qty(source.get(quantity_field))
@@ -292,18 +293,47 @@ def prepare_compensation_rows(
             continue
         price = _num(source.get("price"))
         commission = _num(source.get("commission"))
-        compensation: float | None = None
+        compensation: int | None = None
+        compensation_exact: Decimal | None = None
         if (
             price is not None
             and price > 0
             and commission is not None
             and 0 <= commission <= 100
         ):
-            compensation = max(0.0, price * (1.0 - commission / 100.0))
+            try:
+                price_decimal = Decimal(str(price))
+                commission_decimal = Decimal(str(commission))
+                compensation_exact = max(
+                    Decimal("0"),
+                    price_decimal
+                    * (Decimal("100") - commission_decimal)
+                    / Decimal("100"),
+                )
+                # Uzum claims are denominated in whole sums.  Keep the shown
+                # per-unit value conservative (never round it above the exact
+                # value), while rounding the exact line total once.  This also
+                # preserves a half-sum across multiple units, as in the shop
+                # 41000 control report: 143713 x 2 -> 287427.
+                compensation = int(
+                    compensation_exact.to_integral_value(rounding=ROUND_FLOOR)
+                )
+            except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+                compensation_exact = None
+                compensation = None
+                missing_compensation += 1
         else:
             missing_compensation += 1
 
-        total = compensation * qty if compensation is not None else None
+        total = (
+            int(
+                (compensation_exact * qty).to_integral_value(
+                    rounding=ROUND_HALF_UP
+                )
+            )
+            if compensation_exact is not None
+            else None
+        )
         total_qty += qty
         if total is not None:
             total_value += total
@@ -326,6 +356,11 @@ def prepare_compensation_rows(
                 "price": price,
                 "commission_percent": commission,
                 "compensation": compensation,
+                "compensation_exact": (
+                    float(compensation_exact)
+                    if compensation_exact is not None
+                    else None
+                ),
                 "quantity": qty,
                 "total": total,
             }
