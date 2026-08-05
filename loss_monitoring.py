@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import logging
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -250,6 +251,123 @@ def _record_missing_source(scan_status: dict[str, Any], source: str) -> None:
         scan_status["missing_source"] = source
     elif current != source and current != "mixed":
         scan_status["missing_source"] = "mixed"
+
+
+def stock_balance_source_note(lang: str, missing_source: Any) -> str:
+    """Describe the auditable stock-balance source for report captions."""
+
+    if missing_source not in {"seller_openapi_stock_balance", "mixed"}:
+        return ""
+    if str(lang or "").strip().lower().startswith("uz"):
+        return (
+            "\nℹ️ Yo‘qotishlar SKU bo‘yicha to‘liq FBO qoldiq "
+            "solishtiruvi orqali aniqlandi."
+        )
+    return (
+        "\nℹ️ Потери определены полной сверкой FBO-баланса "
+        "по каждому SKU."
+    )
+
+
+def loss_report_source_note(
+    lang: str,
+    missing_source: Any,
+    *,
+    stale: bool = False,
+) -> str:
+    """Return the highest-priority source note for a simple loss report."""
+
+    uz = str(lang or "").strip().lower().startswith("uz")
+    if missing_source == "manager_cabinet":
+        return (
+            "\nℹ️ Ma’lumot kabinetning menejer API’sidan olindi."
+            if uz
+            else "\nℹ️ Потери получены через менеджерский API кабинета."
+        )
+    balance_note = stock_balance_source_note(lang, missing_source)
+    if balance_note:
+        return balance_note
+    if stale:
+        return (
+            "\n⚠️ Bu oxirgi tasdiqlangan qiymatlar; Uzum hozir joriy sonni "
+            "bermayapti."
+            if uz
+            else "\n⚠️ Это последние подтверждённые значения; текущий счётчик "
+            "Uzum не передал."
+        )
+    return ""
+
+
+def finalize_loss_scan(
+    rows: list[dict[str, Any]],
+    *,
+    scan_status: dict[str, Any],
+    shop_id: int,
+    filters: Iterable[str],
+    unavailable_filters: Iterable[str],
+    force_refresh: bool,
+    quantity: Callable[[dict[str, Any], str], int],
+) -> None:
+    """Finalize ordering and auditable diagnostics for a completed loss scan."""
+
+    stock_balance_rows = [
+        row
+        for row in rows
+        if row.get("missing_source") == "seller_openapi_stock_balance"
+        and quantity(row, "missing") > 0
+    ]
+    scan_status["stock_balance_candidate_rows"] = len(stock_balance_rows)
+    scan_status["stock_balance_candidate_units"] = sum(
+        quantity(row, "missing") for row in stock_balance_rows
+    )
+    for row in stock_balance_rows[:20]:
+        logging.info(
+            "Loss balance candidate shop=%s sku=%s barcode=%s created=%s "
+            "accounted=%s missing=%s",
+            shop_id,
+            str(row.get("sku_id") or "none"),
+            str(row.get("barcode") or "none"),
+            int(row.get("quantity_created") or 0),
+            int(row.get("quantity_accounted") or 0),
+            quantity(row, "missing"),
+        )
+    if len(stock_balance_rows) > 20:
+        logging.info(
+            "Loss balance candidates truncated in log shop=%s hidden=%s",
+            shop_id,
+            len(stock_balance_rows) - 20,
+        )
+    rows.sort(
+        key=lambda row: (
+            -(quantity(row, "missing") + quantity(row, "defected")),
+            str(row.get("product_title") or ""),
+        )
+    )
+    logging.info(
+        "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
+        "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
+        "missing_source=%s balance_complete=%s balance_candidates=%s "
+        "balance_units=%s balance_inconsistent=%s defected_available=%s "
+        "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
+        "force_refresh=%s",
+        shop_id,
+        ",".join(filters),
+        len(rows),
+        int(scan_status["sku_rows_scanned"]),
+        int(scan_status["cabinet_sku_rows_scanned"]),
+        bool(scan_status["missing_field_present"]),
+        bool(scan_status["missing_data_available"]),
+        str(scan_status["missing_source"]),
+        int(scan_status["stock_balance_complete_rows"]),
+        int(scan_status["stock_balance_candidate_rows"]),
+        int(scan_status["stock_balance_candidate_units"]),
+        int(scan_status["stock_balance_inconsistent_rows"]),
+        bool(scan_status["defected_data_available"]),
+        ",".join(scan_status["truncated_filters"]) or "none",
+        ",".join(unavailable_filters) or "none",
+        str(scan_status["cabinet_fallback_error"] or "none"),
+        force_refresh,
+    )
 
 
 def merge_loss_products(
