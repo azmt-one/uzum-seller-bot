@@ -4,12 +4,15 @@ import unittest
 
 from seller_reports import prepare_compensation_rows
 from loss_monitoring import (
+    finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
+    loss_report_source_note,
     merge_loss_products,
     missing_quantity_is_reportable,
     new_loss_scan_status,
     observe_loss_quantities,
     preserve_unavailable_quantities,
+    stock_balance_source_note,
 )
 
 
@@ -144,6 +147,52 @@ class LossMonitoringTests(unittest.TestCase):
         self.assertEqual(
             status["missing_source"],
             "seller_openapi_stock_balance",
+        )
+
+    def test_finalize_scan_preserves_candidate_totals_and_sorting(self) -> None:
+        rows = [
+            {
+                "product_title": "B",
+                "missing": 1,
+                "defected": 0,
+                "missing_source": "seller_openapi_stock_balance",
+            },
+            {"product_title": "A", "missing": 0, "defected": 2},
+        ]
+        status = new_loss_scan_status()
+        finalize_loss_scan(
+            rows,
+            scan_status=status,
+            shop_id=41000,
+            filters=("ALL",),
+            unavailable_filters=(),
+            force_refresh=True,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        self.assertEqual(status["stock_balance_candidate_rows"], 1)
+        self.assertEqual(status["stock_balance_candidate_units"], 1)
+        self.assertEqual([row["product_title"] for row in rows], ["A", "B"])
+
+    def test_stock_balance_source_note_is_localized_and_optional(self) -> None:
+        self.assertIn("FBO", stock_balance_source_note("ru", "mixed"))
+        self.assertIn(
+            "Yo‘qotishlar",
+            stock_balance_source_note("uz", "seller_openapi_stock_balance"),
+        )
+        self.assertEqual(stock_balance_source_note("ru", "manager_cabinet"), "")
+
+    def test_simple_report_source_note_preserves_priority(self) -> None:
+        self.assertIn(
+            "менеджерский API",
+            loss_report_source_note("ru", "manager_cabinet", stale=True),
+        )
+        self.assertIn(
+            "последние подтверждённые",
+            loss_report_source_note("ru", "last_known_snapshot", stale=True),
+        )
+        self.assertEqual(
+            loss_report_source_note("uz", "last_known_snapshot"),
+            "",
         )
 
     def test_shop_41000_control_reconciles_five_skus_and_exact_total(self) -> None:
