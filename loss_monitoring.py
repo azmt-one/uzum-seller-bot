@@ -9,6 +9,8 @@ from typing import Any
 from app.stock_availability import annotate_stock_availability
 from formatters import flatten_sku_rows
 
+LOGGER = logging.getLogger(__name__)
+
 MISSING_QUANTITY_FIELDS = (
     "quantityMissing",
     "missingQuantity",
@@ -321,7 +323,7 @@ def finalize_loss_scan(
         quantity(row, "missing") for row in stock_balance_rows
     )
     for row in stock_balance_rows[:20]:
-        logging.info(
+        LOGGER.info(
             "Loss balance candidate shop=%s sku=%s barcode=%s created=%s "
             "accounted=%s missing=%s",
             shop_id,
@@ -332,7 +334,7 @@ def finalize_loss_scan(
             quantity(row, "missing"),
         )
     if len(stock_balance_rows) > 20:
-        logging.info(
+        LOGGER.info(
             "Loss balance candidates truncated in log shop=%s hidden=%s",
             shop_id,
             len(stock_balance_rows) - 20,
@@ -343,7 +345,7 @@ def finalize_loss_scan(
             str(row.get("product_title") or ""),
         )
     )
-    logging.info(
+    LOGGER.info(
         "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
         "missing_source=%s balance_complete=%s balance_candidates=%s "
