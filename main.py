@@ -84,10 +84,13 @@ from formatters import (
 )
 from loss_monitoring import (
     empty_loss_report_text as _empty_loss_report_text,
+    finalize_loss_scan,
+    loss_report_source_note,
     loss_rows_from_snapshot as _loss_rows_from_snapshot,
     merge_loss_products,
     new_loss_scan_status,
     preserve_unavailable_quantities,
+    stock_balance_source_note,
 )
 from uzum_client import UzumClient
 from uzum_cabinet import (
@@ -13145,6 +13148,17 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 scan_status["missing_source"] = "last_known_snapshot"
                 scan_status["missing_data_stale"] = True
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
+        logging.info(
+            "Compensation report prepared shop=%s kind=%s rows=%s units=%s "
+            "known_total=%s missing_values=%s source=%s",
+            shop_id,
+            kind,
+            int(summary.get("rows") or 0),
+            int(summary.get("quantity") or 0),
+            int(round(float(summary.get("known_total") or 0))),
+            int(summary.get("missing_compensation") or 0),
+            str(scan_status.get("missing_source") or "unavailable"),
+        )
         if not rows:
             text = _empty_loss_report_text(
                 kind=kind,
@@ -13180,17 +13194,11 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 else f"✅ {label.capitalize()}: {summary['quantity']} шт. "
                 "В первой строке названия столбцов, внизу итог."
             )
-            if kind == "loss" and scan_status.get("missing_source") == "manager_cabinet":
-                caption += (
-                    "\nℹ️ Ma’lumot kabinetning menejer API’sidan olindi."
-                    if uz
-                    else "\nℹ️ Потери получены через менеджерский API кабинета."
-                )
-            elif kind == "loss" and scan_status.get("missing_data_stale"):
-                caption += (
-                    "\n⚠️ Bu oxirgi tasdiqlangan qiymatlar; Uzum hozir joriy sonni bermayapti."
-                    if uz
-                    else "\n⚠️ Это последние подтверждённые значения; текущий счётчик Uzum не передал."
+            if kind == "loss":
+                caption += loss_report_source_note(
+                    lang,
+                    scan_status.get("missing_source"),
+                    stale=bool(scan_status.get("missing_data_stale")),
                 )
             if unavailable_filters:
                 caption += (
@@ -13373,6 +13381,10 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             if lang == "uz"
             else "📑 Документы готовы · " + ", ".join(summary_parts)
         )
+        if loss_rows:
+            caption += stock_balance_source_note(
+                lang, scan_status.get("missing_source")
+            )
         if missing_values:
             caption += (
                 f"\n⚠️ {missing_values} ta SKU bo‘yicha Uzum aniq komissiya yoki narx bermadi; summa bo‘sh qoldirildi."
@@ -38762,30 +38774,14 @@ async def _load_all_time_loss_rows(
     _LOSS_REPORT_STATUS[cache_key] = scan_status
 
     rows = list(merged.values())
-    rows.sort(
-        key=lambda row: (
-            -(_loss_qty(row, "missing") + _loss_qty(row, "defected")),
-            str(row.get("product_title") or ""),
-        )
-    )
-    logging.info(
-        "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
-        "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
-        "missing_source=%s defected_available=%s truncated_filters=%s "
-        "unavailable_filters=%s cabinet_error=%s force_refresh=%s",
-        shop_id,
-        ",".join(filters),
-        len(rows),
-        int(scan_status["sku_rows_scanned"]),
-        int(scan_status["cabinet_sku_rows_scanned"]),
-        bool(scan_status["missing_field_present"]),
-        bool(scan_status["missing_data_available"]),
-        str(scan_status["missing_source"]),
-        bool(scan_status["defected_data_available"]),
-        ",".join(scan_status["truncated_filters"]) or "none",
-        ",".join(unavailable_filters) or "none",
-        str(scan_status["cabinet_fallback_error"] or "none"),
-        force_refresh,
+    finalize_loss_scan(
+        rows,
+        scan_status=scan_status,
+        shop_id=shop_id,
+        filters=filters,
+        unavailable_filters=unavailable_filters,
+        force_refresh=force_refresh,
+        quantity=_loss_qty,
     )
     # quantityMissing=0 is not cacheable proof of no losses because Uzum marks
     # that field as deprecated. Positive rows remain cacheable, while an empty
@@ -38896,7 +38892,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r44-loss-cabinet-fallback"
+PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r45-loss-stock-balance"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39868,8 +39864,9 @@ async def main() -> None:
         REVIEW_AUTO_REPLY_ENABLED,
     )
     logging.info(
-        "LOSS_MONITOR_R44_LOADED: manager_cabinet_fallback=True "
-        "zero_missing_is_not_authoritative=True report_pages=%s "
+        "LOSS_MONITOR_R45_LOADED: sku_stock_balance=True "
+        "manager_cabinet_fallback=True zero_missing_is_not_authoritative=True "
+        "report_pages=%s "
         "request_budget=%s",
         LOSS_REPORT_MAX_PAGES,
         LOSS_REPORT_MAX_REQUESTS,

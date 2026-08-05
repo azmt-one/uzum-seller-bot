@@ -363,6 +363,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(rows[0]["compensation"], 88000)
         self.assertIsNone(rows[1]["compensation"])
 
+    def test_shop_41000_marketplus_compensation_control(self) -> None:
+        controls = [
+            ("1000075834585", 180850, 22, 1, 141063),
+            ("1000075751813", 181875, 22.4, 1, 141135),
+            ("1000075266744", 128000, 13.6, 1, 110592),
+            ("1000050660413", 164244, 12.5, 2, 287427),
+            ("1000060686977", 168880, 15, 1, 143548),
+        ]
+        rows, summary = seller_reports.prepare_compensation_rows(
+            [
+                {
+                    "product_id": index,
+                    "product_title": f"Контроль {index}",
+                    "sku_id": index,
+                    "barcode": barcode,
+                    "price": price,
+                    "commission": commission,
+                    "missing": quantity,
+                }
+                for index, (barcode, price, commission, quantity, _total)
+                in enumerate(controls, start=1)
+            ],
+            kind="loss",
+        )
+        by_barcode = {row["barcode"]: row for row in rows}
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(summary["quantity"], 6)
+        self.assertEqual(summary["known_total"], 823765)
+        for barcode, _price, _commission, quantity, total in controls:
+            self.assertEqual(by_barcode[barcode]["quantity"], quantity)
+            self.assertEqual(by_barcode[barcode]["total"], total)
+        self.assertEqual(by_barcode["1000050660413"]["compensation"], 143713)
+        self.assertEqual(by_barcode["1000050660413"]["total"], 287427)
+
     def test_plain_register_and_daily_workbooks(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -655,7 +689,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r44-loss-cabinet-fallback"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r45-loss-stock-balance"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
@@ -667,6 +701,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("ACTIVE_MODERATION_R40_LOADED", MAIN_SOURCE)
         self.assertIn("FBS_ORDER_UI_R41_LOADED", MAIN_SOURCE)
         self.assertIn("FBO_EARLIER_SLOT_R42_LOADED", MAIN_SOURCE)
+        self.assertIn("LOSS_MONITOR_R45_LOADED", MAIN_SOURCE)
         for function_name, kind in (
             ("cancellations_report", "cancellations"),
             ("unit_economy", "unit"),
