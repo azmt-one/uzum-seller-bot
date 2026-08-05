@@ -660,8 +660,12 @@ class UzumCabinetClient:
         """Read the current product page used by the authenticated cabinet UI."""
 
         normalized_filter = str(product_filter or "ALL").strip().upper()
-        if normalized_filter == "ARCHIVE":
-            normalized_filter = "ARCHIVED"
+        # The cabinet accepts the same archive enum as Seller OpenAPI:
+        # ``ARCHIVE``.  r44 accidentally sent ``ARCHIVED``, which the live
+        # endpoint rejects with HTTP 400 and therefore skipped every archived
+        # SKU during lost-goods reconciliation.
+        if normalized_filter == "ARCHIVED":
+            normalized_filter = "ARCHIVE"
         query = urlencode(
             {
                 "page": max(0, int(page)),

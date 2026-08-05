@@ -198,7 +198,9 @@ class CabinetClientTests(unittest.TestCase):
             client.get_loss_products_page(
                 41000,
                 page=0,
-                product_filter="ARCHIVE",
+                # main.py used this legacy spelling in r44.  The client must
+                # normalize it to the enum accepted by the live endpoint.
+                product_filter="ARCHIVED",
             )
         )
         self.assertEqual(result, response["payload"])
@@ -213,7 +215,8 @@ class CabinetClientTests(unittest.TestCase):
         )
         self.assertIn("page=0", path)
         self.assertIn("size=100", path)
-        self.assertIn("filter=ARCHIVED", path)
+        self.assertIn("filter=ARCHIVE", path)
+        self.assertNotIn("filter=ARCHIVED", path)
         self.assertIn("sortBy=id", path)
         self.assertIn("order=descending", path)
 
