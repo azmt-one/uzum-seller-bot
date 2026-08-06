@@ -326,7 +326,10 @@ def merge_loss_products(
         }
         for source_row in flatten_sku_rows([product], lang=language):
             row = dict(source_row)
-            raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+            raw_value = row.get("raw")
+            raw: Mapping[str, Any] = (
+                raw_value if isinstance(raw_value, Mapping) else {}
+            )
             observation = observe_loss_quantities(raw)
             scan_status[sku_counter] += 1
             if observation.missing_available:
