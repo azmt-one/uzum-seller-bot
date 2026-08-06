@@ -167,7 +167,22 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             unavailable_filters=[],
         )
         self.assertIn("только для диагностики", text)
+        self.assertIn("не подтверждает отсутствие потерь", text)
         self.assertNotIn("потерь нет", text.lower())
+
+    def test_empty_report_uzbek_also_denies_absence(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="uz",
+            status={
+                "missing_data_available": False,
+                "history_attempted": True,
+                "history_error": "diagnostic_only",
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", text)
 
     def test_quantity_defected_contract_field_is_supported(self) -> None:
         observed = observe_loss_quantities({"quantityDefected": 2})
