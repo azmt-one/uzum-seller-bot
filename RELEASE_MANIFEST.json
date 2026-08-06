@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.05-premium-r45-loss-stock-balance",
-  "built_at": "2026-08-05T20:59:31+05:00",
-  "source_revision": "tree-sha256:98a27c1040e8039393600bd5b1caee514922daea4ae408fa900460e1b96534e8",
+  "release_version": "2026.08.06-premium-r46-loss-history",
+  "built_at": "2026-08-06T13:21:15+05:00",
+  "source_revision": "tree-sha256:61ab22943c754bc6731320d68927483eb381584a6a873d221a10e705a72d00ff",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 170,
+    "unit_regression_integration_tests": 182,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -32,7 +32,9 @@
     "pyright_errors": 0,
     "pip_check": "passed",
     "manager_cabinet_loss_fallback": "passed",
-    "fbo_stock_balance_reconciliation": "passed"
+    "historical_fbo_reconciliation": "passed",
+    "seller_history_shop_scope": "passed",
+    "invoice_detail_hydration": "passed"
   },
   "safety_defaults": {
     "fbo_live_booking": false,

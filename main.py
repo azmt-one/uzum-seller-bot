@@ -92,6 +92,7 @@ from loss_monitoring import (
     preserve_unavailable_quantities,
     stock_balance_source_note,
 )
+from loss_history import merge_historical_fbo_fallback
 from uzum_client import UzumClient
 from uzum_cabinet import (
     CabinetApiError,
@@ -38648,6 +38649,7 @@ async def _load_all_time_loss_rows(
         return copy.deepcopy(cached[1]), list(cached[2])
 
     merged: dict[str, dict[str, Any]] = {}
+    history_products: list[Any] = []
     unavailable_filters: list[str] = []
     first_error: Exception | None = None
     successful_filters = 0
@@ -38678,6 +38680,7 @@ async def _load_all_time_loss_rows(
                 len(products),
                 pages_per_filter,
             )
+            history_products.extend(products)
         except Exception as exc:
             if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
                 raise
@@ -38771,6 +38774,10 @@ async def _load_all_time_loss_rows(
                         type(error).__name__,
                     )
                     break
+    if not scan_status["missing_data_available"]:
+        await merge_historical_fbo_fallback(
+            client, shop_id, history_products, scan_status, merged, _loss_row_key
+        )
     _LOSS_REPORT_STATUS[cache_key] = scan_status
 
     rows = list(merged.values())
@@ -38796,7 +38803,6 @@ async def _load_all_time_loss_rows(
     else:
         _LOSS_REPORT_CACHE.pop(cache_key, None)
     return rows, unavailable_filters
-
 
 def _attach_current_stock_to_losses(
     loss_rows: list[dict[str, Any]],
@@ -38892,7 +38898,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.05-premium-r45-loss-stock-balance"
+PREMIUM_RELEASE_VERSION = "2026.08.06-premium-r46-loss-history"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39864,7 +39870,8 @@ async def main() -> None:
         REVIEW_AUTO_REPLY_ENABLED,
     )
     logging.info(
-        "LOSS_MONITOR_R45_LOADED: sku_stock_balance=True "
+        "LOSS_MONITOR_R46_LOADED: historical_fbo_reconciliation=True "
+        "invoice_products=per_invoice seller_history_shop_scoped=True "
         "manager_cabinet_fallback=True zero_missing_is_not_authoritative=True "
         "report_pages=%s "
         "request_budget=%s",

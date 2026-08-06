@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import unittest
-
-from seller_reports import prepare_compensation_rows
 from loss_monitoring import (
+    empty_loss_report_text,
     finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
     loss_report_source_note,
@@ -112,8 +111,8 @@ class LossMonitoringTests(unittest.TestCase):
         self.assertFalse(observed.consistent)
         self.assertIsNone(observed.missing)
 
-    def test_merge_uses_stock_balance_and_marks_auditable_source(self) -> None:
-        raw = self._complete_balance()
+    def test_current_stock_residual_is_not_published_without_history(self) -> None:
+        raw = self._complete_balance(quantityDefected=0)
         raw.update(
             {
                 "skuId": 410001,
@@ -134,20 +133,9 @@ class LossMonitoringTests(unittest.TestCase):
             row_key=lambda row: f"sku_id:{row['sku_id']}",
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        self.assertEqual(len(merged), 1)
-        row = merged["sku_id:410001"]
-        self.assertEqual(row["missing"], 1)
-        self.assertEqual(
-            row["missing_source"],
-            "seller_openapi_stock_balance",
-        )
-        self.assertEqual(row["quantity_created"], 20)
-        self.assertEqual(row["quantity_accounted"], 19)
-        self.assertTrue(status["missing_data_available"])
-        self.assertEqual(
-            status["missing_source"],
-            "seller_openapi_stock_balance",
-        )
+        self.assertEqual(merged, {})
+        self.assertFalse(status["missing_data_available"])
+        self.assertEqual(status["missing_source"], "unavailable")
 
     def test_finalize_scan_preserves_candidate_totals_and_sorting(self) -> None:
         rows = [
@@ -155,7 +143,7 @@ class LossMonitoringTests(unittest.TestCase):
                 "product_title": "B",
                 "missing": 1,
                 "defected": 0,
-                "missing_source": "seller_openapi_stock_balance",
+                "missing_source": "historical_fbo_reconciliation",
             },
             {"product_title": "A", "missing": 0, "defected": 2},
         ]
@@ -169,15 +157,15 @@ class LossMonitoringTests(unittest.TestCase):
             force_refresh=True,
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        self.assertEqual(status["stock_balance_candidate_rows"], 1)
-        self.assertEqual(status["stock_balance_candidate_units"], 1)
+        self.assertEqual(status["stock_balance_candidate_rows"], 0)
+        self.assertEqual(status["stock_balance_candidate_units"], 0)
         self.assertEqual([row["product_title"] for row in rows], ["A", "B"])
 
     def test_stock_balance_source_note_is_localized_and_optional(self) -> None:
         self.assertIn("FBO", stock_balance_source_note("ru", "mixed"))
         self.assertIn(
             "Yo‘qotishlar",
-            stock_balance_source_note("uz", "seller_openapi_stock_balance"),
+            stock_balance_source_note("uz", "historical_fbo_reconciliation"),
         )
         self.assertEqual(stock_balance_source_note("ru", "manager_cabinet"), "")
 
@@ -195,67 +183,29 @@ class LossMonitoringTests(unittest.TestCase):
             "",
         )
 
-    def test_shop_41000_control_reconciles_five_skus_and_exact_total(self) -> None:
-        controls = [
-            ("1000075834585", 180850, 22, 1),
-            ("1000075751813", 181875, 22.4, 1),
-            ("1000075266744", 128000, 13.6, 1),
-            ("1000050660413", 164244, 12.5, 2),
-            ("1000060686977", 168880, 15, 1),
-        ]
-        products = []
-        for index, (barcode, price, commission, missing) in enumerate(
-            controls,
-            start=1,
-        ):
-            raw = self._complete_balance(
-                quantityCreated=100,
-                quantityActive=99 - (missing - 1),
-                quantityAdditional=0,
-                quantityOnPhotoStudio=0,
-                quantityArchived=0,
-                quantitySold=0,
-                quantityReturned=0,
-                quantityDefected=0,
-                quantityPending=0,
-            )
-            raw.update(
-                {
-                    "skuId": 410000 + index,
-                    "barcode": barcode,
-                    "price": price,
-                    "commission": commission,
-                }
-            )
-            products.append(
-                {
-                    "productId": 410000 + index,
-                    "title": f"Контроль {index}",
-                    "skuList": [raw],
-                }
-            )
-
-        merged: dict[str, dict[str, object]] = {}
-        status = new_loss_scan_status()
-        merge_loss_products(
-            products,
-            "ALL",
-            source="seller_openapi",
-            language="ru",
-            merged=merged,
-            scan_status=status,
-            row_key=lambda row: f"sku_id:{row['sku_id']}",
-            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
-        )
-        rows, summary = prepare_compensation_rows(
-            merged.values(),
+    def test_incomplete_history_never_claims_that_losses_are_absent(self) -> None:
+        status = {
+            "missing_data_available": False,
+            "history_attempted": True,
+            "history_available": False,
+            "history_error": "RuntimeError",
+        }
+        ru = empty_loss_report_text(
             kind="loss",
+            shop_id=41000,
+            lang="ru",
+            status=status,
+            unavailable_filters=[],
         )
-        self.assertEqual(len(rows), 5)
-        self.assertEqual(summary["quantity"], 6)
-        self.assertEqual(summary["known_total"], 823765)
-        self.assertEqual(status["missing_source"], "seller_openapi_stock_balance")
-
+        uz = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="uz",
+            status=status,
+            unavailable_filters=[],
+        )
+        self.assertIn("не подтверждает отсутствие потерь", ru)
+        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", uz)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
