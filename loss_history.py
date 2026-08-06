@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -597,3 +597,23 @@ async def load_historical_fbo_losses(
         str(status.get("history_error") or "none"),
     )
     return HistoricalLossResult(result.rows, status)
+
+
+async def merge_historical_fbo_fallback(
+    client: Any,
+    shop_id: int,
+    products: Iterable[Any],
+    scan_status: dict[str, Any],
+    merged: dict[str, dict[str, Any]],
+    row_key: Callable[[dict[str, Any]], str],
+) -> HistoricalLossResult:
+    """Load historical candidates and merge them into a loss report in place."""
+
+    result = await load_historical_fbo_losses(client, shop_id, products)
+    scan_status.update(result.status)
+    if result.rows:
+        scan_status["missing_data_available"] = True
+        scan_status["missing_source"] = "historical_fbo_reconciliation"
+        for row in result.rows:
+            merged[row_key(row)] = row
+    return result
