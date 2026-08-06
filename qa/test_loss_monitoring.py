@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import unittest
+
 from loss_monitoring import (
     empty_loss_report_text,
-    finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
     loss_report_source_note,
     merge_loss_products,
@@ -15,197 +15,196 @@ from loss_monitoring import (
 )
 
 
-class LossMonitoringTests(unittest.TestCase):
-    @staticmethod
-    def _complete_balance(**overrides: int) -> dict[str, int]:
-        source = {
-            "quantityCreated": 20,
-            "quantityActive": 5,
-            "quantityAdditional": 1,
-            "quantityOnPhotoStudio": 1,
-            "quantityArchived": 2,
-            "quantitySold": 7,
-            "quantityReturned": 1,
-            "quantityDefected": 1,
-            "quantityPending": 1,
-            "quantityMissing": 0,
-            "quantityFbs": 99,
-        }
-        source.update(overrides)
-        return source
-
-    def test_deprecated_zero_is_observed_but_not_reportable(self) -> None:
+class LossMonitoringSafetyTests(unittest.TestCase):
+    def test_only_contract_fields_are_accepted(self) -> None:
         observed = observe_loss_quantities(
-            {"quantityMissing": 0, "quantityDefected": 2}
+            {"shortageQuantity": 3, "damagedQuantity": 1}
         )
-        self.assertTrue(observed.missing_available)
-        self.assertTrue(observed.defected_available)
-        self.assertEqual(observed.missing, 0)
-        self.assertEqual(observed.defected, 2)
-        self.assertFalse(missing_quantity_is_reportable(observed))
+        self.assertFalse(observed.missing_available)
+        self.assertFalse(observed.defected_available)
 
-    def test_positive_deprecated_value_remains_reportable(self) -> None:
+    def test_positive_quantity_missing_is_reportable(self) -> None:
         observed = observe_loss_quantities({"quantityMissing": 3})
         self.assertTrue(missing_quantity_is_reportable(observed))
 
-    def test_compatibility_aliases_are_supported(self) -> None:
-        observed = observe_loss_quantities(
-            {"shortageQuantity": "3", "damagedQuantity": "1"}
-        )
-        self.assertEqual(observed.missing, 3)
-        self.assertEqual(observed.defected, 1)
+    def test_zero_quantity_missing_is_not_reportable(self) -> None:
+        observed = observe_loss_quantities({"quantityMissing": 0})
+        self.assertTrue(observed.missing_available)
+        self.assertFalse(missing_quantity_is_reportable(observed))
 
-    def test_absent_fields_are_not_treated_as_zero(self) -> None:
-        observed = observe_loss_quantities({"quantityActive": 15})
-        self.assertFalse(observed.missing_available)
-        self.assertFalse(observed.defected_available)
-        self.assertIsNone(observed.missing)
-        self.assertIsNone(observed.defected)
+    def test_invalid_nonfinite_and_fractional_values_are_rejected(self) -> None:
+        for value in ("NaN", "Infinity", -1, 1.5):
+            observed = observe_loss_quantities({"quantityMissing": value})
+            self.assertIsNone(observed.missing)
+            self.assertFalse(missing_quantity_is_reportable(observed))
 
-    def test_missing_api_field_preserves_last_known_counter(self) -> None:
-        previous = {
-            "sku_id:10": {"missing_qty": 4, "defected_qty": 1},
+    def test_stock_balance_remains_diagnostic(self) -> None:
+        source = {
+            "quantityCreated": 10,
+            "quantityActive": 9,
+            "quantityAdditional": 0,
+            "quantityOnPhotoStudio": 0,
+            "quantityArchived": 0,
+            "quantitySold": 0,
+            "quantityReturned": 0,
+            "quantityDefected": 0,
+            "quantityPending": 0,
         }
-        current = {
-            "sku_id:10": {"missing_qty": 0, "defected_qty": 2},
-        }
-        merged = preserve_unavailable_quantities(
-            previous,
-            current,
-            missing_available=False,
-            defected_available=True,
-        )
-        self.assertEqual(merged["sku_id:10"]["missing_qty"], 4)
-        self.assertEqual(merged["sku_id:10"]["defected_qty"], 2)
-
-    def test_complete_fbo_balance_recovers_deprecated_missing_counter(self) -> None:
-        observed = infer_fbo_missing_from_stock_balance(
-            self._complete_balance()
-        )
-        self.assertTrue(observed.complete)
-        self.assertTrue(observed.consistent)
-        self.assertEqual(observed.created, 20)
-        self.assertEqual(observed.accounted, 19)
-        self.assertEqual(observed.missing, 1)
-
-    def test_fbs_stock_is_not_subtracted_from_fbo_lifecycle(self) -> None:
-        observed = infer_fbo_missing_from_stock_balance(
-            self._complete_balance(quantityFbs=10_000)
-        )
-        self.assertEqual(observed.missing, 1)
-
-    def test_incomplete_balance_never_guesses_a_loss(self) -> None:
-        source = self._complete_balance()
-        source.pop("quantityPending")
         observed = infer_fbo_missing_from_stock_balance(source)
-        self.assertFalse(observed.complete)
-        self.assertIsNone(observed.consistent)
-        self.assertIsNone(observed.missing)
-        self.assertIn("quantityPending", observed.unavailable_fields)
-
-    def test_over_accounted_balance_is_rejected(self) -> None:
-        observed = infer_fbo_missing_from_stock_balance(
-            self._complete_balance(quantityActive=50)
-        )
-        self.assertTrue(observed.complete)
-        self.assertFalse(observed.consistent)
-        self.assertIsNone(observed.missing)
-
-    def test_current_stock_residual_is_not_published_without_history(self) -> None:
-        raw = self._complete_balance(quantityDefected=0)
-        raw.update(
-            {
-                "skuId": 410001,
-                "barcode": "1000075834585",
-                "price": 160000,
-                "commission": 10,
-            }
-        )
+        self.assertEqual(observed.missing, 1)
         merged: dict[str, dict[str, object]] = {}
         status = new_loss_scan_status()
         merge_loss_products(
-            [{"productId": 41000, "title": "Control", "skuList": [raw]}],
+            [
+                {
+                    "productId": 1,
+                    "title": "X",
+                    "skuList": [dict(source, skuId=1)],
+                }
+            ],
             "ALL",
             source="seller_openapi",
             language="ru",
             merged=merged,
             scan_status=status,
-            row_key=lambda row: f"sku_id:{row['sku_id']}",
+            row_key=lambda row: str(row["sku_id"]),
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
         self.assertEqual(merged, {})
-        self.assertFalse(status["missing_data_available"])
-        self.assertEqual(status["missing_source"], "unavailable")
 
-    def test_finalize_scan_preserves_candidate_totals_and_sorting(self) -> None:
-        rows = [
-            {
-                "product_title": "B",
-                "missing": 1,
-                "defected": 0,
-                "missing_source": "historical_fbo_reconciliation",
-            },
-            {"product_title": "A", "missing": 0, "defected": 2},
-        ]
+    def test_manager_catalog_positive_quantity_is_labeled_precisely(self) -> None:
+        merged: dict[str, dict[str, object]] = {}
         status = new_loss_scan_status()
-        finalize_loss_scan(
-            rows,
+        merge_loss_products(
+            [
+                {
+                    "productId": 1,
+                    "title": "X",
+                    "skuList": [
+                        {
+                            "skuId": 1,
+                            "quantityMissing": 2,
+                            "quantityDefected": 0,
+                        }
+                    ],
+                }
+            ],
+            "ARCHIVE",
+            source="manager_cabinet",
+            language="ru",
+            merged=merged,
             scan_status=status,
-            shop_id=41000,
-            filters=("ALL",),
-            unavailable_filters=(),
-            force_refresh=True,
+            row_key=lambda row: str(row["sku_id"]),
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        self.assertEqual(status["stock_balance_candidate_rows"], 0)
-        self.assertEqual(status["stock_balance_candidate_units"], 0)
-        self.assertEqual([row["product_title"] for row in rows], ["A", "B"])
-
-    def test_stock_balance_source_note_is_localized_and_optional(self) -> None:
-        self.assertIn("FBO", stock_balance_source_note("ru", "mixed"))
+        self.assertEqual(merged["1"]["missing"], 2)
         self.assertIn(
-            "Yo‘qotishlar",
-            stock_balance_source_note("uz", "historical_fbo_reconciliation"),
-        )
-        self.assertEqual(stock_balance_source_note("ru", "manager_cabinet"), "")
-
-    def test_simple_report_source_note_preserves_priority(self) -> None:
-        self.assertIn(
-            "менеджерский API",
-            loss_report_source_note("ru", "manager_cabinet", stale=True),
-        )
-        self.assertIn(
-            "последние подтверждённые",
-            loss_report_source_note("ru", "last_known_snapshot", stale=True),
-        )
-        self.assertEqual(
-            loss_report_source_note("uz", "last_known_snapshot"),
-            "",
+            "каталога",
+            loss_report_source_note("ru", "manager_cabinet"),
         )
 
-    def test_incomplete_history_never_claims_that_losses_are_absent(self) -> None:
-        status = {
-            "missing_data_available": False,
-            "history_attempted": True,
-            "history_available": False,
-            "history_error": "RuntimeError",
+    def test_conflicting_duplicate_values_are_counted(self) -> None:
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+        common = {
+            "source": "seller_openapi",
+            "language": "ru",
+            "merged": merged,
+            "scan_status": status,
+            "row_key": lambda row: str(row["sku_id"]),
+            "quantity": lambda row, key: max(0, int(row.get(key) or 0)),
         }
-        ru = empty_loss_report_text(
+        merge_loss_products(
+            [
+                {
+                    "productId": 1,
+                    "title": "X",
+                    "skuList": [{"skuId": 1, "quantityMissing": 2}],
+                }
+            ],
+            "ALL",
+            **common,
+        )
+        merge_loss_products(
+            [
+                {
+                    "productId": 1,
+                    "title": "X",
+                    "skuList": [{"skuId": 1, "quantityMissing": 3}],
+                }
+            ],
+            "ARCHIVE",
+            **common,
+        )
+        self.assertEqual(merged["1"]["missing"], 3)
+        self.assertEqual(status["quantity_conflicts"], 1)
+
+    def test_snapshot_preserves_confirmed_value_only_when_field_unavailable(self) -> None:
+        result = preserve_unavailable_quantities(
+            {"x": {"missing_qty": 4}},
+            {"x": {"missing_qty": 0}},
+            missing_available=False,
+            defected_available=True,
+        )
+        self.assertEqual(result["x"]["missing_qty"], 4)
+
+    def test_history_source_note_warns_that_it_is_diagnostic(self) -> None:
+        self.assertIn(
+            "диагностики",
+            stock_balance_source_note("ru", "historical_fbo_diagnostic"),
+        )
+
+    def test_empty_report_never_claims_history_is_a_loss_or_absence(self) -> None:
+        text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
             lang="ru",
-            status=status,
+            status={
+                "missing_data_available": False,
+                "history_attempted": True,
+                "history_error": "diagnostic_only",
+            },
             unavailable_filters=[],
         )
-        uz = empty_loss_report_text(
+        self.assertIn("только для диагностики", text)
+        self.assertIn("не подтверждает отсутствие потерь", text)
+        self.assertNotIn("потерь нет", text.lower())
+
+    def test_empty_report_uzbek_also_denies_absence(self) -> None:
+        text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
             lang="uz",
-            status=status,
+            status={
+                "missing_data_available": False,
+                "history_attempted": True,
+                "history_error": "diagnostic_only",
+            },
             unavailable_filters=[],
         )
-        self.assertIn("не подтверждает отсутствие потерь", ru)
-        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", uz)
+        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", text)
+
+    def test_quantity_defected_contract_field_is_supported(self) -> None:
+        observed = observe_loss_quantities({"quantityDefected": 2})
+        self.assertTrue(observed.defected_available)
+        self.assertEqual(observed.defected, 2)
+
+    def test_absent_contract_fields_are_not_zero(self) -> None:
+        observed = observe_loss_quantities({"quantityActive": 7})
+        self.assertFalse(observed.missing_available)
+        self.assertFalse(observed.defected_available)
+        self.assertIsNone(observed.missing)
+
+    def test_stale_confirmed_source_is_labeled(self) -> None:
+        self.assertIn(
+            "последние подтверждённые",
+            loss_report_source_note(
+                "ru",
+                "last_known_snapshot",
+                stale=True,
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,27 +11,8 @@ from formatters import flatten_sku_rows
 
 LOGGER = logging.getLogger(__name__)
 
-MISSING_QUANTITY_FIELDS = (
-    "quantityMissing",
-    "missingQuantity",
-    "shortageQuantity",
-    "quantityLost",
-    "lostQuantity",
-)
-
-DEFECTED_QUANTITY_FIELDS = (
-    "quantityDefected",
-    "defectedQuantity",
-    "defectiveQuantity",
-    "damagedQuantity",
-)
-
-# ``SkuForTable`` exposes the FBO unit lifecycle as cumulative/current buckets.
-# ``quantityMissing`` used to be one of those buckets, but Uzum now returns a
-# deprecated zero for shops that still have missing units.  A missing balance
-# can therefore be reconstructed only when every other documented FBO bucket
-# is present.  ``quantityFbs`` is deliberately excluded: those units remain in
-# the seller's own stock and are not part of the Uzum-warehouse FBO lifecycle.
+MISSING_QUANTITY_FIELDS = ("quantityMissing",)
+DEFECTED_QUANTITY_FIELDS = ("quantityDefected",)
 FBO_BALANCE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("created", ("quantityCreated",)),
     ("active", ("quantityActive",)),
@@ -55,7 +36,7 @@ class LossQuantityObservation:
 
 @dataclass(frozen=True)
 class FboStockBalanceObservation:
-    """Result of a conservative FBO lifecycle reconciliation for one SKU."""
+    """Diagnostic-only current SKU balance; never proof of a loss."""
 
     missing: int | None
     complete: bool
@@ -65,31 +46,10 @@ class FboStockBalanceObservation:
     unavailable_fields: tuple[str, ...]
 
 
-def _numeric_field(
-    source: Mapping[str, Any],
-    names: tuple[str, ...],
-) -> tuple[float | None, bool]:
-    lower_keys = {str(key).casefold(): key for key in source}
-    for name in names:
-        actual = name if name in source else lower_keys.get(name.casefold())
-        if actual is None:
-            continue
-        value = source.get(actual)
-        if value is None or isinstance(value, bool):
-            return None, True
-        try:
-            return float(str(value).strip().replace(" ", "").replace(",", ".")), True
-        except (TypeError, ValueError):
-            return None, True
-    return None, False
-
-
 def _nonnegative_integer_field(
     source: Mapping[str, Any],
     names: tuple[str, ...],
 ) -> tuple[int | None, bool]:
-    """Read an exact non-negative counter and report whether its key exists."""
-
     lower_keys = {str(key).casefold(): key for key in source}
     for name in names:
         actual = name if name in source else lower_keys.get(name.casefold())
@@ -99,9 +59,7 @@ def _nonnegative_integer_field(
         if value is None or isinstance(value, bool):
             return None, True
         try:
-            number = Decimal(
-                str(value).strip().replace(" ", "").replace(",", ".")
-            )
+            number = Decimal(str(value).strip().replace(" ", "").replace(",", "."))
         except (InvalidOperation, TypeError, ValueError):
             return None, True
         if (
@@ -114,15 +72,16 @@ def _nonnegative_integer_field(
     return None, False
 
 
-def infer_fbo_missing_from_stock_balance(
-    source: Any,
-) -> FboStockBalanceObservation:
-    """Infer unaccounted FBO units from the complete documented SKU lifecycle.
+def _numeric_field(
+    source: Mapping[str, Any],
+    names: tuple[str, ...],
+) -> tuple[float | None, bool]:
+    value, present = _nonnegative_integer_field(source, names)
+    return (float(value) if value is not None else None), present
 
-    The residual is actionable only when all required counters are present,
-    integral and non-negative.  An over-accounted row is rejected instead of
-    being clamped, because it indicates overlapping/stale API counters.
-    """
+
+def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservation:
+    """Calculate an informational residual without making it reportable."""
 
     if not isinstance(source, Mapping):
         return FboStockBalanceObservation(
@@ -133,16 +92,14 @@ def infer_fbo_missing_from_stock_balance(
             accounted=None,
             unavailable_fields=tuple(name for name, _aliases in FBO_BALANCE_FIELDS),
         )
-
     counters: dict[str, int] = {}
     unavailable: list[str] = []
     for name, aliases in FBO_BALANCE_FIELDS:
         value, present = _nonnegative_integer_field(source, aliases)
         if not present or value is None:
             unavailable.append(aliases[0])
-            continue
-        counters[name] = value
-
+        else:
+            counters[name] = value
     if unavailable:
         return FboStockBalanceObservation(
             missing=None,
@@ -152,11 +109,8 @@ def infer_fbo_missing_from_stock_balance(
             accounted=None,
             unavailable_fields=tuple(unavailable),
         )
-
     created = counters["created"]
-    accounted = sum(
-        value for name, value in counters.items() if name != "created"
-    )
+    accounted = sum(value for name, value in counters.items() if name != "created")
     if accounted > created:
         return FboStockBalanceObservation(
             missing=None,
@@ -180,10 +134,7 @@ def observe_loss_quantities(source: Any) -> LossQuantityObservation:
     if not isinstance(source, Mapping):
         return LossQuantityObservation(None, None, False, False)
     missing, missing_available = _numeric_field(source, MISSING_QUANTITY_FIELDS)
-    defected, defected_available = _numeric_field(
-        source,
-        DEFECTED_QUANTITY_FIELDS,
-    )
+    defected, defected_available = _numeric_field(source, DEFECTED_QUANTITY_FIELDS)
     return LossQuantityObservation(
         missing=missing,
         defected=defected,
@@ -192,14 +143,8 @@ def observe_loss_quantities(source: Any) -> LossQuantityObservation:
     )
 
 
-def missing_quantity_is_reportable(
-    observation: LossQuantityObservation,
-) -> bool:
-    """Return whether the deprecated loss counter contains actionable data.
-
-    Uzum marks quantityMissing as deprecated. A positive value can still
-    identify a lost SKU, but zero no longer proves that the shop has no losses.
-    """
+def missing_quantity_is_reportable(observation: LossQuantityObservation) -> bool:
+    """Only a positive quantityMissing returned by Uzum is reportable."""
 
     return observation.missing is not None and observation.missing > 0
 
@@ -211,8 +156,6 @@ def preserve_unavailable_quantities(
     missing_available: bool,
     defected_available: bool,
 ) -> dict[str, dict[str, Any]]:
-    """Keep the last known counters when Uzum omits a deprecated field."""
-
     result: dict[str, dict[str, Any]] = {}
     for key, source in current.items():
         item = dict(source)
@@ -224,9 +167,8 @@ def preserve_unavailable_quantities(
         result[str(key)] = item
     return result
 
-def new_loss_scan_status() -> dict[str, Any]:
-    """Create status counters for a combined OpenAPI/cabinet scan."""
 
+def new_loss_scan_status() -> dict[str, Any]:
     return {
         "products_scanned": 0,
         "sku_rows_scanned": 0,
@@ -238,6 +180,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "defected_data_available": False,
         "cabinet_fallback_attempted": False,
         "cabinet_fallback_error": "",
+        "quantity_conflicts": 0,
         "stock_balance_rows_scanned": 0,
         "stock_balance_complete_rows": 0,
         "stock_balance_inconsistent_rows": 0,
@@ -245,12 +188,15 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_candidate_units": 0,
         "history_attempted": False,
         "history_available": False,
+        "history_authoritative": False,
         "history_error": "",
         "history_complete_skus": 0,
         "history_inconsistent_skus": 0,
         "history_missing_invoice_skus": 0,
         "history_candidate_rows": 0,
         "history_candidate_units": 0,
+        "history_diagnostic_rows": 0,
+        "history_diagnostic_units": 0,
         "truncated_filters": [],
     }
 
@@ -264,18 +210,20 @@ def _record_missing_source(scan_status: dict[str, Any], source: str) -> None:
 
 
 def stock_balance_source_note(lang: str, missing_source: Any) -> str:
-    """Describe the auditable FBO movement source for report captions."""
-
-    if missing_source not in {"historical_fbo_reconciliation", "mixed"}:
+    if missing_source not in {
+        "historical_fbo_reconciliation",
+        "historical_fbo_diagnostic",
+        "mixed",
+    }:
         return ""
     if str(lang or "").strip().lower().startswith("uz"):
         return (
-            "\nℹ️ Yo‘qotishlar qabul qilingan FBO yetkazmalari, qaytarmalar "
-            "va joriy SKU qoldiqlarining tarixiy solishtiruvi orqali aniqlandi."
+            "\n⚠️ FBO tarixiy solishtiruvi faqat diagnostika uchun; u Uzum "
+            "tomonidan tasdiqlangan yo‘qotish hisoblanmaydi."
         )
     return (
-        "\nℹ️ Потери определены исторической сверкой принятых FBO-поставок, "
-        "возвратов продавцу и текущих состояний SKU."
+        "\n⚠️ Историческая FBO-сверка используется только для диагностики и "
+        "не является подтверждённой Uzum потерей."
     )
 
 
@@ -285,25 +233,21 @@ def loss_report_source_note(
     *,
     stale: bool = False,
 ) -> str:
-    """Return the highest-priority source note for a simple loss report."""
-
     uz = str(lang or "").strip().lower().startswith("uz")
     if missing_source == "manager_cabinet":
         return (
-            "\nℹ️ Ma’lumot kabinetning menejer API’sidan olindi."
+            "\nℹ️ Musbat quantityMissing qiymati menejer kabineti katalogidan olindi."
             if uz
-            else "\nℹ️ Потери получены через менеджерский API кабинета."
+            else "\nℹ️ Положительное quantityMissing получено из каталога менеджерского кабинета."
         )
-    balance_note = stock_balance_source_note(lang, missing_source)
-    if balance_note:
-        return balance_note
+    diagnostic_note = stock_balance_source_note(lang, missing_source)
+    if diagnostic_note:
+        return diagnostic_note
     if stale:
         return (
-            "\n⚠️ Bu oxirgi tasdiqlangan qiymatlar; Uzum hozir joriy sonni "
-            "bermayapti."
+            "\n⚠️ Bu oxirgi tasdiqlangan qiymatlar; Uzum hozir joriy sonni bermayapti."
             if uz
-            else "\n⚠️ Это последние подтверждённые значения; текущий счётчик "
-            "Uzum не передал."
+            else "\n⚠️ Это последние подтверждённые значения; текущий счётчик Uzum не передал."
         )
     return ""
 
@@ -318,35 +262,8 @@ def finalize_loss_scan(
     force_refresh: bool,
     quantity: Callable[[dict[str, Any], str], int],
 ) -> None:
-    """Finalize ordering and auditable diagnostics for a completed loss scan."""
-
-    stock_balance_rows = [
-        row
-        for row in rows
-        if row.get("missing_source") == "seller_openapi_stock_balance"
-        and quantity(row, "missing") > 0
-    ]
-    scan_status["stock_balance_candidate_rows"] = len(stock_balance_rows)
-    scan_status["stock_balance_candidate_units"] = sum(
-        quantity(row, "missing") for row in stock_balance_rows
-    )
-    for row in stock_balance_rows[:20]:
-        LOGGER.info(
-            "Loss balance candidate shop=%s sku=%s barcode=%s created=%s "
-            "accounted=%s missing=%s",
-            shop_id,
-            str(row.get("sku_id") or "none"),
-            str(row.get("barcode") or "none"),
-            int(row.get("quantity_created") or 0),
-            int(row.get("quantity_accounted") or 0),
-            quantity(row, "missing"),
-        )
-    if len(stock_balance_rows) > 20:
-        LOGGER.info(
-            "Loss balance candidates truncated in log shop=%s hidden=%s",
-            shop_id,
-            len(stock_balance_rows) - 20,
-        )
+    scan_status["stock_balance_candidate_rows"] = 0
+    scan_status["stock_balance_candidate_units"] = 0
     rows.sort(
         key=lambda row: (
             -(quantity(row, "missing") + quantity(row, "defected")),
@@ -356,36 +273,26 @@ def finalize_loss_scan(
     LOGGER.info(
         "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
-        "missing_source=%s balance_complete=%s balance_candidates=%s "
-        "balance_units=%s balance_inconsistent=%s defected_available=%s "
-        "history_available=%s history_complete=%s history_candidates=%s "
-        "history_units=%s history_inconsistent=%s history_missing_invoices=%s "
-        "history_error=%s "
+        "missing_source=%s defected_available=%s quantity_conflicts=%s "
+        "history_available=%s history_authoritative=%s history_error=%s "
         "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
         "force_refresh=%s",
         shop_id,
         ",".join(filters),
         len(rows),
-        int(scan_status["sku_rows_scanned"]),
-        int(scan_status["cabinet_sku_rows_scanned"]),
-        bool(scan_status["missing_field_present"]),
-        bool(scan_status["missing_data_available"]),
-        str(scan_status["missing_source"]),
-        int(scan_status["stock_balance_complete_rows"]),
-        int(scan_status["stock_balance_candidate_rows"]),
-        int(scan_status["stock_balance_candidate_units"]),
-        int(scan_status["stock_balance_inconsistent_rows"]),
-        bool(scan_status["defected_data_available"]),
+        int(scan_status.get("sku_rows_scanned") or 0),
+        int(scan_status.get("cabinet_sku_rows_scanned") or 0),
+        bool(scan_status.get("missing_field_present")),
+        bool(scan_status.get("missing_data_available")),
+        str(scan_status.get("missing_source") or "unavailable"),
+        bool(scan_status.get("defected_data_available")),
+        int(scan_status.get("quantity_conflicts") or 0),
         bool(scan_status.get("history_available")),
-        int(scan_status.get("history_complete_skus") or 0),
-        int(scan_status.get("history_candidate_rows") or 0),
-        int(scan_status.get("history_candidate_units") or 0),
-        int(scan_status.get("history_inconsistent_skus") or 0),
-        int(scan_status.get("history_missing_invoice_skus") or 0),
+        bool(scan_status.get("history_authoritative")),
         str(scan_status.get("history_error") or "none"),
-        ",".join(scan_status["truncated_filters"]) or "none",
+        ",".join(scan_status.get("truncated_filters") or []) or "none",
         ",".join(unavailable_filters) or "none",
-        str(scan_status["cabinet_fallback_error"] or "none"),
+        str(scan_status.get("cabinet_fallback_error") or "none"),
         force_refresh,
     )
 
@@ -401,8 +308,6 @@ def merge_loss_products(
     row_key: Callable[[dict[str, Any]], str],
     quantity: Callable[[dict[str, Any], str], int],
 ) -> None:
-    """Merge one product page into a deduplicated loss/defect scan."""
-
     cabinet_source = source == "manager_cabinet"
     product_counter = (
         "cabinet_products_scanned" if cabinet_source else "products_scanned"
@@ -415,40 +320,35 @@ def merge_loss_products(
     for product in products:
         if not isinstance(product, dict):
             continue
-        product_archived = (
-            bool(product.get("archived"))
-            or product_filter in {"ARCHIVE", "ARCHIVED"}
-        )
+        product_archived = bool(product.get("archived")) or product_filter in {
+            "ARCHIVE",
+            "ARCHIVED",
+        }
         for source_row in flatten_sku_rows([product], lang=language):
             row = dict(source_row)
             raw_value = row.get("raw")
-            raw: dict[str, Any] = raw_value if isinstance(raw_value, dict) else {}
+            raw: Mapping[str, Any] = (
+                raw_value if isinstance(raw_value, Mapping) else {}
+            )
             observation = observe_loss_quantities(raw)
-            # Current product counters alone are not historical evidence of a
-            # loss. r45 inferred a residual from quantityCreated, but Uzum can
-            # remove old missing units from that aggregate. Historical invoice
-            # and seller-return movements are reconciled separately in r46.
-            balance = None
             scan_status[sku_counter] += 1
-            if balance is not None:
-                scan_status["stock_balance_rows_scanned"] += 1
-                if balance.complete:
-                    scan_status["stock_balance_complete_rows"] += 1
-                if balance.consistent is False:
-                    scan_status["stock_balance_inconsistent_rows"] += 1
             if observation.missing_available:
                 scan_status["missing_field_present"] = True
-            if observation.missing is not None:
-                row["missing"] = observation.missing
             if missing_quantity_is_reportable(observation):
+                row["missing"] = observation.missing
+                row["missing_source"] = source
                 scan_status["missing_data_available"] = True
                 _record_missing_source(scan_status, source)
-                row["missing_source"] = source
+            else:
+                row["missing"] = 0
             if observation.defected is not None:
-                if not cabinet_source:
-                    scan_status["defected_data_available"] = True
                 row["defected"] = observation.defected
                 row["defected_source"] = source
+                if not cabinet_source:
+                    scan_status["defected_data_available"] = True
+            else:
+                row["defected"] = 0
+
             row["archived"] = product_archived or bool(raw.get("archived"))
             row["loss_all_time"] = True
             row["loss_only"] = True
@@ -470,13 +370,14 @@ def merge_loss_products(
 
             previous_missing = quantity(current, "missing")
             previous_defected = quantity(current, "defected")
+            if row["missing"] and previous_missing and row["missing"] != previous_missing:
+                scan_status["quantity_conflicts"] += 1
+            if row["defected"] and previous_defected and row["defected"] != previous_defected:
+                scan_status["quantity_conflicts"] += 1
             if row["missing"] > previous_missing:
                 current["missing"] = row["missing"]
-                current["missing_source"] = row.get("missing_source") or source
+                current["missing_source"] = source
                 current["data_source"] = source
-                for field in ("quantity_created", "quantity_accounted"):
-                    if row.get(field) is not None:
-                        current[field] = row.get(field)
             if row["defected"] > previous_defected:
                 current["defected"] = row["defected"]
                 current["defected_source"] = source
@@ -521,8 +422,6 @@ def merge_loss_products(
 def loss_rows_from_snapshot(
     snapshot: Mapping[str, Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Convert last confirmed counters into report rows without calling them live."""
-
     rows: list[dict[str, Any]] = []
     for key, item in snapshot.items():
         missing = max(0, int(item.get("missing_qty") or 0))
@@ -556,8 +455,6 @@ def empty_loss_report_text(
     status: Mapping[str, Any],
     unavailable_filters: list[str],
 ) -> str:
-    """Explain an empty report without treating a deprecated zero as proof."""
-
     uz = str(lang or "").strip().lower().startswith("uz")
     loss = kind == "loss"
     available = bool(
@@ -567,95 +464,39 @@ def empty_loss_report_text(
     cabinet_scanned = int(status.get("cabinet_sku_rows_scanned") or 0)
     cabinet_attempted = bool(status.get("cabinet_fallback_attempted"))
     cabinet_error = str(status.get("cabinet_fallback_error") or "")
-    balance_complete = int(status.get("stock_balance_complete_rows") or 0)
-    balance_inconsistent = int(
-        status.get("stock_balance_inconsistent_rows") or 0
-    )
+    history_attempted = bool(status.get("history_attempted"))
+    history_error = str(status.get("history_error") or "")
+
     if not available and loss:
-        history_attempted = bool(status.get("history_attempted"))
-        history_available = bool(status.get("history_available"))
-        history_complete = int(status.get("history_complete_skus") or 0)
-        history_inconsistent = int(status.get("history_inconsistent_skus") or 0)
-        history_missing = int(status.get("history_missing_invoice_skus") or 0)
-        history_error = str(status.get("history_error") or "")
-        if history_attempted and history_available:
+        if history_attempted:
             detail = (
-                f"FBO tarixi bo‘yicha {history_complete} ta SKU tekshirildi: "
-                "qabul qilingan yetkazmalar, sotuvchi qaytarmalari va joriy "
-                "qoldiqlar orasida tasdiqlangan yo‘qotish topilmadi. "
-                f"Mos kelmagan SKU: {history_inconsistent}; yetkazma tarixi "
-                f"topilmagan SKU: {history_missing}."
+                "Uzum musbat quantityMissing qiymatini bermadi. FBO tarixi "
+                "faqat diagnostika uchun tekshirildi va tasdiqlangan yo‘qotish "
+                f"sifatida ishlatilmadi ({history_error or 'xato yo‘q'}). "
+                "Bu yo‘qotishlar yo‘qligini tasdiqlamaydi; Excel yaratilmadi."
                 if uz
-                else f"По истории FBO проверено {history_complete} SKU: "
-                "подтверждённого остатка между принятыми поставками, "
-                "возвратами продавцу и текущими состояниями не найдено. "
-                f"Несогласованных SKU: {history_inconsistent}; без истории "
-                f"поставок: {history_missing}."
-            )
-        elif history_attempted:
-            detail = (
-                "FBO harakatlarining to‘liq tarixini ishonchli yig‘ib bo‘lmadi "
-                f"({history_error or 'noma’lum xato'}); bu yo‘qotishlar yo‘qligini "
-                "tasdiqlamaydi; noto‘g‘ri Excel yaratilmadi."
-                if uz
-                else "Не удалось надёжно собрать полную историю движений FBO "
-                f"({history_error or 'неизвестная ошибка'}); это не подтверждает "
-                "отсутствие потерь; сомнительный Excel не создан."
-            )
-        elif balance_complete > 0:
-            fully_reconciled = (
-                balance_complete == scanned and balance_inconsistent == 0
-            )
-            detail = (
-                (
-                    f"{scanned} ta SKU bo‘yicha to‘liq FBO balansi tekshirildi: "
-                    "yaratilgan birliklarning barchasi ombor, sotuv, qaytarish "
-                    "yoki boshqa hujjatlashtirilgan holatda. Hisobga olinmagan "
-                    "birlik topilmadi."
-                )
-                if uz and fully_reconciled
-                else (
-                    f"По {scanned} SKU выполнена полная сверка FBO: все "
-                    "созданные единицы находятся на складе, проданы, возвращены "
-                    "или учтены в другом документированном состоянии. "
-                    "Неучтённых единиц не найдено."
-                )
-                if fully_reconciled
-                else (
-                    f"FBO balansini faqat {balance_complete}/{scanned} ta SKU "
-                    "uchun to‘liq tuzish mumkin bo‘ldi; ishonchli yo‘qotish "
-                    "topilmadi va noto‘g‘ri Excel yaratilmadi."
-                )
-                if uz
-                else (
-                    f"Полный FBO-баланс удалось построить только для "
-                    f"{balance_complete} из {scanned} SKU; подтверждённых "
-                    "потерь нет, поэтому сомнительный Excel не создан."
-                )
+                else "Uzum не передал положительное quantityMissing. История FBO "
+                "проверена только для диагностики и не использована как "
+                f"подтверждённая потеря ({history_error or 'ошибки нет'}). "
+                "Это не подтверждает отсутствие потерь; Excel не создан."
             )
         elif cabinet_attempted and not cabinet_error:
             detail = (
-                f"Seller OpenAPI va kabinet API tekshirildi "
-                f"({scanned + cabinet_scanned} ta SKU). OpenAPI’dagi "
-                "quantityMissing maydoni eskirgan va 0 qaytardi, kabinet API "
-                "esa ijobiy yo‘qotish miqdorini bermadi. Bu yo‘qotish yo‘q "
-                "degani emas; noto‘g‘ri Excel yaratilmadi."
+                f"Seller OpenAPI va kabinet katalogi tekshirildi "
+                f"({scanned + cabinet_scanned} ta SKU). Musbat quantityMissing "
+                "topilmadi; bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
                 if uz
-                else f"Проверены Seller OpenAPI и API кабинета "
-                f"({scanned + cabinet_scanned} SKU). Устаревшее поле "
-                "quantityMissing вернуло 0, а кабинет не передал ненулевые "
-                "потери. Это не подтверждает их отсутствие; неверный Excel "
-                "не создан."
+                else f"Проверены Seller OpenAPI и каталог кабинета "
+                f"({scanned + cabinet_scanned} SKU). Положительное quantityMissing "
+                "не получено; это не подтверждает отсутствие потерь."
             )
         else:
             detail = (
-                "Seller OpenAPI’dagi quantityMissing maydoni eskirgan va 0 "
-                "qiymati yo‘qotish yo‘qligini tasdiqlamaydi. Kabinet API "
-                "hozir mavjud emas; noto‘g‘ri Excel yaratilmadi."
+                "Seller OpenAPI musbat quantityMissing qiymatini bermadi; "
+                "bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
                 if uz
-                else "Поле quantityMissing в Seller OpenAPI устарело, поэтому "
-                "значение 0 не подтверждает отсутствие потерь. API кабинета "
-                "сейчас недоступен; неверный Excel не создан."
+                else "Seller OpenAPI не передал положительное quantityMissing; "
+                "это не подтверждает отсутствие потерь."
             )
     elif not available:
         detail = (
@@ -670,6 +511,7 @@ def empty_loss_report_text(
             if uz
             else f"Проверено SKU: {scanned}. API вернул {field}=0."
         )
+
     notes = [
         f"🏪 {'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
         detail,
