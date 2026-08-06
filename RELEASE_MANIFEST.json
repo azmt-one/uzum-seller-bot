@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.06-premium-r46-loss-history",
   "built_at": "2026-08-06T18:55:05+05:00",
-  "source_revision": "tree-sha256:a986c15061c7673c32a1a3f907b6bd2f3e2a6625cee1ff6701e5ac4b7256f872",
+  "source_revision": "tree-sha256:c419ad7165256dfc716cfe902af01066aa49ef32e4398e6e2b370275f3f2daa2",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
