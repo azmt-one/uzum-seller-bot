@@ -243,6 +243,14 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_inconsistent_rows": 0,
         "stock_balance_candidate_rows": 0,
         "stock_balance_candidate_units": 0,
+        "history_attempted": False,
+        "history_available": False,
+        "history_error": "",
+        "history_complete_skus": 0,
+        "history_inconsistent_skus": 0,
+        "history_missing_invoice_skus": 0,
+        "history_candidate_rows": 0,
+        "history_candidate_units": 0,
         "truncated_filters": [],
     }
 
@@ -256,18 +264,18 @@ def _record_missing_source(scan_status: dict[str, Any], source: str) -> None:
 
 
 def stock_balance_source_note(lang: str, missing_source: Any) -> str:
-    """Describe the auditable stock-balance source for report captions."""
+    """Describe the auditable FBO movement source for report captions."""
 
-    if missing_source not in {"seller_openapi_stock_balance", "mixed"}:
+    if missing_source not in {"historical_fbo_reconciliation", "mixed"}:
         return ""
     if str(lang or "").strip().lower().startswith("uz"):
         return (
-            "\nℹ️ Yo‘qotishlar SKU bo‘yicha to‘liq FBO qoldiq "
-            "solishtiruvi orqali aniqlandi."
+            "\nℹ️ Yo‘qotishlar qabul qilingan FBO yetkazmalari, qaytarmalar "
+            "va joriy SKU qoldiqlarining tarixiy solishtiruvi orqali aniqlandi."
         )
     return (
-        "\nℹ️ Потери определены полной сверкой FBO-баланса "
-        "по каждому SKU."
+        "\nℹ️ Потери определены исторической сверкой принятых FBO-поставок, "
+        "возвратов продавцу и текущих состояний SKU."
     )
 
 
@@ -350,6 +358,9 @@ def finalize_loss_scan(
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
         "missing_source=%s balance_complete=%s balance_candidates=%s "
         "balance_units=%s balance_inconsistent=%s defected_available=%s "
+        "history_available=%s history_complete=%s history_candidates=%s "
+        "history_units=%s history_inconsistent=%s history_missing_invoices=%s "
+        "history_error=%s "
         "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
         "force_refresh=%s",
         shop_id,
@@ -365,6 +376,13 @@ def finalize_loss_scan(
         int(scan_status["stock_balance_candidate_units"]),
         int(scan_status["stock_balance_inconsistent_rows"]),
         bool(scan_status["defected_data_available"]),
+        bool(scan_status.get("history_available")),
+        int(scan_status.get("history_complete_skus") or 0),
+        int(scan_status.get("history_candidate_rows") or 0),
+        int(scan_status.get("history_candidate_units") or 0),
+        int(scan_status.get("history_inconsistent_skus") or 0),
+        int(scan_status.get("history_missing_invoice_skus") or 0),
+        str(scan_status.get("history_error") or "none"),
         ",".join(scan_status["truncated_filters"]) or "none",
         ",".join(unavailable_filters) or "none",
         str(scan_status["cabinet_fallback_error"] or "none"),
@@ -406,11 +424,11 @@ def merge_loss_products(
             raw_value = row.get("raw")
             raw: dict[str, Any] = raw_value if isinstance(raw_value, dict) else {}
             observation = observe_loss_quantities(raw)
-            balance = (
-                infer_fbo_missing_from_stock_balance(raw)
-                if not cabinet_source
-                else None
-            )
+            # Current product counters alone are not historical evidence of a
+            # loss. r45 inferred a residual from quantityCreated, but Uzum can
+            # remove old missing units from that aggregate. Historical invoice
+            # and seller-return movements are reconciled separately in r46.
+            balance = None
             scan_status[sku_counter] += 1
             if balance is not None:
                 scan_status["stock_balance_rows_scanned"] += 1
@@ -426,22 +444,6 @@ def merge_loss_products(
                 scan_status["missing_data_available"] = True
                 _record_missing_source(scan_status, source)
                 row["missing_source"] = source
-            elif (
-                balance is not None
-                and balance.complete
-                and balance.consistent
-                and balance.missing is not None
-                and balance.missing > 0
-            ):
-                row["missing"] = balance.missing
-                row["missing_source"] = "seller_openapi_stock_balance"
-                row["quantity_created"] = balance.created
-                row["quantity_accounted"] = balance.accounted
-                scan_status["missing_data_available"] = True
-                _record_missing_source(
-                    scan_status,
-                    "seller_openapi_stock_balance",
-                )
             if observation.defected is not None:
                 if not cabinet_source:
                     scan_status["defected_data_available"] = True
@@ -570,7 +572,36 @@ def empty_loss_report_text(
         status.get("stock_balance_inconsistent_rows") or 0
     )
     if not available and loss:
-        if balance_complete > 0:
+        history_attempted = bool(status.get("history_attempted"))
+        history_available = bool(status.get("history_available"))
+        history_complete = int(status.get("history_complete_skus") or 0)
+        history_inconsistent = int(status.get("history_inconsistent_skus") or 0)
+        history_missing = int(status.get("history_missing_invoice_skus") or 0)
+        history_error = str(status.get("history_error") or "")
+        if history_attempted and history_available:
+            detail = (
+                f"FBO tarixi bo‘yicha {history_complete} ta SKU tekshirildi: "
+                "qabul qilingan yetkazmalar, sotuvchi qaytarmalari va joriy "
+                "qoldiqlar orasida tasdiqlangan yo‘qotish topilmadi. "
+                f"Mos kelmagan SKU: {history_inconsistent}; yetkazma tarixi "
+                f"topilmagan SKU: {history_missing}."
+                if uz
+                else f"По истории FBO проверено {history_complete} SKU: "
+                "подтверждённого остатка между принятыми поставками, "
+                "возвратами продавцу и текущими состояниями не найдено. "
+                f"Несогласованных SKU: {history_inconsistent}; без истории "
+                f"поставок: {history_missing}."
+            )
+        elif history_attempted:
+            detail = (
+                "FBO harakatlarining to‘liq tarixini ishonchli yig‘ib bo‘lmadi "
+                f"({history_error or 'noma’lum xato'}); noto‘g‘ri Excel yaratilmadi."
+                if uz
+                else "Не удалось надёжно собрать полную историю движений FBO "
+                f"({history_error or 'неизвестная ошибка'}); сомнительный Excel "
+                "не создан."
+            )
+        elif balance_complete > 0:
             fully_reconciled = (
                 balance_complete == scanned and balance_inconsistent == 0
             )
