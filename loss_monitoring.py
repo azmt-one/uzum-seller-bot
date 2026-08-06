@@ -595,11 +595,12 @@ def empty_loss_report_text(
         elif history_attempted:
             detail = (
                 "FBO harakatlarining to‘liq tarixini ishonchli yig‘ib bo‘lmadi "
-                f"({history_error or 'noma’lum xato'}); noto‘g‘ri Excel yaratilmadi."
+                f"({history_error or 'noma’lum xato'}); bu yo‘qotishlar yo‘qligini "
+                "tasdiqlamaydi; noto‘g‘ri Excel yaratilmadi."
                 if uz
                 else "Не удалось надёжно собрать полную историю движений FBO "
-                f"({history_error or 'неизвестная ошибка'}); сомнительный Excel "
-                "не создан."
+                f"({history_error or 'неизвестная ошибка'}); это не подтверждает "
+                "отсутствие потерь; сомнительный Excel не создан."
             )
         elif balance_complete > 0:
             fully_reconciled = (
