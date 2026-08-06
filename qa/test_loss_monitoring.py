@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 from loss_monitoring import (
+    empty_loss_report_text,
     finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
     loss_report_source_note,
@@ -181,6 +182,30 @@ class LossMonitoringTests(unittest.TestCase):
             loss_report_source_note("uz", "last_known_snapshot"),
             "",
         )
+
+    def test_incomplete_history_never_claims_that_losses_are_absent(self) -> None:
+        status = {
+            "missing_data_available": False,
+            "history_attempted": True,
+            "history_available": False,
+            "history_error": "RuntimeError",
+        }
+        ru = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="ru",
+            status=status,
+            unavailable_filters=[],
+        )
+        uz = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="uz",
+            status=status,
+            unavailable_filters=[],
+        )
+        self.assertIn("не подтверждает отсутствие потерь", ru)
+        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", uz)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
