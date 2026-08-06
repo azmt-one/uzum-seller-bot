@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import unittest
 
-from loss_history import load_historical_fbo_losses, reconcile_historical_fbo
+from loss_history import (
+    load_historical_fbo_losses,
+    merge_historical_fbo_fallback,
+    reconcile_historical_fbo,
+)
 from seller_reports import prepare_compensation_rows
 from uzum_client import UzumClient
 
@@ -301,6 +305,27 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.invoice_detail_calls, [(41000, 77)])
         self.assertEqual(result.status["history_invoice_detail_requests"], 1)
         self.assertEqual(result.status["history_candidate_units"], 1)
+
+    async def test_history_fallback_merges_detected_rows_and_status(self) -> None:
+        client = self._Client(
+            {0: [self._invoice(91, shop_id=41000, sku_id=101)]}
+        )
+        status: dict[str, object] = {"missing_data_available": False}
+        merged: dict[str, dict[str, object]] = {}
+
+        result = await merge_historical_fbo_fallback(
+            client,
+            41000,
+            [self._product()],
+            status,
+            merged,
+            lambda row: f"sku:{row['sku_id']}",
+        )
+
+        self.assertEqual(result.status["history_candidate_units"], 1)
+        self.assertTrue(status["missing_data_available"])
+        self.assertEqual(status["missing_source"], "historical_fbo_reconciliation")
+        self.assertEqual(merged["sku:101"]["missing"], 1)
 
     async def test_loader_rejects_history_cut_off_by_page_limit(self) -> None:
         client = self._Client(
