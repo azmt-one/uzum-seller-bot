@@ -469,11 +469,13 @@ def empty_loss_report_text(
             detail = (
                 "Uzum musbat quantityMissing qiymatini bermadi. FBO tarixi "
                 "faqat diagnostika uchun tekshirildi va tasdiqlangan yo‘qotish "
-                f"sifatida ishlatilmadi ({history_error or 'xato yo‘q'})."
+                f"sifatida ishlatilmadi ({history_error or 'xato yo‘q'}). "
+                "Bu yo‘qotishlar yo‘qligini tasdiqlamaydi; Excel yaratilmadi."
                 if uz
                 else "Uzum не передал положительное quantityMissing. История FBO "
                 "проверена только для диагностики и не использована как "
-                f"подтверждённая потеря ({history_error or 'ошибки нет'})."
+                f"подтверждённая потеря ({history_error or 'ошибки нет'}). "
+                "Это не подтверждает отсутствие потерь; Excel не создан."
             )
         elif cabinet_attempted and not cabinet_error:
             detail = (
