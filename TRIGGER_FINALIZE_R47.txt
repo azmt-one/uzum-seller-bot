@@ -1,1 +1,1 @@
-Temporary trigger for the R47 release finalizer. This file deletes itself in the finalization workflow.
+Trigger the already-installed one-shot R47 finalizer. This file must be deleted by that workflow before release hashing.
