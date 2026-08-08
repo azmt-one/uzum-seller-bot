@@ -160,6 +160,7 @@ from app.stock_availability import (
     stock_sale_eligible,
     stock_sellable_quantity,
 )
+from trial_upgrade import apply_full_trial_reset_once
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
 NAVY = "17365D"
@@ -2180,148 +2181,6 @@ def backfill_demo_redemptions_from_existing_connections() -> dict[str, int]:
 
 
 
-def apply_full_trial_reset_once() -> int:
-    """Give historical demo users one fresh full 3-day trial, exactly once.
-
-    Active paid subscriptions are never changed.  The durable migration marker
-    makes this safe across process and BotHost restarts.
-    """
-    migration_key = "full_trial_reset_2026_08_08"
-    now = _utc_now()
-    now_text = _dt_to_db(now) or ""
-    trial_until = now + timedelta(days=max(1, int(globals().get("TRIAL_DAYS", 3))))
-    trial_until_text = _dt_to_db(trial_until) or ""
-
-    conn = db.connect()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS app_migrations (
-                key TEXT PRIMARY KEY,
-                applied_at TEXT NOT NULL
-            )
-            """
-        )
-        already = conn.execute(
-            "SELECT 1 FROM app_migrations WHERE key = ?",
-            (migration_key,),
-        ).fetchone()
-        if already:
-            conn.commit()
-            return 0
-
-        # Backfill legacy users that had demo state before the dedicated
-        # subscriptions table existed.  Users with no historical demo remain
-        # untouched and will receive their normal trial on first connection.
-        try:
-            legacy_rows = conn.execute(
-                """
-                SELECT telegram_id, trial_started_at, trial_until, trial_used
-                FROM users
-                WHERE trial_started_at IS NOT NULL
-                   OR trial_until IS NOT NULL
-                   OR COALESCE(trial_used, 0) = 1
-                """
-            ).fetchall()
-        except sqlite3.OperationalError:
-            legacy_rows = []
-
-        for legacy in legacy_rows:
-            telegram_id = int(legacy["telegram_id"])
-            created = now_text
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO subscriptions (
-                    telegram_id, trial_started_at, trial_until,
-                    subscription_until, blocked, created_at, updated_at
-                ) VALUES (?, ?, ?, NULL, 0, ?, ?)
-                """,
-                (
-                    telegram_id,
-                    legacy["trial_started_at"] or now_text,
-                    legacy["trial_until"] or now_text,
-                    created,
-                    now_text,
-                ),
-            )
-
-        rows = conn.execute(
-            """
-            SELECT telegram_id, trial_started_at, trial_until, subscription_until
-            FROM subscriptions
-            WHERE trial_started_at IS NOT NULL OR trial_until IS NOT NULL
-            """
-        ).fetchall()
-
-        reset_ids: list[int] = []
-        admin_check = globals().get("is_admin")
-        for raw in rows:
-            row = dict(raw)
-            telegram_id = int(row["telegram_id"])
-            paid_until = _dt_from_db(row.get("subscription_until"))
-            if paid_until is not None and paid_until > now:
-                continue
-            if callable(admin_check) and bool(admin_check(telegram_id)):
-                continue
-            reset_ids.append(telegram_id)
-
-        for telegram_id in reset_ids:
-            conn.execute(
-                """
-                UPDATE subscriptions
-                SET trial_started_at = ?, trial_until = ?, blocked = 0, updated_at = ?
-                WHERE telegram_id = ?
-                """,
-                (now_text, trial_until_text, now_text, telegram_id),
-            )
-            conn.execute(
-                """
-                INSERT INTO trial_redemptions (telegram_id, started_at, trial_until)
-                VALUES (?, ?, ?)
-                ON CONFLICT(telegram_id) DO UPDATE SET
-                    started_at = excluded.started_at,
-                    trial_until = excluded.trial_until
-                """,
-                (telegram_id, now_text, trial_until_text),
-            )
-            conn.execute(
-                """
-                INSERT INTO trial_notice_state (telegram_id, updated_at)
-                VALUES (?, ?)
-                ON CONFLICT(telegram_id) DO UPDATE SET
-                    connected_notice_sent_at = NULL,
-                    day_before_notice_sent_at = NULL,
-                    expired_notice_sent_at = NULL,
-                    updated_at = excluded.updated_at
-                """,
-                (telegram_id, now_text),
-            )
-            # Keep legacy columns consistent for code/tools that still inspect
-            # users directly.  Missing legacy columns are tolerated.
-            try:
-                conn.execute(
-                    """
-                    UPDATE users
-                    SET trial_started_at = ?, trial_until = ?, trial_used = 1, updated_at = ?
-                    WHERE telegram_id = ?
-                    """,
-                    (now_text, trial_until_text, now_text, telegram_id),
-                )
-            except sqlite3.OperationalError:
-                pass
-
-        conn.execute(
-            "INSERT INTO app_migrations (key, applied_at) VALUES (?, ?)",
-            (migration_key, now_text),
-        )
-        conn.commit()
-        return len(reset_ids)
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 def get_subscription_row(telegram_id: int) -> dict[str, Any] | None:
@@ -39946,7 +39805,7 @@ def _record_release_install() -> None:
 
 
 async def main() -> None:
-    apply_full_trial_reset_once()
+    apply_full_trial_reset_once(db, _utc_now, _dt_to_db, _dt_from_db, is_admin)
     owners = all_owner_ids()
     if not owners:
         raise RuntimeError(
