@@ -243,6 +243,13 @@ class FullTrialSourceTests(unittest.TestCase):
         reset_pos = MAIN_SOURCE.rindex("reset_legacy_trials_once(")
         self.assertLess(init_pos, reset_pos)
 
+    def test_web_bridge_validates_http_scheme_before_urlopen(self) -> None:
+        left = MAIN_SOURCE.index("def _web_sync_request(")
+        block = MAIN_SOURCE[left:left + 2500]
+        self.assertIn('scheme not in {"http", "https"}', block)
+        self.assertIn("hostname", block)
+        self.assertLess(block.index("scheme not in"), block.index("urlopen"))
+
     def test_trial_copy_no_longer_describes_restricted_access(self) -> None:
         banner = _source_block("def demo_status_banner(", "_TRIAL_NOTICE_COLUMNS =")
         self.assertNotIn("с ограничениями", banner)

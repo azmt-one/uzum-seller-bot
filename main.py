@@ -10314,6 +10314,9 @@ def _web_signed_url(message: Message) -> str:
 def _web_sync_request(payload: dict[str, Any]) -> None:
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     signature = hmac.new(WEB_SYNC_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    _web_request_url = urlparse(str(f"{WEB_APP_URL}/api/integrations/telegram/sync" or ""))
+    if _web_request_url.scheme not in {"http", "https"} or not _web_request_url.hostname:
+        raise ValueError("Web bridge URL must use http or https and include a hostname")
     request = urllib.request.Request(
         f"{WEB_APP_URL}/api/integrations/telegram/sync",
         data=raw,
@@ -10326,7 +10329,7 @@ def _web_sync_request(payload: dict[str, Any]) -> None:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=WEB_SYNC_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=WEB_SYNC_TIMEOUT_SECONDS) as response:  # nosec B310 - URL scheme and hostname validated above
             response.read()
             if response.status >= 300:
                 raise RuntimeError(f"сайт вернул HTTP {response.status}")
