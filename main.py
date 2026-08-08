@@ -7232,7 +7232,7 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     if telegram_id is not None and subscription_access_level(int(telegram_id)) == "trial":
-        return TRIAL_SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SALES_MENU_RU
+        return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
     return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
 
 
@@ -7282,7 +7282,7 @@ def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     if telegram_id is not None:
         level = subscription_access_level(int(telegram_id))
         if level == "trial":
-            return TRIAL_SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SETTINGS_MENU_RU
+            return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
         if level in {"pending", "expired", "blocked"} and _user_has_uzum_connection(telegram_id):
             return LIMITED_MAIN_MENU_UZ_CONNECTED if get_user_language(telegram_id) == "uz" else LIMITED_MAIN_MENU_RU_CONNECTED
     return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
