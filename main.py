@@ -2505,7 +2505,7 @@ def demo_status_banner(telegram_id: int, lang: str | None = None) -> str:
             "Barcha funksiyalar 3 kun davomida cheklovsiz ochiq."
         )
     return (
-        "🎁 <b>Бесплатный демо-доступ с ограничениями</b>\n"
+        "🎁 <b>Полный бесплатный демо-доступ</b>\n"
         f"Осталось: <b>{remaining}</b>\n"
         "Открыты 3 базовые функции. Остальные доступны по подписке."
     )
