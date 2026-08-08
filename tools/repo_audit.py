@@ -168,6 +168,39 @@ def audit() -> tuple[list[tuple[str, str, int, str]], dict[str, int]]:
     return findings, dict(stats)
 
 
+def print_access_diagnostics() -> None:
+    source = (ROOT / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        segment = ast.get_source_segment(source, node) or ""
+        lowered_name = node.name.casefold()
+        if (
+            node.name == "subscription_access_level"
+            or (
+                "blocked" in segment
+                and any(key in lowered_name for key in ("subscription", "access", "block"))
+            )
+        ):
+            print(
+                "ACCESS_DIAGNOSTIC "
+                f"function={node.name} line={node.lineno} "
+                f"source={' '.join(segment.split())[:1800]}"
+            )
+        if "trial" in segment.casefold() and (
+            "TRIAL_ALLOWED_FEATURES" in segment
+            or "Остальные возможности" in segment
+            or "после оплаты" in segment.casefold()
+            or "qolgan imkoniyat" in segment.casefold()
+        ):
+            print(
+                "TRIAL_RESTRICTION_DIAGNOSTIC "
+                f"function={node.name} line={node.lineno} "
+                f"source={' '.join(segment.split())[:1400]}"
+            )
+
+
 def run_command(command: list[str]) -> tuple[int, str]:
     proc = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     output = proc.stdout or ""
@@ -182,6 +215,7 @@ def main() -> None:
 
     for severity, path, lineno, message in findings:
         print(f"AUDIT_FINDING {severity} {path}:{lineno} {message}")
+    print_access_diagnostics()
 
     lines = [
         "# Repository Audit Report",
