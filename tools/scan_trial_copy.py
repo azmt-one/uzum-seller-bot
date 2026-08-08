@@ -8,20 +8,30 @@ MAIN = ROOT / "main.py"
 OUT = ROOT / "TRIAL_COPY_SCAN.txt"
 source = MAIN.read_text(encoding="utf-8")
 
-old = '"🎁 <b>Бесплатный демо-доступ с ограничениями</b>\\n"'
-new = '"🎁 <b>Полный бесплатный демо-доступ</b>\\n"'
-count = source.count(old)
-if count == 1:
-    source = source.replace(old, new, 1)
-elif new not in source:
-    raise RuntimeError(
-        f"Unexpected Russian demo banner shape: old_count={count}; refusing blind patch"
-    )
+replacements = (
+    (
+        '"🎁 <b>Бесплатный демо-доступ с ограничениями</b>\\n"',
+        '"🎁 <b>Полный бесплатный демо-доступ</b>\\n"',
+    ),
+    (
+        '"Открыты 3 базовые функции. Остальные доступны по подписке."',
+        '"Все функции открыты без ограничений на 3 дня."',
+    ),
+)
+for old, new in replacements:
+    count = source.count(old)
+    if count == 1:
+        source = source.replace(old, new, 1)
+    elif new not in source:
+        raise RuntimeError(
+            f"Unexpected trial copy shape: old_count={count}; refusing blind patch: {old}"
+        )
 
 forbidden = (
     "Бесплатный демо-доступ с ограничениями",
     "Ограниченный бесплатный демо-доступ",
     "ограниченного демо-доступа",
+    "Открыты 3 базовые функции. Остальные доступны по подписке.",
     "Cheklangan bepul demo",
     "cheklangan demo",
     "Остальные возможности открываются в полной подписке",
@@ -60,6 +70,7 @@ if hits:
 
 required = (
     "Полный бесплатный демо-доступ",
+    "Все функции открыты без ограничений на 3 дня.",
     "To‘liq bepul demo",
     "Barcha funksiyalar 3 kun davomida cheklovsiz ochiq.",
     'access_level in {"admin", "paid", "trial"}',
@@ -70,4 +81,4 @@ if missing:
 
 MAIN.write_text(source, encoding="utf-8")
 OUT.write_text("NO_HITS\n", encoding="utf-8")
-print("trial copy scan clean; final Russian banner normalized")
+print("trial copy scan clean; full RU/UZ banners normalized")
