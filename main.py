@@ -10482,7 +10482,7 @@ async def start(message: Message) -> None:
                 "1. <b>🔌 Do‘konni ulash</b> tugmasini bosing\n"
                 "2. Oddiy API yoki to‘liq <b>API + menejer</b> usulini tanlang\n\n"
                 + (
-                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik to‘liq bepul demo boshlanadi:\n"
+                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik to‘liq bepul demo boshlanadi. Masalan:\n"
                     "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
                     if access_level == "pending"
                     else "Bepul demo avval ishlatilgan. Ulanishdan keyin to‘liq kirish uchun tarifni tanlang."
@@ -10533,7 +10533,7 @@ async def start(message: Message) -> None:
                 "1. Нажмите <b>🔌 Подключить магазин</b>\n"
                 "2. Выберите обычный API или полный режим <b>API + менеджер</b>\n\n"
                 + (
-                    "После успешного подключения начнутся 3 дня полного бесплатного демо:\n"
+                    "После успешного подключения начнутся 3 дня полного бесплатного демо. Например:\n"
                     "• продажи за сегодня\n• уведомления о продажах\n• отчёт за вчера."
                     if access_level == "pending"
                     else "Бесплатное демо уже использовалось. После подключения выберите тариф для полного доступа."

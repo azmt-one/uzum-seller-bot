@@ -176,12 +176,12 @@ class FboBookingFlowTests(unittest.TestCase):
         self.original_live = main.FBO_BOOKING_LIVE_ENABLED
         self.original_reschedule = main.FBO_RESCHEDULE_ENABLED
         self.original_client = main._FBO_CABINET_CLIENT
-        self.original_paid = main.has_paid_subscription
+        self.original_paid = main.has_active_subscription
         self.original_seller_client = main.get_uzum_for_user
         self.original_has_shop = main._fbo_user_has_shop
         self.fake_bot = FakeBot()
         main.bot = self.fake_bot
-        main.has_paid_subscription = lambda telegram_id: True
+        main.has_active_subscription = lambda telegram_id: True
         main.get_uzum_for_user = lambda telegram_id: object()
         main._fbo_user_has_shop = lambda telegram_id, shop_id: True
         main.FBO_RESCHEDULE_ENABLED = True
@@ -191,7 +191,7 @@ class FboBookingFlowTests(unittest.TestCase):
         main.FBO_BOOKING_LIVE_ENABLED = self.original_live
         main.FBO_RESCHEDULE_ENABLED = self.original_reschedule
         main._FBO_CABINET_CLIENT = self.original_client
-        main.has_paid_subscription = self.original_paid
+        main.has_active_subscription = self.original_paid
         main.get_uzum_for_user = self.original_seller_client
         main._fbo_user_has_shop = self.original_has_shop
 
@@ -337,7 +337,7 @@ class FboBookingFlowTests(unittest.TestCase):
         row = _new_request(81007)
         fake = FakeCabinet(slots=[_slot()])
         main._FBO_CABINET_CLIENT = fake
-        main.has_paid_subscription = lambda telegram_id: False
+        main.has_active_subscription = lambda telegram_id: False
         asyncio.run(main._process_fbo_slot_request(row))
         self.assertEqual(fake.get_invoice_calls, 0)
         self.assertEqual(
