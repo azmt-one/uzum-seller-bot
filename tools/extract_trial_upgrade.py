@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,30 @@ def _call_name(node: ast.Call) -> str:
     return ".".join(reversed(parts))
 
 
+def _function_segment(source: str, name: str) -> tuple[int, int, str]:
+    tree = ast.parse(source)
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    ]
+    if len(nodes) != 1:
+        raise RuntimeError(f"Expected one function {name}, found {len(nodes)}")
+    node = nodes[0]
+    lines = source.splitlines(keepends=True)
+    start = sum(len(line) for line in lines[: node.lineno - 1])
+    end_line = int(node.end_lineno or node.lineno)
+    end = sum(len(line) for line in lines[:end_line])
+    return start, end, source[start:end]
+
+
+def _replace_function_segment(source: str, name: str, segment: str) -> str:
+    start, end, _ = _function_segment(source, name)
+    if not segment.endswith("\n"):
+        segment += "\n"
+    return source[:start] + segment + source[end:]
+
+
 def ensure_import(source: str, import_line: str) -> str:
     if import_line in source:
         return source
@@ -57,7 +82,6 @@ def ensure_import(source: str, import_line: str) -> str:
 
 
 def replace_runtime_trial_menus(source: str) -> tuple[str, int]:
-    """Route any loaded TRIAL_*MENU* identifier to its full-access peer."""
     tree = ast.parse(source)
     defined = _defined_names(tree)
     replacements: list[tuple[int, int, str, str]] = []
@@ -91,7 +115,6 @@ def replace_runtime_trial_menus(source: str) -> tuple[str, int]:
 
 
 def remove_redundant_trial_menu_branches(source: str) -> tuple[str, int]:
-    """Remove branches that became identical to the normal full menu."""
     count = 0
     sales = '''def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:\n    if telegram_id is not None and subscription_access_level(int(telegram_id)) == "trial":\n        return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU\n    return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU\n'''
     sales_clean = '''def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:\n    return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU\n'''
@@ -107,8 +130,67 @@ def remove_redundant_trial_menu_branches(source: str) -> tuple[str, int]:
     return source, count
 
 
+def enable_full_trial_premium_gate(source: str) -> tuple[str, int]:
+    start, end, segment = _function_segment(source, "require_premium_subscription")
+    old = '''    if level in {"admin", "paid"}:\n        return True\n    if level == "trial":\n        await send_trial_premium_locked(message, telegram_id)\n        return False\n'''
+    new = '''    if level in {"admin", "paid", "trial"}:\n        return True\n'''
+    if old in segment:
+        segment = segment.replace(old, new, 1)
+        segment = segment.replace(
+            "Allow only a paid subscription or admin access. Trial users receive the plan selector, while expired/blocked users retain the existing access-ended screen.",
+            "Allow admin, paid and active full-trial access. Expired/blocked users retain the existing access-ended screen.",
+        )
+        source = source[:start] + segment + source[end:]
+        return source, 1
+    if '{"admin", "paid", "trial"}' in segment and "send_trial_premium_locked" not in segment:
+        return source, 0
+    raise RuntimeError("Unexpected require_premium_subscription shape")
+
+
+def enable_full_trial_help(source: str) -> tuple[str, int]:
+    start, end, segment = _function_segment(source, "button_help")
+    segment = segment.replace('    trial = access_level == "trial"\n', "")
+    pattern = re.compile(
+        r'(?ms)^(?P<indent>[ \t]+)if trial:\n.*?^(?P=indent)elif access_level in \{"admin", "paid"\}:\n'
+    )
+    segment, count = pattern.subn(
+        lambda match: f'{match.group("indent")}if access_level in {{"admin", "paid", "trial"}}:\n',
+        segment,
+    )
+    if count == 0:
+        if 'access_level in {"admin", "paid", "trial"}' in segment and "if trial:" not in segment:
+            return source, 0
+        raise RuntimeError("Restricted trial help branches were not found")
+    if count != 2:
+        raise RuntimeError(f"Expected two RU/UZ trial help branches, replaced {count}")
+    source = source[:start] + segment + source[end:]
+    return source, count
+
+
+def update_full_trial_copy(source: str) -> tuple[str, int]:
+    replacements = {
+        "Ограниченный бесплатный демо-доступ": "Полный бесплатный демо-доступ",
+        "ограниченный бесплатный демо-доступ": "полный бесплатный демо-доступ",
+        "ограниченного демо-доступа": "полного демо-доступа",
+        "ограниченный демо-доступ": "полный демо-доступ",
+        "Cheklangan bepul demo": "To‘liq bepul demo",
+        "cheklangan bepul demo": "to‘liq bepul demo",
+        "cheklangan demo": "to‘liq demo",
+        "bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.": "barcha funksiyalar cheklovsiz ochiq.",
+        "сегодняшние продажи, уведомления о продажах и вчерашний отчёт доступны.": "все функции бота доступны без ограничений.",
+        "продажи сегодня, уведомления о продажах и вчерашний отчёт доступны.": "все функции бота доступны без ограничений.",
+        "сегодняшние продажи, уведомления о продажах и вчерашний отчёт открыты.": "все функции бота доступны без ограничений.",
+    }
+    count = 0
+    for old, new in replacements.items():
+        occurrences = source.count(old)
+        if occurrences:
+            source = source.replace(old, new)
+            count += occurrences
+    return source, count
+
+
 def retain_worker_callback_tasks(source: str) -> tuple[str, int]:
-    """Wrap loop.create_task calls in the worker callback task registry."""
     tree = ast.parse(source)
     functions = [
         node
@@ -122,8 +204,6 @@ def retain_worker_callback_tasks(source: str) -> tuple[str, int]:
     for node in ast.walk(functions[0]):
         if not isinstance(node, ast.Call) or _call_name(node) != "loop.create_task":
             continue
-        # Already retained when the loop.create_task call is nested inside
-        # worker_callback_tasks.track(...).
         start = _absolute_offset(source, node.lineno, node.col_offset)
         end = _absolute_offset(
             source,
@@ -134,9 +214,7 @@ def retain_worker_callback_tasks(source: str) -> tuple[str, int]:
         before = source[max(0, start - 40) : start]
         if "worker_callback_tasks.track(" in before:
             continue
-        replacements.append(
-            (start, end, f"worker_callback_tasks.track({call_source})")
-        )
+        replacements.append((start, end, f"worker_callback_tasks.track({call_source})"))
 
     for start, end, replacement in sorted(replacements, reverse=True):
         source = source[:start] + replacement + source[end:]
@@ -156,6 +234,31 @@ def update_operational_trial_logs(source: str) -> tuple[str, int]:
             source = source.replace(old, new, 1)
             count += 1
     return source, count
+
+
+def runtime_restriction_failures(source: str) -> list[str]:
+    tree = ast.parse(source)
+    failures: list[str] = []
+    forbidden_text = (
+        "Остальные возможности",
+        "Qolgan imkoniyatlar",
+        "ограниченного демо-доступа",
+        "Ограниченный бесплатный демо-доступ",
+        "Cheklangan bepul demo",
+        "cheklangan demo",
+    )
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if node.name == "send_trial_premium_locked":
+            continue
+        segment = ast.get_source_segment(source, node) or ""
+        for text in forbidden_text:
+            if text in segment:
+                failures.append(f"{node.name}: {text}")
+        if node.name == "require_premium_subscription" and "send_trial_premium_locked" in segment:
+            failures.append("require_premium_subscription still locks trial")
+    return failures
 
 
 def main() -> None:
@@ -186,6 +289,9 @@ def main() -> None:
 
     source, menu_replacements = replace_runtime_trial_menus(source)
     source, redundant_branches = remove_redundant_trial_menu_branches(source)
+    source, premium_gate_updates = enable_full_trial_premium_gate(source)
+    source, help_updates = enable_full_trial_help(source)
+    source, copy_updates = update_full_trial_copy(source)
     source, retained_tasks = retain_worker_callback_tasks(source)
     source, log_updates = update_operational_trial_logs(source)
 
@@ -196,7 +302,6 @@ def main() -> None:
             raise RuntimeError("Background supervisor shutdown anchor not found")
         source = source.replace(shutdown_anchor, shutdown_anchor + drain_line, 1)
 
-    # Production architecture gate allows at most 40k lines in main.py.
     line_count = len(source.splitlines())
     if line_count > 40000:
         raise RuntimeError(f"main.py still exceeds line budget: {line_count}")
@@ -235,13 +340,18 @@ def main() -> None:
         raise RuntimeError(f"Restricted trial menus remain reachable: {leftover_trial_menus}")
     if bare_worker_tasks:
         raise RuntimeError(f"Unretained worker callback tasks remain: {bare_worker_tasks}")
+    restrictions = runtime_restriction_failures(source)
+    if restrictions:
+        raise RuntimeError(f"Restricted active-trial runtime remains: {restrictions}")
 
     MAIN.write_text(source, encoding="utf-8")
     print(
         f"main_lines={line_count} extracted_trial_reset=True "
         f"full_trial_menu_replacements={menu_replacements} "
         f"redundant_trial_branches_removed={redundant_branches} "
-        f"worker_tasks_retained={retained_tasks} trial_logs_updated={log_updates}"
+        f"premium_gate_updates={premium_gate_updates} help_updates={help_updates} "
+        f"copy_updates={copy_updates} worker_tasks_retained={retained_tasks} "
+        f"trial_logs_updated={log_updates}"
     )
 
 
