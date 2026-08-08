@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "AUDIT_REPORT.md"
 SKIP_PARTS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+NON_PRODUCTION_TOPLEVEL = {"qa", "tools"}
 
 
 def py_files() -> list[Path]:
@@ -20,6 +21,11 @@ def py_files() -> list[Path]:
 
 def rel(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
+
+
+def is_production(path: Path) -> bool:
+    relative = path.relative_to(ROOT)
+    return not relative.parts or relative.parts[0] not in NON_PRODUCTION_TOPLEVEL
 
 
 def line(node: ast.AST) -> int:
@@ -39,6 +45,21 @@ def call_name(node: ast.Call) -> str:
 
 def in_async(ancestors: list[ast.AST]) -> bool:
     return any(isinstance(x, ast.AsyncFunctionDef) for x in ancestors)
+
+
+def enclosing_scope(ancestors: list[ast.AST]) -> str:
+    for node in reversed(ancestors):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return node.name
+    return "<module>"
+
+
+def compact_source(node: ast.AST) -> str:
+    try:
+        text = ast.unparse(node)
+    except Exception:
+        return ""
+    return " ".join(text.split())[:220]
 
 
 def walk_with_ancestors(root: ast.AST):
@@ -64,51 +85,67 @@ def audit() -> tuple[list[tuple[str, str, int, str]], dict[str, int]]:
 
     secret_re = re.compile(r"(?i)(bot[_-]?token|api[_-]?key|secret|password|encryption[_-]?key)")
     secret_value_re = re.compile(r"(?:\d{7,12}:[A-Za-z0-9_-]{25,}|sk-[A-Za-z0-9_-]{20,})")
+    insecure_http_re = re.compile(r"http://(?!localhost|127\.0\.0\.1)")
 
     for path in py_files():
         text = path.read_text(encoding="utf-8", errors="replace")
+        production = is_production(path)
         stats["python_files"] += 1
         stats["python_lines"] += text.count("\n") + 1
+        if production:
+            stats["production_python_files"] += 1
+            stats["production_python_lines"] += text.count("\n") + 1
         try:
             tree = ast.parse(text, filename=str(path))
         except SyntaxError as exc:
             findings.append(("HIGH", rel(path), int(exc.lineno or 0), f"SyntaxError: {exc.msg}"))
             continue
 
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                top_defs[rel(path)][node.name].append(line(node))
+        if production:
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    top_defs[rel(path)][node.name].append(line(node))
 
         for node, ancestors in walk_with_ancestors(tree):
-            if isinstance(node, ast.ExceptHandler):
+            scope = enclosing_scope(ancestors)
+            if production and isinstance(node, ast.ExceptHandler):
                 if node.type is None:
-                    findings.append(("MEDIUM", rel(path), line(node), "Bare except catches BaseException/SystemExit/KeyboardInterrupt."))
+                    findings.append(("MEDIUM", rel(path), line(node), f"Bare except in `{scope}` catches BaseException/SystemExit/KeyboardInterrupt."))
                 elif isinstance(node.type, ast.Name) and node.type.id == "Exception":
                     body_is_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
                     if body_is_pass:
-                        findings.append(("MEDIUM", rel(path), line(node), "except Exception: pass silently hides failures."))
+                        findings.append(("MEDIUM", rel(path), line(node), f"`except Exception: pass` in `{scope}` silently hides failures."))
 
             if isinstance(node, ast.Call):
                 name = call_name(node)
-                if in_async(ancestors):
+                if production and in_async(ancestors):
                     if name == "time.sleep":
-                        findings.append(("HIGH", rel(path), line(node), "Blocking time.sleep() inside async code; blocks Telegram event loop."))
+                        findings.append(("HIGH", rel(path), line(node), f"Blocking time.sleep() inside async `{scope}` blocks the Telegram event loop."))
                     if name.startswith("requests.") or name in {"urllib.request.urlopen", "subprocess.run", "subprocess.call", "subprocess.check_output"}:
-                        findings.append(("MEDIUM", rel(path), line(node), f"Potential blocking call `{name}()` inside async code."))
+                        findings.append(("MEDIUM", rel(path), line(node), f"Potential blocking `{name}()` inside async `{scope}`."))
 
-                if name in {"eval", "exec"}:
-                    findings.append(("HIGH", rel(path), line(node), f"Dynamic `{name}()` execution; verify input cannot be user-controlled."))
-                if name in {"subprocess.run", "subprocess.Popen", "subprocess.call", "os.system"}:
+                if production and name in {"eval", "exec"}:
+                    findings.append(("HIGH", rel(path), line(node), f"Dynamic `{name}()` in production scope `{scope}`; command/code-injection risk if input is dynamic."))
+                if production and name in {"subprocess.run", "subprocess.Popen", "subprocess.call", "os.system"}:
                     shell_true = any(
                         kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
                         for kw in node.keywords
                     )
                     if name == "os.system" or shell_true:
-                        findings.append(("HIGH", rel(path), line(node), f"Shell execution via `{name}`; command-injection risk if any input is dynamic."))
-                if name in {"asyncio.create_task", "loop.create_task"}:
+                        findings.append(("HIGH", rel(path), line(node), f"Shell execution via `{name}` in `{scope}`; command-injection risk if any input is dynamic."))
+                if production and name in {"asyncio.create_task", "loop.create_task"}:
                     parent = ancestors[-1] if ancestors else None
                     if isinstance(parent, ast.Expr):
-                        findings.append(("LOW", rel(path), line(node), "Fire-and-forget task result is not retained; exceptions/lifecycle may be lost."))
+                        findings.append(
+                            (
+                                "LOW",
+                                rel(path),
+                                line(node),
+                                "Fire-and-forget task in "
+                                f"`{scope}` is not retained; exceptions/lifecycle may be lost. "
+                                f"Call: `{compact_source(node)}`",
+                            )
+                        )
 
             if isinstance(node, ast.Assign):
                 for target in node.targets:
@@ -116,9 +153,10 @@ def audit() -> tuple[list[tuple[str, str, int, str]], dict[str, int]]:
                         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and secret_value_re.search(node.value.value):
                             findings.append(("HIGH", rel(path), line(node), f"Possible hard-coded credential in `{target.id}`."))
 
-        for match in re.finditer(r"http://(?!localhost|127\.0\.0\.1)", text):
-            ln = text.count("\n", 0, match.start()) + 1
-            findings.append(("LOW", rel(path), ln, "Plain HTTP URL found; verify transport does not carry credentials/sensitive seller data."))
+        if production:
+            for match in insecure_http_re.finditer(text):
+                ln = text.count("\n", 0, match.start()) + 1
+                findings.append(("LOW", rel(path), ln, "Plain HTTP URL in production; verify transport does not carry credentials or seller data."))
 
     for path, names in top_defs.items():
         for name, lines in names.items():
@@ -151,14 +189,16 @@ def main() -> None:
         "",
         f"- Python files scanned: **{stats.get('python_files', 0)}**",
         f"- Python lines scanned: **{stats.get('python_lines', 0)}**",
-        f"- Static findings: HIGH **{stats.get('HIGH', 0)}**, MEDIUM **{stats.get('MEDIUM', 0)}**, LOW **{stats.get('LOW', 0)}**",
+        f"- Production Python files scanned: **{stats.get('production_python_files', 0)}**",
+        f"- Production Python lines scanned: **{stats.get('production_python_lines', 0)}**",
+        f"- Production static findings: HIGH **{stats.get('HIGH', 0)}**, MEDIUM **{stats.get('MEDIUM', 0)}**, LOW **{stats.get('LOW', 0)}**",
         f"- `compileall`: **{'PASS' if compile_rc == 0 else 'FAIL'}**",
         "",
-        "## Static findings",
+        "## Production static findings",
         "",
     ]
     if not findings:
-        lines.append("No rule-based findings.")
+        lines.append("No rule-based production findings.")
     else:
         for sev, path, ln, message in findings[:250]:
             lines.append(f"- **{sev}** `{path}:{ln}` — {message}")
@@ -174,5 +214,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-# Rerun after behavioral trial-reset coverage and migration-table hardening.
