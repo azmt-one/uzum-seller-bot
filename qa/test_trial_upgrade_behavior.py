@@ -173,7 +173,6 @@ class TrialUpgradeBehaviorTests(unittest.TestCase):
             102,
             trial_started=NOW - timedelta(days=10),
             trial_until=NOW - timedelta(days=7),
-            blocked=1,
         )
 
         self.assertEqual(run_reset(self.db), 2)
@@ -224,6 +223,23 @@ class TrialUpgradeBehaviorTests(unittest.TestCase):
             from_db(read_subscription(self.db, 301)["trial_until"]),
             old_until,
         )
+
+    def test_admin_blocked_user_is_not_unblocked_or_reset(self) -> None:
+        old_started = NOW - timedelta(days=9)
+        old_until = NOW - timedelta(days=6)
+        seed_trial(
+            self.db,
+            302,
+            trial_started=old_started,
+            trial_until=old_until,
+            blocked=1,
+        )
+
+        self.assertEqual(run_reset(self.db), 0)
+        row = read_subscription(self.db, 302)
+        self.assertEqual(int(row["blocked"] or 0), 1)
+        self.assertEqual(from_db(row["trial_started_at"]), old_started)
+        self.assertEqual(from_db(row["trial_until"]), old_until)
 
     def test_reset_is_durable_and_runs_only_once(self) -> None:
         seed_trial(
@@ -293,7 +309,7 @@ class TrialUpgradeBehaviorTests(unittest.TestCase):
                 INSERT INTO subscriptions (
                     telegram_id, trial_started_at, trial_until, subscription_until,
                     blocked, created_at, updated_at
-                ) VALUES (?, NULL, NULL, NULL, 1, ?, ?)
+                ) VALUES (?, NULL, NULL, NULL, 0, ?, ?)
                 """,
                 (601, to_db(old_started), to_db(old_started)),
             )
@@ -321,7 +337,7 @@ class TrialUpgradeBehaviorTests(unittest.TestCase):
                 INSERT INTO subscriptions (
                     telegram_id, trial_started_at, trial_until, subscription_until,
                     blocked, created_at, updated_at
-                ) VALUES (?, NULL, NULL, NULL, 1, ?, ?)
+                ) VALUES (?, NULL, NULL, NULL, 0, ?, ?)
                 """,
                 (701, to_db(old_started), to_db(old_started)),
             )
