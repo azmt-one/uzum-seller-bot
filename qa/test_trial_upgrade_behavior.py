@@ -267,10 +267,99 @@ class TrialUpgradeBehaviorTests(unittest.TestCase):
         self.assertEqual(run_reset(self.db), 1)
         row = read_subscription(self.db, 501)
         self.assertEqual(from_db(row["trial_started_at"]), NOW)
-        self.assertEqual(
-            from_db(row["trial_until"]),
-            NOW + timedelta(days=3),
-        )
+        self.assertEqual(from_db(row["trial_until"]), NOW + timedelta(days=3))
+
+    def test_existing_subscription_with_null_trial_fields_is_still_reset(self) -> None:
+        old_started = NOW - timedelta(days=30)
+        old_until = NOW - timedelta(days=27)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, created_at, updated_at,
+                    trial_started_at, trial_until, trial_used
+                ) VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    601,
+                    to_db(old_started),
+                    to_db(old_started),
+                    to_db(old_started),
+                    to_db(old_until),
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    telegram_id, trial_started_at, trial_until, subscription_until,
+                    blocked, created_at, updated_at
+                ) VALUES (?, NULL, NULL, NULL, 1, ?, ?)
+                """,
+                (601, to_db(old_started), to_db(old_started)),
+            )
+
+        self.assertEqual(run_reset(self.db), 1)
+        row = read_subscription(self.db, 601)
+        self.assertEqual(from_db(row["trial_started_at"]), NOW)
+        self.assertEqual(from_db(row["trial_until"]), NOW + timedelta(days=3))
+        self.assertEqual(int(row["blocked"] or 0), 0)
+
+    def test_redemption_history_alone_recovers_existing_subscription(self) -> None:
+        old_started = NOW - timedelta(days=40)
+        old_until = NOW - timedelta(days=37)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, created_at, updated_at, trial_used
+                ) VALUES (?, ?, ?, 0)
+                """,
+                (701, to_db(old_started), to_db(old_started)),
+            )
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    telegram_id, trial_started_at, trial_until, subscription_until,
+                    blocked, created_at, updated_at
+                ) VALUES (?, NULL, NULL, NULL, 1, ?, ?)
+                """,
+                (701, to_db(old_started), to_db(old_started)),
+            )
+            conn.execute(
+                "INSERT INTO trial_redemptions VALUES (?, ?, ?)",
+                (701, to_db(old_started), to_db(old_until)),
+            )
+
+        self.assertEqual(run_reset(self.db), 1)
+        row = read_subscription(self.db, 701)
+        self.assertEqual(from_db(row["trial_started_at"]), NOW)
+        self.assertEqual(from_db(row["trial_until"]), NOW + timedelta(days=3))
+
+    def test_never_trial_user_does_not_receive_migration_trial(self) -> None:
+        created = NOW - timedelta(days=5)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, created_at, updated_at, trial_used
+                ) VALUES (?, ?, ?, 0)
+                """,
+                (801, to_db(created), to_db(created)),
+            )
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    telegram_id, trial_started_at, trial_until, subscription_until,
+                    blocked, created_at, updated_at
+                ) VALUES (?, NULL, NULL, NULL, 0, ?, ?)
+                """,
+                (801, to_db(created), to_db(created)),
+            )
+
+        self.assertEqual(run_reset(self.db), 0)
+        row = read_subscription(self.db, 801)
+        self.assertIsNone(row["trial_started_at"])
+        self.assertIsNone(row["trial_until"])
 
 
 if __name__ == "__main__":
