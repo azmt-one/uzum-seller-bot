@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
+import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -134,7 +136,8 @@ def read_subscription(db: TempDb, telegram_id: int) -> dict[str, object]:
             "SELECT * FROM subscriptions WHERE telegram_id = ?",
             (telegram_id,),
         ).fetchone()
-    assert row is not None
+    if row is None:
+        raise AssertionError(f"subscription missing for {telegram_id}")
     return dict(row)
 
 
@@ -149,114 +152,126 @@ def run_reset(db: TempDb, *, admins: set[int] | None = None) -> int:
     )
 
 
-def test_active_and_expired_trials_receive_fresh_three_days(tmp_path: Path) -> None:
-    db = TempDb(tmp_path / "bot.db")
-    init_schema(db)
-    seed_trial(
-        db,
-        101,
-        trial_started=NOW - timedelta(days=1),
-        trial_until=NOW + timedelta(hours=6),
-    )
-    seed_trial(
-        db,
-        102,
-        trial_started=NOW - timedelta(days=10),
-        trial_until=NOW - timedelta(days=7),
-        blocked=1,
-    )
+class TrialUpgradeBehaviorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db = TempDb(Path(self.tempdir.name) / "bot.db")
+        init_schema(self.db)
 
-    assert run_reset(db) == 2
-    expected_until = NOW + timedelta(days=3)
-    for telegram_id in (101, 102):
-        row = read_subscription(db, telegram_id)
-        assert from_db(row["trial_started_at"]) == NOW
-        assert from_db(row["trial_until"]) == expected_until
-        assert int(row["blocked"] or 0) == 0
-        with db.connect() as conn:
-            notice = conn.execute(
-                "SELECT * FROM trial_notice_state WHERE telegram_id = ?",
-                (telegram_id,),
-            ).fetchone()
-        assert notice is not None
-        assert notice["connected_notice_sent_at"] is None
-        assert notice["day_before_notice_sent_at"] is None
-        assert notice["expired_notice_sent_at"] is None
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
 
-
-def test_active_paid_subscription_is_not_changed(tmp_path: Path) -> None:
-    db = TempDb(tmp_path / "bot.db")
-    init_schema(db)
-    old_trial_until = NOW - timedelta(days=2)
-    paid_until = NOW + timedelta(days=30)
-    seed_trial(
-        db,
-        201,
-        trial_started=NOW - timedelta(days=5),
-        trial_until=old_trial_until,
-        paid_until=paid_until,
-    )
-
-    assert run_reset(db) == 0
-    row = read_subscription(db, 201)
-    assert from_db(row["trial_until"]) == old_trial_until
-    assert from_db(row["subscription_until"]) == paid_until
-
-
-def test_admin_is_not_changed(tmp_path: Path) -> None:
-    db = TempDb(tmp_path / "bot.db")
-    init_schema(db)
-    old_until = NOW - timedelta(days=1)
-    seed_trial(
-        db,
-        301,
-        trial_started=NOW - timedelta(days=4),
-        trial_until=old_until,
-    )
-
-    assert run_reset(db, admins={301}) == 0
-    assert from_db(read_subscription(db, 301)["trial_until"]) == old_until
-
-
-def test_reset_is_durable_and_runs_only_once(tmp_path: Path) -> None:
-    db = TempDb(tmp_path / "bot.db")
-    init_schema(db)
-    seed_trial(
-        db,
-        401,
-        trial_started=NOW - timedelta(days=8),
-        trial_until=NOW - timedelta(days=5),
-    )
-
-    assert run_reset(db) == 1
-    first_until = read_subscription(db, 401)["trial_until"]
-    assert run_reset(db) == 0
-    assert read_subscription(db, 401)["trial_until"] == first_until
-    with db.connect() as conn:
-        marker_count = conn.execute(
-            "SELECT COUNT(*) FROM trial_upgrade_migrations WHERE key = ?",
-            (trial_upgrade.MIGRATION_KEY,),
-        ).fetchone()[0]
-    assert marker_count == 1
-
-
-def test_legacy_user_without_subscription_row_is_backfilled_and_reset(tmp_path: Path) -> None:
-    db = TempDb(tmp_path / "bot.db")
-    init_schema(db)
-    old_started = NOW - timedelta(days=20)
-    old_until = NOW - timedelta(days=17)
-    with db.connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO users (
-                telegram_id, created_at, updated_at,
-                trial_started_at, trial_until, trial_used
-            ) VALUES (?, ?, ?, ?, ?, 1)
-            """,
-            (501, to_db(old_started), to_db(old_started), to_db(old_started), to_db(old_until)),
+    def test_active_and_expired_trials_receive_fresh_three_days(self) -> None:
+        seed_trial(
+            self.db,
+            101,
+            trial_started=NOW - timedelta(days=1),
+            trial_until=NOW + timedelta(hours=6),
+        )
+        seed_trial(
+            self.db,
+            102,
+            trial_started=NOW - timedelta(days=10),
+            trial_until=NOW - timedelta(days=7),
+            blocked=1,
         )
 
-    assert run_reset(db) == 1
-    row = read_subscription(db, 501)
-    assert from_db(row["trial_started_at"]) == NOW
-    assert from_db(row["trial_until"]) == NOW + timedelta(days=3)
+        self.assertEqual(run_reset(self.db), 2)
+        expected_until = NOW + timedelta(days=3)
+        for telegram_id in (101, 102):
+            row = read_subscription(self.db, telegram_id)
+            self.assertEqual(from_db(row["trial_started_at"]), NOW)
+            self.assertEqual(from_db(row["trial_until"]), expected_until)
+            self.assertEqual(int(row["blocked"] or 0), 0)
+            with self.db.connect() as conn:
+                notice = conn.execute(
+                    "SELECT * FROM trial_notice_state WHERE telegram_id = ?",
+                    (telegram_id,),
+                ).fetchone()
+            self.assertIsNotNone(notice)
+            assert notice is not None
+            self.assertIsNone(notice["connected_notice_sent_at"])
+            self.assertIsNone(notice["day_before_notice_sent_at"])
+            self.assertIsNone(notice["expired_notice_sent_at"])
+
+    def test_active_paid_subscription_is_not_changed(self) -> None:
+        old_trial_until = NOW - timedelta(days=2)
+        paid_until = NOW + timedelta(days=30)
+        seed_trial(
+            self.db,
+            201,
+            trial_started=NOW - timedelta(days=5),
+            trial_until=old_trial_until,
+            paid_until=paid_until,
+        )
+
+        self.assertEqual(run_reset(self.db), 0)
+        row = read_subscription(self.db, 201)
+        self.assertEqual(from_db(row["trial_until"]), old_trial_until)
+        self.assertEqual(from_db(row["subscription_until"]), paid_until)
+
+    def test_admin_is_not_changed(self) -> None:
+        old_until = NOW - timedelta(days=1)
+        seed_trial(
+            self.db,
+            301,
+            trial_started=NOW - timedelta(days=4),
+            trial_until=old_until,
+        )
+
+        self.assertEqual(run_reset(self.db, admins={301}), 0)
+        self.assertEqual(
+            from_db(read_subscription(self.db, 301)["trial_until"]),
+            old_until,
+        )
+
+    def test_reset_is_durable_and_runs_only_once(self) -> None:
+        seed_trial(
+            self.db,
+            401,
+            trial_started=NOW - timedelta(days=8),
+            trial_until=NOW - timedelta(days=5),
+        )
+
+        self.assertEqual(run_reset(self.db), 1)
+        first_until = read_subscription(self.db, 401)["trial_until"]
+        self.assertEqual(run_reset(self.db), 0)
+        self.assertEqual(read_subscription(self.db, 401)["trial_until"], first_until)
+        with self.db.connect() as conn:
+            marker_count = conn.execute(
+                "SELECT COUNT(*) FROM trial_upgrade_migrations WHERE key = ?",
+                (trial_upgrade.MIGRATION_KEY,),
+            ).fetchone()[0]
+        self.assertEqual(marker_count, 1)
+
+    def test_legacy_user_without_subscription_row_is_backfilled_and_reset(self) -> None:
+        old_started = NOW - timedelta(days=20)
+        old_until = NOW - timedelta(days=17)
+        with self.db.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (
+                    telegram_id, created_at, updated_at,
+                    trial_started_at, trial_until, trial_used
+                ) VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (
+                    501,
+                    to_db(old_started),
+                    to_db(old_started),
+                    to_db(old_started),
+                    to_db(old_until),
+                ),
+            )
+
+        self.assertEqual(run_reset(self.db), 1)
+        row = read_subscription(self.db, 501)
+        self.assertEqual(from_db(row["trial_started_at"]), NOW)
+        self.assertEqual(
+            from_db(row["trial_until"]),
+            NOW + timedelta(days=3),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
