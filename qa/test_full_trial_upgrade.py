@@ -20,7 +20,9 @@ def function_source(name: str) -> str:
     ]
     if not nodes:
         raise AssertionError(f"missing function: {name}")
-    return ast.get_source_segment(SOURCE, nodes[-1]) or ""
+    node = nodes[-1]
+    lines = SOURCE.splitlines(keepends=True)
+    return "".join(lines[node.lineno - 1 : int(node.end_lineno or node.lineno)])
 
 
 class FullTrialUpgradeTests(unittest.TestCase):
@@ -28,6 +30,11 @@ class FullTrialUpgradeTests(unittest.TestCase):
         source = function_source("feature_access_allowed")
         self.assertIn('{"admin", "paid", "trial"}', source)
         self.assertNotIn("TRIAL_ALLOWED_FEATURES", source)
+
+    def test_premium_entrypoints_allow_active_trial(self) -> None:
+        source = function_source("require_premium_subscription")
+        self.assertIn('{"admin", "paid", "trial"}', source)
+        self.assertNotIn("send_trial_premium_locked", source)
 
     def test_active_trial_does_not_use_any_restricted_trial_menu(self) -> None:
         runtime_trial_menu_refs: list[tuple[str, str]] = []
@@ -44,7 +51,46 @@ class FullTrialUpgradeTests(unittest.TestCase):
                     runtime_trial_menu_refs.append((node.name, child.id))
         self.assertEqual(runtime_trial_menu_refs, [])
 
-    def test_legacy_trial_reset_is_durable_paid_safe_and_three_days(self) -> None:
+    def test_help_uses_full_access_branch_for_trial(self) -> None:
+        source = function_source("button_help")
+        self.assertNotIn("if trial:", source)
+        self.assertIn('access_level in {"admin", "paid", "trial"}', source)
+        self.assertNotIn("Остальные возможности", source)
+        self.assertNotIn("Qolgan imkoniyatlar", source)
+
+    def test_runtime_copy_no_longer_describes_trial_as_restricted(self) -> None:
+        forbidden = (
+            "Ограниченный бесплатный демо-доступ",
+            "ограниченного демо-доступа",
+            "Cheklangan bepul demo",
+            "cheklangan demo",
+            "Остальные возможности",
+            "Qolgan imkoniyatlar",
+        )
+        violations: list[tuple[str, str]] = []
+        for node in TREE.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name == "send_trial_premium_locked":
+                continue
+            segment = function_source(node.name)
+            for text in forbidden:
+                if text in segment:
+                    violations.append((node.name, text))
+        self.assertEqual(violations, [])
+
+    def test_subscription_copy_states_full_demo(self) -> None:
+        status = function_source("subscription_status_text")
+        pending = function_source("send_limited_access_screen")
+        subscribe = function_source("subscribe")
+        self.assertIn("Полный бесплатный демо-доступ", status)
+        self.assertIn("полного демо-доступа", pending)
+        self.assertNotIn(
+            "bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.",
+            subscribe,
+        )
+
+    def test_legacy_trial_reset_is_durable_paid_block_safe_and_three_days(self) -> None:
         source = inspect.getsource(trial_upgrade.apply_full_trial_reset_once)
         self.assertEqual(
             trial_upgrade.MIGRATION_KEY,
@@ -57,6 +103,8 @@ class FullTrialUpgradeTests(unittest.TestCase):
         )
         self.assertIn("paid_until > now", source)
         self.assertIn("is_admin(telegram_id)", source)
+        self.assertIn('row.get("blocked")', source)
+        self.assertNotIn("blocked = 0, updated_at", source)
         self.assertIn("day_before_notice_sent_at = NULL", source)
         self.assertIn("expired_notice_sent_at = NULL", source)
         self.assertIn("required_tables", source)
