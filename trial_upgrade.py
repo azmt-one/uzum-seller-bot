@@ -18,7 +18,8 @@ def apply_full_trial_reset_once(
     """Give historical demo users one fresh full 3-day trial exactly once.
 
     The durable marker makes repeated BotHost/process restarts harmless.
-    Active paid subscriptions and administrators are never modified.
+    Active paid subscriptions, administrators and administratively blocked
+    accounts are never modified.
     """
     now = utc_now()
     now_text = dt_to_db(now) or ""
@@ -42,9 +43,6 @@ def apply_full_trial_reset_once(
             conn.commit()
             return 0
 
-        # Dedicated subscription tables are initialized by the normal database
-        # startup migrations before async main() is entered. Fail closed if a
-        # deployment violates that invariant rather than partially resetting.
         required_tables = {
             "users",
             "subscriptions",
@@ -63,11 +61,6 @@ def apply_full_trial_reset_once(
                 "Trial reset requires initialized tables: " + ", ".join(missing)
             )
 
-        # Build a durable set of every account that has ever redeemed a demo.
-        # Some older installations recorded that history only in users, while
-        # newer releases also maintain trial_redemptions. Existing subscription
-        # rows may legitimately have NULL trial fields (for example after an
-        # old migration), so INSERT OR IGNORE alone is not sufficient.
         historical: dict[int, tuple[str, str]] = {}
         try:
             legacy_rows = conn.execute(
@@ -119,12 +112,10 @@ def apply_full_trial_reset_once(
                 ),
             )
 
-        # EXISTS avoids SQLite parameter-count limits even when thousands of
-        # historical demo accounts are present.
         rows = conn.execute(
             """
             SELECT s.telegram_id, s.trial_started_at, s.trial_until,
-                   s.subscription_until
+                   s.subscription_until, s.blocked
             FROM subscriptions AS s
             WHERE s.trial_started_at IS NOT NULL
                OR s.trial_until IS NOT NULL
@@ -150,6 +141,8 @@ def apply_full_trial_reset_once(
         for raw in rows:
             row = dict(raw)
             telegram_id = int(row["telegram_id"])
+            if int(row.get("blocked") or 0) == 1:
+                continue
             paid_until = dt_from_db(row.get("subscription_until"))
             if paid_until is not None and paid_until > now:
                 continue
@@ -161,7 +154,7 @@ def apply_full_trial_reset_once(
             conn.execute(
                 """
                 UPDATE subscriptions
-                SET trial_started_at = ?, trial_until = ?, blocked = 0, updated_at = ?
+                SET trial_started_at = ?, trial_until = ?, updated_at = ?
                 WHERE telegram_id = ?
                 """,
                 (now_text, trial_until_text, now_text, telegram_id),
@@ -199,7 +192,6 @@ def apply_full_trial_reset_once(
                     (now_text, trial_until_text, now_text, telegram_id),
                 )
             except sqlite3.OperationalError:
-                # Legacy installations can lack old compatibility columns.
                 pass
 
         conn.execute(
