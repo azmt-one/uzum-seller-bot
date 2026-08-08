@@ -170,11 +170,13 @@ def audit() -> tuple[list[tuple[str, str, int, str]], dict[str, int]]:
 
 def print_access_diagnostics() -> None:
     source = (ROOT / "main.py").read_text(encoding="utf-8")
+    source_lines = source.splitlines(keepends=True)
     tree = ast.parse(source)
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        segment = ast.get_source_segment(source, node) or ""
+        end_line = int(node.end_lineno or node.lineno)
+        segment = "".join(source_lines[node.lineno - 1 : end_line])
         lowered_name = node.name.casefold()
         if (
             node.name == "subscription_access_level"
