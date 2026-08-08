@@ -2500,7 +2500,7 @@ def demo_status_banner(telegram_id: int, lang: str | None = None) -> str:
     remaining = demo_remaining_text(telegram_id, lang)
     if lang == "uz":
         return (
-            "🎁 <b>Cheklangan bepul demo-kirish</b>\n"
+            "🎁 <b>To‘liq bepul demo-kirish</b>\n"
             f"Qoldi: <b>{remaining}</b>\n"
             "3 ta asosiy imkoniyat ochiq. Qolganlari to‘liq obunada."
         )
@@ -2587,11 +2587,8 @@ async def require_premium_subscription(
         telegram_id = upsert_from_message(message)
     telegram_id = int(telegram_id)
     level = subscription_access_level(telegram_id)
-    if level in {"admin", "paid"}:
+    if level in {"admin", "paid", "trial"}:
         return True
-    if level == "trial":
-        await send_trial_premium_locked(message, telegram_id)
-        return False
     await answer_message(message, 
         tr_user(telegram_id, "access_limited"),
         reply_markup=menu_for_message(message),
@@ -7744,9 +7741,9 @@ def subscription_status_text(telegram_id: int) -> str:
         )
     if level == "trial":
         return (
-            f"🎁 Cheklangan bepul demo · qoldi {demo_remaining_text(telegram_id, lang)}"
+            f"🎁 To‘liq bepul demo · qoldi {demo_remaining_text(telegram_id, lang)}"
             if lang == "uz"
-            else f"🎁 Ограниченный бесплатный демо-доступ · осталось {demo_remaining_text(telegram_id, lang)}"
+            else f"🎁 Полный бесплатный демо-доступ · осталось {demo_remaining_text(telegram_id, lang)}"
         )
     if row.get("trial_started_at") or row.get("trial_until"):
         return (
@@ -8404,11 +8401,11 @@ async def send_limited_access_screen(
         text = (
             "🎁 <b>Bepul demo-kirish hali boshlanmadi</b>\n\n"
             "Uzum do‘konini ulang. Muvaffaqiyatli tekshiruvdan keyin 3 kunlik "
-            "cheklangan demo avtomatik boshlanadi."
+            "to‘liq demo avtomatik boshlanadi."
             if lang == "uz"
             else "🎁 <b>Бесплатный демо-доступ ещё не начался</b>\n\n"
             "Подключите магазин Uzum. После успешной проверки автоматически "
-            "начнутся 3 дня ограниченного демо-доступа."
+            "начнутся 3 дня полного демо-доступа."
         )
         markup: Any = main_menu_for_user(telegram_id)
     elif level == "blocked":
@@ -10493,7 +10490,7 @@ async def start(message: Message) -> None:
                 "1. <b>🔌 Do‘konni ulash</b> tugmasini bosing\n"
                 "2. Oddiy API yoki to‘liq <b>API + menejer</b> usulini tanlang\n\n"
                 + (
-                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik cheklangan bepul demo boshlanadi:\n"
+                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik to‘liq bepul demo boshlanadi:\n"
                     "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
                     if access_level == "pending"
                     else "Bepul demo avval ishlatilgan. Ulanishdan keyin to‘liq kirish uchun tarifni tanlang."
@@ -21272,8 +21269,8 @@ async def subscribe(message: Message) -> None:
     if lang == "uz":
         text = (
             "💎 <b>Uzum Seller Assistant obunasi</b>\n\n"
-            f"🎁 <b>{TRIAL_DAYS} kunlik cheklangan bepul demo:</b> do‘kon muvaffaqiyatli "
-            "ulangandan keyin boshlanadi; bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.\n\n"
+            f"🎁 <b>{TRIAL_DAYS} kunlik to‘liq bepul demo:</b> do‘kon muvaffaqiyatli "
+            "ulangandan keyin boshlanadi; barcha funksiyalar cheklovsiz ochiq.\n\n"
             "<b>To‘liq obunaga kiradi:</b>\n"
             "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar\n"
             "✅ qoldiqlar va tugab borayotgan tovarlar\n"
@@ -27820,19 +27817,9 @@ async def button_help(message: Message) -> None:
     lang = get_user_language(telegram_id)
     connected = db.has_uzum_connection(telegram_id)
     access_level = subscription_access_level(telegram_id)
-    trial = access_level == "trial"
     if lang == "uz":
         if connected:
-            if trial:
-                text = (
-                    "ℹ️ <b>Cheklangan bepul demo-kirish</b>\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "💰 <b>Bugungi savdo</b> — bugungi savdolar\n"
-                    "💸 <b>Savdo xabarlari</b> — yangi savdolarni darhol yoki soatlik olish\n"
-                    "🌙 <b>Kechagi hisobot</b> — kechagi qisqa xulosa\n\n"
-                    "Qolgan imkoniyatlar to‘liq obunada ochiladi."
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "ℹ️ <b>Qayerga bosish kerak?</b>\n\n"
                     "💰 <b>Savdo</b> — savdo davrlari, buyurtmalar, foyda va tahlil\n"
@@ -27859,16 +27846,7 @@ async def button_help(message: Message) -> None:
             )
     else:
         if connected:
-            if trial:
-                text = (
-                    "ℹ️ <b>Ограниченный бесплатный демо-доступ</b>\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "💰 <b>Продажи сегодня</b> — продажи за текущий день\n"
-                    "💸 <b>Уведомления о продажах</b> — сразу или сводкой раз в час\n"
-                    "🌙 <b>Отчёт за вчера</b> — краткая сводка прошлого дня\n\n"
-                    "Остальные возможности открываются в полной подписке."
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "ℹ️ <b>Куда нажимать?</b>\n\n"
                     "💰 <b>Продажи</b> — периоды, заказы, прибыль и аналитика\n"
