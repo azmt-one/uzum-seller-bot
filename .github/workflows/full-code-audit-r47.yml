@@ -55,3 +55,6 @@ jobs:
 
       - name: Review interpolated SQL contexts
         run: python tools/audit_sql_context_r47.py
+
+      - name: Review security-sensitive function contexts
+        run: python tools/inspect_security_context_r47.py
