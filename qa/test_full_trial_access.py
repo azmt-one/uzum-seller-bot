@@ -224,7 +224,7 @@ class FullTrialSourceTests(unittest.TestCase):
     def test_trial_uses_regular_full_menus(self) -> None:
         main_menu = _source_block("def main_menu_for_user(", "def sales_menu_for_user(")
         sales_menu = _source_block("def sales_menu_for_user(", "def today_menu_for_user(")
-        settings_menu = _source_block("def settings_menu_for_user(", "def subscription_status_line(")
+        settings_menu = _source_block("def settings_menu_for_user(", "def finance_menu_for_user(")
         self.assertNotIn("TRIAL_MAIN_MENU", main_menu)
         self.assertNotIn("TRIAL_SALES_MENU", sales_menu)
         self.assertNotIn("TRIAL_SETTINGS_MENU", settings_menu)
