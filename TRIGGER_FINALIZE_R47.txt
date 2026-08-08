@@ -1,1 +1,1 @@
-Run the already-armed R47 finalization workflow now. The workflow deletes this trigger before calculating the release hash.
+Trigger installed R47 finalizer now. This file is deleted by the finalizer before release hashing.
