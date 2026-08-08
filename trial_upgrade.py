@@ -119,27 +119,32 @@ def apply_full_trial_reset_once(
                 ),
             )
 
-        historical_ids = sorted(historical)
-        if historical_ids:
-            placeholders = ",".join("?" for _ in historical_ids)
-            rows = conn.execute(
-                f"""
-                SELECT telegram_id, trial_started_at, trial_until, subscription_until
-                FROM subscriptions
-                WHERE trial_started_at IS NOT NULL
-                   OR trial_until IS NOT NULL
-                   OR telegram_id IN ({placeholders})
-                """,
-                historical_ids,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT telegram_id, trial_started_at, trial_until, subscription_until
-                FROM subscriptions
-                WHERE trial_started_at IS NOT NULL OR trial_until IS NOT NULL
-                """
-            ).fetchall()
+        # EXISTS avoids SQLite parameter-count limits even when thousands of
+        # historical demo accounts are present.
+        rows = conn.execute(
+            """
+            SELECT s.telegram_id, s.trial_started_at, s.trial_until,
+                   s.subscription_until
+            FROM subscriptions AS s
+            WHERE s.trial_started_at IS NOT NULL
+               OR s.trial_until IS NOT NULL
+               OR EXISTS (
+                    SELECT 1
+                    FROM users AS u
+                    WHERE u.telegram_id = s.telegram_id
+                      AND (
+                           u.trial_started_at IS NOT NULL
+                           OR u.trial_until IS NOT NULL
+                           OR COALESCE(u.trial_used, 0) = 1
+                      )
+               )
+               OR EXISTS (
+                    SELECT 1
+                    FROM trial_redemptions AS r
+                    WHERE r.telegram_id = s.telegram_id
+               )
+            """
+        ).fetchall()
 
         reset_ids: list[int] = []
         for raw in rows:
