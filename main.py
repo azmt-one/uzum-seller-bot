@@ -38899,7 +38899,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.06-premium-r46-loss-history"
+PREMIUM_RELEASE_VERSION = "2026.08.08-premium-r47-full-trial"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

@@ -1,1 +1,0 @@
-Synchronize the open PR so the R47 finalizer runs. This trigger is deleted before release hashing.

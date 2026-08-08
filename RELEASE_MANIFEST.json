@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.06-premium-r46-loss-history",
-  "built_at": "2026-08-06T18:55:05+05:00",
-  "source_revision": "tree-sha256:c419ad7165256dfc716cfe902af01066aa49ef32e4398e6e2b370275f3f2daa2",
+  "release_version": "2026.08.08-premium-r47-full-trial",
+  "built_at": "2026-08-08T21:50:42+05:00",
+  "source_revision": "tree-sha256:0af18db91fa0a1ab6a55e6153f724094a48d0e021135967ddca0767b88d0c3e2",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
-  "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
+  "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "python": "3.11",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba",
   "database_migrations": [
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 182,
+    "unit_regression_integration_tests": 193,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
