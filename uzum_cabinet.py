@@ -12,7 +12,7 @@ import urllib.request
 from collections.abc import Callable
 from datetime import date, datetime, time, timezone
 from typing import Any, ClassVar
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -153,6 +153,14 @@ class UzumCabinetClient:
         self.access_token = str(access_token or "").strip()
         self.refresh_token = str(refresh_token or "").strip()
         self.base_url = str(base_url or "").strip().rstrip("/")
+        parsed_base_url = urlparse(self.base_url)
+        if (
+            parsed_base_url.scheme not in {"http", "https"}
+            or not parsed_base_url.hostname
+        ):
+            raise ValueError(
+                "Uzum cabinet base_url must use http or https and include a hostname"
+            )
         self.timeout_seconds = max(5, min(60, int(timeout_seconds)))
         self.token_saver = token_saver
         self.audit_saver = audit_saver
@@ -209,7 +217,7 @@ class UzumCabinetClient:
             method=method.upper(),
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:  # nosec B310 - base_url validated in __init__
                 return self._decode_json(response.read())
         except urllib.error.HTTPError as error:
             payload = self._decode_json(error.read())
