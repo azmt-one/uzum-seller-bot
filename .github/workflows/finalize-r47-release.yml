@@ -1,16 +1,15 @@
 name: Finalize R47 release metadata
 
 on:
-  pull_request:
+  push:
     branches:
-      - main
+      - fix/full-trial-access-r47
 
 permissions:
   contents: write
 
 jobs:
   finalize:
-    if: github.head_ref == 'fix/full-trial-access-r47'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
