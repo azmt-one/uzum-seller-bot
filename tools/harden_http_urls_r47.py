@@ -115,7 +115,8 @@ def patch_source_test() -> None:
     source = path.read_text(encoding="utf-8")
     marker = "    def test_trial_copy_no_longer_describes_restricted_access(self) -> None:\n"
     test = '''    def test_web_bridge_validates_http_scheme_before_urlopen(self) -> None:
-        block = _source_block("def _web_sync_request(", "def _web_payload_for(")
+        left = MAIN_SOURCE.index("def _web_sync_request(")
+        block = MAIN_SOURCE[left:left + 2500]
         self.assertIn('scheme not in {"http", "https"}', block)
         self.assertIn("hostname", block)
         self.assertLess(block.index("scheme not in"), block.index("urlopen"))
