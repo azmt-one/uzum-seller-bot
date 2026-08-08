@@ -6,6 +6,7 @@ on:
       - fix/full-trial-reset-audit
     paths:
       - tools/repo_audit.py
+      - tools/extract_trial_upgrade.py
       - .github/workflows/repo-audit.yml
   workflow_dispatch:
 
@@ -32,6 +33,9 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then python -m pip install -r requirements.txt; fi
           python -m pip install pytest
+
+      - name: Extract trial migration from main
+        run: python tools/extract_trial_upgrade.py
 
       - name: Generate static audit
         run: python tools/repo_audit.py
@@ -68,7 +72,7 @@ jobs:
             echo '```'
           } >> AUDIT_REPORT.md
 
-      - name: Commit audit report
+      - name: Commit audited code and report
         if: always()
         run: |
           if [ ! -f AUDIT_REPORT.md ]; then
@@ -77,9 +81,9 @@ jobs:
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add AUDIT_REPORT.md
+          git add main.py AUDIT_REPORT.md
           if git diff --cached --quiet; then exit 0; fi
-          git commit -m "Record repository audit results [audit-report]"
+          git commit -m "Apply audited trial extraction and record results [audit-report]"
           git push origin HEAD:fix/full-trial-reset-audit
 
       - name: Fail when QA failed
