@@ -63,6 +63,12 @@ def apply_full_trial_reset_once(
                 "Trial reset requires initialized tables: " + ", ".join(missing)
             )
 
+        # Build a durable set of every account that has ever redeemed a demo.
+        # Some older installations recorded that history only in users, while
+        # newer releases also maintain trial_redemptions. Existing subscription
+        # rows may legitimately have NULL trial fields (for example after an
+        # old migration), so INSERT OR IGNORE alone is not sufficient.
+        historical: dict[int, tuple[str, str]] = {}
         try:
             legacy_rows = conn.execute(
                 """
@@ -78,6 +84,25 @@ def apply_full_trial_reset_once(
 
         for legacy in legacy_rows:
             telegram_id = int(legacy["telegram_id"])
+            historical[telegram_id] = (
+                str(legacy["trial_started_at"] or now_text),
+                str(legacy["trial_until"] or now_text),
+            )
+
+        redemption_rows = conn.execute(
+            "SELECT telegram_id, started_at, trial_until FROM trial_redemptions"
+        ).fetchall()
+        for redemption in redemption_rows:
+            telegram_id = int(redemption["telegram_id"])
+            historical.setdefault(
+                telegram_id,
+                (
+                    str(redemption["started_at"] or now_text),
+                    str(redemption["trial_until"] or now_text),
+                ),
+            )
+
+        for telegram_id, (started_at, old_trial_until) in historical.items():
             conn.execute(
                 """
                 INSERT OR IGNORE INTO subscriptions (
@@ -87,20 +112,34 @@ def apply_full_trial_reset_once(
                 """,
                 (
                     telegram_id,
-                    legacy["trial_started_at"] or now_text,
-                    legacy["trial_until"] or now_text,
+                    started_at,
+                    old_trial_until,
                     now_text,
                     now_text,
                 ),
             )
 
-        rows = conn.execute(
-            """
-            SELECT telegram_id, trial_started_at, trial_until, subscription_until
-            FROM subscriptions
-            WHERE trial_started_at IS NOT NULL OR trial_until IS NOT NULL
-            """
-        ).fetchall()
+        historical_ids = sorted(historical)
+        if historical_ids:
+            placeholders = ",".join("?" for _ in historical_ids)
+            rows = conn.execute(
+                f"""
+                SELECT telegram_id, trial_started_at, trial_until, subscription_until
+                FROM subscriptions
+                WHERE trial_started_at IS NOT NULL
+                   OR trial_until IS NOT NULL
+                   OR telegram_id IN ({placeholders})
+                """,
+                historical_ids,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT telegram_id, trial_started_at, trial_until, subscription_until
+                FROM subscriptions
+                WHERE trial_started_at IS NOT NULL OR trial_until IS NOT NULL
+                """
+            ).fetchall()
 
         reset_ids: list[int] = []
         for raw in rows:
