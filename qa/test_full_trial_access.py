@@ -248,6 +248,11 @@ class FullTrialSourceTests(unittest.TestCase):
         self.assertNotIn("с ограничениями", banner)
         self.assertNotIn("Cheklangan", banner)
         self.assertIn("все возможности Seller Pro", banner)
+        self.assertNotIn(
+            "Остальные возможности открываются в полной подписке.",
+            MAIN_SOURCE,
+        )
+        self.assertNotIn("Ограниченное бесплатное демо", MAIN_SOURCE)
 
 
 if __name__ == "__main__":
