@@ -1,0 +1,1 @@
+Temporary trigger for the R47 release finalizer. This file deletes itself in the finalization workflow.
