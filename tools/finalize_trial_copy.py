@@ -1,5 +1,6 @@
 from pathlib import Path
 
+# One-time guarded patch helper. It is deleted from the release branch after use.
 path = Path('main.py')
 source = path.read_text(encoding='utf-8')
 replacements = {
