@@ -4,7 +4,6 @@ on:
   pull_request:
     branches:
       - main
-    types: [reopened]
 
 permissions:
   contents: write
@@ -18,17 +17,14 @@ jobs:
         with:
           ref: fix/full-trial-access-r47
           fetch-depth: 0
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - name: Synchronize lock, CI and release manifest
         shell: bash
         run: |
           python - <<'PY'
           from __future__ import annotations
-
           import hashlib
           import json
           import re
@@ -38,7 +34,6 @@ jobs:
 
           root = Path('.')
           release_version = '2026.08.08-premium-r47-full-trial'
-
           lock_path = root / 'requirements.lock'
           lock_text = lock_path.read_text(encoding='utf-8')
           old_block = '''pypdf==6.14.2 \\
@@ -72,7 +67,6 @@ jobs:
               ['git', 'show', 'origin/main:.github/workflows/ci.yml']
           )
           (root / '.github/workflows/ci.yml').write_bytes(permanent_ci)
-
           for relative in (
               '.github/workflows/finalize-r47-release.yml',
               'TRIGGER_FINALIZE_R47.txt',
@@ -84,15 +78,9 @@ jobs:
           manifest_path = root / 'RELEASE_MANIFEST.json'
           manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
           manifest['release_version'] = release_version
-          manifest['built_at'] = datetime.now(
-              timezone(timedelta(hours=5))
-          ).isoformat(timespec='seconds')
-          manifest['requirements_lock_sha256'] = hashlib.sha256(
-              lock_path.read_bytes()
-          ).hexdigest()
-          manifest.setdefault('validation', {})[
-              'unit_regression_integration_tests'
-          ] = 193
+          manifest['built_at'] = datetime.now(timezone(timedelta(hours=5))).isoformat(timespec='seconds')
+          manifest['requirements_lock_sha256'] = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+          manifest.setdefault('validation', {})['unit_regression_integration_tests'] = 193
 
           excluded = {'.git', '.pytest_cache', '.ruff_cache', '__pycache__'}
           release_files = []
@@ -100,9 +88,7 @@ jobs:
               if not path.is_file() or path == manifest_path:
                   continue
               relative = path.relative_to(root)
-              if any(part in excluded for part in relative.parts):
-                  continue
-              if path.suffix == '.pyc':
+              if any(part in excluded for part in relative.parts) or path.suffix == '.pyc':
                   continue
               release_files.append(path)
           release_files.sort(key=lambda item: item.relative_to(root).as_posix())
@@ -112,19 +98,14 @@ jobs:
               digest = hashlib.sha256(path.read_bytes()).hexdigest()
               aggregate.update(f'{digest}  ./{relative}\n'.encode('utf-8'))
           manifest['source_revision'] = f'tree-sha256:{aggregate.hexdigest()}'
-          manifest_path.write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
-              encoding='utf-8',
-          )
+          manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
           PY
-
       - name: Verify finalized release
         run: |
           python -m pip install pip==26.1.2
           python -m pip install --require-hashes -r requirements.lock
           python qa/verify_release_manifest.py
           python -m compileall -q .
-
       - name: Commit finalized tree
         shell: bash
         run: |
