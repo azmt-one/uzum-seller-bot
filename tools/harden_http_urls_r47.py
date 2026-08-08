@@ -34,7 +34,8 @@ def patch_main() -> None:
             raise RuntimeError("Cannot determine web Request URL expression")
         lines = source.splitlines(keepends=True)
         insert_at = int(request_call.lineno) - 1
-        indent = " " * int(request_call.col_offset)
+        call_line = lines[insert_at]
+        indent = call_line[: len(call_line) - len(call_line.lstrip())]
         validation = (
             f"{indent}_web_request_url = urlparse(str({target} or \"\"))\n"
             f"{indent}if _web_request_url.scheme not in {{\"http\", \"https\"}} or not _web_request_url.hostname:\n"
