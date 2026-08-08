@@ -47,7 +47,7 @@ def test_legacy_trial_reset_is_durable_paid_safe_and_three_days() -> None:
     source = inspect.getsource(trial_upgrade.apply_full_trial_reset_once)
     assert trial_upgrade.MIGRATION_KEY == "full_trial_reset_2026_08_08"
     assert trial_upgrade.TRIAL_RESET_DAYS == 3
-    assert "CREATE TABLE IF NOT EXISTS app_migrations" in source
+    assert "CREATE TABLE IF NOT EXISTS trial_upgrade_migrations" in source
     assert "paid_until > now" in source
     assert "is_admin(telegram_id)" in source
     assert "day_before_notice_sent_at = NULL" in source
