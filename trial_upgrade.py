@@ -29,14 +29,14 @@ def apply_full_trial_reset_once(
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS app_migrations (
+            CREATE TABLE IF NOT EXISTS trial_upgrade_migrations (
                 key TEXT PRIMARY KEY,
                 applied_at TEXT NOT NULL
             )
             """
         )
         if conn.execute(
-            "SELECT 1 FROM app_migrations WHERE key = ?",
+            "SELECT 1 FROM trial_upgrade_migrations WHERE key = ?",
             (MIGRATION_KEY,),
         ).fetchone():
             conn.commit()
@@ -159,7 +159,7 @@ def apply_full_trial_reset_once(
                 pass
 
         conn.execute(
-            "INSERT INTO app_migrations (key, applied_at) VALUES (?, ?)",
+            "INSERT INTO trial_upgrade_migrations (key, applied_at) VALUES (?, ?)",
             (MIGRATION_KEY, now_text),
         )
         conn.commit()
