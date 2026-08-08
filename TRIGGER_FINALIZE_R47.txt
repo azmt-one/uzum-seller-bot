@@ -1,1 +1,1 @@
-Trigger installed R47 finalizer now. This file is deleted by the finalizer before release hashing.
+Synchronize the open PR so the R47 finalizer runs. This trigger is deleted before release hashing.
