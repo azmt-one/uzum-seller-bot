@@ -31,8 +31,11 @@ jobs:
       - name: Update FBO trial test stubs
         run: python tools/fix_fbo_trial_tests_r47.py
 
+      - name: Mark legacy SHA1 fingerprints non-security
+        run: python tools/fix_legacy_sha1_r47.py
+
       - name: Compile changed Python
-        run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py qa/test_fbo_booking_flow.py tools/apply_full_trial_r47.py tools/cleanup_full_trial_r47.py tools/fix_fbo_trial_tests_r47.py
+        run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py qa/test_fbo_booking_flow.py tools/apply_full_trial_r47.py tools/cleanup_full_trial_r47.py tools/fix_fbo_trial_tests_r47.py tools/fix_legacy_sha1_r47.py
 
       - name: Run trial regression tests
         run: python -m unittest qa.test_full_trial_access -v
@@ -47,5 +50,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add main.py qa/test_fbo_booking_flow.py
-          git commit -m "Align FBO tests with full trial entitlement"
+          git commit -m "Harden legacy fingerprint hashing metadata"
           git push origin HEAD:fix/full-trial-access-r47
