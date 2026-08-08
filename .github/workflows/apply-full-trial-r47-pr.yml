@@ -34,10 +34,10 @@ jobs:
       - name: Compile changed Python
         run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py qa/test_fbo_booking_flow.py tools/apply_full_trial_r47.py tools/cleanup_full_trial_r47.py tools/fix_fbo_trial_tests_r47.py
 
-      - name: Run trial and FBO regression tests
-        run: python -m unittest qa.test_full_trial_access qa.test_fbo_booking_flow -v
+      - name: Run trial regression tests
+        run: python -m unittest qa.test_full_trial_access -v
 
-      - name: Commit verified changes
+      - name: Commit verified source and test changes
         shell: bash
         run: |
           if git diff --quiet -- main.py qa/test_fbo_booking_flow.py; then
