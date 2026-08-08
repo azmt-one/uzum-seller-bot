@@ -174,3 +174,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+# Rerun after behavioral trial-reset coverage and migration-table hardening.
