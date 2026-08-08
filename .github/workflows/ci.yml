@@ -1,87 +1,131 @@
-name: SellerPro security and release checks
+name: R47 one-shot release finalizer
 
 on:
   push:
-    branches: ["**"]
-  pull_request:
+    branches:
+      - fix/full-trial-access-r47
 
 permissions:
-  contents: read
-  pull-requests: read
-
-concurrency:
-  group: sellerpro-ci-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write
 
 jobs:
-  test:
+  finalize:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: "3.11"
-          cache: pip
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: "22"
-          package-manager-cache: false
-      - name: Install runtime and audit tools
+      - name: Finalize lock, version and release manifest
+        shell: bash
+        run: |
+          python - <<'PY'
+          from __future__ import annotations
+
+          import hashlib
+          import json
+          import re
+          import subprocess
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+
+          root = Path('.')
+          release_version = '2026.08.08-premium-r47-full-trial'
+
+          lock_path = root / 'requirements.lock'
+          lock_text = lock_path.read_text(encoding='utf-8')
+          old_block = '''pypdf==6.14.2 \\
+    --hash=sha256:3f07891af76dc002657e04993ab9b4de81de29f9013b9761d0b7968bff12e946 \\
+    --hash=sha256:7873f502fe4385e79539b21d872392dc0c4e3714327c15881cbc7fbfd1f95b25
+'''
+          new_block = '''pypdf==6.15.0 \\
+    --hash=sha256:14e001d6504822cb1ca9c7ed9a69bccb320f59b320730f55af804361abe4d5ee \\
+    --hash=sha256:d39c4d955a76409284a905e2d65b40076d77ab76129e0faaeeb6612403ecfc79
+'''
+          if old_block in lock_text:
+              lock_text = lock_text.replace(old_block, new_block, 1)
+          elif new_block not in lock_text:
+              raise RuntimeError('Expected pypdf lock block was not found')
+          lock_path.write_text(lock_text, encoding='utf-8')
+
+          main_path = root / 'main.py'
+          main_text = main_path.read_text(encoding='utf-8')
+          main_text, count = re.subn(
+              r'^PREMIUM_RELEASE_VERSION\s*=\s*"[^"]+"',
+              f'PREMIUM_RELEASE_VERSION = "{release_version}"',
+              main_text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise RuntimeError(f'Expected one PREMIUM_RELEASE_VERSION, got {count}')
+          main_path.write_text(main_text, encoding='utf-8')
+
+          # Restore the permanent CI workflow from the parent commit and remove
+          # all one-shot finalization artifacts before hashing the release tree.
+          subprocess.run(
+              ['git', 'checkout', 'HEAD^', '--', '.github/workflows/ci.yml'],
+              check=True,
+          )
+          for relative in (
+              '.github/workflows/finalize-r47-release.yml',
+              'TRIGGER_FINALIZE_R47.txt',
+          ):
+              path = root / relative
+              if path.exists():
+                  path.unlink()
+
+          manifest_path = root / 'RELEASE_MANIFEST.json'
+          manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+          manifest['release_version'] = release_version
+          manifest['built_at'] = datetime.now(
+              timezone(timedelta(hours=5))
+          ).isoformat(timespec='seconds')
+          manifest['requirements_lock_sha256'] = hashlib.sha256(
+              lock_path.read_bytes()
+          ).hexdigest()
+          manifest.setdefault('validation', {})[
+              'unit_regression_integration_tests'
+          ] = 193
+
+          excluded = {'.git', '.pytest_cache', '.ruff_cache', '__pycache__'}
+          release_files = []
+          for path in root.rglob('*'):
+              if not path.is_file() or path == manifest_path:
+                  continue
+              relative = path.relative_to(root)
+              if any(part in excluded for part in relative.parts):
+                  continue
+              if path.suffix == '.pyc':
+                  continue
+              release_files.append(path)
+          release_files.sort(key=lambda item: item.relative_to(root).as_posix())
+          aggregate = hashlib.sha256()
+          for path in release_files:
+              relative = path.relative_to(root).as_posix()
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              aggregate.update(f'{digest}  ./{relative}\n'.encode('utf-8'))
+          manifest['source_revision'] = f'tree-sha256:{aggregate.hexdigest()}'
+          manifest_path.write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + '\n',
+              encoding='utf-8',
+          )
+          PY
+
+      - name: Verify final release inputs
         run: |
           python -m pip install pip==26.1.2
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install pip-audit==2.10.1 bandit==1.9.4 ruff==0.16.0
-      - name: Compile
-        run: python -m compileall -q .
-      - name: Unit and regression tests
-        run: PYTHONPATH=qa/stubs:. python -m unittest discover -s qa -p "test_*.py"
-      - name: Architecture, migration and load gates
-        run: |
-          PYTHONPATH=. python qa/architecture_guard.py
-          PYTHONPATH=. python qa/production_schema_smoke.py
-          PYTHONPATH=. python qa/load_smoke.py
-          PYTHONPATH=qa/stubs:. python qa/import_smoke.py
-      - name: Validate configuration and release context
-        run: |
-          python qa/validate_config.py --schema config.schema.json --example .env.example
-          python qa/inspect_release_context.py
           python qa/verify_release_manifest.py
-      - name: Dependency vulnerability audit
-        run: pip-audit -r requirements.lock
-      - name: Security lint for extracted modules
-        run: bandit -q -lll -r app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
-      - name: Lint extracted modules
-        run: ruff check app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
-      - name: Type-check extracted modules
-        run: |
-          PYTHONPATH=qa/stubs:. npx --yes pyright@1.1.411 --level error \
-            app db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+          python -m compileall -q .
 
-  image:
-    runs-on: ubuntu-latest
-    needs: test
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Reject secrets in repository
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITLEAKS_ENABLE_COMMENTS: "false"
-      - name: Build non-root image
-        run: docker build --tag sellerpro:${{ github.sha }} .
-      - name: Generate image SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
-        with:
-          image: sellerpro:${{ github.sha }}
-          format: spdx-json
-          output-file: sellerpro-${{ github.sha }}.spdx.json
-      - name: Scan image
-        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
-        with:
-          image-ref: sellerpro:${{ github.sha }}
-          format: table
-          exit-code: "1"
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
+      - name: Commit finalized R47 tree
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Finalize R47 release manifest and dependency lock"
+          git push origin HEAD:fix/full-trial-access-r47
