@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.06-premium-r46-loss-history",
-  "built_at": "2026-08-06T18:55:05+05:00",
-  "source_revision": "tree-sha256:c419ad7165256dfc716cfe902af01066aa49ef32e4398e6e2b370275f3f2daa2",
+  "release_version": "2026.08.08-premium-r47-full-trial-audit",
+  "built_at": "2026-08-08T23:50:00+05:00",
+  "source_revision": "tree-sha256:9ad623ee5337b771d0a91d6864071b2065e503d480d11f903cc224a7182dda12",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "568c33c222481d3255d182bf9838e313dbf624dbbf7ae3882c9c2e450215d995",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 182,
+    "unit_regression_integration_tests": 202,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
