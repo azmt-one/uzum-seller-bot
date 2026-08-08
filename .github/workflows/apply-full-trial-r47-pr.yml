@@ -1,0 +1,45 @@
+name: Apply full trial patch on PR
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    if: github.head_ref == 'fix/full-trial-access-r47'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/full-trial-access-r47
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Apply deterministic patch
+        run: python tools/apply_full_trial_r47.py
+
+      - name: Compile changed Python
+        run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py tools/apply_full_trial_r47.py
+
+      - name: Run trial regression tests
+        run: python -m unittest qa.test_full_trial_access -v
+
+      - name: Commit source change
+        shell: bash
+        run: |
+          if git diff --quiet -- main.py; then
+            echo "main.py already patched"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add main.py
+          git commit -m "Enable full three-day trial access"
+          git push origin HEAD:fix/full-trial-access-r47
