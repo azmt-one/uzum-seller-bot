@@ -115,6 +115,22 @@ class AsyncProbeClient(UzumCabinetClient):
 
 
 class CabinetClientTests(unittest.TestCase):
+    def test_base_url_rejects_non_http_schemes_and_missing_host(self) -> None:
+        for value in ("file:///tmp/cabinet", "ftp://api-seller.uzum.uz/api", "https:///api"):
+            with self.subTest(base_url=value):
+                with self.assertRaises(ValueError):
+                    UzumCabinetClient("access", "refresh", base_url=value)
+
+    def test_base_url_accepts_http_and_https(self) -> None:
+        https_client = UzumCabinetClient(
+            "access", "refresh", base_url="https://api-seller.uzum.uz/api/"
+        )
+        http_client = UzumCabinetClient(
+            "access", "refresh", base_url="http://localhost:8080/api/"
+        )
+        self.assertEqual(https_client.base_url, "https://api-seller.uzum.uz/api")
+        self.assertEqual(http_client.base_url, "http://localhost:8080/api")
+
     def test_request_propagates_per_call_language(self) -> None:
         client = AsyncProbeClient()
 
