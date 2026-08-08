@@ -68,6 +68,9 @@ jobs:
 
           workflow_path = root / '.github/workflows/finalize-r47-release.yml'
           workflow_path.unlink()
+          trigger_path = root / 'TRIGGER_FINALIZE_R47.txt'
+          if trigger_path.exists():
+              trigger_path.unlink()
 
           manifest_path = root / 'RELEASE_MANIFEST.json'
           manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
