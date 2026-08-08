@@ -1,0 +1,50 @@
+name: Full code audit r47
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: github.head_ref == 'fix/full-trial-access-r47'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/full-trial-access-r47
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install runtime and audit tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install ruff bandit pip-audit
+
+      - name: Compile every Python file
+        run: python -m compileall -q .
+
+      - name: Verify installed dependency graph
+        run: python -m pip check
+
+      - name: Run all QA tests
+        run: python -m unittest discover -s qa -p 'test*.py' -v
+
+      - name: Fatal Python correctness lint
+        run: ruff check . --select E9,F63,F7,F82 --output-format=concise
+
+      - name: High severity security scan
+        run: bandit -q -r . -x ./qa -lll -iii
+
+      - name: Dependency vulnerability audit
+        run: pip-audit -r requirements.txt
+
+      - name: Project-specific static audit
+        run: python tools/full_code_audit_r47.py
