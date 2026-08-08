@@ -8,6 +8,9 @@ on:
       - tools/repo_audit.py
       - tools/extract_trial_upgrade.py
       - .github/workflows/repo-audit.yml
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
