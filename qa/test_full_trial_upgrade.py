@@ -66,6 +66,8 @@ class FullTrialUpgradeTests(unittest.TestCase):
             "cheklangan demo",
             "Остальные возможности",
             "Qolgan imkoniyatlar",
+            "3 ta asosiy imkoniyat ochiq. Qolganlari to‘liq obunada.",
+            "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot.",
         )
         violations: list[tuple[str, str]] = []
         for node in TREE.body:
@@ -80,11 +82,15 @@ class FullTrialUpgradeTests(unittest.TestCase):
         self.assertEqual(violations, [])
 
     def test_subscription_copy_states_full_demo(self) -> None:
+        banner = function_source("demo_status_banner")
+        start = function_source("start")
         status = function_source("subscription_status_text")
         pending = function_source("send_limited_access_screen")
         subscribe = function_source("subscribe")
         self.assertIn("Полный бесплатный демо-доступ", status)
         self.assertIn("полного демо-доступа", pending)
+        self.assertIn("Barcha funksiyalar 3 kun davomida cheklovsiz ochiq.", banner)
+        self.assertIn("barcha funksiyalar 3 kun davomida cheklovsiz ochiq", start)
         self.assertNotIn(
             "bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.",
             subscribe,
