@@ -180,6 +180,9 @@ def main() -> None:
     findings, stats = audit()
     compile_rc, compile_out = run_command(["python", "-m", "compileall", "-q", "."])
 
+    for severity, path, lineno, message in findings:
+        print(f"AUDIT_FINDING {severity} {path}:{lineno} {message}")
+
     lines = [
         "# Repository Audit Report",
         "",
