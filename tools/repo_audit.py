@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import ast
+import re
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REPORT = ROOT / "AUDIT_REPORT.md"
+SKIP_PARTS = {".git", ".venv", "venv", "__pycache__", "node_modules"}
+
+
+def py_files() -> list[Path]:
+    return sorted(
+        p for p in ROOT.rglob("*.py")
+        if not any(part in SKIP_PARTS for part in p.parts)
+    )
+
+
+def rel(path: Path) -> str:
+    return path.relative_to(ROOT).as_posix()
+
+
+def line(node: ast.AST) -> int:
+    return int(getattr(node, "lineno", 0) or 0)
+
+
+def call_name(node: ast.Call) -> str:
+    cur: ast.AST = node.func
+    parts: list[str] = []
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+def in_async(ancestors: list[ast.AST]) -> bool:
+    return any(isinstance(x, ast.AsyncFunctionDef) for x in ancestors)
+
+
+def walk_with_ancestors(root: ast.AST):
+    stack: list[tuple[ast.AST, list[ast.AST]]] = [(root, [])]
+    while stack:
+        node, ancestors = stack.pop()
+        yield node, ancestors
+        children = list(ast.iter_child_nodes(node))
+        for child in reversed(children):
+            stack.append((child, ancestors + [node]))
+
+
+def severity_key(item: tuple[str, str, int, str]) -> tuple[int, str, int]:
+    sev, path, ln, _ = item
+    order = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+    return order.get(sev, 9), path, ln
+
+
+def audit() -> tuple[list[tuple[str, str, int, str]], dict[str, int]]:
+    findings: list[tuple[str, str, int, str]] = []
+    stats = Counter()
+    top_defs: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+
+    secret_re = re.compile(r"(?i)(bot[_-]?token|api[_-]?key|secret|password|encryption[_-]?key)")
+    secret_value_re = re.compile(r"(?:\d{7,12}:[A-Za-z0-9_-]{25,}|sk-[A-Za-z0-9_-]{20,})")
+
+    for path in py_files():
+        text = path.read_text(encoding="utf-8", errors="replace")
+        stats["python_files"] += 1
+        stats["python_lines"] += text.count("\n") + 1
+        try:
+            tree = ast.parse(text, filename=str(path))
+        except SyntaxError as exc:
+            findings.append(("HIGH", rel(path), int(exc.lineno or 0), f"SyntaxError: {exc.msg}"))
+            continue
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                top_defs[rel(path)][node.name].append(line(node))
+
+        for node, ancestors in walk_with_ancestors(tree):
+            if isinstance(node, ast.ExceptHandler):
+                if node.type is None:
+                    findings.append(("MEDIUM", rel(path), line(node), "Bare except catches BaseException/SystemExit/KeyboardInterrupt."))
+                elif isinstance(node.type, ast.Name) and node.type.id == "Exception":
+                    body_is_pass = len(node.body) == 1 and isinstance(node.body[0], ast.Pass)
+                    if body_is_pass:
+                        findings.append(("MEDIUM", rel(path), line(node), "except Exception: pass silently hides failures."))
+
+            if isinstance(node, ast.Call):
+                name = call_name(node)
+                if in_async(ancestors):
+                    if name == "time.sleep":
+                        findings.append(("HIGH", rel(path), line(node), "Blocking time.sleep() inside async code; blocks Telegram event loop."))
+                    if name.startswith("requests.") or name in {"urllib.request.urlopen", "subprocess.run", "subprocess.call", "subprocess.check_output"}:
+                        findings.append(("MEDIUM", rel(path), line(node), f"Potential blocking call `{name}()` inside async code."))
+
+                if name in {"eval", "exec"}:
+                    findings.append(("HIGH", rel(path), line(node), f"Dynamic `{name}()` execution; verify input cannot be user-controlled."))
+                if name in {"subprocess.run", "subprocess.Popen", "subprocess.call", "os.system"}:
+                    shell_true = any(
+                        kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                    if name == "os.system" or shell_true:
+                        findings.append(("HIGH", rel(path), line(node), f"Shell execution via `{name}`; command-injection risk if any input is dynamic."))
+                if name in {"asyncio.create_task", "loop.create_task"}:
+                    parent = ancestors[-1] if ancestors else None
+                    if isinstance(parent, ast.Expr):
+                        findings.append(("LOW", rel(path), line(node), "Fire-and-forget task result is not retained; exceptions/lifecycle may be lost."))
+
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and secret_re.search(target.id):
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and secret_value_re.search(node.value.value):
+                            findings.append(("HIGH", rel(path), line(node), f"Possible hard-coded credential in `{target.id}`."))
+
+        for match in re.finditer(r"http://(?!localhost|127\.0\.0\.1)", text):
+            ln = text.count("\n", 0, match.start()) + 1
+            findings.append(("LOW", rel(path), ln, "Plain HTTP URL found; verify transport does not carry credentials/sensitive seller data."))
+
+    for path, names in top_defs.items():
+        for name, lines in names.items():
+            if len(lines) > 1:
+                findings.append(("MEDIUM", path, lines[-1], f"Top-level `{name}` is defined {len(lines)} times at lines {lines}; later definition shadows earlier code."))
+
+    findings.sort(key=severity_key)
+    stats.update(Counter(sev for sev, *_ in findings))
+    return findings, dict(stats)
+
+
+def run_command(command: list[str]) -> tuple[int, str]:
+    proc = subprocess.run(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = proc.stdout or ""
+    if len(output) > 30000:
+        output = output[-30000:]
+    return proc.returncode, output
+
+
+def main() -> None:
+    findings, stats = audit()
+    compile_rc, compile_out = run_command(["python", "-m", "compileall", "-q", "."])
+
+    lines = [
+        "# Repository Audit Report",
+        "",
+        "Generated by `tools/repo_audit.py` on the trial/audit branch.",
+        "",
+        "## Scope",
+        "",
+        f"- Python files scanned: **{stats.get('python_files', 0)}**",
+        f"- Python lines scanned: **{stats.get('python_lines', 0)}**",
+        f"- Static findings: HIGH **{stats.get('HIGH', 0)}**, MEDIUM **{stats.get('MEDIUM', 0)}**, LOW **{stats.get('LOW', 0)}**",
+        f"- `compileall`: **{'PASS' if compile_rc == 0 else 'FAIL'}**",
+        "",
+        "## Static findings",
+        "",
+    ]
+    if not findings:
+        lines.append("No rule-based findings.")
+    else:
+        for sev, path, ln, message in findings[:250]:
+            lines.append(f"- **{sev}** `{path}:{ln}` — {message}")
+        if len(findings) > 250:
+            lines.append(f"- … {len(findings) - 250} additional low-priority findings omitted.")
+
+    lines.extend(["", "## Compile output", "", "```text", compile_out.strip() or "(no output)", "```", ""])
+    REPORT.write_text("\n".join(lines), encoding="utf-8")
+    print(f"audit findings={len(findings)} compile_rc={compile_rc} report={REPORT}")
+    if compile_rc:
+        raise SystemExit(compile_rc)
+
+
+if __name__ == "__main__":
+    main()
