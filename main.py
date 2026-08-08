@@ -40,6 +40,11 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 from db import Database, TokenCipher
 from app.trial_access import reset_legacy_trials_once
 FULL_TRIAL_R47_LOADED = True
+
+
+def _legacy_nonsecurity_sha1(data: bytes):
+    """Preserve historical deterministic fingerprints; never use for auth/signing."""
+    return hashlib.sha1(data, usedforsecurity=False)
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
 from seller_reports import (
     build_claim_pdf,
@@ -5285,7 +5290,7 @@ def _business_action_key(action: dict[str, Any]) -> str:
         str(action.get(key) or "").strip().lower()
         for key in ("category_ru", "sku", "title", "source")
     )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return _legacy_nonsecurity_sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def sync_business_actions(
@@ -20811,7 +20816,7 @@ def _review_seen_key(review: Any) -> str:
     if rid and rid != "—":
         return "id:" + str(rid)
     raw = json.dumps(review, ensure_ascii=False, sort_keys=True, default=str)
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return "hash:" + _legacy_nonsecurity_sha1(raw.encode("utf-8")).hexdigest()
 
 
 def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> str:
@@ -25831,7 +25836,7 @@ def order_key(order: Any) -> str:
                     return nested
 
     raw = json.dumps(order, ensure_ascii=False, sort_keys=True, default=str)
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return "hash:" + _legacy_nonsecurity_sha1(raw.encode("utf-8")).hexdigest()
 
 
 def connected_users_for_order_watch(access_feature: str = "premium") -> list[dict[str, Any]]:
@@ -25974,7 +25979,7 @@ def stock_row_key(row: dict[str, Any]) -> str:
         if value not in (None, ""):
             return f"{key}:{value}"
     raw = json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
+    return "hash:" + _legacy_nonsecurity_sha1(raw.encode("utf-8")).hexdigest()
 
 
 
@@ -31437,7 +31442,7 @@ def connected_watch_groups(
         # Product titles are localized by Uzum through Accept-Language.  Keep
         # Russian and Uzbek watcher fetches separate so a shared API token can
         # never leak a Russian cached title into an Uzbek notification/report.
-        key = hashlib.sha1(
+        key = _legacy_nonsecurity_sha1(
             f"{shop_id}:{token_fingerprint}:{lang}".encode("utf-8")
         ).hexdigest()
         if key not in groups:
@@ -31483,7 +31488,7 @@ def _access_group_for_client(
         )
     )
     return {
-        "watch_key": hashlib.sha1(
+        "watch_key": _legacy_nonsecurity_sha1(
             f"{int(shop_id)}:{token_fingerprint}:{lang}".encode("utf-8")
         ).hexdigest(),
         "shop_id": int(shop_id),
@@ -31501,7 +31506,7 @@ def _watch_group_key(group: dict[str, Any]) -> str:
     stored = str(group.get("watch_key") or "")
     if stored:
         return stored
-    return hashlib.sha1(
+    return _legacy_nonsecurity_sha1(
         f"{group.get('shop_id')}:{group.get('uzum_token_encrypted')}:{group.get('lang', 'ru')}".encode("utf-8")
     ).hexdigest()
 
@@ -31509,7 +31514,7 @@ def _watch_group_key(group: dict[str, Any]) -> str:
 def _watch_stock_cache_key(client: UzumClient, shop_id: int) -> str:
     headers = getattr(client, "headers", {}) or {}
     token = str(headers.get("Authorization") or "")
-    token_fingerprint = hashlib.sha1(token.encode("utf-8")).hexdigest() if token else str(id(client))
+    token_fingerprint = _legacy_nonsecurity_sha1(token.encode("utf-8")).hexdigest() if token else str(id(client))
     language = str(
         headers.get("Accept-Language")
         or getattr(client, "language", "ru")
@@ -34870,7 +34875,7 @@ def _fbo_invoice_watch_key(invoice: dict[str, Any]) -> str:
             _value_by_path(invoice, "totalToStock", "quantityToStock", "totalQuantity"),
         )
     )
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+    return "hash:" + _legacy_nonsecurity_sha1(raw.encode("utf-8")).hexdigest()[:20]
 
 
 def _fbo_invoice_from_watch_state(
@@ -38252,7 +38257,7 @@ async def _stock_rows_for_watch(
     lang: str = "ru",
 ) -> list[dict[str, Any]]:
     normalized_language = normalize_lang(lang)
-    cache_key = hashlib.sha1(
+    cache_key = _legacy_nonsecurity_sha1(
         f"{shop_id}:{encrypted_token}:{normalized_language}".encode("utf-8")
     ).hexdigest()
     now_mono = time.monotonic()
