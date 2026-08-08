@@ -25,8 +25,11 @@ jobs:
       - name: Apply deterministic patch
         run: python tools/apply_full_trial_r47.py
 
+      - name: Clean remaining legacy copy
+        run: python tools/cleanup_full_trial_r47.py
+
       - name: Compile changed Python
-        run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py tools/apply_full_trial_r47.py
+        run: python -m py_compile main.py app/trial_access.py qa/test_full_trial_access.py tools/apply_full_trial_r47.py tools/cleanup_full_trial_r47.py
 
       - name: Run trial regression tests
         run: python -m unittest qa.test_full_trial_access -v
@@ -35,11 +38,11 @@ jobs:
         shell: bash
         run: |
           if git diff --quiet -- main.py; then
-            echo "main.py already patched"
+            echo "main.py already patched and cleaned"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add main.py
-          git commit -m "Enable full three-day trial access"
+          git commit -m "Clean full trial messaging"
           git push origin HEAD:fix/full-trial-access-r47
