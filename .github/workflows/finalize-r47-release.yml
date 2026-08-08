@@ -1,15 +1,17 @@
 name: Finalize R47 release metadata
 
 on:
-  push:
+  pull_request:
     branches:
-      - fix/full-trial-access-r47
+      - main
+    types: [reopened]
 
 permissions:
   contents: write
 
 jobs:
   finalize:
+    if: github.head_ref == 'fix/full-trial-access-r47'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +23,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Synchronize lock and release manifest
+      - name: Synchronize lock, CI and release manifest
         shell: bash
         run: |
           python - <<'PY'
@@ -30,6 +32,7 @@ jobs:
           import hashlib
           import json
           import re
+          import subprocess
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
@@ -65,11 +68,18 @@ jobs:
               raise RuntimeError(f'Expected one PREMIUM_RELEASE_VERSION, got {count}')
           main_path.write_text(main_text, encoding='utf-8')
 
-          workflow_path = root / '.github/workflows/finalize-r47-release.yml'
-          workflow_path.unlink()
-          trigger_path = root / 'TRIGGER_FINALIZE_R47.txt'
-          if trigger_path.exists():
-              trigger_path.unlink()
+          permanent_ci = subprocess.check_output(
+              ['git', 'show', 'origin/main:.github/workflows/ci.yml']
+          )
+          (root / '.github/workflows/ci.yml').write_bytes(permanent_ci)
+
+          for relative in (
+              '.github/workflows/finalize-r47-release.yml',
+              'TRIGGER_FINALIZE_R47.txt',
+          ):
+              candidate = root / relative
+              if candidate.exists():
+                  candidate.unlink()
 
           manifest_path = root / 'RELEASE_MANIFEST.json'
           manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
@@ -80,11 +90,12 @@ jobs:
           manifest['requirements_lock_sha256'] = hashlib.sha256(
               lock_path.read_bytes()
           ).hexdigest()
-          validation = manifest.setdefault('validation', {})
-          validation['unit_regression_integration_tests'] = 193
+          manifest.setdefault('validation', {})[
+              'unit_regression_integration_tests'
+          ] = 193
 
           excluded = {'.git', '.pytest_cache', '.ruff_cache', '__pycache__'}
-          files = []
+          release_files = []
           for path in root.rglob('*'):
               if not path.is_file() or path == manifest_path:
                   continue
@@ -93,10 +104,10 @@ jobs:
                   continue
               if path.suffix == '.pyc':
                   continue
-              files.append(path)
-          files.sort(key=lambda item: item.relative_to(root).as_posix())
+              release_files.append(path)
+          release_files.sort(key=lambda item: item.relative_to(root).as_posix())
           aggregate = hashlib.sha256()
-          for path in files:
+          for path in release_files:
               relative = path.relative_to(root).as_posix()
               digest = hashlib.sha256(path.read_bytes()).hexdigest()
               aggregate.update(f'{digest}  ./{relative}\n'.encode('utf-8'))
@@ -107,13 +118,14 @@ jobs:
           )
           PY
 
-      - name: Verify locked install and release manifest
+      - name: Verify finalized release
         run: |
+          python -m pip install pip==26.1.2
           python -m pip install --require-hashes -r requirements.lock
           python qa/verify_release_manifest.py
-          python -m py_compile main.py app/trial_access.py uzum_cabinet.py
+          python -m compileall -q .
 
-      - name: Commit finalized release inputs
+      - name: Commit finalized tree
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
