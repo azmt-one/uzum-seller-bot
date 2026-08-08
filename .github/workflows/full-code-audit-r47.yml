@@ -42,9 +42,9 @@ jobs:
         continue-on-error: true
         run: ruff check . --select E9,F63,F7,F82 --output-format=concise
 
-      - name: High severity security scan
+      - name: Medium and high severity security scan
         continue-on-error: true
-        run: bandit -q -r . -x ./qa -lll -iii
+        run: bandit -q -r . -x ./qa -ll -ii
 
       - name: Dependency vulnerability audit
         continue-on-error: true
@@ -52,3 +52,6 @@ jobs:
 
       - name: Project-specific static audit
         run: python tools/full_code_audit_r47.py
+
+      - name: Review interpolated SQL contexts
+        run: python tools/audit_sql_context_r47.py
