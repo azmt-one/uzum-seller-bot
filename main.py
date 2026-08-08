@@ -2502,7 +2502,7 @@ def demo_status_banner(telegram_id: int, lang: str | None = None) -> str:
         return (
             "🎁 <b>To‘liq bepul demo-kirish</b>\n"
             f"Qoldi: <b>{remaining}</b>\n"
-            "3 ta asosiy imkoniyat ochiq. Qolganlari to‘liq obunada."
+            "Barcha funksiyalar 3 kun davomida cheklovsiz ochiq."
         )
     return (
         "🎁 <b>Бесплатный демо-доступ с ограничениями</b>\n"
@@ -10491,7 +10491,7 @@ async def start(message: Message) -> None:
                 "2. Oddiy API yoki to‘liq <b>API + menejer</b> usulini tanlang\n\n"
                 + (
                     "Muvaffaqiyatli ulanishdan keyin 3 kunlik to‘liq bepul demo boshlanadi:\n"
-                    "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
+                    "• barcha funksiyalar 3 kun davomida cheklovsiz ochiq."
                     if access_level == "pending"
                     else "Bepul demo avval ishlatilgan. Ulanishdan keyin to‘liq kirish uchun tarifni tanlang."
                 )
