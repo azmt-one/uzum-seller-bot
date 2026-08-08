@@ -1,0 +1,36 @@
+name: Finalize trial copy
+
+on:
+  push:
+    branches:
+      - fix/full-trial-reset-audit
+    paths:
+      - tools/finalize_trial_copy.py
+      - .github/workflows/finalize-trial-copy.yml
+
+permissions:
+  contents: write
+
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/full-trial-reset-audit
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Apply guarded copy cleanup
+        run: python tools/finalize_trial_copy.py
+      - name: Compile main
+        run: python -m py_compile main.py
+      - name: Commit final copy cleanup
+        run: |
+          if git diff --quiet -- main.py; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add main.py
+          git commit -m "Remove remaining restricted trial copy"
+          git push origin HEAD:fix/full-trial-reset-audit
