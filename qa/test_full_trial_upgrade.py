@@ -60,8 +60,10 @@ class FullTrialUpgradeTests(unittest.TestCase):
 
     def test_runtime_copy_no_longer_describes_trial_as_restricted(self) -> None:
         forbidden = (
+            "Бесплатный демо-доступ с ограничениями",
             "Ограниченный бесплатный демо-доступ",
             "ограниченного демо-доступа",
+            "Открыты 3 базовые функции. Остальные доступны по подписке.",
             "Cheklangan bepul demo",
             "cheklangan demo",
             "Остальные возможности",
@@ -88,6 +90,7 @@ class FullTrialUpgradeTests(unittest.TestCase):
         pending = function_source("send_limited_access_screen")
         subscribe = function_source("subscribe")
         self.assertIn("Полный бесплатный демо-доступ", status)
+        self.assertIn("Все функции открыты без ограничений на 3 дня.", banner)
         self.assertIn("полного демо-доступа", pending)
         self.assertIn("Barcha funksiyalar 3 kun davomida cheklovsiz ochiq.", banner)
         self.assertIn("barcha funksiyalar 3 kun davomida cheklovsiz ochiq", start)
