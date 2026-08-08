@@ -161,6 +161,7 @@ from app.stock_availability import (
     stock_sellable_quantity,
 )
 from trial_upgrade import apply_full_trial_reset_once
+from app.task_registry import worker_callback_tasks
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
 NAVY = "17365D"
@@ -7231,8 +7232,6 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
-    if telegram_id is not None and subscription_access_level(int(telegram_id)) == "trial":
-        return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
     return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
 
 
@@ -7281,8 +7280,6 @@ def more_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     if telegram_id is not None:
         level = subscription_access_level(int(telegram_id))
-        if level == "trial":
-            return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
         if level in {"pending", "expired", "blocked"} and _user_has_uzum_connection(telegram_id):
             return LIMITED_MAIN_MENU_UZ_CONNECTED if get_user_language(telegram_id) == "uz" else LIMITED_MAIN_MENU_RU_CONNECTED
     return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
@@ -39745,19 +39742,19 @@ def _worker_state_callback(
     except RuntimeError:
         persist_worker_state(db.connect, name, state, details)
         return
-    loop.create_task(
+    worker_callback_tasks.track(loop.create_task(
         _persist_worker_state_async(name, state, details),
         name=f"worker-state:{name}:{state}",
-    )
+    ))
     if state == "failed":
-        loop.create_task(
+        worker_callback_tasks.track(loop.create_task(
                 _notify_worker_failure(
                     name,
                     str(details.get("error") or "unknown"),
                     int(details.get("restarts") or 0),
                 ),
                 name=f"worker-alert:{name}",
-        )
+        ))
 
 
 _BACKGROUND_SUPERVISOR = BackgroundSupervisor(
@@ -39834,7 +39831,7 @@ async def main() -> None:
         CANCEL_WATCH_DEEP_SCAN_INTERVAL_SECONDS,
     )
     logging.info("PREMIUM_UI_LOADED: compact main menu + guided sections + honest financial wording")
-    logging.info("DEMO_FEATURE_GATING_LOADED: sales today + sale alerts + yesterday report")
+    logging.info("FULL_TRIAL_R47_LOADED: active_trial_full_access=True duration_days=3 legacy_reset_once=True")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
@@ -39891,7 +39888,7 @@ async def main() -> None:
     logging.info("RELEASE_UI_R22_LOADED: sales/profit split + clear action center + compact menus")
     logging.info("CLAIMS_R22_LOADED: encrypted seller profile + automatic loss/defect PDF claims")
     logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
-    logging.info("DEMO_R23_LOADED: starts after verified connection + clear limits + one-time anti-abuse")
+    logging.info("TRIAL_R47_LOADED: starts after verified connection + full access + one-time anti-abuse")
     logging.info("PRODUCT_LOCALE_R23_LOADED: ru-RU/uz-UZ product titles + language-isolated report caches")
     logging.info(
         "ACCESS_CIRCUIT_R24_LOADED: token-wide/shop-specific pause + one notice + %sh recheck",
@@ -39988,6 +39985,7 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         await _BACKGROUND_SUPERVISOR.shutdown()
+        await worker_callback_tasks.shutdown()
         await UzumClient.aclose_shared_clients()
         await UzumCabinetClient.aclose_shared_clients()
         await bot.session.close()
