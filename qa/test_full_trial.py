@@ -23,7 +23,7 @@ def _source_block(start: str, end: str) -> str:
     return MAIN_SOURCE[left:right]
 
 
-class HistoricalTrialResetTests(unittest.TestCase):
+class UnpaidTrialResetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.db_path = str(Path(self.temp.name) / "trial.db")
@@ -162,7 +162,7 @@ class HistoricalTrialResetTests(unittest.TestCase):
             self.assertIsNone(notice["day_before_notice_sent_at"])
             self.assertIsNone(notice["expired_notice_sent_at"])
 
-    def test_paid_blocked_admin_and_pending_users_are_untouched(self) -> None:
+    def test_paid_blocked_and_admin_users_are_untouched_but_pending_users_reset(self) -> None:
         now = datetime(2026, 8, 9, 14, 0, tzinfo=timezone.utc)
         old_end = now - timedelta(days=5)
         self.add_subscription(
@@ -189,6 +189,13 @@ class HistoricalTrialResetTests(unittest.TestCase):
                     _iso(now),
                 ),
             )
+            connection.execute(
+                """
+                INSERT INTO users (telegram_id, updated_at)
+                VALUES (?, ?)
+                """,
+                (15, _iso(now)),
+            )
             connection.commit()
 
         result = reset_historical_trials_once(
@@ -197,7 +204,7 @@ class HistoricalTrialResetTests(unittest.TestCase):
             now=now,
         )
 
-        self.assertEqual(result["reset"], 0)
+        self.assertEqual(result["reset"], 2)
         self.assertEqual(result["skipped_paid"], 2)
         self.assertEqual(result["skipped_blocked"], 1)
         self.assertEqual(result["skipped_admin"], 1)
@@ -206,9 +213,14 @@ class HistoricalTrialResetTests(unittest.TestCase):
             assert row is not None
             self.assertEqual(row["trial_until"], _iso(old_end))
         pending = self.subscription(13)
-        self.assertIsNotNone(pending)
-        self.assertIsNone(pending["trial_until"] if pending is not None else None)
+        assert pending is not None
+        self.assertEqual(pending["trial_started_at"], _iso(now))
+        self.assertEqual(pending["trial_until"], _iso(now + timedelta(days=3)))
         self.assertIsNone(self.subscription(14))
+        fresh_user = self.subscription(15)
+        assert fresh_user is not None
+        self.assertEqual(fresh_user["trial_started_at"], _iso(now))
+        self.assertEqual(fresh_user["trial_until"], _iso(now + timedelta(days=3)))
 
     def test_legacy_users_and_redemption_only_users_are_recovered(self) -> None:
         now = datetime(2026, 8, 9, 14, 0, tzinfo=timezone.utc)
@@ -263,7 +275,7 @@ class HistoricalTrialResetTests(unittest.TestCase):
         assert second_row is not None
         self.assertEqual(second_row["trial_until"], first_until)
 
-    def test_legacy_full_trial_marker_prevents_a_second_reset(self) -> None:
+    def test_legacy_full_trial_marker_does_not_block_the_new_unpaid_reset(self) -> None:
         now = datetime(2026, 8, 9, 14, 0, tzinfo=timezone.utc)
         old_until = now - timedelta(days=1)
         self.add_subscription(40, trial_until=old_until)
@@ -281,11 +293,11 @@ class HistoricalTrialResetTests(unittest.TestCase):
 
         result = reset_historical_trials_once(self.connect, now=now)
 
-        self.assertFalse(result["applied"])
-        self.assertEqual(result["reset"], 0)
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["reset"], 1)
         row = self.subscription(40)
         assert row is not None
-        self.assertEqual(row["trial_until"], _iso(old_until))
+        self.assertEqual(row["trial_until"], _iso(now + timedelta(days=3)))
 
 
 class FullTrialSourceTests(unittest.TestCase):
