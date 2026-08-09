@@ -124,19 +124,39 @@ class Database:
             return conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
 
     def save_connection(self, telegram_id: int, encrypted_token: str, shops: list[dict[str, Any]]) -> int | None:
+        """Atomically replace one user's Uzum token and shop snapshot.
+
+        A connection must never create shop rows for a Telegram account that is
+        absent from ``users``. Duplicate shop rows from an upstream response are
+        collapsed by Shop ID before the write so one malformed response cannot
+        abort an otherwise valid connection refresh.
+        """
+
         ts = now_iso()
         default_shop_id: int | None = None
-        normalized_shops: list[tuple[int, str, str]] = []
+        normalized_shops: dict[int, tuple[str, str]] = {}
         for shop in shops:
             shop_id = extract_shop_id(shop)
             if shop_id is None:
                 continue
             if default_shop_id is None:
                 default_shop_id = shop_id
+            if shop_id in normalized_shops:
+                continue
             title = extract_shop_title(shop)
-            normalized_shops.append((shop_id, title, json.dumps(shop, ensure_ascii=False, default=str)))
+            normalized_shops[shop_id] = (
+                title,
+                json.dumps(shop, ensure_ascii=False, default=str),
+            )
 
-        with self.connect() as conn:
+        with self.transaction(immediate=True) as conn:
+            user_exists = conn.execute(
+                "SELECT 1 FROM users WHERE telegram_id = ?",
+                (telegram_id,),
+            ).fetchone()
+            if user_exists is None:
+                raise ValueError("Cannot save Uzum connection for unknown Telegram user")
+
             conn.execute(
                 """
                 UPDATE users
@@ -151,9 +171,11 @@ class Database:
                 INSERT INTO shops (telegram_id, shop_id, title, raw_json, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                [(telegram_id, shop_id, title, raw, ts) for shop_id, title, raw in normalized_shops],
+                [
+                    (telegram_id, shop_id, title, raw, ts)
+                    for shop_id, (title, raw) in normalized_shops.items()
+                ],
             )
-            conn.commit()
         return default_shop_id
 
     def get_encrypted_token(self, telegram_id: int) -> str | None:
