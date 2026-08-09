@@ -5,11 +5,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-FULL_TRIAL_MIGRATION_KEY = "full_feature_trial_reset_2026_08_09_r48"
-LEGACY_FULL_TRIAL_KEYS = (
-    "full_trial_reset_20260808_v1",
-    "full_trial_reset_2026_08_08",
-)
+FULL_TRIAL_MIGRATION_KEY = "full_feature_trial_reset_all_unpaid_2026_08_09_r48_1"
 
 
 def _utc(value: datetime) -> datetime:
@@ -49,11 +45,13 @@ def reset_historical_trials_once(
     now: datetime | None = None,
     migration_key: str = FULL_TRIAL_MIGRATION_KEY,
 ) -> dict[str, int | bool]:
-    """Give historical demo users one fresh full trial exactly once.
+    """Give every non-paying registered user one fresh full trial exactly once.
 
-    Active paid subscriptions, blocked users, administrators and users who
-    never started a demo are left unchanged. The marker and all resets share a
-    single immediate transaction, so restarts cannot partially apply the reset.
+    A user qualifies when they are known to the bot and have no active paid
+    subscription.  This deliberately includes users with no previous demo
+    record.  Blocked users and administrator IDs remain excluded.  The marker
+    and all resets share one immediate transaction, so restarts cannot partly
+    apply the reset.
     """
     if int(trial_days) < 1:
         raise ValueError("trial_days must be at least one")
@@ -93,55 +91,6 @@ def reset_historical_trials_once(
             return stats
 
         tables = _table_names(connection)
-        legacy_applied = False
-        if "trial_policy_migrations" in tables:
-            legacy_applied = bool(
-                connection.execute(
-                    """
-                    SELECT 1 FROM trial_policy_migrations
-                    WHERE migration_key IN (?, ?)
-                    """,
-                    LEGACY_FULL_TRIAL_KEYS,
-                ).fetchone()
-            )
-        if not legacy_applied and "trial_upgrade_migrations" in tables:
-            legacy_columns = {
-                str(row[1])
-                for row in connection.execute(
-                    "PRAGMA table_info(trial_upgrade_migrations)"
-                ).fetchall()
-            }
-            if "key" in legacy_columns:
-                legacy_applied = bool(
-                    connection.execute(
-                        """
-                        SELECT 1 FROM trial_upgrade_migrations
-                        WHERE key IN (?, ?)
-                        """,
-                        LEGACY_FULL_TRIAL_KEYS,
-                    ).fetchone()
-                )
-            elif "migration_key" in legacy_columns:
-                legacy_applied = bool(
-                    connection.execute(
-                        """
-                        SELECT 1 FROM trial_upgrade_migrations
-                        WHERE migration_key IN (?, ?)
-                        """,
-                        LEGACY_FULL_TRIAL_KEYS,
-                    ).fetchone()
-                )
-        if legacy_applied:
-            connection.execute(
-                """
-                INSERT INTO full_trial_migrations (migration_key, applied_at)
-                VALUES (?, ?)
-                """,
-                (migration_key, current_text),
-            )
-            connection.commit()
-            return stats
-
         required = {"subscriptions", "trial_redemptions", "trial_notice_state"}
         missing = sorted(required - tables)
         if missing:
@@ -149,7 +98,7 @@ def reset_historical_trials_once(
                 "Full-trial reset requires initialized tables: " + ", ".join(missing)
             )
 
-        historical: dict[int, tuple[str, str]] = {}
+        candidates: set[int] = set()
         legacy_paid_until: dict[int, datetime] = {}
         if "users" in tables:
             cursor = connection.execute("SELECT * FROM users")
@@ -160,28 +109,15 @@ def reset_historical_trials_once(
                 for raw in cursor.fetchall():
                     row = dict(zip(user_columns, raw, strict=True))
                     telegram_id = int(row["telegram_id"])
+                    candidates.add(telegram_id)
                     paid_until = _from_db(row.get("subscription_until"))
                     if paid_until is not None:
                         legacy_paid_until[telegram_id] = paid_until
-                    has_history = bool(
-                        row.get("trial_started_at")
-                        or row.get("trial_until")
-                        or int(row.get("trial_used") or 0) == 1
-                    )
-                    if has_history:
-                        historical[telegram_id] = (
-                            str(row.get("trial_started_at") or current_text),
-                            str(row.get("trial_until") or current_text),
-                        )
 
         for raw in connection.execute(
             "SELECT telegram_id, started_at, trial_until FROM trial_redemptions"
         ).fetchall():
-            telegram_id = int(raw[0])
-            historical.setdefault(
-                telegram_id,
-                (str(raw[1] or current_text), str(raw[2] or current_text)),
-            )
+            candidates.add(int(raw[0]))
 
         subscription_rows: dict[int, dict[str, Any]] = {}
         for raw in connection.execute(
@@ -200,18 +136,11 @@ def reset_historical_trials_once(
             }
             telegram_id = int(row["telegram_id"])
             subscription_rows[telegram_id] = row
-            if row.get("trial_started_at") or row.get("trial_until"):
-                historical.setdefault(
-                    telegram_id,
-                    (
-                        str(row.get("trial_started_at") or current_text),
-                        str(row.get("trial_until") or current_text),
-                    ),
-                )
+            candidates.add(telegram_id)
 
-        stats["candidates"] = len(historical)
+        stats["candidates"] = len(candidates)
         reset_ids: list[int] = []
-        for telegram_id in sorted(historical):
+        for telegram_id in sorted(candidates):
             row = subscription_rows.get(telegram_id)
             if telegram_id in excluded:
                 stats["skipped_admin"] = int(stats["skipped_admin"]) + 1
@@ -226,7 +155,6 @@ def reset_historical_trials_once(
                 continue
 
             if row is None:
-                old_started, old_until = historical[telegram_id]
                 connection.execute(
                     """
                     INSERT INTO subscriptions (
@@ -236,8 +164,8 @@ def reset_historical_trials_once(
                     """,
                     (
                         telegram_id,
-                        old_started,
-                        old_until,
+                        current_text,
+                        trial_until_text,
                         current_text,
                         current_text,
                     ),
