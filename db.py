@@ -15,6 +15,26 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = str(os.getenv(name, default)).strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    fallback = "1" if default else "0"
+    return str(os.getenv(name, fallback)).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+        "да",
+    }
+
+
 class Database:
     def __init__(self, path: str = "bot.db") -> None:
         self.path = path
@@ -24,18 +44,16 @@ class Database:
         self._init()
 
     def connect(self) -> sqlite3.Connection:
-        timeout_seconds = max(
-            1.0,
-            min(
-                60.0,
-                float(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000")) / 1000,
-            ),
+        timeout_ms = _env_int(
+            "SQLITE_BUSY_TIMEOUT_MS",
+            10_000,
+            1_000,
+            60_000,
         )
+        timeout_seconds = timeout_ms / 1000
         conn = sqlite3.connect(self.path, timeout=timeout_seconds)
         conn.row_factory = sqlite3.Row
-        conn.execute(
-            f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}"
-        )
+        conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
@@ -56,6 +74,9 @@ class Database:
 
     def _init(self) -> None:
         with self.connect() as conn:
+            if _env_flag("SQLITE_WAL", True) and self.path != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
