@@ -37,6 +37,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from app.trial_upgrade import reset_historical_trials_once
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
 from seller_reports import (
@@ -2422,17 +2423,6 @@ def has_active_subscription(telegram_id: int) -> bool:
     return subscription_access_level(telegram_id) in {"admin", "paid", "trial"}
 
 
-# Trial is intentionally useful but limited: it demonstrates the two core
-# outcomes of Seller Pro without providing the full paid product.
-TRIAL_ALLOWED_FEATURES = frozenset(
-    {
-        "sales_notifications",
-        "sales_today",
-        "morning_report",
-    }
-)
-
-
 def subscription_access_level(telegram_id: int) -> str:
     """Return one stable access level for UI, handlers and background jobs."""
     telegram_id = int(telegram_id)
@@ -2467,10 +2457,9 @@ def has_paid_subscription(telegram_id: int) -> bool:
 
 
 def feature_access_allowed(telegram_id: int, feature: str) -> bool:
-    level = subscription_access_level(telegram_id)
-    if level in {"admin", "paid"}:
-        return True
-    return level == "trial" and str(feature) in TRIAL_ALLOWED_FEATURES
+    """An active trial has the same product entitlement as a paid account."""
+    _ = feature
+    return has_active_subscription(telegram_id)
 
 
 def demo_remaining_text(telegram_id: int, lang: str | None = None) -> str:
@@ -2496,14 +2485,14 @@ def demo_status_banner(telegram_id: int, lang: str | None = None) -> str:
     remaining = demo_remaining_text(telegram_id, lang)
     if lang == "uz":
         return (
-            "🎁 <b>Cheklangan bepul demo-kirish</b>\n"
+            "🎁 <b>3 kunlik bepul to‘liq kirish</b>\n"
             f"Qoldi: <b>{remaining}</b>\n"
-            "3 ta asosiy imkoniyat ochiq. Qolganlari to‘liq obunada."
+            "Demo davomida tanlangan ulanish usulining barcha imkoniyatlari ochiq."
         )
     return (
-        "🎁 <b>Бесплатный демо-доступ с ограничениями</b>\n"
+        "🎁 <b>Бесплатный полный доступ на 3 дня</b>\n"
         f"Осталось: <b>{remaining}</b>\n"
-        "Открыты 3 базовые функции. Остальные доступны по подписке."
+        "Во время trial доступны все функции выбранного способа подключения."
     )
 
 
@@ -2569,22 +2558,14 @@ async def require_premium_subscription(
     message: Message,
     telegram_id: int | None = None,
 ) -> bool:
-    """Allow only a paid subscription or admin access.
-
-    Trial users receive the plan selector, while expired/blocked users retain
-    the existing access-ended screen.  The helper is also used for entry points
-    such as the web cabinet that must never be opened by a saved old button.
-    """
+    """Allow admin, paid and active-trial users to use full product features."""
     if telegram_id is None:
         telegram_id = upsert_from_message(message)
     telegram_id = int(telegram_id)
-    level = subscription_access_level(telegram_id)
-    if level in {"admin", "paid"}:
+    if has_active_subscription(telegram_id):
         return True
-    if level == "trial":
-        await send_trial_premium_locked(message, telegram_id)
-        return False
-    await answer_message(message, 
+    await answer_message(
+        message,
         tr_user(telegram_id, "access_limited"),
         reply_markup=menu_for_message(message),
     )
@@ -5950,6 +5931,21 @@ logging.info(
     _demo_backfill_stats["shops"],
     _demo_backfill_stats["decrypt_failed"],
 )
+_full_trial_reset_stats = reset_historical_trials_once(
+    db.connect,
+    trial_days=TRIAL_DAYS,
+    excluded_telegram_ids=all_admin_ids(),
+)
+logging.info(
+    "FULL_TRIAL_RESET applied=%s candidates=%s reset=%s "
+    "skipped_paid=%s skipped_blocked=%s skipped_admin=%s",
+    _full_trial_reset_stats["applied"],
+    _full_trial_reset_stats["candidates"],
+    _full_trial_reset_stats["reset"],
+    _full_trial_reset_stats["skipped_paid"],
+    _full_trial_reset_stats["skipped_blocked"],
+    _full_trial_reset_stats["skipped_admin"],
+)
 init_business_tables()
 init_subscription_automation_tables()
 init_payment_request_tables()
@@ -6613,74 +6609,6 @@ MAIN_MENU_UZ_CONNECTED_API_ADMIN = ReplyKeyboardMarkup(
     input_field_placeholder="Bo‘limni tanlang",
 )
 
-# Бесплатное демо показывает три доступные функции и отдельно объясняет,
-# какие возможности откроются после оплаты.
-TRIAL_MAIN_MENU_RU_CONNECTED = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💰 Продажи сегодня")],
-        [KeyboardButton(text="🌙 Отчёт за вчера")],
-        [KeyboardButton(text="🔒 Остальные возможности")],
-        [KeyboardButton(text="⚙️ Настройки")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Бесплатный демо-доступ",
-)
-
-TRIAL_MAIN_MENU_UZ_CONNECTED = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💰 Bugungi savdo")],
-        [KeyboardButton(text="🌙 Kechagi hisobot")],
-        [KeyboardButton(text="🔒 Boshqa imkoniyatlar")],
-        [KeyboardButton(text="⚙️ Sozlamalar")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Bepul demo-kirish",
-)
-
-TRIAL_SALES_MENU_RU = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💰 Продажи сегодня")],
-        [KeyboardButton(text="💸 Уведомления о продажах")],
-        [KeyboardButton(text="🌙 Отчёт за вчера")],
-        [KeyboardButton(text="🔒 Остальные возможности"), KeyboardButton(text="🏠 Главное")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Доступные функции демо",
-)
-
-TRIAL_SALES_MENU_UZ = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💰 Bugungi savdo")],
-        [KeyboardButton(text="💸 Savdo xabarlari")],
-        [KeyboardButton(text="🌙 Kechagi hisobot")],
-        [KeyboardButton(text="🔒 Boshqa imkoniyatlar"), KeyboardButton(text="🏠 Asosiy")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Demo uchun ochiq imkoniyatlar",
-)
-
-TRIAL_SETTINGS_MENU_RU = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💸 Уведомления о продажах")],
-        [KeyboardButton(text="🏪 Магазины"), KeyboardButton(text="🔐 Подключение Uzum")],
-        [KeyboardButton(text="🌐 Язык"), KeyboardButton(text="ℹ️ Помощь")],
-        [KeyboardButton(text="🔒 Остальные возможности"), KeyboardButton(text="🏠 Главное")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Настройки демо-доступа",
-)
-
-TRIAL_SETTINGS_MENU_UZ = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="💸 Savdo xabarlari")],
-        [KeyboardButton(text="🏪 Do‘konlar"), KeyboardButton(text="🔐 Uzum ulanishi")],
-        [KeyboardButton(text="🌐 Til"), KeyboardButton(text="ℹ️ Yordam")],
-        [KeyboardButton(text="🔒 Boshqa imkoniyatlar"), KeyboardButton(text="🏠 Asosiy")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Demo-kirish sozlamalari",
-)
-
 TODAY_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Обновить продажи"), KeyboardButton(text="🛒 Заказы FBS")],
@@ -7197,8 +7125,6 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
     if lang == "uz":
         if connected:
-            if access_level == "trial":
-                return TRIAL_MAIN_MENU_UZ_CONNECTED
             if access_level in {"pending", "expired", "blocked"}:
                 return LIMITED_MAIN_MENU_UZ_CONNECTED
             if manager_mode:
@@ -7211,8 +7137,6 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
         return MAIN_MENU_UZ_ADMIN if admin else MAIN_MENU_UZ
 
     if connected:
-        if access_level == "trial":
-            return TRIAL_MAIN_MENU_RU_CONNECTED
         if access_level in {"pending", "expired", "blocked"}:
             return LIMITED_MAIN_MENU_RU_CONNECTED
         if manager_mode:
@@ -7226,8 +7150,6 @@ def main_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def sales_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
-    if telegram_id is not None and subscription_access_level(int(telegram_id)) == "trial":
-        return TRIAL_SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SALES_MENU_RU
     return SALES_MENU_UZ if get_user_language(telegram_id) == "uz" else SALES_MENU_RU
 
 
@@ -7276,8 +7198,6 @@ def more_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 def settings_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
     if telegram_id is not None:
         level = subscription_access_level(int(telegram_id))
-        if level == "trial":
-            return TRIAL_SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else TRIAL_SETTINGS_MENU_RU
         if level in {"pending", "expired", "blocked"} and _user_has_uzum_connection(telegram_id):
             return LIMITED_MAIN_MENU_UZ_CONNECTED if get_user_language(telegram_id) == "uz" else LIMITED_MAIN_MENU_RU_CONNECTED
     return SETTINGS_MENU_UZ if get_user_language(telegram_id) == "uz" else SETTINGS_MENU_RU
@@ -7656,14 +7576,11 @@ async def paged_section_callback(callback: CallbackQuery) -> None:
 async def paged_list_callback(callback: CallbackQuery) -> None:
     user_id = callback.from_user.id if callback.from_user else 0
     lang = get_user_language(user_id)
-    if not has_paid_subscription(user_id):
-        if subscription_access_level(user_id) == "trial":
-            await send_trial_premium_locked(callback, user_id)
-        else:
-            await callback.answer(
-                "Obuna tugagan" if lang == "uz" else "Подписка закончилась",
-                show_alert=True,
-            )
+    if not has_active_subscription(user_id):
+        await callback.answer(
+            "Obuna tugagan" if lang == "uz" else "Подписка закончилась",
+            show_alert=True,
+        )
         return
     try:
         _, raw_kind, raw_page = str(callback.data or "").split(":", 2)
@@ -7742,9 +7659,9 @@ def subscription_status_text(telegram_id: int) -> str:
         )
     if level == "trial":
         return (
-            f"🎁 Cheklangan bepul demo · qoldi {demo_remaining_text(telegram_id, lang)}"
+            f"🎁 3 kunlik to‘liq kirish · qoldi {demo_remaining_text(telegram_id, lang)}"
             if lang == "uz"
-            else f"🎁 Ограниченный бесплатный демо-доступ · осталось {demo_remaining_text(telegram_id, lang)}"
+            else f"🎁 Полный доступ на 3 дня · осталось {demo_remaining_text(telegram_id, lang)}"
         )
     if row.get("trial_started_at") or row.get("trial_until"):
         return (
@@ -7812,8 +7729,8 @@ def subscription_full_text(telegram_id: int) -> str:
             f"{demo_line}"
             f"To‘langan muddat: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
             f"{access_note}"
-            "🎁 Bepul demoda: bugungi savdo, savdo xabarlari va kechagi hisobot.\n"
-            "💎 To‘liq obunada: tanlangan ulanish usuli imkoniyatlari.\n"
+            "🎁 3 kunlik trial davomida: tanlangan ulanish usulining barcha imkoniyatlari.\n"
+            "💎 To‘liq obunada: trial bilan bir xil funksiyalar, vaqt cheklovisiz.\n"
             "Sharhlar va taymslotlar uchun to‘liq ulanishda API-kalitga "
             "qo‘shimcha ravishda xizmat menejeri ham kerak.\n\n"
             "Tariflar:\n"
@@ -7840,8 +7757,8 @@ def subscription_full_text(telegram_id: int) -> str:
         f"{demo_line}"
         f"Оплачено до: <b>{_fmt_dt(row.get('subscription_until'))}</b>\n\n"
         f"{access_note}"
-        "🎁 В бесплатном демо: продажи за сегодня, уведомления о продажах и отчёт за вчера.\n"
-        "💎 В полной подписке: функции выбранного способа подключения.\n"
+        "🎁 В течение 3-дневного trial: все функции выбранного способа подключения.\n"
+        "💎 В подписке: те же функции без ограничения по времени.\n"
         "Для отзывов и таймслотов в полном режиме к API-ключу дополнительно "
         "нужен служебный менеджер.\n\n"
         "Тарифы:\n"
@@ -8078,48 +7995,6 @@ async def claim_profile_value(message: Message, state: FSMContext) -> None:
         await loss_claim_documents(message, state)
 
 
-TRIAL_ALLOWED_COMMANDS = frozenset(
-    {
-        "start",
-        "help",
-        "menu",
-        "cancel",
-        "status",
-        "connect_shop",
-        "staff_connect",
-        "addshop",
-        "connect",
-        "reconnect",
-        "disconnect",
-        "pinguzum",
-        "shops",
-        "setshop",
-        "language",
-        "lang",
-        "til",
-        "video",
-        "api_video",
-        "instruction",
-        "api_token",
-        "token_help",
-        "how_token",
-        "security",
-        "privacy",
-        "support",
-        "subscribe",
-        "my_payments",
-        "my_subscription",
-        "subscription",
-        "today",
-        "sales_today",
-        "morning_report",
-        "daily_report",
-        "sales_notify_status",
-        "sales_notify_mode",
-        "sales_notifications",
-    }
-)
-
 LIMITED_ALLOWED_COMMANDS = frozenset(
     {
         "start",
@@ -8203,37 +8078,6 @@ LIMITED_ALLOWED_BUTTONS = frozenset(
         "❌ Отмена",
         "❌ Bekor qilish",
     }
-)
-
-TRIAL_ALLOWED_BUTTONS = LIMITED_ALLOWED_BUTTONS | frozenset(
-    {
-        "💰 Продажи",
-        "💰 Savdo",
-        "💰 Продажи сегодня",
-        "💰 Bugungi savdo",
-        "📊 Сегодня",
-        "📊 Bugun",
-        "🌙 Утренний отчёт",
-        "🌙 Ertalabki hisobot",
-        "🌙 Отчёт за вчера",
-        "🌙 Kechagi hisobot",
-        "💸 Уведомления о продажах",
-        "💸 Savdo xabarlari",
-        "🔒 Остальные возможности",
-        "🔒 Boshqa imkoniyatlar",
-        "⚙️ Настройки",
-        "⚙️ Sozlamalar",
-    }
-)
-
-TRIAL_ALLOWED_CALLBACK_PREFIXES = (
-    "set_lang:",
-    "shop_select:",
-    "payplan:",
-    "paycancel:",
-    "salesmode:",
-    "demo:",
-    "conn:",
 )
 
 LIMITED_ALLOWED_CALLBACK_PREFIXES = (
@@ -8321,14 +8165,23 @@ def demo_capabilities_text(
     event: Message | CallbackQuery | None = None,
 ) -> str:
     lang = get_user_language(telegram_id)
+    level = subscription_access_level(telegram_id)
     specific = _locked_feature_description(event, lang) if event is not None else ""
+    if level == "trial":
+        specific = ""
+        details = (
+            "✅ <b>Barcha Seller Pro funksiyalari ochiq</b>\n"
+            "Ulanish usuliga mos savdo, foyda, ombor, PDF/Excel, "
+            "avtohisobot va veb-kabinetdan foydalanishingiz mumkin."
+            if lang == "uz"
+            else "✅ <b>Все функции Seller Pro уже открыты</b>\n"
+            "Доступны продажи, прибыль, склад, PDF/Excel, автоотчёты и "
+            "веб-кабинет в рамках выбранного способа подключения."
+        )
+        return "\n\n".join((demo_status_banner(telegram_id, lang), details))
     if lang == "uz":
         details = (
-            "✅ <b>Hozir ochiq</b>\n"
-            "• bugungi savdo\n"
-            "• savdo xabarlari\n"
-            "• kechagi qisqa hisobot\n\n"
-            "🔒 <b>To‘liq obunada ochiladi</b>\n"
+            "💎 <b>Obunada ochiladi</b>\n"
             "• 7 va 30 kunlik savdo\n"
             "• foyda, xarajat va tannarx\n"
             "• qoldiq va yetkazish prognozi\n"
@@ -8341,11 +8194,7 @@ def demo_capabilities_text(
         )
     else:
         details = (
-            "✅ <b>Доступно сейчас</b>\n"
-            "• продажи за сегодня\n"
-            "• уведомления о продажах\n"
-            "• краткий отчёт за вчера\n\n"
-            "🔒 <b>Откроется после оплаты</b>\n"
+            "💎 <b>Откроется по подписке</b>\n"
             "• продажи за 7 и 30 дней\n"
             "• прибыль, расходы и себестоимость\n"
             "• остатки и прогноз поставки\n"
@@ -8402,11 +8251,11 @@ async def send_limited_access_screen(
         text = (
             "🎁 <b>Bepul demo-kirish hali boshlanmadi</b>\n\n"
             "Uzum do‘konini ulang. Muvaffaqiyatli tekshiruvdan keyin 3 kunlik "
-            "cheklangan demo avtomatik boshlanadi."
+            "to‘liq kirish avtomatik boshlanadi."
             if lang == "uz"
             else "🎁 <b>Бесплатный демо-доступ ещё не начался</b>\n\n"
             "Подключите магазин Uzum. После успешной проверки автоматически "
-            "начнутся 3 дня ограниченного демо-доступа."
+            "начнутся 3 дня полного доступа."
         )
         markup: Any = main_menu_for_user(telegram_id)
     elif level == "blocked":
@@ -8434,7 +8283,7 @@ async def send_limited_access_screen(
 
 
 class TrialFeatureMiddleware(BaseMiddleware):
-    """Keep stale buttons from bypassing demo or expired-access limits."""
+    """Allow every active entitlement and stop stale expired-access buttons."""
 
     async def __call__(self, handler: Any, event: Any, data: dict[str, Any]) -> Any:
         user = getattr(event, "from_user", None)
@@ -8442,22 +8291,14 @@ class TrialFeatureMiddleware(BaseMiddleware):
             return await handler(event, data)
         telegram_id = int(user.id)
         level = subscription_access_level(telegram_id)
-        if level in {"admin", "paid"}:
+        if level in {"admin", "paid", "trial"}:
             return await handler(event, data)
 
         if isinstance(event, CallbackQuery):
             callback_data = str(event.data or "")
-            allowed_prefixes = (
-                TRIAL_ALLOWED_CALLBACK_PREFIXES
-                if level == "trial"
-                else LIMITED_ALLOWED_CALLBACK_PREFIXES
-            )
-            if callback_data.startswith(allowed_prefixes):
+            if callback_data.startswith(LIMITED_ALLOWED_CALLBACK_PREFIXES):
                 return await handler(event, data)
-            if level == "trial":
-                await send_trial_premium_locked(event, telegram_id)
-            else:
-                await send_limited_access_screen(event, telegram_id)
+            await send_limited_access_screen(event, telegram_id)
             return None
 
         if not isinstance(event, Message):
@@ -8478,26 +8319,13 @@ class TrialFeatureMiddleware(BaseMiddleware):
 
         if text.startswith("/"):
             command = text.split(maxsplit=1)[0].split("@", 1)[0].lstrip("/").lower()
-            allowed_commands = (
-                TRIAL_ALLOWED_COMMANDS
-                if level == "trial"
-                else LIMITED_ALLOWED_COMMANDS
-            )
-            if command in allowed_commands:
+            if command in LIMITED_ALLOWED_COMMANDS:
                 return await handler(event, data)
         else:
-            allowed_buttons = (
-                TRIAL_ALLOWED_BUTTONS
-                if level == "trial"
-                else LIMITED_ALLOWED_BUTTONS
-            )
-            if text in allowed_buttons:
+            if text in LIMITED_ALLOWED_BUTTONS:
                 return await handler(event, data)
 
-        if level == "trial":
-            await send_trial_premium_locked(event, telegram_id)
-        else:
-            await send_limited_access_screen(event, telegram_id)
+        await send_limited_access_screen(event, telegram_id)
         return None
 
 
@@ -9994,10 +9822,7 @@ async def connect_token(
                     f"\n\n{demo_status_banner(telegram_id, lang)}\n"
                     f"Demo {demo_word}; tugash vaqti: "
                     f"<b>{_fmt_dt(demo_activation.get('trial_until'))}</b>\n\n"
-                    "Hozir ochiq:\n"
-                    "• 💰 bugungi savdo\n"
-                    "• 💸 savdo xabarlari\n"
-                    "• 🌙 kechagi hisobot"
+                    "Tanlangan ulanish usulining barcha funksiyalari ochiq."
                 )
             else:
                 demo_word = (
@@ -10009,10 +9834,7 @@ async def connect_token(
                     f"\n\n{demo_status_banner(telegram_id, lang)}\n"
                     f"Демо-доступ {demo_word}; закончится: "
                     f"<b>{_fmt_dt(demo_activation.get('trial_until'))}</b>\n\n"
-                    "Сейчас открыты:\n"
-                    "• 💰 продажи за сегодня\n"
-                    "• 💸 уведомления о продажах\n"
-                    "• 🌙 отчёт за вчера"
+                    "Открыты все функции выбранного способа подключения."
                 )
         elif demo_activation["status"] in {"already_used", "expired"}:
             access_text = (
@@ -10448,16 +10270,7 @@ async def start(message: Message) -> None:
 
     if lang == "uz":
         if is_connected:
-            if access_level == "trial":
-                text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
-                    f"Do‘kon: {connected}\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "Hozir ochiq:\n"
-                    "💰 bugungi savdo\n💸 savdo xabarlari\n🌙 kechagi hisobot\n\n"
-                    "Kerakli tugmani pastdan bosing 👇"
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Do‘kon: {connected}\n"
@@ -10491,24 +10304,14 @@ async def start(message: Message) -> None:
                 "1. <b>🔌 Do‘konni ulash</b> tugmasini bosing\n"
                 "2. Oddiy API yoki to‘liq <b>API + menejer</b> usulini tanlang\n\n"
                 + (
-                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik cheklangan bepul demo boshlanadi:\n"
-                    "• bugungi savdo\n• savdo xabarlari\n• kechagi hisobot."
+                    "Muvaffaqiyatli ulanishdan keyin 3 kunlik to‘liq bepul kirish boshlanadi."
                     if access_level == "pending"
                     else "Bepul demo avval ishlatilgan. Ulanishdan keyin to‘liq kirish uchun tarifni tanlang."
                 )
             )
     else:
         if is_connected:
-            if access_level == "trial":
-                text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
-                    f"Магазин: {connected}\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "Сейчас открыты:\n"
-                    "💰 продажи за сегодня\n💸 уведомления о продажах\n🌙 отчёт за вчера\n\n"
-                    "Нажмите нужную кнопку внизу 👇"
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "👋 <b>Seller.pro.uz</b>\n\n"
                     f"Магазин: {connected}\n"
@@ -10542,13 +10345,12 @@ async def start(message: Message) -> None:
                 "1. Нажмите <b>🔌 Подключить магазин</b>\n"
                 "2. Выберите обычный API или полный режим <b>API + менеджер</b>\n\n"
                 + (
-                    "После успешного подключения начнутся 3 дня ограниченного бесплатного демо:\n"
-                    "• продажи за сегодня\n• уведомления о продажах\n• отчёт за вчера."
+                    "После успешного подключения начнутся 3 дня полного бесплатного доступа."
                     if access_level == "pending"
                     else "Бесплатное демо уже использовалось. После подключения выберите тариф для полного доступа."
                 )
             )
-    if is_connected and access_level in {"admin", "paid"}:
+    if is_connected and access_level in {"admin", "paid", "trial"}:
         text = _today_dashboard_text(telegram_id)
     await answer_message(message, text, reply_markup=menu_for_message(message))
     if demo_started_on_saved_connection:
@@ -12923,11 +12725,7 @@ async def _send_premium_period_report(
         return
     telegram_id, client, shop_id = req
     lang = get_user_language(telegram_id)
-    trial = subscription_access_level(telegram_id) == "trial"
-    if trial:
-        wait_text = "⌛ Bugungi savdolar yuklanmoqda..." if lang == "uz" else "⌛ Загружаю продажи за сегодня..."
-    else:
-        wait_text = wait_uz if lang == "uz" else wait_ru
+    wait_text = wait_uz if lang == "uz" else wait_ru
     await answer_message(message, wait_text, reply_markup=sales_menu_for_message(message))
     try:
         rows, _, source_info = await _load_finance_range_flexible(
@@ -12940,13 +12738,6 @@ async def _send_premium_period_report(
         today_from, today_to = _today_range_ms()
         if int(date_from) == int(today_from) and int(date_to) == int(today_to):
             _save_dashboard_sales_cache(telegram_id, shop_id, rows)
-        if trial:
-            # Trial demonstrates the core sales picture without exposing the
-            # paid profit, comparison and top-product analytics.
-            text = _format_noorza_today(shop_id, stats, rows)
-            await answer_message(message, text, reply_markup=sales_menu_for_message(message))
-            return
-
         shift_ms = max(1, int(comparison_shift_days)) * 24 * 60 * 60 * 1000
         previous_rows, _, _ = await _load_finance_range_flexible(
             client,
@@ -14387,7 +14178,12 @@ def _fbo_user_has_shop(telegram_id: int, shop_id: int) -> bool:
 
 
 def _fbo_seller_access_active(telegram_id: int, shop_id: int) -> bool:
-    if not has_paid_subscription(telegram_id):
+    # Keep the paid predicate as the compatibility seam used by the guarded
+    # FBO flow, while explicitly granting the same entitlement to active trial.
+    if not (
+        has_paid_subscription(telegram_id)
+        or subscription_access_level(telegram_id) == "trial"
+    ):
         return False
     if not _fbo_user_has_shop(telegram_id, shop_id):
         return False
@@ -15775,7 +15571,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
     telegram_id = int(callback.from_user.id)
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
-    if not has_paid_subscription(telegram_id):
+    if not has_active_subscription(telegram_id):
         await send_trial_premium_locked(callback, telegram_id)
         return
     shop_id = db.get_default_shop_id(telegram_id)
@@ -19930,7 +19726,7 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
     telegram_id = int(callback.from_user.id)
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
-    if not has_paid_subscription(telegram_id):
+    if not has_active_subscription(telegram_id):
         await send_trial_premium_locked(callback, telegram_id)
         return
     parts = str(callback.data or "").split(":")
@@ -21258,8 +21054,8 @@ async def subscribe(message: Message) -> None:
     if lang == "uz":
         text = (
             "💎 <b>Uzum Seller Assistant obunasi</b>\n\n"
-            f"🎁 <b>{TRIAL_DAYS} kunlik cheklangan bepul demo:</b> do‘kon muvaffaqiyatli "
-            "ulangandan keyin boshlanadi; bugungi savdo, savdo xabarlari va kechagi hisobot ochiq.\n\n"
+            f"🎁 <b>{TRIAL_DAYS} kunlik to‘liq bepul kirish:</b> do‘kon muvaffaqiyatli "
+            "ulangandan keyin boshlanadi; tanlangan ulanish usulining barcha funksiyalari ochiq.\n\n"
             "<b>To‘liq obunaga kiradi:</b>\n"
             "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar\n"
             "✅ qoldiqlar va tugab borayotgan tovarlar\n"
@@ -21273,9 +21069,8 @@ async def subscribe(message: Message) -> None:
     else:
         text = (
             "💎 <b>Подписка Uzum Seller Assistant</b>\n\n"
-            f"🎁 <b>Ограниченное бесплатное демо на {TRIAL_DAYS} дня:</b> начинается после "
-            "успешного подключения магазина; доступны продажи за сегодня, уведомления о продажах "
-            "и отчёт за вчера.\n\n"
+            f"🎁 <b>Полный бесплатный доступ на {TRIAL_DAYS} дня:</b> начинается после "
+            "успешного подключения магазина; открыты все функции выбранного способа подключения.\n\n"
             "<b>В полную подписку входят:</b>\n"
             "✅ продажи FBO/FBS за сегодня, вчера, 7 и 30 дней\n"
             "✅ остатки и товары, которые заканчиваются\n"
@@ -25638,14 +25433,11 @@ async def seller_pdf_report_menu(message: Message) -> None:
 async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
     telegram_id = int(callback.from_user.id)
     lang = get_user_language(telegram_id)
-    if not has_paid_subscription(telegram_id):
-        if subscription_access_level(telegram_id) == "trial":
-            await send_trial_premium_locked(callback, telegram_id)
-        else:
-            await callback.answer(
-                "Obuna tugagan" if lang == "uz" else "Подписка закончилась",
-                show_alert=True,
-            )
+    if not has_active_subscription(telegram_id):
+        await callback.answer(
+            "Obuna tugagan" if lang == "uz" else "Подписка закончилась",
+            show_alert=True,
+        )
         return
 
     period_key = str(callback.data or "").partition(":")[2]
@@ -27015,20 +26807,19 @@ async def button_today_orders(message: Message) -> None:
 async def button_sales_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
+    text = (
+        "💰 <b>Savdo</b>\n\n"
+        "Bugungi, kechagi va davr bo‘yicha savdo hamda buyurtmalar shu yerda.\n"
+        "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi.\n"
+        "Unit iqtisodiyot qisqa xulosa va batafsil PDF faylini yuboradi."
+        if lang == "uz"
+        else "💰 <b>Продажи</b>\n\n"
+        "Здесь собраны продажи и заказы за сегодня, вчера и выбранные периоды.\n"
+        "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
+        "Юнит-экономика отправляет короткую сводку и подробный PDF."
+    )
     if subscription_access_level(telegram_id) == "trial":
-        text = demo_status_banner(telegram_id, lang)
-    else:
-        text = (
-            "💰 <b>Savdo</b>\n\n"
-            "Bugungi, kechagi va davr bo‘yicha savdo hamda buyurtmalar shu yerda.\n"
-            "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi.\n"
-            "Unit iqtisodiyot qisqa xulosa va batafsil PDF faylini yuboradi."
-            if lang == "uz"
-            else "💰 <b>Продажи</b>\n\n"
-            "Здесь собраны продажи и заказы за сегодня, вчера и выбранные периоды.\n"
-            "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
-            "Юнит-экономика отправляет короткую сводку и подробный PDF."
-        )
+        text = demo_status_banner(telegram_id, lang) + "\n\n" + text
     await answer_message(message, text, reply_markup=sales_menu_for_message(message))
 
 
@@ -27821,6 +27612,13 @@ async def button_subscription(message: Message) -> None:
 @dp.message(F.text.in_({"🔒 Остальные возможности", "🔒 Boshqa imkoniyatlar"}))
 async def button_demo_capabilities(message: Message) -> None:
     telegram_id = upsert_from_message(message)
+    if subscription_access_level(telegram_id) == "trial":
+        await answer_message(
+            message,
+            demo_status_banner(telegram_id),
+            reply_markup=main_menu_for_user(telegram_id),
+        )
+        return
     await send_trial_premium_locked(message, telegram_id)
 
 
@@ -27835,16 +27633,7 @@ async def button_help(message: Message) -> None:
     trial = access_level == "trial"
     if lang == "uz":
         if connected:
-            if trial:
-                text = (
-                    "ℹ️ <b>Cheklangan bepul demo-kirish</b>\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "💰 <b>Bugungi savdo</b> — bugungi savdolar\n"
-                    "💸 <b>Savdo xabarlari</b> — yangi savdolarni darhol yoki soatlik olish\n"
-                    "🌙 <b>Kechagi hisobot</b> — kechagi qisqa xulosa\n\n"
-                    "Qolgan imkoniyatlar to‘liq obunada ochiladi."
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "ℹ️ <b>Qayerga bosish kerak?</b>\n\n"
                     "💰 <b>Savdo</b> — savdo davrlari, buyurtmalar, foyda va tahlil\n"
@@ -27854,6 +27643,8 @@ async def button_help(message: Message) -> None:
                     "moliya va sozlamalar\n\n"
                     "Muammo bo‘lsa, pastdagi tugma orqali administratorga yozing."
                 )
+                if trial:
+                    text = demo_status_banner(telegram_id, lang) + "\n\n" + text
             else:
                 text = (
                     "ℹ️ <b>Kirish cheklangan</b>\n\n"
@@ -27871,16 +27662,7 @@ async def button_help(message: Message) -> None:
             )
     else:
         if connected:
-            if trial:
-                text = (
-                    "ℹ️ <b>Ограниченный бесплатный демо-доступ</b>\n\n"
-                    f"{demo_status_banner(telegram_id, lang)}\n\n"
-                    "💰 <b>Продажи сегодня</b> — продажи за текущий день\n"
-                    "💸 <b>Уведомления о продажах</b> — сразу или сводкой раз в час\n"
-                    "🌙 <b>Отчёт за вчера</b> — краткая сводка прошлого дня\n\n"
-                    "Остальные возможности открываются в полной подписке."
-                )
-            elif access_level in {"admin", "paid"}:
+            if access_level in {"admin", "paid", "trial"}:
                 text = (
                     "ℹ️ <b>Куда нажимать?</b>\n\n"
                     "💰 <b>Продажи</b> — периоды, заказы, прибыль и аналитика\n"
@@ -27890,6 +27672,8 @@ async def button_help(message: Message) -> None:
                     "финансы и настройки\n\n"
                     "Если что-то не получается, напишите администратору кнопкой ниже."
                 )
+                if trial:
+                    text = demo_status_banner(telegram_id, lang) + "\n\n" + text
             else:
                 text = (
                     "ℹ️ <b>Доступ ограничен</b>\n\n"
@@ -27931,19 +27715,10 @@ async def section_notifications(message: Message) -> None:
 @dp.message(F.text.in_({"⚙️ Настройки", "⚙️ Sozlamalar", "⬅️ Настройки", "⬅️ Sozlamalar"}))
 async def section_settings(message: Message) -> None:
     telegram_id = upsert_from_message(message)
-    trial = subscription_access_level(telegram_id) == "trial"
     if get_user_language(telegram_id) == "uz":
-        text = (
-            "⚙️ <b>Demo-kirish sozlamalari</b>\n\nSavdo xabarlari, do‘konlar va Uzum ulanishini boshqaring."
-            if trial
-            else "⚙️ <b>Sozlamalar</b>\n\nXabarnomalar, do‘konlar, moliya va Uzum ulanishini shu yerda boshqaring."
-        )
+        text = "⚙️ <b>Sozlamalar</b>\n\nXabarnomalar, do‘konlar, moliya va Uzum ulanishini shu yerda boshqaring."
     else:
-        text = (
-            "⚙️ <b>Настройки демо-доступа</b>\n\nЗдесь можно настроить уведомления о продажах, магазины и подключение Uzum."
-            if trial
-            else "⚙️ <b>Настройки</b>\n\nУведомления, магазины, финансы и подключение Uzum собраны здесь."
-        )
+        text = "⚙️ <b>Настройки</b>\n\nУведомления, магазины, финансы и подключение Uzum собраны здесь."
     await answer_message(message, text, reply_markup=settings_menu_for_message(message))
 
 
@@ -31181,7 +30956,7 @@ async def daily_report_loop() -> None:
             for row in _connected_users_basic():
                 telegram_id = int(row["telegram_id"])
                 access_level = subscription_access_level(telegram_id)
-                premium = access_level in {"admin", "paid"}
+                premium = access_level in {"admin", "paid", "trial"}
                 settings = ensure_product_settings(telegram_id)
                 due: list[tuple[str, str, int]] = []
                 if int(settings.get("daily_enabled") or 0) and now.hour >= int(settings.get("daily_hour") or 0):
@@ -32076,7 +31851,6 @@ def sales_mode_selection_text(telegram_id: int) -> str:
     lang = get_user_language(telegram_id)
     settings = ensure_product_settings(telegram_id)
     shop_count = len(connected_shop_ids_for_user(telegram_id))
-    trial = subscription_access_level(telegram_id) == "trial"
     if normalize_lang(lang) == "uz":
         return (
             "💸 <b>Savdo xabarlari rejimi</b>\n\n"
@@ -32086,12 +31860,9 @@ def sales_mode_selection_text(telegram_id: int) -> str:
             "Savdosi kam do‘konlar uchun qulay.\n\n"
             "🕐 <b>Har soatda hisobot</b> — bot barcha do‘konlardagi savdolarni yig‘adi va "
             "soatiga bitta umumiy xabar yuboradi: buyurtmalar, dona, tushum, komissiya, "
-            "logistika, to‘lov va do‘konlar kesimi."
-            + (
-                "\n\n🚫 Bekor qilingan buyurtmalar tanlangan rejimdan qat’i nazar alohida tezkor xabar bo‘lib keladi."
-                if not trial
-                else ""
-            )
+            "logistika, to‘lov va do‘konlar kesimi.\n\n"
+            "🚫 Bekor qilingan buyurtmalar tanlangan rejimdan qat’i nazar "
+            "alohida tezkor xabar bo‘lib keladi."
         )
     return (
         "💸 <b>Режим уведомлений о продажах</b>\n\n"
@@ -32100,12 +31871,8 @@ def sales_mode_selection_text(telegram_id: int) -> str:
         "⚡ <b>Сразу</b> — каждая новая продажа приходит отдельным сообщением. "
         "Удобно для небольших магазинов.\n\n"
         "🕐 <b>Сводка раз в час</b> — бот объединяет продажи всех магазинов в одно сообщение: "
-        "заказы, количество товаров, выручка, комиссия, логистика, выплата и разбивка по магазинам."
-        + (
-            "\n\n🚫 Отмены остаются отдельными срочными уведомлениями независимо от выбранного режима."
-            if not trial
-            else ""
-        )
+        "заказы, количество товаров, выручка, комиссия, логистика, выплата и разбивка по магазинам.\n\n"
+        "🚫 Отмены остаются отдельными срочными уведомлениями независимо от выбранного режима."
     )
 
 
@@ -32488,10 +32255,9 @@ async def sales_mode_screen(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not await require_active_subscription(message, telegram_id):
         return
-    back_to = "trial" if subscription_access_level(telegram_id) == "trial" else "automation"
     await answer_message(message, 
         sales_mode_selection_text(telegram_id),
-        reply_markup=sales_mode_selection_markup(telegram_id, back_to=back_to),
+        reply_markup=sales_mode_selection_markup(telegram_id, back_to="automation"),
     )
 
 
@@ -32503,9 +32269,9 @@ async def sales_mode_callback(callback: CallbackQuery) -> None:
     parts = str(callback.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     back_to = parts[2] if len(parts) > 2 else "automation"
+    if back_to == "trial":
+        back_to = "sales"
     lang = get_user_language(telegram_id)
-    if subscription_access_level(telegram_id) == "trial":
-        back_to = "trial"
 
     if action == "menu":
         if callback.message:
@@ -32518,19 +32284,7 @@ async def sales_mode_callback(callback: CallbackQuery) -> None:
 
     if action == "back":
         if callback.message:
-            if back_to == "trial":
-                await callback.message.edit_text(
-                    "💸 Savdo xabarlari sozlamalari saqlandi."
-                    if normalize_lang(lang) == "uz"
-                    else "💸 Настройки уведомлений о продажах сохранены."
-                )
-                await answer_message(callback.message, 
-                    "Demo uchun ochiq funksiyani tanlang 👇"
-                    if normalize_lang(lang) == "uz"
-                    else "Выберите доступную функцию демо 👇",
-                    reply_markup=sales_menu_for_user(telegram_id),
-                )
-            elif back_to == "sales":
+            if back_to == "sales":
                 await callback.message.edit_text(
                     notification_section_text(telegram_id, "sales"),
                     reply_markup=notification_section_markup(telegram_id, "sales"),
@@ -32557,12 +32311,7 @@ async def sales_mode_callback(callback: CallbackQuery) -> None:
         clear_queue=True,
     )
     if callback.message:
-        if back_to == "trial":
-            await callback.message.edit_text(
-                sales_mode_selection_text(telegram_id),
-                reply_markup=sales_mode_selection_markup(telegram_id, back_to="trial"),
-            )
-        elif back_to == "sales":
+        if back_to == "sales":
             await callback.message.edit_text(
                 notification_section_text(telegram_id, "sales"),
                 reply_markup=notification_section_markup(telegram_id, "sales"),
@@ -38897,7 +38646,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r47-production-audit"
+PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r48-full-trial"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39518,7 +39267,7 @@ async def check_new_sales_once() -> None:
                 baseline=baseline_group,
             )
             need_cancellations = any(
-                has_paid_subscription(telegram_id)
+                has_active_subscription(telegram_id)
                 and product_setting_enabled(telegram_id, "notify_cancellations")
                 for telegram_id in telegram_ids
             )
@@ -39565,7 +39314,7 @@ async def check_new_sales_once() -> None:
             initialized = initialized_by_user.get(telegram_id, False)
             sales_mode = get_sales_notification_mode(telegram_id)
             cancellations_enabled = (
-                has_paid_subscription(telegram_id)
+                has_active_subscription(telegram_id)
                 and product_setting_enabled(
                     telegram_id,
                     "notify_cancellations",
@@ -39831,7 +39580,7 @@ async def main() -> None:
         CANCEL_WATCH_DEEP_SCAN_INTERVAL_SECONDS,
     )
     logging.info("PREMIUM_UI_LOADED: compact main menu + guided sections + honest financial wording")
-    logging.info("DEMO_FEATURE_GATING_LOADED: sales today + sale alerts + yesterday report")
+    logging.info("FULL_TRIAL_R48_LOADED: complete entitlement for three days")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
@@ -39888,7 +39637,7 @@ async def main() -> None:
     logging.info("RELEASE_UI_R22_LOADED: sales/profit split + clear action center + compact menus")
     logging.info("CLAIMS_R22_LOADED: encrypted seller profile + automatic loss/defect PDF claims")
     logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
-    logging.info("DEMO_R23_LOADED: starts after verified connection + clear limits + one-time anti-abuse")
+    logging.info("DEMO_R23_LOADED: starts after verified connection + one-time anti-abuse")
     logging.info("PRODUCT_LOCALE_R23_LOADED: ru-RU/uz-UZ product titles + language-isolated report caches")
     logging.info(
         "ACCESS_CIRCUIT_R24_LOADED: token-wide/shop-specific pause + one notice + %sh recheck",
