@@ -689,7 +689,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.06-premium-r46-loss-history"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r47-production-audit"',
             MAIN_SOURCE,
         )
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)

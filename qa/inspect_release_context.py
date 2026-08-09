@@ -10,6 +10,7 @@ ALLOWED_COPY_SOURCES = {
     "main.py",
     "db.py",
     "formatters.py",
+    "loss_history.py",
     "loss_monitoring.py",
     "review_auto_reply.py",
     "seller_pdf_report.py",

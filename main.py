@@ -127,6 +127,7 @@ from app.artifacts import (
     enforce_private_file,
     private_artifact_workspace,
 )
+from app.billing import extend_subscription_atomic, record_manual_payment_atomic
 from app.connection_notifications import build_connection_admin_notice
 from app.metrics import ApiMetrics
 from app.observability import BackgroundSupervisor, persist_worker_state
@@ -140,6 +141,7 @@ from app.release_r34 import (
     consume_confirmation,
     create_web_nonce,
     durable_fbs_snapshot,
+    fbs_order_watch_scopes_initialized,
     issue_confirmation,
     loss_event_revision_key,
 )
@@ -2550,10 +2552,6 @@ def mark_trial_notice_sent(telegram_id: int, notice: str) -> None:
         conn.commit()
 
 
-
-
-
-
 async def require_active_subscription(message: Message, telegram_id: int | None = None) -> bool:
     if telegram_id is None:
         telegram_id = upsert_from_message(message)
@@ -2655,18 +2653,11 @@ def admin_contact_text() -> str:
 
 def extend_subscription_days(telegram_id: int, days: int) -> datetime:
     ensure_subscription(telegram_id)
-    row = get_subscription_row(telegram_id) or {}
-    now = _utc_now()
-    candidates = [now, _dt_from_db(row.get("subscription_until")), _dt_from_db(row.get("trial_until"))]
-    base = max([d for d in candidates if d is not None])
-    new_until = base + timedelta(days=max(1, int(days)))
-    with db.connect() as conn:
-        conn.execute(
-            "UPDATE subscriptions SET subscription_until = ?, blocked = 0, updated_at = ? WHERE telegram_id = ?",
-            (_dt_to_db(new_until), _dt_to_db(now), int(telegram_id)),
-        )
-        conn.commit()
-    return new_until
+    return extend_subscription_atomic(
+        db.connect,
+        telegram_id=int(telegram_id),
+        days=int(days),
+    )
 
 
 def set_trial_days(telegram_id: int, days: int) -> datetime:
@@ -2699,8 +2690,6 @@ def set_blocked(telegram_id: int, blocked: bool) -> None:
             (1 if blocked else 0, _dt_to_db(now), int(telegram_id)),
         )
         conn.commit()
-
-
 
 
 @schema_once
@@ -2803,18 +2792,24 @@ def init_payment_request_tables() -> None:
         conn.commit()
 
 
-def record_payment(telegram_id: int, amount: int, days: int, admin_id: int | None = None, comment: str = "") -> int:
+def record_manual_payment(
+    telegram_id: int,
+    amount: int,
+    days: int,
+    admin_id: int | None = None,
+    comment: str = "",
+) -> tuple[int, datetime]:
     init_business_tables()
-    with db.connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO payment_history (telegram_id, amount, days, admin_id, comment, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (int(telegram_id), int(amount), int(days), int(admin_id) if admin_id else None, comment.strip(), _dt_to_db(_utc_now())),
-        )
-        conn.commit()
-        return int(cur.lastrowid)
+    init_subscription_automation_tables()
+    ensure_subscription(telegram_id)
+    return record_manual_payment_atomic(
+        db.connect,
+        telegram_id=int(telegram_id),
+        amount=int(amount),
+        days=int(days),
+        admin_id=int(admin_id) if admin_id is not None else None,
+        comment=comment,
+    )
 
 
 def list_payments(telegram_id: int | None = None, limit: int = 20) -> list[dict[str, Any]]:
@@ -4384,6 +4379,7 @@ def _load_fbo_cabinet_tokens() -> tuple[str, str] | None:
 def _set_fbo_cabinet_error(error: str, *, clear_notice: bool = False) -> None:
     init_fbo_booking_tables()
     now_text = _dt_to_db(_utc_now()) or ""
+    safe_error = redact_sensitive(error, limit=500)
     with db.connect() as conn:
         conn.execute(
             """
@@ -4392,7 +4388,7 @@ def _set_fbo_cabinet_error(error: str, *, clear_notice: bool = False) -> None:
                 auth_notice_at = CASE WHEN ? THEN NULL ELSE auth_notice_at END
             WHERE id = 1
             """,
-            (str(error or "")[:500], now_text, 1 if clear_notice else 0),
+            (safe_error, now_text, 1 if clear_notice else 0),
         )
         conn.commit()
 
@@ -12176,12 +12172,6 @@ def _distinct_sku_for_display(title: Any, sku: Any) -> str:
     return sku_text
 
 
-
-
-
-
-
-
 def _format_money(value: float) -> str:
     return f"{value:,.0f}".replace(",", " ") + " сум"
 
@@ -12786,12 +12776,6 @@ def _finance_order_key_for_stats(item: dict[str, Any]) -> str:
         return str(value)
     raw = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
-
-
-
-
-
-
 
 
 def _format_noorza_today(shop_id: int, stats: dict[str, Any], rows: list[dict[str, Any]]) -> str:
@@ -16651,7 +16635,7 @@ async def fbo_booking_admin_status(message: Message) -> None:
         f"Сессия менеджера: <b>{'есть' if session.get('configured') else 'нет'}</b>\n"
         f"Служебный номер: <code>{escape(FBO_SERVICE_PHONE or 'не задан')}</code>\n"
         f"Последнее обновление сессии: <b>{_fmt_dt(session.get('updated_at'))}</b>\n"
-        f"Последняя ошибка: <code>{escape(str(session.get('last_error') or '—'))}</code>\n\n"
+        f"Последняя ошибка: <code>{escape(redact_sensitive(session.get('last_error') or '—', limit=300))}</code>\n\n"
         f"<b>Запросы:</b>\n{counts_text}\n\n"
         "Токены в Telegram не показываются и не принимаются."
     )
@@ -23305,9 +23289,21 @@ async def admin_paid(message: Message) -> None:
     target = int(parts[0])
     amount = int(parts[1].replace("_", ""))
     days = int(parts[2])
+    if amount <= 0 or days <= 0:
+        await answer_message(
+            message,
+            "Сумма и количество дней должны быть больше нуля.",
+            reply_markup=menu_for_message(message),
+        )
+        return
     comment = parts[3] if len(parts) > 3 else "ручная оплата"
-    new_until = extend_subscription_days(target, days)
-    payment_id = record_payment(target, amount, days, admin_id, comment)
+    payment_id, new_until = record_manual_payment(
+        target,
+        amount,
+        days,
+        admin_id,
+        comment,
+    )
     amount_text = f"{amount:,}".replace(",", " ")
     await answer_message(message, 
         f"✅ Оплата записана #{payment_id}\n"
@@ -23338,8 +23334,13 @@ async def admin_paid_1_month(message: Message) -> None:
         await answer_message(message, "Напишите так: <code>/paid1 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
-    new_until = extend_subscription_days(target, 30)
-    payment_id = record_payment(target, 300000, 30, admin_id, "1 месяц")
+    payment_id, new_until = record_manual_payment(
+        target,
+        300000,
+        30,
+        admin_id,
+        "1 месяц",
+    )
     await answer_message(message, f"✅ Оплата #{payment_id}: 300 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
@@ -23360,8 +23361,13 @@ async def admin_paid_3_months(message: Message) -> None:
         await answer_message(message, "Напишите так: <code>/paid3 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
-    new_until = extend_subscription_days(target, 90)
-    payment_id = record_payment(target, 800000, 90, admin_id, "3 месяца")
+    payment_id, new_until = record_manual_payment(
+        target,
+        800000,
+        90,
+        admin_id,
+        "3 месяца",
+    )
     await answer_message(message, f"✅ Оплата #{payment_id}: 800 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
@@ -23382,8 +23388,13 @@ async def admin_paid_6_months(message: Message) -> None:
         await answer_message(message, "Напишите так: <code>/paid6 TELEGRAM_ID</code>", reply_markup=menu_for_message(message))
         return
     target = int(arg[0])
-    new_until = extend_subscription_days(target, 180)
-    payment_id = record_payment(target, 1500000, 180, admin_id, "6 месяцев")
+    payment_id, new_until = record_manual_payment(
+        target,
+        1500000,
+        180,
+        admin_id,
+        "6 месяцев",
+    )
     await answer_message(message, f"✅ Оплата #{payment_id}: 1 500 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
@@ -25815,10 +25826,6 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
 # 1) при первом запуске бот запоминает текущие CREATED-заказы и не спамит ими;
 # 2) дальше каждые ORDER_CHECK_INTERVAL_SECONDS секунд проверяет новые CREATED-заказы;
 # 3) если появился новый заказ, пишет продавцу в Telegram.
-_seen_order_keys_by_scope: dict[tuple[int, int], set[str]] = {}
-_orders_watch_initialized_scopes: set[tuple[int, int]] = set()
-
-
 def order_key(order: Any) -> str:
     """Делаем стабильный ключ заказа из ID. Если ID в ответе API спрятан, берём hash JSON."""
     if isinstance(order, dict):
@@ -25957,9 +25964,10 @@ async def notify_status(message: Message) -> None:
     _, _, shop_id = req
     enabled = product_setting_enabled(telegram_id, "notify_orders")
     shop_ids = connected_shop_ids_for_user(telegram_id)
-    initialized = bool(shop_ids) and all(
-        (telegram_id, watched_shop_id) in _orders_watch_initialized_scopes
-        for watched_shop_id in shop_ids
+    initialized = fbs_order_watch_scopes_initialized(
+        db.connect,
+        telegram_id=telegram_id,
+        shop_ids=shop_ids,
     )
     await answer_message(message, 
         "🔔 <b>Уведомления о новых заказах</b>\n\n"
@@ -26242,10 +26250,6 @@ async def sales_notify_status(message: Message) -> None:
 # --- Уведомления об изменении остатков: FBO + FBS/DBS ---
 # Это нужно для FBO-продаж: FBO-заказ может не появиться в FBS/DBS CREATED,
 # но остаток на складе Uzum уменьшается. Бот сравнивает общий остаток, FBO и FBS.
-_stock_snapshot_by_user: dict[int, dict[str, dict[str, Any]]] = {}
-_stock_change_watch_initialized: set[int] = set()
-
-
 def _stock_qty(value: Any) -> int:
     num = _num_from_value(value)
     if num is None:
@@ -26416,11 +26420,17 @@ async def stock_change_notify_status(message: Message) -> None:
         return
     _, _, shop_id = req
     enabled = product_setting_enabled(telegram_id, "notify_stock_change")
-    initialized = telegram_id in _stock_change_watch_initialized
+    shop_ids = connected_shop_ids_for_user(telegram_id)
+    initialized = bool(shop_ids) and all(
+        _load_stock_watch_snapshot(telegram_id, watched_shop_id, "change")
+        is not None
+        for watched_shop_id in shop_ids
+    )
     await answer_message(message, 
         "📦 <b>Уведомления об изменении остатков</b>\n\n"
         f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазин: <code>{shop_id}</code>\n"
+        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
+        f"Активный в меню: <code>{shop_id}</code>\n"
         f"Проверка каждые: <b>{max(60, STOCK_CHANGE_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
         f"Состояние: {'остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
         "Бот сравнивает <b>FBO</b>, <b>FBS/DBS</b> и <b>общий остаток</b>. "
@@ -30085,15 +30095,7 @@ async def admin_extend_6_months(message: Message) -> None:
     new_until = extend_subscription_days(target, 180)
     await answer_message(message, f"✅ Продлено на 6 месяцев для <code>{target}</code>. До: <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
 
-
-
-
 # --- Юнит-экономика ---
-
-
-
-
-
 
 async def _unit_economy_for_shop(client: UzumClient, telegram_id: int, shop_id: int, days: int = 30) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
     date_from, date_to = _days_range_ms(days)
@@ -31535,34 +31537,60 @@ def _watch_stock_cache_lock(cache_key: str) -> asyncio.Lock:
     return stored[1]
 
 
+def _watch_stock_cache_ttl_seconds() -> int:
+    return max(
+        15,
+        min(
+            int(WATCH_STOCK_CACHE_SECONDS),
+            int(globals().get("STOCK_WATCH_CACHE_SECONDS", WATCH_STOCK_CACHE_SECONDS)),
+        ),
+    )
+
+
+def _prune_watch_stock_cache() -> None:
+    if len(_WATCH_STOCK_CACHE) <= 100:
+        return
+    stale_before = time.monotonic() - _watch_stock_cache_ttl_seconds() * 3
+    for key, (saved_at, _) in list(_WATCH_STOCK_CACHE.items()):
+        if saved_at < stale_before:
+            _WATCH_STOCK_CACHE.pop(key, None)
+            _WATCH_STOCK_CACHE_LOCKS.pop(key, None)
+    overflow = len(_WATCH_STOCK_CACHE) - 100
+    if overflow <= 0:
+        return
+    oldest = sorted(
+        _WATCH_STOCK_CACHE,
+        key=lambda key: _WATCH_STOCK_CACHE[key][0],
+    )
+    for key in oldest[:overflow]:
+        _WATCH_STOCK_CACHE.pop(key, None)
+        _WATCH_STOCK_CACHE_LOCKS.pop(key, None)
+
+
 async def _load_watch_stock_rows(
     client: UzumClient,
     shop_id: int,
 ) -> list[dict[str, Any]]:
     cache_key = _watch_stock_cache_key(client, shop_id)
+    cache_ttl = _watch_stock_cache_ttl_seconds()
     now = time.monotonic()
     cached = _WATCH_STOCK_CACHE.get(cache_key)
-    if cached and now - cached[0] < WATCH_STOCK_CACHE_SECONDS:
+    if cached and now - cached[0] < cache_ttl:
         return cached[1]
 
     async with _watch_stock_cache_lock(cache_key):
         now = time.monotonic()
         cached = _WATCH_STOCK_CACHE.get(cache_key)
-        if cached and now - cached[0] < WATCH_STOCK_CACHE_SECONDS:
+        if cached and now - cached[0] < cache_ttl:
             return cached[1]
         rows = await load_sku_rows(client, shop_id, max_pages=50)
         _WATCH_STOCK_CACHE[cache_key] = (time.monotonic(), rows)
-        if len(_WATCH_STOCK_CACHE) > 100:
-            stale_before = time.monotonic() - WATCH_STOCK_CACHE_SECONDS * 3
-            for key, (saved_at, _) in list(_WATCH_STOCK_CACHE.items()):
-                if saved_at < stale_before:
-                    _WATCH_STOCK_CACHE.pop(key, None)
-                    _WATCH_STOCK_CACHE_LOCKS.pop(key, None)
+        _prune_watch_stock_cache()
         logging.info(
             "Watcher stock snapshot refreshed shop=%s skus=%s cache=%ss",
             shop_id,
             len(rows),
-            WATCH_STOCK_CACHE_SECONDS,
+            cache_ttl,
         )
         return rows
 
@@ -31652,14 +31680,6 @@ async def check_new_orders_once() -> None:
                 )
         await _deliver_pending_notifications()
         await asyncio.sleep(0.5)
-
-
-
-
-
-
-
-
 
 
 # --- Уведомления об отменах через Finance API ---
@@ -38248,10 +38268,6 @@ def _save_stock_watch_snapshot(
         conn.commit()
 
 
-_STOCK_WATCH_FETCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-_STOCK_WATCH_FETCH_LOCK = asyncio.Lock()
-
-
 async def _stock_rows_for_watch(
     encrypted_token: str,
     shop_id: int,
@@ -38259,28 +38275,13 @@ async def _stock_rows_for_watch(
     lang: str = "ru",
 ) -> list[dict[str, Any]]:
     normalized_language = normalize_lang(lang)
-    cache_key = hashlib.sha1(
-        f"{shop_id}:{encrypted_token}:{normalized_language}".encode("utf-8")
-    ).hexdigest()
-    now_mono = time.monotonic()
-    cached = _STOCK_WATCH_FETCH_CACHE.get(cache_key)
-    if cached and now_mono - cached[0] <= STOCK_WATCH_CACHE_SECONDS:
-        return cached[1]
-
-    async with _STOCK_WATCH_FETCH_LOCK:
-        cached = _STOCK_WATCH_FETCH_CACHE.get(cache_key)
-        now_mono = time.monotonic()
-        if cached and now_mono - cached[0] <= STOCK_WATCH_CACHE_SECONDS:
-            return cached[1]
-        token = cipher.decrypt(encrypted_token)
-        client = UzumClient(
-            token,
-            UZUM_API_BASE_URL,
-            language=normalized_language,
-        )
-        rows = await load_sku_rows(client, shop_id, max_pages=50)
-        _STOCK_WATCH_FETCH_CACHE[cache_key] = (time.monotonic(), rows)
-        return rows
+    token = cipher.decrypt(encrypted_token)
+    client = UzumClient(
+        token,
+        UZUM_API_BASE_URL,
+        language=normalized_language,
+    )
+    return await _load_watch_stock_rows(client, shop_id)
 
 
 async def check_low_stock_once() -> None:
@@ -38529,7 +38530,6 @@ async def check_stock_change_once() -> None:
             if previous is None:
                 _save_stock_watch_snapshot(telegram_id, shop_id, "change", current)
                 _set_watch_initialized(telegram_id, shop_id, "change")
-                _stock_change_watch_initialized.add(telegram_id)
                 logging.info(
                     "Stock change watcher baseline user=%s shop=%s skus=%s",
                     telegram_id,
@@ -38612,7 +38612,6 @@ async def check_stock_change_once() -> None:
                     logging.exception("Stock change watcher send failed user=%s shop=%s", telegram_id, shop_id)
             if delivered:
                 _save_stock_watch_snapshot(telegram_id, shop_id, "change", current)
-                _stock_change_watch_initialized.add(telegram_id)
         await asyncio.sleep(0.2)
 
 
@@ -38898,7 +38897,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.06-premium-r46-loss-history"
+PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r47-production-audit"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

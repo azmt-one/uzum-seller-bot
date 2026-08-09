@@ -17,7 +17,9 @@ sys.path.insert(1, str(ROOT))
 temporary = tempfile.TemporaryDirectory()
 database_path = Path(temporary.name) / "smoke.db"
 os.environ["TELEGRAM_BOT_TOKEN"] = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
-os.environ["ENCRYPTION_KEY"] = "qa-only"
+os.environ["ENCRYPTION_KEY"] = (
+    "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
+)
 os.environ["DB_PATH"] = str(database_path)
 os.environ["NEW_ORDER_NOTIFICATIONS"] = "0"
 os.environ["SALE_NOTIFICATIONS"] = "0"
@@ -108,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.06-premium-r46-loss-history"
+    == "2026.08.09-premium-r47-production-audit"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -1210,7 +1212,11 @@ with main.db.connect() as connection:
             (telegram_id, default_shop_id, uzum_token_encrypted, updated_at)
         VALUES (?, 7001, ?, ?)
         """,
-        (fresh_user, main.cipher.encrypt("seller-token-D"), main._dt_to_db(notice_now)),
+        (
+            fresh_user,
+            main.cipher.encrypt("seller-token-D"),
+            main._dt_to_db(notice_now),
+        ),
     )
     connection.execute(
         "UPDATE subscriptions SET trial_until = ? WHERE telegram_id = ?",

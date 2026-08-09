@@ -10,16 +10,49 @@ from dataclasses import dataclass
 from typing import Any
 
 _SENSITIVE_ASSIGNMENT = re.compile(
-    r"(?i)\b(token|secret|password|authorization|api[_-]?key)\b"
-    r"(\s*[:=]\s*)([^\s,;]+)"
+    r"(?ix)"
+    r"(?P<prefix>"
+    r"(?P<key_quote>[\"']?)"
+    r"(?P<key>"
+    r"(?:[a-z0-9]+[_-])?token"
+    r"|(?:client[_-]?)?secret"
+    r"|password|passphrase|(?:proxy[_-]?)?authorization"
+    r"|api[_-]?key|secret[_-]?access[_-]?key"
+    r")"
+    r"(?P=key_quote)"
+    r"(?P<separator>\s*[:=]\s*)"
+    r")"
+    r"(?P<value>"
+    r"[\"'][^\"'\r\n]*[\"']"
+    r"|bearer\s+[A-Za-z0-9._~+/=-]+"
+    r"|[^\s,;&}\]]+"
+    r")"
+)
+_AUTHORIZATION_HEADER = re.compile(
+    r"(?i)(?P<prefix>\b(?:proxy[-_])?authorization\s*[:=]\s*)"
+    r"(?P<value>[^&;\r\n}]+)"
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
 
 
+def _redact_assignment(match: re.Match[str]) -> str:
+    raw_value = match.group("value")
+    if (
+        len(raw_value) >= 2
+        and raw_value[0] in {"'", '"'}
+        and raw_value[-1] == raw_value[0]
+    ):
+        replacement = f"{raw_value[0]}[redacted]{raw_value[-1]}"
+    else:
+        replacement = "[redacted]"
+    return f"{match.group('prefix')}{replacement}"
+
+
 def redact_sensitive(value: Any, *, limit: int = 1200) -> str:
     text = str(value or "")
+    text = _SENSITIVE_ASSIGNMENT.sub(_redact_assignment, text)
+    text = _AUTHORIZATION_HEADER.sub(r"\g<prefix>[redacted]", text)
     text = _BEARER.sub("Bearer [redacted]", text)
-    text = _SENSITIVE_ASSIGNMENT.sub(r"\1\2[redacted]", text)
     return text[: max(0, int(limit))]
 
 
