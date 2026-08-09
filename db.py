@@ -15,6 +15,26 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = str(os.getenv(name, default)).strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    fallback = "1" if default else "0"
+    return str(os.getenv(name, fallback)).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+        "да",
+    }
+
+
 class Database:
     def __init__(self, path: str = "bot.db") -> None:
         self.path = path
@@ -24,18 +44,16 @@ class Database:
         self._init()
 
     def connect(self) -> sqlite3.Connection:
-        timeout_seconds = max(
-            1.0,
-            min(
-                60.0,
-                float(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000")) / 1000,
-            ),
+        timeout_ms = _env_int(
+            "SQLITE_BUSY_TIMEOUT_MS",
+            10_000,
+            1_000,
+            60_000,
         )
+        timeout_seconds = timeout_ms / 1000
         conn = sqlite3.connect(self.path, timeout=timeout_seconds)
         conn.row_factory = sqlite3.Row
-        conn.execute(
-            f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}"
-        )
+        conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
@@ -56,6 +74,9 @@ class Database:
 
     def _init(self) -> None:
         with self.connect() as conn:
+            if _env_flag("SQLITE_WAL", True) and self.path != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -124,19 +145,39 @@ class Database:
             return conn.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)).fetchone()
 
     def save_connection(self, telegram_id: int, encrypted_token: str, shops: list[dict[str, Any]]) -> int | None:
+        """Atomically replace one user's Uzum token and shop snapshot.
+
+        A connection must never create shop rows for a Telegram account that is
+        absent from ``users``. Duplicate shop rows from an upstream response are
+        collapsed by Shop ID before the write so one malformed response cannot
+        abort an otherwise valid connection refresh.
+        """
+
         ts = now_iso()
         default_shop_id: int | None = None
-        normalized_shops: list[tuple[int, str, str]] = []
+        normalized_shops: dict[int, tuple[str, str]] = {}
         for shop in shops:
             shop_id = extract_shop_id(shop)
             if shop_id is None:
                 continue
             if default_shop_id is None:
                 default_shop_id = shop_id
+            if shop_id in normalized_shops:
+                continue
             title = extract_shop_title(shop)
-            normalized_shops.append((shop_id, title, json.dumps(shop, ensure_ascii=False, default=str)))
+            normalized_shops[shop_id] = (
+                title,
+                json.dumps(shop, ensure_ascii=False, default=str),
+            )
 
-        with self.connect() as conn:
+        with self.transaction(immediate=True) as conn:
+            user_exists = conn.execute(
+                "SELECT 1 FROM users WHERE telegram_id = ?",
+                (telegram_id,),
+            ).fetchone()
+            if user_exists is None:
+                raise ValueError("Cannot save Uzum connection for unknown Telegram user")
+
             conn.execute(
                 """
                 UPDATE users
@@ -151,9 +192,11 @@ class Database:
                 INSERT INTO shops (telegram_id, shop_id, title, raw_json, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                [(telegram_id, shop_id, title, raw, ts) for shop_id, title, raw in normalized_shops],
+                [
+                    (telegram_id, shop_id, title, raw, ts)
+                    for shop_id, (title, raw) in normalized_shops.items()
+                ],
             )
-            conn.commit()
         return default_shop_id
 
     def get_encrypted_token(self, telegram_id: int) -> str | None:

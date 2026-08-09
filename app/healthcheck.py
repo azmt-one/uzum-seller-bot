@@ -22,6 +22,17 @@ DEFAULT_REQUIRED_WORKERS = {
 }
 
 
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Read a bounded integer env value without making healthcheck crash."""
+
+    raw = str(os.getenv(name, default)).strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
 def _timestamp(value: object) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
@@ -47,13 +58,13 @@ def main() -> int:
             migrations = {
                 int(row[0])
                 for row in connection.execute(
-                """
-                SELECT version
-                FROM schema_migrations
-                WHERE version BETWEEN 3401 AND ?
-                """,
-                (LATEST_MIGRATION,),
-            ).fetchall()
+                    """
+                    SELECT version
+                    FROM schema_migrations
+                    WHERE version BETWEEN 3401 AND ?
+                    """,
+                    (LATEST_MIGRATION,),
+                ).fetchall()
             }
             worker_rows = connection.execute(
                 """
@@ -83,9 +94,11 @@ def main() -> int:
     }
     now = datetime.now(timezone.utc)
     max_age = timedelta(
-        seconds=max(
+        seconds=_env_int(
+            "HEALTH_WORKER_MAX_AGE_SECONDS",
+            300,
             60,
-            int(os.getenv("HEALTH_WORKER_MAX_AGE_SECONDS", "300") or "300"),
+            86_400,
         )
     )
     for name in required:

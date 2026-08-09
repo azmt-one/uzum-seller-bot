@@ -166,7 +166,7 @@ class AccessControl:
                 SELECT DISTINCT telegram_id
                 FROM admin_role_assignments
                 WHERE enabled = 1
-                """
+                """,
             ).fetchall()
         result.update(
             int(row["telegram_id"] if hasattr(row, "keys") else row[0])
@@ -185,6 +185,8 @@ class AccessControl:
         normalized = str(role or "").strip().lower()
         if normalized not in VALID_ROLES:
             raise ValueError(f"Unknown role: {role}")
+        if not self.has(actor_id, "roles.manage"):
+            raise PermissionError("Actor is not allowed to manage staff roles")
         if normalized == ROLE_OWNER and not self.is_owner(actor_id):
             raise PermissionError("Only an owner can change owner access")
         now = utc_now_text()
