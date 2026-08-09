@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, ClassVar
 
 import httpx
+
+from app.security import redact_sensitive
 
 
 class UzumApiError(Exception):
@@ -24,16 +25,8 @@ class UzumApiError(Exception):
         super().__init__(f"Uzum API error {self.status}: {safe}")
 
 
-_SECRET = re.compile(
-    r"(?i)(token|secret|password|authorization|api[_-]?key)"
-    r"(\s*[:=]\s*)([^\s,;]+)"
-)
-
-
 def _sanitize_error_body(value: Any) -> str:
-    text = str(value or "")
-    text = _SECRET.sub(r"\1\2[redacted]", text)
-    return text[:700]
+    return redact_sensitive(value, limit=700)
 
 
 class UzumClient:

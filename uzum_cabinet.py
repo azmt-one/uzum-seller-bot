@@ -16,6 +16,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from app.security import redact_sensitive
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -35,9 +37,12 @@ class CabinetApiError(RuntimeError):
         retryable: bool = False,
     ) -> None:
         self.status = int(status)
-        self.code = str(code or "")[:120]
+        self.code = redact_sensitive(code, limit=120)
         self.retryable = bool(retryable)
-        safe_message = str(message or "Uzum cabinet request failed")[:300]
+        safe_message = redact_sensitive(
+            message or "Uzum cabinet request failed",
+            limit=300,
+        )
         suffix = f" code={self.code}" if self.code else ""
         super().__init__(f"Uzum cabinet error {self.status}{suffix}: {safe_message}")
 

@@ -4,7 +4,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -304,6 +304,42 @@ def apply_release_migrations(
 ) -> list[int]:
     with connect() as connection:
         return apply_migrations(connection, R34_MIGRATIONS)
+
+
+def fbs_order_watch_scopes_initialized(
+    connect: Callable[[], sqlite3.Connection],
+    *,
+    telegram_id: int,
+    shop_ids: Iterable[int],
+) -> bool:
+    """Return the durable initialization state for every requested shop."""
+
+    normalized_shop_ids = sorted({int(value) for value in shop_ids})
+    if not normalized_shop_ids:
+        return False
+    placeholders = ",".join("?" for _ in normalized_shop_ids)
+    with connect() as connection:
+        row = connection.execute(
+            f"""
+            SELECT COUNT(DISTINCT shop_id) AS initialized_count
+            FROM fbs_order_watch_scopes
+            WHERE telegram_id = ?
+              AND initialized = 1
+              AND shop_id IN ({placeholders})
+            """,
+            (int(telegram_id), *normalized_shop_ids),
+        ).fetchone()
+    initialized_count = int(
+        (
+            row["initialized_count"]
+            if row is not None and hasattr(row, "keys")
+            else row[0]
+            if row is not None
+            else 0
+        )
+        or 0
+    )
+    return initialized_count == len(normalized_shop_ids)
 
 
 def durable_fbs_snapshot(
