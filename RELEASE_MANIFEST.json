@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.09-premium-r48-full-trial",
   "built_at": "2026-08-09T20:08:00+05:00",
-  "source_revision": "tree-sha256:f701e1027c0e286cfc0d4473fc59bb5febc91faf149376a20b0a286acf50fbe1",
+  "source_revision": "tree-sha256:74e4c74dfde5ab2ce9757ac7670cff722466729fab2210a6075ced0b861a2e9c",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
