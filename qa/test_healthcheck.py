@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+"""Regression coverage for hardened healthcheck environment parsing."""
+
 import os
 import unittest
 from unittest.mock import patch
