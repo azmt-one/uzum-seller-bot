@@ -3992,6 +3992,26 @@ def manager_features_enabled_for_shop(telegram_id: int, shop_id: int | None) -> 
     )
 
 
+def cabinet_loss_access_enabled_for_shop(
+    telegram_id: int | None,
+    shop_id: int,
+) -> bool:
+    """Use the shared service session only for a shop that granted it access.
+
+    A full connection is verified against both the owner's OpenAPI token and
+    the service-manager cabinet session before the manager mode is stored.
+    API-only shops must never be probed with that shared session: doing so
+    creates predictable 403s and cannot reveal their loss counters.
+
+    ``telegram_id=None`` keeps narrow internal/test callers backward
+    compatible. Production entry points always pass the owning Telegram user.
+    """
+
+    if telegram_id is None:
+        return True
+    return manager_features_enabled_for_shop(int(telegram_id), int(shop_id))
+
+
 def manager_shop_ids_for_user(telegram_id: int) -> list[int]:
     init_connection_mode_tables()
     with db.connect() as conn:
@@ -10444,14 +10464,15 @@ def connected_method_text(telegram_id: int, lang: str) -> str:
         return (
             "✅ <b>To‘liq ulanish faol: API + menejer</b>\n\n"
             "Sizda barcha imkoniyatlar ochiq: savdo, qoldiq, moliya, "
-            "hisobotlar, xabarnomalar, sharhlar va taymslotlar.\n\n"
+            "hisobotlar, xabarnomalar, yo‘qolgan tovarlar, sharhlar va "
+            "taymslotlar.\n\n"
             "Boshqa do‘konni ulash uchun <b>🌟 To‘liq: API + menejer</b> "
             "usulini yana tanlashingiz mumkin."
         )
     return (
         "✅ <b>Полное подключение активно: API + менеджер</b>\n\n"
         "У вас открыт полный набор функций: продажи, остатки, финансы, "
-        "отчёты, уведомления, отзывы и таймслоты.\n\n"
+        "отчёты, уведомления, потерянные товары, отзывы и таймслоты.\n\n"
         "Чтобы подключить ещё один магазин, снова выберите "
         "<b>🌟 Полное: API + менеджер</b>."
     )
@@ -10466,6 +10487,7 @@ def connection_choice_text(lang: str) -> str:
             "❌ Sharhlar va taymslotlar bo‘lmaydi\n\n"
             "<b>🌟 To‘liq ulanish: API + menejer</b>\n"
             "✅ API usulidagi barcha funksiyalar\n"
+            "✅ Do‘kon kabineti orqali yo‘qolgan tovarlarni tekshirish\n"
             "✅ Yangi sharhlar, javob tayyorlash va tasdiqlab yuborish\n"
             "✅ Bo‘sh taymslotlarni izlash; avtomatik bronlash hozir o‘chiq\n\n"
             "To‘liq ulanishda 2 qadam bor:\n"
@@ -10488,6 +10510,7 @@ def connection_choice_text(lang: str) -> str:
         "❌ Отзывов и таймслотов не будет\n\n"
         "<b>🌟 Полное подключение: API + менеджер</b>\n"
         "✅ Всё, что доступно через API\n"
+        "✅ Проверка потерянных товаров через кабинет магазина\n"
         "✅ Новые отзывы, подготовка ответа и публикация после подтверждения\n"
         "✅ Поиск свободного таймслота; автоматическая бронь сейчас выключена\n\n"
         "Полное подключение состоит из 2 шагов:\n"
@@ -10541,6 +10564,7 @@ def manager_connection_text(lang: str) -> str:
             "4. Bot ishlashi kerak bo‘lgan do‘konni belgilang va saqlang.\n"
             "5. Pastdagi tasdiqlash tugmasini bosing.\n\n"
             "<b>Nimaga ruxsat berasiz</b>\n"
+            "• bot do‘kon kabinetidagi yo‘qolgan tovarlarni tekshiradi;\n"
             "• bot yangi sharhlarni o‘qiydi va faqat siz tasdiqlagan javobni yuboradi;\n"
             "• bo‘sh taymslotlarni qidiradi; avtomatik bronlash hozir o‘chiq "
             "va faqat alohida xavfsiz pilotdan keyin yoqiladi;\n"
@@ -10565,6 +10589,7 @@ def manager_connection_text(lang: str) -> str:
         "4. Отметьте магазин, с которым должен работать бот, и сохраните.\n"
         "5. Нажмите кнопку подтверждения ниже.\n\n"
         "<b>На что вы соглашаетесь</b>\n"
+        "• бот проверяет потерянные товары в кабинете магазина;\n"
         "• бот читает новые отзывы и отправляет только подтверждённые вами ответы;\n"
         "• ищет свободные таймслоты; автоматическая бронь сейчас выключена "
         "и включается только после отдельного безопасного пилота;\n"
@@ -12908,9 +12933,14 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
         stock_rows, unavailable_filters = await _load_all_time_loss_rows(
             client,
             shop_id,
+            telegram_id=telegram_id,
             force_refresh=True,
         )
-        scan_status = _loss_report_scan_status(client, shop_id)
+        scan_status = _loss_report_scan_status(
+            client,
+            shop_id,
+            telegram_id=telegram_id,
+        )
         if (
             kind == "loss"
             and not scan_status.get("missing_data_available")
@@ -12943,7 +12973,20 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 status=scan_status,
                 unavailable_filters=unavailable_filters,
             )
-            await answer_message(message, text, reply_markup=stock_menu_for_message(message))
+            cabinet_error = str(scan_status.get("cabinet_fallback_error") or "")
+            needs_manager_action = kind == "loss" and (
+                bool(scan_status.get("cabinet_access_required"))
+                or cabinet_error.startswith(("cabinet_403", "cabinet_404"))
+            )
+            await answer_message(
+                message,
+                text,
+                reply_markup=(
+                    manager_upgrade_markup(lang)
+                    if needs_manager_action
+                    else stock_menu_for_message(message)
+                ),
+            )
             return
         stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
         prefix = "Poteriannye_tovary" if kind == "loss" else "Otchet_braki"
@@ -13062,9 +13105,14 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
         stock_rows, unavailable_filters = await _load_all_time_loss_rows(
             client,
             shop_id,
+            telegram_id=telegram_id,
             force_refresh=True,
         )
-        scan_status = _loss_report_scan_status(client, shop_id)
+        scan_status = _loss_report_scan_status(
+            client,
+            shop_id,
+            telegram_id=telegram_id,
+        )
         if unavailable_filters or scan_status.get("truncated_filters"):
             await answer_message(message, 
                 (
@@ -24795,9 +24843,14 @@ async def _build_full_excel_report(
         loss_raw, unavailable_loss_filters = await _load_all_time_loss_rows(
             client,
             shop_id,
+            telegram_id=telegram_id,
         )
         loss_data_available = bool(
-            _loss_report_scan_status(client, shop_id).get("missing_data_available")
+            _loss_report_scan_status(
+                client,
+                shop_id,
+                telegram_id=telegram_id,
+            ).get("missing_data_available")
         )
         _, lost_rows = _build_stock_report_rows(
             loss_raw,
@@ -25223,9 +25276,14 @@ async def _collect_seller_pdf_payload(
         loss_raw, unavailable_loss_filters = await _load_all_time_loss_rows(
             client,
             shop_id,
+            telegram_id=telegram_id,
         )
         loss_data_available = bool(
-            _loss_report_scan_status(client, shop_id).get("missing_data_available")
+            _loss_report_scan_status(
+                client,
+                shop_id,
+                telegram_id=telegram_id,
+            ).get("missing_data_available")
         )
         _, cumulative_losses = _build_stock_report_rows(loss_raw, sales_7)
         cumulative_defects = [
@@ -26293,10 +26351,18 @@ async def _build_attention_summary(message: Message) -> str | None:
 
     # 2) Накопительные потери и брак по всем SKU, включая архивные карточки
     try:
-        loss_rows, _ = await _load_all_time_loss_rows(client, shop_id)
+        loss_rows, _ = await _load_all_time_loss_rows(
+            client,
+            shop_id,
+            telegram_id=telegram_id,
+        )
         missing_count: int | None = (
             sum(1 for row in loss_rows if _loss_qty(row, "missing") > 0)
-            if _loss_report_scan_status(client, shop_id).get("missing_data_available")
+            if _loss_report_scan_status(
+                client,
+                shop_id,
+                telegram_id=telegram_id,
+            ).get("missing_data_available")
             else None
         )
     except Exception:
@@ -32871,9 +32937,17 @@ async def _collect_business_control_data(
     loss_filters: list[str] = []
     loss_data_available = True
     try:
-        loss_raw, loss_filters = await _load_all_time_loss_rows(client, shop_id)
+        loss_raw, loss_filters = await _load_all_time_loss_rows(
+            client,
+            shop_id,
+            telegram_id=telegram_id,
+        )
         loss_data_available = bool(
-            _loss_report_scan_status(client, shop_id).get("missing_data_available")
+            _loss_report_scan_status(
+                client,
+                shop_id,
+                telegram_id=telegram_id,
+            ).get("missing_data_available")
         )
         _, lost_rows = _build_stock_report_rows(loss_raw, sales_7)
     except Exception:
@@ -35234,16 +35308,29 @@ async def check_loss_defect_once() -> None:
             continue
         shop_id = int(group["shop_id"])
         telegram_ids = [int(value) for value in group["telegram_ids"]]
+        loss_scope_user = next(
+            (
+                value
+                for value in telegram_ids
+                if manager_features_enabled_for_shop(value, shop_id)
+            ),
+            telegram_ids[0] if telegram_ids else None,
+        )
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
             client = _uzum_client_for_group(token, group)
             rows, unavailable_filters = await _load_all_time_loss_rows(
                 client,
                 shop_id,
+                telegram_id=loss_scope_user,
                 force_refresh=True,
             )
             current = _loss_watch_snapshot(rows)
-            scan_status = _loss_report_scan_status(client, shop_id)
+            scan_status = _loss_report_scan_status(
+                client,
+                shop_id,
+                telegram_id=loss_scope_user,
+            )
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
@@ -38368,9 +38455,31 @@ _LOSS_REPORT_CACHE: dict[str, tuple[float, list[dict[str, Any]], list[str]]] = {
 _LOSS_REPORT_STATUS: dict[str, dict[str, Any]] = {}
 
 
-def _loss_report_scan_status(client: UzumClient, shop_id: int) -> dict[str, Any]:
+def _loss_report_cache_key(
+    client: UzumClient,
+    shop_id: int,
+    telegram_id: int | None = None,
+) -> str:
+    manager_enabled = cabinet_loss_access_enabled_for_shop(
+        telegram_id,
+        int(shop_id),
+    )
+    return (
+        f"{_watch_stock_cache_key(client, shop_id)}:"
+        f"manager={1 if manager_enabled else 0}"
+    )
+
+
+def _loss_report_scan_status(
+    client: UzumClient,
+    shop_id: int,
+    telegram_id: int | None = None,
+) -> dict[str, Any]:
     return dict(
-        _LOSS_REPORT_STATUS.get(_watch_stock_cache_key(client, shop_id)) or {}
+        _LOSS_REPORT_STATUS.get(
+            _loss_report_cache_key(client, shop_id, telegram_id)
+        )
+        or {}
     )
 
 
@@ -38378,9 +38487,14 @@ async def _load_all_time_loss_rows(
     client: UzumClient,
     shop_id: int,
     *,
+    telegram_id: int | None = None,
     force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    cache_key = _watch_stock_cache_key(client, shop_id)
+    manager_connection_enabled = cabinet_loss_access_enabled_for_shop(
+        telegram_id,
+        int(shop_id),
+    )
+    cache_key = _loss_report_cache_key(client, shop_id, telegram_id)
     cached = _LOSS_REPORT_CACHE.get(cache_key)
     if (
         not force_refresh
@@ -38407,6 +38521,7 @@ async def _load_all_time_loss_rows(
         max(1, LOSS_REPORT_MAX_REQUESTS // max(1, len(filters))),
     )
     scan_status = new_loss_scan_status()
+    scan_status["manager_connection_enabled"] = manager_connection_enabled
 
     for product_filter in filters:
         try:
@@ -38456,10 +38571,16 @@ async def _load_all_time_loss_rows(
         raise first_error
 
     if not scan_status["missing_data_available"]:
-        cabinet = get_fbo_cabinet_client()
-        if cabinet is None:
-            scan_status["cabinet_fallback_error"] = "manager_session_missing"
+        if not manager_connection_enabled:
+            scan_status["cabinet_access_required"] = True
+            scan_status["cabinet_fallback_error"] = (
+                "manager_connection_required"
+            )
         else:
+            cabinet = get_fbo_cabinet_client()
+        if manager_connection_enabled and cabinet is None:
+            scan_status["cabinet_fallback_error"] = "manager_session_missing"
+        elif manager_connection_enabled:
             scan_status["cabinet_fallback_attempted"] = True
             for cabinet_filter in ("ALL", "ARCHIVED"):
                 try:
@@ -38522,7 +38643,11 @@ async def _load_all_time_loss_rows(
                         type(error).__name__,
                     )
                     break
-    if not scan_status["missing_data_available"]:
+    if (
+        not scan_status["missing_data_available"]
+        and manager_connection_enabled
+        and not scan_status["cabinet_fallback_error"]
+    ):
         await merge_historical_fbo_fallback(
             client, shop_id, history_products, scan_status, merged, _loss_row_key
         )
@@ -38646,7 +38771,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r48-full-trial"
+PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r49-loss-manager-scope"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39581,6 +39706,10 @@ async def main() -> None:
     )
     logging.info("PREMIUM_UI_LOADED: compact main menu + guided sections + honest financial wording")
     logging.info("FULL_TRIAL_R48_LOADED: complete entitlement for three days")
+    logging.info(
+        "LOSS_MANAGER_SCOPE_R49_LOADED: cabinet_only_for_verified_manager_shop "
+        "api_only_upgrade_prompt=True cabinet_403_reconnect_prompt=True"
+    )
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "

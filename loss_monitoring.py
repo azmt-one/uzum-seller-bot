@@ -180,6 +180,8 @@ def new_loss_scan_status() -> dict[str, Any]:
         "defected_data_available": False,
         "cabinet_fallback_attempted": False,
         "cabinet_fallback_error": "",
+        "manager_connection_enabled": False,
+        "cabinet_access_required": False,
         "quantity_conflicts": 0,
         "stock_balance_rows_scanned": 0,
         "stock_balance_complete_rows": 0,
@@ -464,39 +466,63 @@ def empty_loss_report_text(
     cabinet_scanned = int(status.get("cabinet_sku_rows_scanned") or 0)
     cabinet_attempted = bool(status.get("cabinet_fallback_attempted"))
     cabinet_error = str(status.get("cabinet_fallback_error") or "")
+    manager_required = bool(status.get("cabinet_access_required"))
     history_attempted = bool(status.get("history_attempted"))
-    history_error = str(status.get("history_error") or "")
 
     if not available and loss:
-        if history_attempted:
+        if manager_required:
             detail = (
-                "Uzum musbat quantityMissing qiymatini bermadi. FBO tarixi "
-                "faqat diagnostika uchun tekshirildi va tasdiqlangan yo‘qotish "
-                f"sifatida ishlatilmadi ({history_error or 'xato yo‘q'}). "
-                "Bu yo‘qotishlar yo‘qligini tasdiqlamaydi; Excel yaratilmadi."
+                "Yo‘qolgan tovarlarni aniq tekshirish uchun bu do‘konda "
+                "to‘liq API + menejer ulanishini yoqing. API ulanishi "
+                "saqlanadi; pastdagi tugma xizmat menejerini qo‘shish "
+                "bosqichini ochadi."
                 if uz
-                else "Uzum не передал положительное quantityMissing. История FBO "
-                "проверена только для диагностики и не использована как "
-                f"подтверждённая потеря ({history_error or 'ошибки нет'}). "
-                "Это не подтверждает отсутствие потерь; Excel не создан."
+                else "Чтобы достоверно проверить потерянные товары, включите "
+                "для этого магазина полное подключение API + менеджер. "
+                "Текущий API-ключ сохранится; кнопка ниже откроет шаг "
+                "добавления служебного менеджера."
+            )
+        elif cabinet_error.startswith(("cabinet_403", "cabinet_404")):
+            detail = (
+                "Xizmat menejeri bu do‘konga kira olmadi. Uzum Seller’da "
+                "xizmat raqami aynan shu do‘konga «Menejer» sifatida "
+                "qo‘shilganini tekshiring va to‘liq ulanishni qayta tasdiqlang."
+                if uz
+                else "Служебный менеджер не получил доступ к этому магазину. "
+                "Проверьте в Uzum Seller, что служебный номер добавлен ролью "
+                "«Менеджер» именно к этому магазину, затем повторно подтвердите "
+                "полное подключение."
+            )
+        elif history_attempted:
+            detail = (
+                "Uzum yo‘qotilgan birliklarning tasdiqlangan sonini bermadi. "
+                "FBO tarixi faqat diagnostika uchun tekshirildi va yo‘qotish "
+                "sifatida hisoblanmadi. Bu yo‘qotishlar yo‘qligini "
+                "tasdiqlamaydi; Excel yaratilmadi."
+                if uz
+                else "Uzum не передал подтверждённое количество потерянных "
+                "единиц. История FBO проверена только для диагностики и не выдана "
+                "как потеря. Это не подтверждает отсутствие потерь; Excel "
+                "не создан."
             )
         elif cabinet_attempted and not cabinet_error:
             detail = (
-                f"Seller OpenAPI va kabinet katalogi tekshirildi "
-                f"({scanned + cabinet_scanned} ta SKU). Musbat quantityMissing "
-                "topilmadi; bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
+                f"Uzum API va menejer kabineti tekshirildi "
+                f"({scanned + cabinet_scanned} ta SKU). Tasdiqlangan "
+                "yo‘qotish topilmadi; bu yo‘qotishlar yo‘qligini "
+                "tasdiqlamaydi."
                 if uz
-                else f"Проверены Seller OpenAPI и каталог кабинета "
-                f"({scanned + cabinet_scanned} SKU). Положительное quantityMissing "
-                "не получено; это не подтверждает отсутствие потерь."
+                else f"Проверены API Uzum и менеджерский кабинет "
+                f"({scanned + cabinet_scanned} SKU). Подтверждённая потеря "
+                "не получена; это не подтверждает отсутствие потерь."
             )
         else:
             detail = (
-                "Seller OpenAPI musbat quantityMissing qiymatini bermadi; "
-                "bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
+                "Uzum API yo‘qotilgan birliklarning tasdiqlangan sonini "
+                "bermadi; bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
                 if uz
-                else "Seller OpenAPI не передал положительное quantityMissing; "
-                "это не подтверждает отсутствие потерь."
+                else "Uzum API не передал подтверждённое количество потерянных "
+                "единиц; это не подтверждает отсутствие потерь."
             )
     elif not available:
         detail = (
@@ -505,11 +531,12 @@ def empty_loss_report_text(
             else "Uzum API не передал количество брака; Excel не создан."
         )
     else:
-        field = "quantityMissing" if loss else "quantityDefected"
         detail = (
-            f"{scanned} ta SKU tekshirildi: API {field}=0 qaytardi."
+            f"{scanned} ta SKU tekshirildi: tasdiqlangan "
+            f"{'yo‘qotish' if loss else 'brak'} topilmadi."
             if uz
-            else f"Проверено SKU: {scanned}. API вернул {field}=0."
+            else f"Проверено SKU: {scanned}. Подтверждённых "
+            f"{'потерь' if loss else 'единиц брака'} не найдено."
         )
 
     notes = [

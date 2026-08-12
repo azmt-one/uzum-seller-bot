@@ -689,9 +689,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.09-premium-r48-full-trial"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r49-loss-manager-scope"',
             MAIN_SOURCE,
         )
+        self.assertIn("LOSS_MANAGER_SCOPE_R49_LOADED", MAIN_SOURCE)
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
         self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)
         self.assertIn("MENU_CATEGORIES_R36_LOADED", MAIN_SOURCE)
@@ -845,6 +846,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("Через API", choice)
         self.assertIn("Отзывов и таймслотов не будет", choice)
         self.assertIn("Полное подключение: API + менеджер", choice)
+        self.assertIn("Проверка потерянных товаров", choice)
         self.assertIn("нужны оба доступа", choice)
         self.assertIn("вывода денег", choice)
         self.assertIn("Parol, SMS-kod", choice)
@@ -888,6 +890,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('"approved"', connect)
         self.assertNotIn("notify_admins_manager_connection_request", connect)
         self.assertNotIn("is_admin(telegram_id)", connect)
+
+        scoped_loss = ast.get_source_segment(
+            MAIN_SOURCE,
+            _main_function("_load_all_time_loss_rows"),
+        )
+        self.assertIn("cabinet_loss_access_enabled_for_shop", scoped_loss)
+        self.assertIn("manager_connection_required", scoped_loss)
+        self.assertIn("cabinet_access_required", scoped_loss)
 
     def test_review_auto_replies_use_only_local_rules(self) -> None:
         generator = ast.get_source_segment(
