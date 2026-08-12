@@ -15,6 +15,16 @@ from app.stock_availability import (
 )
 
 STATUS_KEYS = ("status", "state", "productStatus", "skuStatus", "availability")
+FBO_LOSS_BALANCE_FIELDS = (
+    "quantityActive",
+    "quantityAdditional",
+    "quantityOnPhotoStudio",
+    "quantityArchived",
+    "quantitySold",
+    "quantityReturned",
+    "quantityDefected",
+    "quantityPending",
+)
 
 
 def extract_items(data: Any) -> list[Any]:
@@ -412,6 +422,42 @@ def first_number(obj: dict[str, Any], *keys: str) -> float | None:
     return None
 
 
+def derive_fbo_missing_quantity(
+    sku: dict[str, Any],
+) -> tuple[float | None, bool, float | None, float | None]:
+    """Return a conservative loss gap from a complete Uzum SKU stock balance.
+
+    A positive Uzum ``quantityMissing`` always wins.  When that deprecated
+    counter is absent or zero, a gap is promoted only if every documented FBO
+    state counter is present, non-negative, integer-valued and their sum does
+    not exceed ``quantityCreated``.  Incomplete or inconsistent rows therefore
+    fail closed instead of inventing a loss.
+    """
+
+    official = first_number(sku, "quantityMissing")
+    if official is not None and official > 0:
+        return official, False, None, None
+
+    created = first_number(sku, "quantityCreated")
+    values = [first_number(sku, field) for field in FBO_LOSS_BALANCE_FIELDS]
+    if created is None or any(value is None for value in values):
+        return official, False, None, None
+
+    numeric_values = [float(value) for value in values if value is not None]
+    all_values = [float(created), *numeric_values]
+    if any(value < 0 or not value.is_integer() for value in all_values):
+        return official, False, None, None
+
+    accounted = sum(numeric_values)
+    if accounted > float(created):
+        return official, False, float(created), accounted
+
+    gap = float(created) - accounted
+    if gap <= 0:
+        return official, False, float(created), accounted
+    return gap, True, float(created), accounted
+
+
 def format_shop_line(shop: Any) -> str:
     shop_id = pick(shop, "id", "shopId", "sellerId", "organizationId")
     title = pick(shop, "title", "name", "shopTitle", "organizationName", "legalName")
@@ -460,6 +506,17 @@ def flatten_sku_rows(
         for sku in sku_list:
             if not isinstance(sku, dict):
                 continue
+            raw_sku = dict(sku)
+            missing, missing_derived, balance_created, balance_accounted = (
+                derive_fbo_missing_quantity(raw_sku)
+            )
+            if missing_derived and missing is not None:
+                raw_sku["quantityMissing"] = int(missing)
+                raw_sku["_sellerProMissingDerived"] = True
+                raw_sku["_sellerProMissingSource"] = "calculated_fbo_balance"
+                raw_sku["_sellerProMissingCreated"] = int(balance_created or 0)
+                raw_sku["_sellerProMissingAccounted"] = int(balance_accounted or 0)
+
             sku_block_reason = sku.get("skuBlockReason")
             total = first_number(sku, "quantityAvailable", "quantityActive", "availableQuantity", "availableAmount", "quantity")
             active = first_number(sku, "quantityActive", "quantityAvailable")
@@ -534,7 +591,11 @@ def flatten_sku_rows(
                 "additional": additional,
                 "sold": first_number(sku, "quantitySold"),
                 "returned": first_number(sku, "quantityReturned"),
-                "missing": first_number(sku, "quantityMissing"),
+                "missing": missing,
+                "missing_derived": missing_derived,
+                "missing_source_hint": (
+                    "calculated_fbo_balance" if missing_derived else "quantityMissing"
+                ),
                 "defected": first_number(sku, "quantityDefected"),
                 "pending": first_number(sku, "quantityPending"),
                 "status": sku_status,
@@ -562,7 +623,7 @@ def flatten_sku_rows(
                     "date",
                     default="",
                 ),
-                "raw": sku,
+                "raw": raw_sku,
             })
     return rows
 
