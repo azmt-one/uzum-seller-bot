@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.09-premium-r48-full-trial"
+    == "2026.08.12-premium-r49-loss-manager-scope"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -895,6 +895,53 @@ assert fallback_status["missing_data_available"] is True
 assert fallback_status["missing_source"] == "manager_cabinet"
 
 
+# An API-only shop must not be probed through the shared service-manager
+# session. It receives an actionable upgrade state instead of a predictable
+# cabinet 403 and a long diagnostic-only FBO scan.
+scoped_loss_user = 43990
+scoped_loss_shop = 9910
+main.set_shop_connection_mode(
+    scoped_loss_user,
+    scoped_loss_shop,
+    main.CONNECTION_MODE_API,
+)
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_with_deprecated_zeroes
+
+
+def _unexpected_cabinet_client():
+    raise AssertionError("API-only loss scan opened the manager cabinet")
+
+
+main.get_fbo_cabinet_client = _unexpected_cabinet_client
+try:
+    scoped_client = main.UzumClient("loss-api-only-token")
+    scoped_rows, scoped_unavailable = asyncio.run(
+        main._load_all_time_loss_rows(
+            scoped_client,
+            scoped_loss_shop,
+            telegram_id=scoped_loss_user,
+            force_refresh=True,
+        )
+    )
+    scoped_status = main._loss_report_scan_status(
+        scoped_client,
+        scoped_loss_shop,
+        telegram_id=scoped_loss_user,
+    )
+finally:
+    main.load_products = original_load_products
+    main.get_fbo_cabinet_client = original_get_fbo_cabinet_client
+assert scoped_rows == []
+assert scoped_unavailable == []
+assert scoped_status["manager_connection_enabled"] is False
+assert scoped_status["cabinet_access_required"] is True
+assert scoped_status["cabinet_fallback_attempted"] is False
+assert scoped_status["cabinet_fallback_error"] == "manager_connection_required"
+assert scoped_status["history_attempted"] is False
+
+
 untrusted_zero_calls = []
 
 
@@ -974,10 +1021,16 @@ loss_watch_quantity = {"value": 1}
 loss_watch_messages = []
 
 
-async def _loss_watch_rows(client, shop_id, *, force_refresh=False):
+async def _loss_watch_rows(
+    client,
+    shop_id,
+    *,
+    telegram_id=None,
+    force_refresh=False,
+):
     assert force_refresh is True
     main._LOSS_REPORT_STATUS[
-        main._watch_stock_cache_key(client, shop_id)
+        main._loss_report_cache_key(client, shop_id, telegram_id)
     ] = {
         "missing_data_available": True,
         "defected_data_available": True,
