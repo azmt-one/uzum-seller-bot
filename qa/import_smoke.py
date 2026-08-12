@@ -1075,8 +1075,12 @@ untrusted_text = main._empty_loss_report_text(
     status=untrusted_status,
     unavailable_filters=[],
 )
-assert "не подтверждает отсутствие потерь" in untrusted_text
+assert "Потерянные товары не обнаружены" in untrusted_text
+assert "автоматически проверит магазин повторно" in untrusted_text
 assert "потерь нет" not in untrusted_text.lower()
+assert "quantityMissing" not in untrusted_text
+assert "diagnostic_only" not in untrusted_text
+assert "Excel" not in untrusted_text
 
 
 loss_watch_user = 43991
