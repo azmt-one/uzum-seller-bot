@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r53-historical-fbo-contracts",
   "built_at": "2026-08-12T19:20:46+05:00",
-  "source_revision": "tree-sha256:c3e8ca569e8186f5040b2466942b02fda87b3f4e52d5333217dbcbe15375e047",
+  "source_revision": "tree-sha256:12ba961efe6e9cefc5f2d359d580b7f052f17163d3b485f9557cd361de6486f9",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 232,
+    "unit_regression_integration_tests": 237,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
