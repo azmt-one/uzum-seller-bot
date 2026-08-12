@@ -2,23 +2,17 @@ from __future__ import annotations
 
 """R55 compatibility layer for historical FBO loss reconciliation.
 
-The legacy implementation remains in ``loss_history.py``.  This package is
-preferred by Python's import machinery and loads that implementation under an
-internal module name, then upgrades only the SKU identity resolver.
+The legacy implementation remains in ``loss_history.py``. This package loads
+that implementation under an internal name and upgrades only SKU identity
+matching used by the historical ledger.
 
-Why this exists:
-- FBO invoice ``SkuForInvoiceDto`` exposes the SKU identifier as ``id``;
-- finance rows do not expose ``skuId`` and instead expose ``productId`` plus
-  ``skuTitle``;
-- older/current catalogue titles can differ between ``skuFullTitle`` and
-  ``skuTitle``.
-
-The resolver stays fail-closed: a movement is accepted only when the available
-identities point to one unique current SKU.
+R55 addresses the live shop 41000 failure where 43 outbound rows could not be
+mapped even though the cabinet/history scan itself completed.
 """
 
 import importlib.util
 import sys
+from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -34,6 +28,7 @@ sys.modules[_LEGACY_NAME] = _legacy
 _spec.loader.exec_module(_legacy)
 
 _original_aliases = _legacy._aliases
+_original_catalog = _legacy._catalog
 _original_invoice_items = _legacy._invoice_items
 _original_reconcile_historical_fbo = _legacy.reconcile_historical_fbo
 
@@ -76,8 +71,8 @@ def _product_title_values(source: Mapping[str, Any]) -> list[str]:
 def _enhanced_aliases(source: Mapping[str, Any]) -> tuple[str, ...]:
     aliases = list(_original_aliases(source))
 
-    # Keep both short and full SKU titles.  The product endpoint and invoice /
-    # finance endpoints do not always return the same title representation.
+    # Keep both short and full SKU titles because catalogue, invoice, FBS and
+    # finance endpoints do not always use the same title representation.
     sku_titles = _title_values(source)
     for title in sku_titles:
         _append_alias(aliases, "title", title)
@@ -90,9 +85,7 @@ def _enhanced_aliases(source: Mapping[str, Any]) -> tuple[str, ...]:
         for title in sku_titles:
             _append_alias(aliases, "productsku", f"{product_id}|{title}")
 
-    # Finance rows have productTitle + skuTitle even when a historic product ID
-    # is unavailable in an older payload.  The combined title remains much
-    # safer than matching a SKU title alone.
+    # Finance rows document productTitle + skuTitle and can lack skuId.
     for product_title in _product_title_values(source):
         for sku_title in sku_titles:
             _append_alias(
@@ -122,8 +115,6 @@ def _enhanced_resolve_alias(
 ) -> tuple[str | None, bool]:
     aliases = _enhanced_aliases(source)
 
-    # Direct market / seller identifiers must themselves be unique.  If the
-    # catalogue contains a duplicate strong identity, do not guess.
     strong = _candidate_keys(
         aliases,
         alias_index,
@@ -135,10 +126,6 @@ def _enhanced_resolve_alias(
         return None, True
 
     ambiguous = False
-    # productId + SKU title is the documented bridge for finance rows which do
-    # not contain skuId.  Product title + SKU title is a secondary bridge for
-    # older payloads.  Plain title/product matches are last-resort and only
-    # accepted when unique.
     for prefixes in (
         ("productsku:",),
         ("titlesku:",),
@@ -154,15 +141,65 @@ def _enhanced_resolve_alias(
     return None, ambiguous
 
 
+def _enhanced_catalog(
+    products: Iterable[Any],
+    *,
+    language: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, set[str]], int]:
+    """Add product-scoped aliases that the legacy catalogue omitted.
+
+    ``flatten_sku_rows`` keeps product_id on the flattened row but the legacy
+    alias input was built from the raw SKU mapping only. Finance rows therefore
+    had ``productId + skuTitle`` while the catalogue index had no matching
+    product-scoped key. R55 augments the index after the tested legacy catalogue
+    has been built; counters and duplicate-conflict semantics remain unchanged.
+    """
+
+    product_rows = [item for item in products if isinstance(item, dict)]
+    catalog, alias_index, conflicts = _original_catalog(
+        product_rows,
+        language=language,
+    )
+
+    # Preserve defaultdict-like behaviour expected by the resolver while
+    # copying the original sets so no caller-owned structure is mutated.
+    enhanced_index: dict[str, set[str]] = defaultdict(set)
+    for alias, keys in alias_index.items():
+        enhanced_index[alias].update(keys)
+
+    for key, item in catalog.items():
+        source = dict(item.get("raw") or {})
+        source.update(
+            {
+                "product_id": item.get("product_id"),
+                "product_title": item.get("product_title"),
+                "sku_id": item.get("sku_id"),
+                "barcode": item.get("barcode"),
+                "seller_item_code": item.get("seller_item_code"),
+                "sku_full_title": item.get("sku_full_title"),
+                "sku_title": item.get("sku_title"),
+            }
+        )
+        extra_aliases = list(_enhanced_aliases(source))
+        existing = list(item.get("aliases") or [])
+        for alias in extra_aliases:
+            enhanced_index[alias].add(key)
+            if alias not in existing:
+                existing.append(alias)
+        item["aliases"] = existing
+
+    return catalog, enhanced_index, conflicts
+
+
 def _enhanced_invoice_items(
     record: Mapping[str, Any],
 ) -> Iterable[Mapping[str, Any]]:
     for item in _original_invoice_items(record):
         copied = dict(item)
-        # Uzum Seller OpenAPI documents SkuForInvoiceDto.id as the SKU
-        # identifier inside an FBO invoice.  Translate it to the identity name
-        # used by the catalogue resolver.  If it is not the same market SKU ID,
-        # it simply produces no candidate and the resolver falls back safely.
+        # SkuForInvoiceDto exposes the SKU identifier as `id` rather than
+        # `skuId`. Translate that documented shape into the canonical resolver
+        # field. If a deployment uses a different id semantic, no unique match
+        # is made and the normal fail-closed path remains active.
         if _legacy._first(copied, "skuId", "sku_id") is None:
             invoice_sku_id = _legacy._first(copied, "id")
             if invoice_sku_id is not None:
@@ -177,23 +214,21 @@ def _reconcile_historical_fbo_r55(*args: Any, **kwargs: Any) -> Any:
     return result
 
 
-# Patch the globals used by functions defined in the legacy module.  This keeps
-# the rest of the well-tested reconciliation code unchanged.
+# Functions defined in the legacy module resolve these names from that module's
+# globals at call time, so patching only the identity helpers leaves the rest of
+# the reconciliation implementation untouched.
 _legacy._aliases = _enhanced_aliases
+_legacy._catalog = _enhanced_catalog
 _legacy._resolve_alias = _enhanced_resolve_alias
 _legacy._invoice_items = _enhanced_invoice_items
 _legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r55
 
-# Re-export the legacy module surface so existing imports remain compatible.
 for _name in dir(_legacy):
     if _name.startswith("__"):
         continue
     globals()[_name] = getattr(_legacy, _name)
 
-# Ensure the upgraded callables themselves are visible after the bulk export.
 reconcile_historical_fbo = _reconcile_historical_fbo_r55
-
-# Explicit public bindings help static analysis and document the supported API.
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE
