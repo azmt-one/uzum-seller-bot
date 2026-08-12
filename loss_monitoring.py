@@ -25,6 +25,22 @@ FBO_BALANCE_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("pending", ("quantityPending",)),
 )
 
+FBO_BALANCE_CANDIDATE_FIELDS = (
+    "sku_key",
+    "product_id",
+    "product_title",
+    "sku_title",
+    "sku_id",
+    "barcode",
+    "seller_item_code",
+    "price",
+    "commission",
+    "created",
+    "accounted",
+    "gap",
+    "source_filters",
+)
+
 
 @dataclass(frozen=True)
 class LossQuantityObservation:
@@ -189,6 +205,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_duplicate_conflicts": 0,
         "stock_balance_candidate_rows": 0,
         "stock_balance_candidate_units": 0,
+        "stock_balance_candidates": [],
         "history_attempted": False,
         "history_available": False,
         "history_authoritative": False,
@@ -286,8 +303,15 @@ def finalize_loss_scan(
         for item in usable_rows
         if bool(item.get("complete"))
         and item.get("consistent") is True
-        and int(item.get("missing") or 0) > 0
+        and int(item.get("gap") or item.get("missing") or 0) > 0
+        and int(item.get("confirmed_missing") or 0) <= 0
     ]
+    candidate_rows.sort(
+        key=lambda value: (
+            -int(value.get("gap") or value.get("missing") or 0),
+            str(value.get("sku_id") or value.get("barcode") or ""),
+        )
+    )
     scan_status["stock_balance_rows_scanned"] = len(diagnostic_rows)
     scan_status["stock_balance_complete_rows"] = sum(
         1 for item in usable_rows if bool(item.get("complete"))
@@ -303,16 +327,22 @@ def finalize_loss_scan(
     )
     scan_status["stock_balance_candidate_rows"] = len(candidate_rows)
     scan_status["stock_balance_candidate_units"] = sum(
-        int(item.get("missing") or 0) for item in candidate_rows
+        int(item.get("gap") or item.get("missing") or 0)
+        for item in candidate_rows
     )
+    scan_status["stock_balance_candidates"] = [
+        {
+            field: (
+                list(item.get(field) or [])
+                if field == "source_filters"
+                else item.get(field)
+            )
+            for field in FBO_BALANCE_CANDIDATE_FIELDS
+        }
+        for item in candidate_rows
+    ]
     if force_refresh:
-        for item in sorted(
-            candidate_rows,
-            key=lambda value: (
-                -int(value.get("missing") or 0),
-                str(value.get("sku_id") or value.get("barcode") or ""),
-            ),
-        )[:20]:
+        for item in candidate_rows[:20]:
             LOGGER.info(
                 "FBO balance diagnostic candidate shop=%s sku=%s barcode=%s "
                 "created=%s accounted=%s gap=%s",
@@ -321,7 +351,7 @@ def finalize_loss_scan(
                 str(item.get("barcode") or "none"),
                 int(item.get("created") or 0),
                 int(item.get("accounted") or 0),
-                int(item.get("missing") or 0),
+                int(item.get("gap") or item.get("missing") or 0),
             )
         if len(candidate_rows) > 20:
             LOGGER.info(
@@ -368,6 +398,74 @@ def finalize_loss_scan(
         str(scan_status.get("cabinet_fallback_error") or "none"),
         force_refresh,
     )
+
+
+def stock_balance_candidate_rows(
+    status: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Return validated, non-claim FBO balance gaps from a completed scan.
+
+    These rows are deliberately separate from the confirmed ``missing``
+    register.  Callers may show them as calculated discrepancies, but must not
+    feed them into compensation or claim-document builders.
+    """
+
+    raw_rows = status.get("stock_balance_candidates")
+    if not isinstance(raw_rows, (list, tuple)):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for source in raw_rows:
+        if not isinstance(source, Mapping):
+            continue
+        gap, _present = _nonnegative_integer_field(source, ("gap",))
+        created, _created_present = _nonnegative_integer_field(
+            source,
+            ("created",),
+        )
+        accounted, _accounted_present = _nonnegative_integer_field(
+            source,
+            ("accounted",),
+        )
+        if (
+            gap is None
+            or gap <= 0
+            or created is None
+            or accounted is None
+            or accounted > created
+            or created - accounted != gap
+        ):
+            continue
+        key = str(
+            source.get("sku_key")
+            or source.get("sku_id")
+            or source.get("barcode")
+            or ""
+        ).strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        row = {field: source.get(field) for field in FBO_BALANCE_CANDIDATE_FIELDS}
+        row.update(
+            {
+                "sku_key": key,
+                "created": created,
+                "accounted": accounted,
+                "gap": gap,
+                "confirmed_loss": False,
+                "evidence_level": "calculated_fbo_balance",
+                "data_source": "seller_openapi_stock_balance",
+            }
+        )
+        result.append(row)
+    result.sort(
+        key=lambda item: (
+            -int(item.get("gap") or 0),
+            str(item.get("product_title") or "").casefold(),
+            str(item.get("sku_id") or item.get("barcode") or ""),
+        )
+    )
+    return result
 
 
 def merge_loss_products(
@@ -417,15 +515,30 @@ def merge_loss_products(
                 balance = infer_fbo_missing_from_stock_balance(raw)
                 balance_key = row_key(row)
                 diagnostic = {
+                    "sku_key": balance_key,
                     "complete": balance.complete,
                     "consistent": balance.consistent,
                     "created": balance.created,
                     "accounted": balance.accounted,
-                    "missing": balance.missing,
+                    "gap": balance.missing,
                     "unavailable_fields": balance.unavailable_fields,
                     "duplicate_conflict": False,
+                    "confirmed_missing": (
+                        int(observation.missing or 0)
+                        if missing_quantity_is_reportable(observation)
+                        else 0
+                    ),
+                    "product_id": row.get("product_id"),
+                    "product_title": row.get("product_title"),
+                    "sku_title": (
+                        row.get("sku_full_title") or row.get("sku_title")
+                    ),
                     "sku_id": row.get("sku_id"),
                     "barcode": row.get("barcode"),
+                    "seller_item_code": row.get("seller_item_code"),
+                    "price": row.get("price"),
+                    "commission": row.get("commission"),
+                    "source_filters": [product_filter],
                 }
                 previous = balance_diagnostics.get(balance_key)
                 if previous is None:
@@ -436,14 +549,34 @@ def merge_loss_products(
                         "consistent",
                         "created",
                         "accounted",
-                        "missing",
+                        "gap",
                         "unavailable_fields",
+                        "confirmed_missing",
                     )
                     if any(
                         previous.get(field) != diagnostic.get(field)
                         for field in comparable_fields
                     ):
                         previous["duplicate_conflict"] = True
+                    source_filters = list(previous.get("source_filters") or [])
+                    if product_filter not in source_filters:
+                        source_filters.append(product_filter)
+                    previous["source_filters"] = source_filters
+                    for field in (
+                        "product_id",
+                        "product_title",
+                        "sku_title",
+                        "sku_id",
+                        "barcode",
+                        "seller_item_code",
+                        "price",
+                        "commission",
+                    ):
+                        if (
+                            previous.get(field) in (None, "", "—")
+                            and diagnostic.get(field) not in (None, "", "—")
+                        ):
+                            previous[field] = diagnostic.get(field)
             if observation.missing_available:
                 scan_status["missing_field_present"] = True
             if missing_quantity_is_reportable(observation):
@@ -578,9 +711,56 @@ def empty_loss_report_text(
     cabinet_error = str(status.get("cabinet_fallback_error") or "")
     manager_required = bool(status.get("cabinet_access_required"))
     history_attempted = bool(status.get("history_attempted"))
+    balance_candidates = int(status.get("stock_balance_candidate_rows") or 0)
+    balance_candidate_units = int(
+        status.get("stock_balance_candidate_units") or 0
+    )
+    balance_rows = int(status.get("stock_balance_rows_scanned") or 0)
+    balance_complete = int(status.get("stock_balance_complete_rows") or 0)
+    balance_inconsistent = int(
+        status.get("stock_balance_inconsistent_rows") or 0
+    )
 
     if not available and loss:
-        if manager_required:
+        if balance_candidates > 0 and balance_candidate_units > 0:
+            detail = (
+                f"FBO balansida {balance_candidates} SKU / "
+                f"{balance_candidate_units} dona hisobiy tafovut topildi. "
+                "Bu Uzum tasdiqlagan yo‘qotish emas; alohida tekshiruv "
+                "hisobotidan foydalaning."
+                if uz
+                else f"В полном FBO-балансе найдено расчётное расхождение: "
+                f"{balance_candidates} SKU / {balance_candidate_units} шт. "
+                "Это не подтверждённая Uzum потеря; используйте отдельный "
+                "отчёт для проверки."
+            )
+        elif balance_complete > 0:
+            balance_is_full = (
+                balance_complete == balance_rows
+                and balance_inconsistent == 0
+                and not unavailable_filters
+                and not status.get("truncated_filters")
+            )
+            if balance_is_full:
+                detail = (
+                    f"{balance_complete} ta SKU bo‘yicha to‘liq FBO balansi "
+                    "tekshirildi. Hisobiy tafovut ham, Uzum tasdiqlagan "
+                    "yo‘qotish ham topilmadi."
+                    if uz
+                    else f"По {balance_complete} SKU проверен полный FBO-баланс. "
+                    "Расчётных расхождений и подтверждённых Uzum потерь не найдено."
+                )
+            else:
+                detail = (
+                    f"{balance_complete} ta SKU bo‘yicha FBO balansi tekshirildi: "
+                    "hisobiy tafovut topilmadi. Ma’lumotlarning bir qismi "
+                    "to‘liq bo‘lmagani uchun yakuniy nol natija tasdiqlanmaydi."
+                    if uz
+                    else f"По {balance_complete} SKU проверен FBO-баланс: "
+                    "расчётных расхождений не найдено. Часть данных неполная, "
+                    "поэтому окончательный нулевой результат не подтверждён."
+                )
+        elif manager_required:
             detail = (
                 "Yo‘qolgan tovarlarni aniq tekshirish uchun bu do‘konda "
                 "to‘liq API + menejer ulanishini yoqing. API ulanishi "

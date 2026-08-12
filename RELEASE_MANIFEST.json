@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.12-premium-r49-loss-manager-scope",
-  "built_at": "2026-08-12T12:10:05+05:00",
-  "source_revision": "tree-sha256:86f424413ec6ced6931e25204971acd1e41312c052ebdbb437e72df5cebe4ea4",
+  "release_version": "2026.08.12-premium-r50-loss-candidate-report",
+  "built_at": "2026-08-12T14:08:37+05:00",
+  "source_revision": "tree-sha256:d723381a362d0d1920b91e83118631746569843c771041d0e659f02be7942051",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,9 +16,9 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 204,
+    "unit_regression_integration_tests": 213,
     "visual_pdf_pages": 67,
-    "visual_spreadsheet_sheets": 13,
+    "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
     "artifact_integrity_checks": "passed",
     "production_schema_upgrade": "passed",
@@ -34,6 +34,8 @@
     "manager_cabinet_loss_fallback": "passed",
     "manager_loss_shop_scope": "passed",
     "stock_balance_diagnostic_deduplication": "passed",
+    "calculated_fbo_gap_report": "passed",
+    "claim_candidate_isolation": "passed",
     "historical_fbo_reconciliation": "passed",
     "seller_history_shop_scope": "passed",
     "invoice_detail_hydration": "passed"
