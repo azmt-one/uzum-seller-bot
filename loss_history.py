@@ -36,14 +36,14 @@ HISTORY_INVOICE_PAGE_SIZE = _env_int(
 HISTORY_RETURN_PAGE_SIZE = _env_int(
     "LOSS_HISTORY_RETURN_PAGE_SIZE", 50, 20, 200
 )
-HISTORY_FBS_PAGE_SIZE = _env_int("LOSS_HISTORY_FBS_PAGE_SIZE", 100, 20, 200)
+HISTORY_FBS_PAGE_SIZE = _env_int("LOSS_HISTORY_FBS_PAGE_SIZE", 50, 20, 50)
 HISTORY_FINANCE_PAGE_SIZE = _env_int(
-    "LOSS_HISTORY_FINANCE_PAGE_SIZE", 1_000_000, 100, 1_000_000
+    "LOSS_HISTORY_FINANCE_PAGE_SIZE", 100, 20, 1_000
 )
 HISTORY_MAX_PAGES = _env_int("LOSS_HISTORY_MAX_PAGES", 100, 1, 300)
 HISTORY_FBS_MAX_PAGES = _env_int("LOSS_HISTORY_FBS_MAX_PAGES", 300, 1, 500)
 HISTORY_FINANCE_MAX_PAGES = _env_int(
-    "LOSS_HISTORY_FINANCE_MAX_PAGES", 2, 1, 20
+    "LOSS_HISTORY_FINANCE_MAX_PAGES", 300, 1, 1_000
 )
 HISTORY_DETAIL_CONCURRENCY = _env_int(
     "LOSS_HISTORY_DETAIL_CONCURRENCY", 4, 1, 12
@@ -83,6 +83,20 @@ class _MovementSnapshot:
     fbs_orders: tuple[dict[str, Any], ...]
     finance_orders: tuple[dict[str, Any], ...]
     status: dict[str, Any]
+
+
+class _HistorySourceError(RuntimeError):
+    """Identify the exact external source that made the ledger incomplete."""
+
+    def __init__(self, source: str, error: Exception) -> None:
+        self.source = source
+        self.error_type = type(error).__name__
+        self.status = int(getattr(error, "status", 0) or 0)
+        parts = [self.source, self.error_type]
+        if self.status:
+            parts.append(str(self.status))
+        self.code = ":".join(parts)
+        super().__init__(self.code)
 
 
 _CacheKey = tuple[str, str, int, int, str]
@@ -207,6 +221,17 @@ async def _load_pages(
         if has_more is None and len(page_rows) < page_size:
             return rows, False, pages
     return rows, True, pages
+
+
+async def _load_source(source: str, request: Callable[[], Any]) -> Any:
+    """Preserve source identity while keeping API response bodies out of logs."""
+
+    try:
+        return await request()
+    except Exception as error:  # noqa: BLE001 - external APIs must fail closed
+        if isinstance(error, _HistorySourceError):
+            raise
+        raise _HistorySourceError(source, error) from error
 
 
 def _cache_get(key: _CacheKey) -> _MovementSnapshot | None:
@@ -360,61 +385,83 @@ async def _load_movement_snapshot(
             size=size,
         )
 
-    invoice_pages = _load_pages(
-        load_invoice_page,
-        page_size=HISTORY_INVOICE_PAGE_SIZE,
-        max_pages=max_pages,
+    invoice_pages = _load_source(
+        "invoices",
+        lambda: _load_pages(
+            load_invoice_page,
+            page_size=HISTORY_INVOICE_PAGE_SIZE,
+            max_pages=max_pages,
+        ),
     )
-    return_pages = _load_pages(
-        load_return_page,
-        page_size=HISTORY_RETURN_PAGE_SIZE,
-        max_pages=max_pages,
+    return_pages = _load_source(
+        "returns",
+        lambda: _load_pages(
+            load_return_page,
+            page_size=HISTORY_RETURN_PAGE_SIZE,
+            max_pages=max_pages,
+        ),
     )
 
-    async def load_fbs_scheme(scheme: str) -> tuple[list[dict[str, Any]], bool, int]:
+    async def load_fbs_status(
+        scheme: str,
+        status: str,
+    ) -> tuple[list[dict[str, Any]], bool, int]:
         return await _load_pages(
             lambda *, page, size: client.get_fbs_orders(
                 shop_id,
                 page=page,
                 size=size,
-                status="",
-                statuses=FBS_STATUSES,
+                status=status,
                 scheme=scheme,
-                places=("STOCK", "DROP_OFF"),
-                sort_by="CREATED_DATE",
-                sort_order="DESC",
             ),
             page_size=HISTORY_FBS_PAGE_SIZE,
             max_pages=HISTORY_FBS_MAX_PAGES,
         )
 
-    finance_pages = _load_pages(
-        lambda *, page, size: client.get_finance_orders(
-            shop_id=shop_id,
-            page=page,
-            size=size,
+    fbs_sources = [
+        (scheme, status)
+        for scheme in FBS_SCHEMES
+        for status in FBS_STATUSES
+    ]
+    fbs_pages = [
+        _load_source(
+            f"fbs:{scheme}:{status}",
+            lambda scheme=scheme, status=status: load_fbs_status(scheme, status),
+        )
+        for scheme, status in fbs_sources
+    ]
+    finance_pages = _load_source(
+        "finance",
+        lambda: _load_pages(
+            lambda *, page, size: client.get_finance_orders(
+                shop_id=shop_id,
+                page=page,
+                size=size,
+                group=False,
+            ),
+            page_size=HISTORY_FINANCE_PAGE_SIZE,
+            max_pages=HISTORY_FINANCE_MAX_PAGES,
         ),
-        page_size=HISTORY_FINANCE_PAGE_SIZE,
-        max_pages=HISTORY_FINANCE_MAX_PAGES,
     )
     loaded = await asyncio.gather(
         invoice_pages,
         return_pages,
-        *(load_fbs_scheme(scheme) for scheme in FBS_SCHEMES),
+        *fbs_pages,
         finance_pages,
     )
     invoices, invoices_truncated, invoice_page_count = loaded[0]
     returns, returns_truncated, return_page_count = loaded[1]
-    fbs_results = loaded[2 : 2 + len(FBS_SCHEMES)]
+    fbs_results = loaded[2 : 2 + len(fbs_sources)]
     finance, finance_truncated, finance_page_count = loaded[-1]
     fbs_orders: list[dict[str, Any]] = []
     fbs_truncated = False
     fbs_page_count = 0
-    for scheme, result in zip(FBS_SCHEMES, fbs_results, strict=True):
+    for (scheme, status), result in zip(fbs_sources, fbs_results, strict=True):
         scheme_rows, scheme_truncated, scheme_pages = result
         for row in scheme_rows:
             copied = dict(row)
             copied.setdefault("scheme", scheme)
+            copied.setdefault("status", status)
             fbs_orders.append(copied)
         fbs_truncated = fbs_truncated or scheme_truncated
         fbs_page_count += scheme_pages
@@ -1171,10 +1218,19 @@ async def load_historical_fbo_losses(
                     )
                     _cache_put(key, snapshot)
     except Exception as error:  # noqa: BLE001 - external APIs must fail closed
+        source = error.source if isinstance(error, _HistorySourceError) else "unknown"
+        error_type = (
+            error.error_type if isinstance(error, _HistorySourceError) else type(error).__name__
+        )
+        status = error.status if isinstance(error, _HistorySourceError) else 0
+        error_code = error.code if isinstance(error, _HistorySourceError) else error_type
         LOGGER.warning(
-            "Historical FBO reconciliation unavailable shop=%s error_type=%s",
+            "Historical FBO reconciliation unavailable shop=%s source=%s "
+            "error_type=%s status=%s",
             shop_id,
-            type(error).__name__,
+            source,
+            error_type,
+            status or "none",
         )
         return HistoricalLossResult(
             [],
@@ -1182,7 +1238,10 @@ async def load_historical_fbo_losses(
                 "history_attempted": True,
                 "history_available": False,
                 "history_authoritative": False,
-                "history_error": type(error).__name__,
+                "history_error": error_code,
+                "history_error_source": source,
+                "history_error_type": error_type,
+                "history_error_status": status,
                 "history_truncated": False,
                 "history_cache_hit": False,
                 "history_current_products": sum(

@@ -439,13 +439,13 @@
     },
     "LOSS_HISTORY_FBS_MAX_PAGES": {
       "default": "300",
-      "description": "Maximum pages scanned per FBS or DBS scheme for loss reconciliation.",
+      "description": "Maximum pages scanned per FBS/DBS scheme and status for loss reconciliation.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOSS_HISTORY_FBS_PAGE_SIZE": {
-      "default": "100",
-      "description": "Requested FBS/DBS order page size for loss reconciliation.",
+      "default": "50",
+      "description": "Swagger-compatible FBS/DBS order page size for loss reconciliation.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -456,14 +456,14 @@
       "x-value-type": "integer-string"
     },
     "LOSS_HISTORY_FINANCE_MAX_PAGES": {
-      "default": "2",
-      "description": "Safety page limit for the large finance-order export.",
+      "default": "300",
+      "description": "Safety page limit for paginated finance-order history.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOSS_HISTORY_FINANCE_PAGE_SIZE": {
-      "default": "1000000",
-      "description": "Requested finance-order export size; pagination metadata still controls continuation.",
+      "default": "100",
+      "description": "Bounded ungrouped finance-order page size; pagination metadata controls continuation.",
       "type": "string",
       "x-value-type": "integer-string"
     },

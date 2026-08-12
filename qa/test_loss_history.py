@@ -4,6 +4,9 @@ import asyncio
 import unittest
 
 from loss_history import (
+    FBS_STATUSES,
+    HISTORY_FBS_PAGE_SIZE,
+    HISTORY_FINANCE_PAGE_SIZE,
     HISTORY_INVOICE_PAGE_SIZE,
     clear_history_cache,
     load_historical_fbo_losses,
@@ -237,7 +240,7 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
             self.fail = fail
             self.invoice_calls: list[tuple[int, int, int]] = []
             self.return_calls: list[tuple[int, int, int]] = []
-            self.fbs_calls: list[tuple[str | None, int, int]] = []
+            self.fbs_calls: list[tuple[str | None, str, int, int]] = []
             self.finance_calls: list[tuple[int, int]] = []
             self.detail_calls = 0
             self.started: set[str] = set()
@@ -285,20 +288,21 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
             page: int,
             size: int,
             status: str,
-            statuses: object,
             scheme: str | None,
-            places: object,
-            sort_by: str,
-            sort_order: str,
         ) -> dict[str, object]:
-            del shop_id, status, statuses, places, sort_by, sort_order
-            self.fbs_calls.append((scheme, page, size))
+            del shop_id
+            self.fbs_calls.append((scheme, status, page, size))
             return {"payload": {"orders": []}}
 
         async def get_finance_orders(
-            self, *, shop_id: int, page: int, size: int
+            self,
+            *,
+            shop_id: int,
+            page: int,
+            size: int,
+            group: bool = False,
         ) -> dict[str, object]:
-            del shop_id
+            del shop_id, group
             self.finance_calls.append((page, size))
             return {"orderItems": []}
 
@@ -386,7 +390,7 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cabinet.invoice_calls, 1)
         self.assertEqual(cabinet.return_calls, 1)
         self.assertEqual(cabinet.detail_calls, 1)
-        self.assertEqual(len(client.fbs_calls), 2)
+        self.assertEqual(len(client.fbs_calls), 2 * len(FBS_STATUSES))
         self.assertEqual(len(client.finance_calls), 1)
 
     async def test_loader_marks_page_limit_as_unavailable(self) -> None:
@@ -405,7 +409,8 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         result = await load_historical_fbo_losses(client, 41000, [product()])
         self.assertEqual(result.rows, [])
         self.assertFalse(result.status["history_available"])
-        self.assertEqual(result.status["history_error"], "RuntimeError")
+        self.assertEqual(result.status["history_error"], "invoices:RuntimeError")
+        self.assertEqual(result.status["history_error_source"], "invoices")
 
     async def test_cache_reuses_movements_but_recalculates_current_stock(self) -> None:
         client = self.Client()
@@ -445,15 +450,20 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         client = self.Client()
         await load_historical_fbo_losses(client, 41000, [product()])
         self.assertEqual(client.started, {"invoice", "return"})
-        self.assertEqual(len(client.fbs_calls), 2)
+        self.assertEqual(len(client.fbs_calls), 2 * len(FBS_STATUSES))
         self.assertEqual(len(client.finance_calls), 1)
 
     async def test_pagination_metadata_overrides_clamped_page_size(self) -> None:
         class ClampedClient(self.Client):
             async def get_finance_orders(
-                self, *, shop_id: int, page: int, size: int
+                self,
+                *,
+                shop_id: int,
+                page: int,
+                size: int,
+                group: bool = False,
             ) -> dict[str, object]:
-                del shop_id
+                del shop_id, group
                 self.finance_calls.append((page, size))
                 return {
                     "orderItems": [
@@ -471,6 +481,86 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         result = await load_historical_fbo_losses(client, 41000, [product()])
         self.assertTrue(result.status["history_authoritative"])
         self.assertEqual([page for page, _size in client.finance_calls], [0, 1])
+
+    async def test_fbs_loader_uses_only_swagger_parameters_and_page_limit(self) -> None:
+        class SwaggerClient(self.Client):
+            def __init__(self) -> None:
+                super().__init__()
+                self.contract_calls: list[tuple[str | None, str, int, int]] = []
+
+            async def get_fbs_orders(
+                self,
+                shop_id: int,
+                *,
+                page: int,
+                size: int,
+                status: str,
+                scheme: str | None,
+            ) -> dict[str, object]:
+                del shop_id
+                self.contract_calls.append((scheme, status, page, size))
+                return {"payload": {"orders": []}}
+
+        client = SwaggerClient()
+        result = await load_historical_fbo_losses(client, 41000, [product()])
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(
+            {(scheme, status) for scheme, status, _page, _size in client.contract_calls},
+            {(scheme, status) for scheme in ("FBS", "DBS") for status in FBS_STATUSES},
+        )
+        self.assertTrue(
+            all(size == HISTORY_FBS_PAGE_SIZE <= 50 for *_prefix, size in client.contract_calls)
+        )
+
+    async def test_finance_loader_uses_bounded_ungrouped_pages(self) -> None:
+        class SwaggerClient(self.Client):
+            async def get_finance_orders(
+                self,
+                *,
+                shop_id: int,
+                page: int,
+                size: int,
+                group: bool = False,
+            ) -> dict[str, object]:
+                del shop_id
+                self.finance_calls.append((page, size))
+                if group:
+                    raise AssertionError("finance history must remain ungrouped")
+                return {"orderItems": []}
+
+        client = SwaggerClient()
+        result = await load_historical_fbo_losses(client, 41000, [product()])
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(client.finance_calls, [(0, HISTORY_FINANCE_PAGE_SIZE)])
+        self.assertLessEqual(HISTORY_FINANCE_PAGE_SIZE, 1000)
+
+    async def test_source_error_identifies_rejected_fbs_query(self) -> None:
+        class RejectedRequest(RuntimeError):
+            status = 400
+
+        class RejectingClient(self.Client):
+            async def get_fbs_orders(
+                self,
+                shop_id: int,
+                *,
+                page: int,
+                size: int,
+                status: str,
+                scheme: str | None,
+            ) -> dict[str, object]:
+                del shop_id, page, size
+                if scheme == "FBS" and status == FBS_STATUSES[0]:
+                    raise RejectedRequest("bad request")
+                return {"payload": {"orders": []}}
+
+        result = await load_historical_fbo_losses(
+            RejectingClient(), 41000, [product()]
+        )
+        self.assertFalse(result.status["history_authoritative"])
+        self.assertEqual(
+            result.status["history_error"],
+            f"fbs:FBS:{FBS_STATUSES[0]}:RejectedRequest:400",
+        )
 
     async def test_merge_adds_complete_history_rows(self) -> None:
         client = self.Client()
