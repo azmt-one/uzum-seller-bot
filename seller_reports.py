@@ -271,7 +271,7 @@ def prepare_compensation_rows(
     *,
     kind: str,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build claim rows only from documented Uzum catalog values.
+    """Build claim rows from official values or a complete FBO history ledger.
 
     Compensation is calculated as the current product value less the exact
     marketplace commission.  We calculate it only when both the sale price and
@@ -288,13 +288,47 @@ def prepare_compensation_rows(
     total_value = 0
 
     for source in stock_rows:
-        if (
+        historical_loss = bool(
+            normalized_kind == "loss"
+            and source.get("evidence_level") == "historical_fbo_reconciliation"
+            and source.get("data_source") == "historical_fbo_reconciliation"
+            and source.get("claim_eligible") is True
+            and source.get("reconciliation_complete") is True
+        )
+        if historical_loss:
+            accepted = _qty(source.get("accepted"))
+            accounted = _qty(source.get("accounted"))
+            gap = _qty(source.get("gap"))
+            component_fields = (
+                "fbo_sold",
+                "current_stock",
+                "seller_returns",
+                "buyer_returns_in_transit",
+                "compensated",
+            )
+            components_present = all(
+                field in source and source.get(field) is not None
+                for field in component_fields
+            )
+            if (
+                accepted <= 0
+                or gap <= 0
+                or accounted > accepted
+                or accepted - accounted != gap
+                or gap != _qty(source.get("missing"))
+                or not components_present
+                or sum(_qty(source.get(field)) for field in component_fields)
+                != accounted
+            ):
+                continue
+        if not historical_loss and (
             source.get("confirmed_loss") is False
             or source.get("evidence_level") == "calculated_fbo_balance"
             or source.get("data_source") == "seller_openapi_stock_balance"
         ):
-            # A complete arithmetic balance is useful for investigation, but
-            # it is not an Uzum confirmation and must never become a claim.
+            # The current-counter balance remains investigation-only.  A
+            # historical row is admitted only after every ledger input passed
+            # the completeness and unique-SKU checks above.
             continue
         qty = _qty(source.get(quantity_field))
         if qty <= 0:
@@ -371,6 +405,21 @@ def prepare_compensation_rows(
                 ),
                 "quantity": qty,
                 "total": total,
+                "evidence_level": source.get("evidence_level"),
+                "data_source": source.get("data_source"),
+                "accepted": source.get("accepted"),
+                "fbo_sold": source.get("fbo_sold"),
+                "current_stock": source.get("current_stock"),
+                "seller_returns": source.get("seller_returns"),
+                "buyer_returns_in_transit": source.get(
+                    "buyer_returns_in_transit"
+                ),
+                "compensated": source.get("compensated"),
+                "accounted": source.get("accounted"),
+                "gap": source.get("gap"),
+                "reconciliation_complete": source.get(
+                    "reconciliation_complete"
+                ),
             }
         )
 
@@ -1462,6 +1511,14 @@ def build_compensation_workbook(
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
         raise ValueError("kind must be 'loss' or 'damage'")
+    historical_ledger = bool(
+        normalized_kind == "loss"
+        and any(
+            item.get("evidence_level") == "historical_fbo_reconciliation"
+            for item in rows
+            if isinstance(item, dict)
+        )
+    )
     path = _resolve_output(output, f"sellerpro_{normalized_kind}_", ".xlsx")
     uz = str(lang).lower() == "uz"
     wb = Workbook()
@@ -1601,11 +1658,97 @@ def build_compensation_workbook(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:1"
     ws.oddFooter.center.text = (
-        "Seller.pro.uz · Uzum API ma’lumotlari"
+        "Seller.pro.uz · to‘liq FBO tarixi bo‘yicha hisob"
+        if uz and historical_ledger
+        else "Seller.pro.uz · расчёт по полной истории FBO"
+        if historical_ledger
+        else "Seller.pro.uz · Uzum API ma’lumotlari"
         if uz
         else "Seller.pro.uz · данные Uzum API"
     )
     ws.oddFooter.right.text = "Стр. &P / &N"
+    if historical_ledger:
+        evidence = wb.create_sheet("FBO solishtiruvi" if uz else "FBO сверка")
+        evidence_headers = (
+            [
+                "Tovar",
+                "SKU ID",
+                "Shtrix-kod",
+                "FBO qabul qildi",
+                "FBO sotuvlari",
+                "Joriy holatlar",
+                "Sotuvchi qaytarishlari",
+                "Xaridor qaytarishi yo‘lda",
+                "Hisobga olingan kompensatsiya",
+                "Jami hisobga olindi",
+                "Hisobiy yo‘qotish",
+            ]
+            if uz
+            else [
+                "Товар",
+                "SKU ID",
+                "Штрих-код",
+                "Принято FBO",
+                "Продажи FBO",
+                "Текущие состояния",
+                "Возвраты продавцу",
+                "Возвраты покупателей в пути",
+                "Учтённая компенсация",
+                "Всего учтено",
+                "Расчётная потеря",
+            ]
+        )
+        for column, header in enumerate(evidence_headers, start=1):
+            cell = evidence.cell(1, column, header)
+            cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
+            cell.fill = header_fill
+            cell.alignment = Alignment(
+                horizontal="center", vertical="center", wrap_text=True
+            )
+            cell.border = border
+        evidence.row_dimensions[1].height = 32
+        for item in rows:
+            if item.get("evidence_level") != "historical_fbo_reconciliation":
+                continue
+            evidence.append(
+                [
+                    item.get("title"),
+                    _identifier(item.get("sku_id")),
+                    _identifier(item.get("barcode")),
+                    _qty(item.get("accepted")),
+                    _qty(item.get("fbo_sold")),
+                    _qty(item.get("current_stock")),
+                    _qty(item.get("seller_returns")),
+                    _qty(item.get("buyer_returns_in_transit")),
+                    _qty(item.get("compensated")),
+                    _qty(item.get("accounted")),
+                    _qty(item.get("gap") or item.get("quantity")),
+                ]
+            )
+            for cell in evidence[evidence.max_row]:
+                cell.font = Font(name="Arial", size=8.5)
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+                cell.border = border
+        evidence.freeze_panes = "A2"
+        evidence.auto_filter.ref = f"A1:K{max(1, evidence.max_row)}"
+        evidence.sheet_view.showGridLines = False
+        for index, width in enumerate(
+            [52, 16, 22, 15, 15, 18, 18, 21, 21, 17, 18],
+            start=1,
+        ):
+            evidence.column_dimensions[get_column_letter(index)].width = width
+        for column in (2, 3):
+            for cell in evidence[get_column_letter(column)][1:]:
+                cell.number_format = "@"
+        evidence.page_setup.orientation = "landscape"
+        evidence.sheet_properties.pageSetUpPr.fitToPage = True
+        evidence.page_setup.fitToWidth = 1
+        evidence.page_setup.fitToHeight = 0
+        evidence.oddFooter.center.text = (
+            "Seller.pro.uz · to‘liq FBO tarixi bo‘yicha hisob"
+            if uz
+            else "Seller.pro.uz · расчёт по полной истории FBO"
+        )
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
     wb.save(path)
@@ -1641,6 +1784,14 @@ def build_claim_pdf(
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
         raise ValueError("kind must be 'loss' or 'damage'")
+    historical_ledger = bool(
+        normalized_kind == "loss"
+        and any(
+            item.get("evidence_level") == "historical_fbo_reconciliation"
+            for item in rows
+            if isinstance(item, dict)
+        )
+    )
     path = _resolve_output(output, f"sellerpro_claim_{normalized_kind}_", ".pdf")
     uz = str(lang).lower() == "uz"
     details = dict(seller_details or {})
@@ -1859,6 +2010,16 @@ def build_claim_pdf(
         else "Размер возмещения рассчитан по текущей цене Uzum за вычетом "
         "точной комиссии SKU."
     )
+    if historical_ledger:
+        note += (
+            " Yo‘qotish miqdori to‘liq FBO tarixi bo‘yicha hisoblandi: qabul "
+            "qilingan miqdordan sotuvlar, qoldiq, qaytarish/brak va hisobga "
+            "olingan kompensatsiyalar ayrildi."
+            if uz
+            else " Количество потерь определено полной FBO-сверкой: из "
+            "принятого количества вычтены продажи, остатки, возвраты/брак и "
+            "учтённые компенсации."
+        )
     if incomplete:
         note += (
             f" {incomplete} qator bo‘yicha narx yoki aniq komissiya yo‘q; "
@@ -1941,6 +2102,14 @@ def build_claim_docx(
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
         raise ValueError("kind must be 'loss' or 'damage'")
+    historical_ledger = bool(
+        normalized_kind == "loss"
+        and any(
+            item.get("evidence_level") == "historical_fbo_reconciliation"
+            for item in rows
+            if isinstance(item, dict)
+        )
+    )
     path = _resolve_output(output, f"sellerpro_claim_{normalized_kind}_", ".docx")
     uz = str(lang).lower() == "uz"
     details = dict(seller_details or {})
@@ -2152,6 +2321,16 @@ def build_claim_docx(
         if uz
         else "* Размер возмещения рассчитан как текущая стоимость товара в Uzum за вычетом комиссии маркетплейса по SKU."
     )
+    if historical_ledger:
+        note_text += (
+            " Yo‘qotish miqdori to‘liq FBO tarixi bo‘yicha hisoblandi: qabul "
+            "qilingan miqdordan sotuvlar, qoldiq, qaytarish/brak va hisobga "
+            "olingan kompensatsiyalar ayrildi."
+            if uz
+            else " Количество потерь определено полной FBO-сверкой: из "
+            "принятого количества вычтены продажи, остатки, возвраты/брак и "
+            "учтённые компенсации."
+        )
     if incomplete:
         note_text += (
             f" {incomplete} ta SKU bo‘yicha narx yoki aniq komissiya yo‘q; qiymat taxmin qilinmadi."

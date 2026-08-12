@@ -13000,7 +13000,7 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 scan_status["missing_source"] = "last_known_snapshot"
                 scan_status["missing_data_stale"] = True
         candidate_sources: list[dict[str, Any]] = []
-        if kind == "loss":
+        if kind == "loss" and not scan_status.get("history_authoritative"):
             confirmed_keys = {
                 _loss_row_key(row)
                 for row in stock_rows
@@ -13210,7 +13210,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
         loss_rows, loss_summary = prepare_compensation_rows(stock_rows, kind="loss")
         damage_rows, damage_summary = prepare_compensation_rows(stock_rows, kind="damage")
         candidate_rows, candidate_summary = prepare_loss_candidate_rows(
-            stock_balance_candidate_rows(scan_status)
+            []
+            if scan_status.get("history_authoritative")
+            else stock_balance_candidate_rows(scan_status)
         )
         if not loss_rows and not damage_rows:
             if candidate_rows:
@@ -38637,6 +38639,11 @@ async def _load_all_time_loss_rows(
     )
     scan_status = new_loss_scan_status()
     scan_status["manager_connection_enabled"] = manager_connection_enabled
+    cabinet = (
+        get_fbo_cabinet_client()
+        if manager_connection_enabled
+        else None
+    )
 
     for product_filter in filters:
         try:
@@ -38691,8 +38698,6 @@ async def _load_all_time_loss_rows(
             scan_status["cabinet_fallback_error"] = (
                 "manager_connection_required"
             )
-        else:
-            cabinet = get_fbo_cabinet_client()
         if manager_connection_enabled and cabinet is None:
             scan_status["cabinet_fallback_error"] = "manager_session_missing"
         elif manager_connection_enabled:
@@ -38758,14 +38763,45 @@ async def _load_all_time_loss_rows(
                         type(error).__name__,
                     )
                     break
-    if (
-        not scan_status["missing_data_available"]
-        and manager_connection_enabled
-        and not scan_status["cabinet_fallback_error"]
-    ):
-        await merge_historical_fbo_fallback(
-            client, shop_id, history_products, scan_status, merged, _loss_row_key
-        )
+    # The full-history ledger is an independent source: run it even when
+    # quantityMissing or the manager catalogue returned rows.  This detects
+    # losses that are absent from the deprecated current counter and allows
+    # the stronger official value to win when both sources identify one SKU.
+    seller_truncated = any(
+        not str(value).startswith("CABINET_")
+        for value in scan_status.get("truncated_filters") or []
+    )
+    seller_unavailable = any(
+        not str(value).startswith("CABINET_")
+        for value in unavailable_filters
+    )
+    await merge_historical_fbo_fallback(
+        client,
+        shop_id,
+        history_products,
+        scan_status,
+        merged,
+        _loss_row_key,
+        catalog_complete=(
+            successful_filters == len(filters)
+            and not seller_truncated
+            and not seller_unavailable
+        ),
+        cabinet_client=(
+            cabinet
+            if cabinet is not None
+            and not scan_status.get("cabinet_fallback_error")
+            else None
+        ),
+    )
+    if scan_status.get("history_authoritative"):
+        # A failed optional manager fallback does not make the independent
+        # Seller OpenAPI history ledger incomplete.
+        unavailable_filters = [
+            value
+            for value in unavailable_filters
+            if not str(value).startswith("CABINET_")
+        ]
     rows = list(merged.values())
     finalize_loss_scan(
         rows,
@@ -38777,10 +38813,11 @@ async def _load_all_time_loss_rows(
         quantity=_loss_qty,
     )
     _LOSS_REPORT_STATUS[cache_key] = scan_status
-    # quantityMissing=0 is not cacheable proof of no losses because Uzum marks
-    # that field as deprecated. Positive rows remain cacheable, while an empty
-    # result is rechecked instead of becoming a long-lived false negative.
-    if not unavailable_filters and rows:
+    # quantityMissing=0 alone is not proof of no losses.  A complete historical
+    # ledger, however, is safe to cache even when its result is empty.
+    if not unavailable_filters and (
+        rows or scan_status.get("history_authoritative")
+    ):
         import copy
         _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
@@ -38885,7 +38922,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r51-loss-report-ux"
+PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r52-historical-fbo-losses"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39831,6 +39868,10 @@ async def main() -> None:
     logging.info(
         "LOSS_REPORT_UX_R51_LOADED: client_safe_copy=True "
         "neutral_progress=True automatic_recheck=True"
+    )
+    logging.info(
+        "HISTORICAL_FBO_LOSSES_R52_LOADED: full_ledger=True "
+        "fail_closed=True formula_version=1"
     )
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.12-premium-r51-loss-report-ux",
-  "built_at": "2026-08-12T15:22:25+05:00",
+  "release_version": "2026.08.12-premium-r52-historical-fbo-losses",
+  "built_at": "2026-08-12T18:17:34+05:00",
   "source_revision": "tree-sha256:6e1ea6967f8a6ff3060630b48779b072d08762203d1d28bfa77fd0ccc880112e",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 214,
+    "unit_regression_integration_tests": 229,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",

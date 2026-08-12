@@ -171,20 +171,49 @@ class UzumClient:
         shop_id: int,
         *,
         status: str = "CREATED",
+        statuses: str | Iterable[str] | None = None,
         page: int = 0,
         size: int = 20,
         scheme: str | None = None,
+        places: str | Iterable[str] | None = None,
+        sort_by: str | None = None,
+        sort_order: str | None = None,
         date_from: int | None = None,
         date_to: int | None = None,
     ) -> Any:
         params: dict[str, Any] = {
             "shopIds": shop_id,
-            "status": status,
             "page": page,
             "size": size,
         }
+        if status:
+            params["status"] = status
+        if statuses:
+            params["statuses"] = (
+                statuses
+                if isinstance(statuses, str)
+                else ",".join(
+                    str(value).strip()
+                    for value in statuses
+                    if str(value).strip()
+                )
+            )
         if scheme:
             params["scheme"] = scheme
+        if places:
+            params["places"] = (
+                places
+                if isinstance(places, str)
+                else ",".join(
+                    str(value).strip()
+                    for value in places
+                    if str(value).strip()
+                )
+            )
+        if sort_by:
+            params["sortBy"] = str(sort_by)
+        if sort_order:
+            params["sortOrder"] = str(sort_order)
         if date_from is not None:
             params["dateFrom"] = int(date_from)
         if date_to is not None:
@@ -228,6 +257,33 @@ class UzumClient:
         if source_values:
             params["sources"] = source_values
         return await self._request("GET", "/v1/finance/expenses", params=params)
+
+    async def get_finance_orders(
+        self,
+        *,
+        shop_id: int | None = None,
+        shop_ids: Iterable[int] | None = None,
+        date_from: int | None = None,
+        date_to: int | None = None,
+        page: int = 0,
+        size: int = 1000,
+    ) -> Any:
+        """Return sale/return order items used by the FBO history ledger."""
+
+        resolved_shop_ids = [int(value) for value in (shop_ids or [])]
+        if shop_id is not None and int(shop_id) not in resolved_shop_ids:
+            resolved_shop_ids.append(int(shop_id))
+        params: dict[str, Any] = {
+            "page": int(page),
+            "size": int(size),
+        }
+        if resolved_shop_ids:
+            params["shopIds"] = resolved_shop_ids
+        if date_from is not None:
+            params["dateFrom"] = int(date_from)
+        if date_to is not None:
+            params["dateTo"] = int(date_to)
+        return await self._request("GET", "/v1/finance/orders", params=params)
 
     async def get_fbo_invoices(
         self,

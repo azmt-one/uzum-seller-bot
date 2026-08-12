@@ -700,6 +700,85 @@ class UzumCabinetClient:
             )
         return payload
 
+    async def get_seller_invoices(
+        self,
+        shop_id: int,
+        *,
+        page: int = 0,
+        size: int = 200,
+        language: str = "ru",
+    ) -> Any:
+        """Read one cabinet supply-invoice page for the FBO history ledger."""
+
+        query = urlencode(
+            {
+                "page": max(0, int(page)),
+                "size": max(1, min(500, int(size))),
+            }
+        )
+        return await self.request(
+            "GET",
+            f"/seller/shop/{int(shop_id)}/invoice?{query}",
+            audit_shop_id=int(shop_id),
+            accept_language=language,
+        )
+
+    async def get_fbo_invoice_products(
+        self,
+        shop_id: int,
+        invoice_id: int,
+        *,
+        language: str = "ru",
+    ) -> Any:
+        """Read accepted quantities for one FBO supply invoice."""
+
+        query = urlencode({"invoiceId": int(invoice_id)})
+        return await self.request(
+            "GET",
+            f"/seller/shop/{int(shop_id)}/invoice/getInvoiceProducts?{query}",
+            audit_shop_id=int(shop_id),
+            accept_language=language,
+        )
+
+    async def get_seller_returns(
+        self,
+        shop_id: int,
+        *,
+        page: int = 0,
+        size: int = 50,
+        language: str = "ru",
+    ) -> Any:
+        """Read one cabinet seller-return page for the FBO history ledger."""
+
+        query = urlencode(
+            {
+                "page": max(0, int(page)),
+                "size": max(1, min(200, int(size))),
+            }
+        )
+        return await self.request(
+            "GET",
+            f"/seller/shop/{int(shop_id)}/return?{query}",
+            audit_shop_id=int(shop_id),
+            accept_language=language,
+        )
+
+    async def get_return(
+        self,
+        shop_id: int,
+        return_id: int,
+        *,
+        language: str = "ru",
+    ) -> Any:
+        """Read SKU quantities for one seller return or defect withdrawal."""
+
+        return await self.request(
+            "GET",
+            f"/seller/shop/{int(shop_id)}/return/{int(return_id)}",
+            audit_shop_id=int(shop_id),
+            accept_language=language,
+        )
+
     async def get_time_slots(
         self,
         shop_id: int,
