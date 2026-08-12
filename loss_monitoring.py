@@ -186,6 +186,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_rows_scanned": 0,
         "stock_balance_complete_rows": 0,
         "stock_balance_inconsistent_rows": 0,
+        "stock_balance_duplicate_conflicts": 0,
         "stock_balance_candidate_rows": 0,
         "stock_balance_candidate_units": 0,
         "history_attempted": False,
@@ -263,9 +264,71 @@ def finalize_loss_scan(
     unavailable_filters: Iterable[str],
     force_refresh: bool,
     quantity: Callable[[dict[str, Any], str], int],
+    balance_diagnostics: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
-    scan_status["stock_balance_candidate_rows"] = 0
-    scan_status["stock_balance_candidate_units"] = 0
+    if balance_diagnostics is None:
+        stored_diagnostics = scan_status.pop("_stock_balance_diagnostics", {})
+        balance_diagnostics = (
+            stored_diagnostics
+            if isinstance(stored_diagnostics, Mapping)
+            else {}
+        )
+    else:
+        scan_status.pop("_stock_balance_diagnostics", None)
+    diagnostic_rows = list((balance_diagnostics or {}).values())
+    usable_rows = [
+        item
+        for item in diagnostic_rows
+        if not bool(item.get("duplicate_conflict"))
+    ]
+    candidate_rows = [
+        item
+        for item in usable_rows
+        if bool(item.get("complete"))
+        and item.get("consistent") is True
+        and int(item.get("missing") or 0) > 0
+    ]
+    scan_status["stock_balance_rows_scanned"] = len(diagnostic_rows)
+    scan_status["stock_balance_complete_rows"] = sum(
+        1 for item in usable_rows if bool(item.get("complete"))
+    )
+    scan_status["stock_balance_inconsistent_rows"] = sum(
+        1
+        for item in diagnostic_rows
+        if bool(item.get("duplicate_conflict"))
+        or item.get("consistent") is False
+    )
+    scan_status["stock_balance_duplicate_conflicts"] = sum(
+        1 for item in diagnostic_rows if bool(item.get("duplicate_conflict"))
+    )
+    scan_status["stock_balance_candidate_rows"] = len(candidate_rows)
+    scan_status["stock_balance_candidate_units"] = sum(
+        int(item.get("missing") or 0) for item in candidate_rows
+    )
+    if force_refresh:
+        for item in sorted(
+            candidate_rows,
+            key=lambda value: (
+                -int(value.get("missing") or 0),
+                str(value.get("sku_id") or value.get("barcode") or ""),
+            ),
+        )[:20]:
+            LOGGER.info(
+                "FBO balance diagnostic candidate shop=%s sku=%s barcode=%s "
+                "created=%s accounted=%s gap=%s",
+                shop_id,
+                str(item.get("sku_id") or "none"),
+                str(item.get("barcode") or "none"),
+                int(item.get("created") or 0),
+                int(item.get("accounted") or 0),
+                int(item.get("missing") or 0),
+            )
+        if len(candidate_rows) > 20:
+            LOGGER.info(
+                "FBO balance diagnostic candidate log truncated shop=%s hidden=%s",
+                shop_id,
+                len(candidate_rows) - 20,
+            )
     rows.sort(
         key=lambda row: (
             -(quantity(row, "missing") + quantity(row, "defected")),
@@ -276,6 +339,8 @@ def finalize_loss_scan(
         "Loss report completed shop=%s filters=%s rows=%s sku_rows=%s "
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
         "missing_source=%s defected_available=%s quantity_conflicts=%s "
+        "balance_rows=%s balance_complete=%s balance_inconsistent=%s "
+        "balance_conflicts=%s balance_candidates=%s balance_candidate_units=%s "
         "history_available=%s history_authoritative=%s history_error=%s "
         "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
         "force_refresh=%s",
@@ -289,6 +354,12 @@ def finalize_loss_scan(
         str(scan_status.get("missing_source") or "unavailable"),
         bool(scan_status.get("defected_data_available")),
         int(scan_status.get("quantity_conflicts") or 0),
+        int(scan_status.get("stock_balance_rows_scanned") or 0),
+        int(scan_status.get("stock_balance_complete_rows") or 0),
+        int(scan_status.get("stock_balance_inconsistent_rows") or 0),
+        int(scan_status.get("stock_balance_duplicate_conflicts") or 0),
+        int(scan_status.get("stock_balance_candidate_rows") or 0),
+        int(scan_status.get("stock_balance_candidate_units") or 0),
         bool(scan_status.get("history_available")),
         bool(scan_status.get("history_authoritative")),
         str(scan_status.get("history_error") or "none"),
@@ -309,8 +380,16 @@ def merge_loss_products(
     scan_status: dict[str, Any],
     row_key: Callable[[dict[str, Any]], str],
     quantity: Callable[[dict[str, Any], str], int],
+    balance_diagnostics: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     cabinet_source = source == "manager_cabinet"
+    if not cabinet_source and balance_diagnostics is None:
+        stored_diagnostics = scan_status.setdefault(
+            "_stock_balance_diagnostics",
+            {},
+        )
+        if isinstance(stored_diagnostics, dict):
+            balance_diagnostics = stored_diagnostics
     product_counter = (
         "cabinet_products_scanned" if cabinet_source else "products_scanned"
     )
@@ -334,6 +413,37 @@ def merge_loss_products(
             )
             observation = observe_loss_quantities(raw)
             scan_status[sku_counter] += 1
+            if not cabinet_source and balance_diagnostics is not None:
+                balance = infer_fbo_missing_from_stock_balance(raw)
+                balance_key = row_key(row)
+                diagnostic = {
+                    "complete": balance.complete,
+                    "consistent": balance.consistent,
+                    "created": balance.created,
+                    "accounted": balance.accounted,
+                    "missing": balance.missing,
+                    "unavailable_fields": balance.unavailable_fields,
+                    "duplicate_conflict": False,
+                    "sku_id": row.get("sku_id"),
+                    "barcode": row.get("barcode"),
+                }
+                previous = balance_diagnostics.get(balance_key)
+                if previous is None:
+                    balance_diagnostics[balance_key] = diagnostic
+                else:
+                    comparable_fields = (
+                        "complete",
+                        "consistent",
+                        "created",
+                        "accounted",
+                        "missing",
+                        "unavailable_fields",
+                    )
+                    if any(
+                        previous.get(field) != diagnostic.get(field)
+                        for field in comparable_fields
+                    ):
+                        previous["duplicate_conflict"] = True
             if observation.missing_available:
                 scan_status["missing_field_present"] = True
             if missing_quantity_is_reportable(observation):

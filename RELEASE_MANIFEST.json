@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r49-loss-manager-scope",
-  "built_at": "2026-08-12T11:36:10+05:00",
-  "source_revision": "tree-sha256:1a001f5f27fa1aeea06031f45084f390233cd67cb290d6e96102f15f3498b529",
+  "built_at": "2026-08-12T12:10:05+05:00",
+  "source_revision": "tree-sha256:86f424413ec6ced6931e25204971acd1e41312c052ebdbb437e72df5cebe4ea4",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 202,
+    "unit_regression_integration_tests": 204,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -33,6 +33,7 @@
     "pip_check": "passed",
     "manager_cabinet_loss_fallback": "passed",
     "manager_loss_shop_scope": "passed",
+    "stock_balance_diagnostic_deduplication": "passed",
     "historical_fbo_reconciliation": "passed",
     "seller_history_shop_scope": "passed",
     "invoice_detail_hydration": "passed"

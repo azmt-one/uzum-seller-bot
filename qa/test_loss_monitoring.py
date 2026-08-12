@@ -4,6 +4,7 @@ import unittest
 
 from loss_monitoring import (
     empty_loss_report_text,
+    finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
     loss_report_source_note,
     merge_loss_products,
@@ -71,6 +72,95 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
         self.assertEqual(merged, {})
+
+    def test_stock_balance_diagnostic_is_deduplicated_by_sku(self) -> None:
+        source = {
+            "skuId": 1,
+            "barcode": 1000000000001,
+            "quantityCreated": 10,
+            "quantityActive": 9,
+            "quantityAdditional": 0,
+            "quantityOnPhotoStudio": 0,
+            "quantityArchived": 0,
+            "quantitySold": 0,
+            "quantityReturned": 0,
+            "quantityDefected": 0,
+            "quantityPending": 0,
+        }
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+        common = {
+            "source": "seller_openapi",
+            "language": "ru",
+            "merged": merged,
+            "scan_status": status,
+            "row_key": lambda row: str(row["sku_id"]),
+            "quantity": lambda row, key: max(0, int(row.get(key) or 0)),
+        }
+        product = {"productId": 1, "title": "X", "skuList": [source]}
+        merge_loss_products([product], "ALL", **common)
+        merge_loss_products([product], "DEFECTED", **common)
+        finalize_loss_scan(
+            [],
+            scan_status=status,
+            shop_id=1,
+            filters=("ALL", "DEFECTED"),
+            unavailable_filters=(),
+            force_refresh=True,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        self.assertEqual(status["stock_balance_rows_scanned"], 1)
+        self.assertEqual(status["stock_balance_candidate_rows"], 1)
+        self.assertEqual(status["stock_balance_candidate_units"], 1)
+        self.assertEqual(status["stock_balance_duplicate_conflicts"], 0)
+        self.assertNotIn("_stock_balance_diagnostics", status)
+        self.assertEqual(merged, {})
+
+    def test_stock_balance_conflicting_duplicate_is_not_a_candidate(self) -> None:
+        def product(active: int) -> dict[str, object]:
+            return {
+                "productId": 1,
+                "title": "X",
+                "skuList": [
+                    {
+                        "skuId": 1,
+                        "quantityCreated": 10,
+                        "quantityActive": active,
+                        "quantityAdditional": 0,
+                        "quantityOnPhotoStudio": 0,
+                        "quantityArchived": 0,
+                        "quantitySold": 0,
+                        "quantityReturned": 0,
+                        "quantityDefected": 0,
+                        "quantityPending": 0,
+                    }
+                ],
+            }
+
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+        common = {
+            "source": "seller_openapi",
+            "language": "ru",
+            "merged": merged,
+            "scan_status": status,
+            "row_key": lambda row: str(row["sku_id"]),
+            "quantity": lambda row, key: max(0, int(row.get(key) or 0)),
+        }
+        merge_loss_products([product(9)], "ALL", **common)
+        merge_loss_products([product(8)], "ARCHIVE", **common)
+        finalize_loss_scan(
+            [],
+            scan_status=status,
+            shop_id=1,
+            filters=("ALL", "ARCHIVE"),
+            unavailable_filters=(),
+            force_refresh=True,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        self.assertEqual(status["stock_balance_rows_scanned"], 1)
+        self.assertEqual(status["stock_balance_candidate_rows"], 0)
+        self.assertEqual(status["stock_balance_duplicate_conflicts"], 1)
 
     def test_manager_catalog_positive_quantity_is_labeled_precisely(self) -> None:
         merged: dict[str, dict[str, object]] = {}
