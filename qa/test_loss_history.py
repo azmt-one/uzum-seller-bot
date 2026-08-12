@@ -4,6 +4,7 @@ import asyncio
 import unittest
 
 from loss_history import (
+    HISTORY_INVOICE_PAGE_SIZE,
     clear_history_cache,
     load_historical_fbo_losses,
     merge_historical_fbo_fallback,
@@ -11,32 +12,213 @@ from loss_history import (
 )
 
 
-class HistoricalFboDiagnosticTests(unittest.TestCase):
+def product(
+    *,
+    sku_id: int = 77,
+    title: str = "Widget / Blue",
+    accepted_state: dict[str, int] | None = None,
+) -> dict[str, object]:
+    counters = {
+        "quantitySold": 2,
+        "quantityActive": 5,
+        "quantityOnPhotoStudio": 0,
+        "quantityArchived": 0,
+        "quantityReturned": 0,
+        "quantityDefected": 0,
+        "quantityAdditional": 0,
+        "quantityPending": 0,
+    }
+    counters.update(accepted_state or {})
+    return {
+        "productId": sku_id // 10,
+        "title": "Widget",
+        "skuList": [
+            {
+                "skuId": sku_id,
+                "barcode": f"1000000000{sku_id}",
+                "sellerItemCode": f"SELLER-{sku_id}",
+                "skuFullTitle": title,
+                "skuTitle": title,
+                "price": 125_000,
+                "commission": 17,
+                **counters,
+            }
+        ],
+    }
+
+
+def invoice_detail(title: str = "Widget / Blue", accepted: int = 10) -> dict[str, object]:
+    return {
+        "skuForInvoiceDtoList": [
+            {"skuTitle": title, "quantityToStock": accepted, "quantityAccepted": accepted}
+        ]
+    }
+
+
+class HistoricalFboReconciliationTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_history_cache()
 
-    def test_reconciliation_never_returns_claim_rows(self) -> None:
+    def test_complete_history_detects_loss(self) -> None:
         result = reconcile_historical_fbo(
-            [{"productId": 1}],
-            [{"id": 2}],
-            [{"id": 3}],
+            [product()],
+            [invoice_detail()],
+            [],
+            shop_id=41000,
+        )
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(len(result.rows), 1)
+        row = result.rows[0]
+        self.assertEqual(row["accepted"], 10)
+        self.assertEqual(row["accounted"], 7)
+        self.assertEqual(row["missing"], 3)
+        self.assertTrue(row["claim_eligible"])
+        self.assertTrue(row["reconciliation_complete"])
+        self.assertFalse(row["confirmed_loss"])
+        self.assertEqual(row["evidence_level"], "historical_fbo_reconciliation")
+
+    def test_current_and_return_states_are_all_accounted(self) -> None:
+        result = reconcile_historical_fbo(
+            [product(accepted_state={"quantityDefected": 1})],
+            [invoice_detail()],
+            [
+                {
+                    "detail": {
+                        "payload": {
+                            "returnItems": [
+                                {
+                                    "skuTitle": "Widget / Blue",
+                                    "amount": 2,
+                                    "packedAmount": 2,
+                                }
+                            ]
+                        }
+                    }
+                }
+            ],
+            shop_id=41000,
+        )
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_complete_skus"], 1)
+
+    def test_fbs_orders_are_removed_from_total_sold_counter(self) -> None:
+        result = reconcile_historical_fbo(
+            [product(accepted_state={"quantitySold": 3})],
+            [invoice_detail()],
+            [],
+            fbs_orders=[
+                {
+                    "id": 1,
+                    "scheme": "FBS",
+                    "status": "COMPLETED",
+                    "orderItems": [{"skuTitle": "Widget / Blue", "amount": 1}],
+                }
+            ],
+            shop_id=41000,
+        )
+        self.assertEqual(result.rows[0]["fbo_sold"], 2)
+        self.assertEqual(result.rows[0]["missing"], 3)
+
+    def test_recent_buyer_return_protects_goods_in_transit(self) -> None:
+        now = 2_000_000_000.0
+        result = reconcile_historical_fbo(
+            [product()],
+            [invoice_detail()],
+            [],
+            finance_orders=[
+                {
+                    "skuTitle": "Widget / Blue",
+                    "amountReturns": 1,
+                    "amount": 1,
+                    "sellPrice": 130_000,
+                    "date": int((now - 86_400) * 1000),
+                }
+            ],
+            shop_id=41000,
+            now=now,
+        )
+        self.assertEqual(result.rows[0]["buyer_returns_in_transit"], 1)
+        self.assertEqual(result.rows[0]["missing"], 2)
+        self.assertEqual(result.rows[0]["price"], 130_000)
+
+    def test_unmatched_outbound_line_fails_closed(self) -> None:
+        result = reconcile_historical_fbo(
+            [product()],
+            [invoice_detail()],
+            [
+                {
+                    "detail": {
+                        "returnItems": [
+                            {"skuTitle": "Unknown SKU", "packedAmount": 1}
+                        ]
+                    }
+                }
+            ],
             shop_id=41000,
         )
         self.assertEqual(result.rows, [])
         self.assertFalse(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_error"], "diagnostic_only")
+        self.assertEqual(
+            result.status["history_error"], "outbound_sku_mapping_incomplete"
+        )
 
-    def test_reconciliation_reports_only_safe_counts(self) -> None:
+    def test_incomplete_catalog_never_returns_claim_rows(self) -> None:
         result = reconcile_historical_fbo(
-            [{"productId": 1}],
-            [{"id": 2}],
-            [{"id": 3}],
+            [product()],
+            [invoice_detail()],
+            [],
+            shop_id=41000,
+            catalog_complete=False,
+        )
+        self.assertEqual(result.rows, [])
+        self.assertFalse(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_error"], "catalog_incomplete")
+        self.assertEqual(result.status["history_diagnostic_units"], 3)
+
+    def test_ambiguous_title_is_not_silently_matched(self) -> None:
+        result = reconcile_historical_fbo(
+            [product(sku_id=77), product(sku_id=88)],
+            [invoice_detail()],
+            [],
             shop_id=41000,
         )
-        self.assertEqual(result.status["history_current_products"], 1)
-        self.assertEqual(result.status["history_invoices"], 1)
-        self.assertEqual(result.status["history_returns"], 1)
-        self.assertEqual(result.status["history_candidate_units"], 0)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_missing_invoice_skus"], 1)
+        self.assertEqual(result.status["history_ambiguous_movements"], 1)
+
+    def test_strong_sku_id_disambiguates_duplicate_titles(self) -> None:
+        detail = invoice_detail()
+        detail["skuForInvoiceDtoList"][0]["skuId"] = 77  # type: ignore[index]
+        result = reconcile_historical_fbo(
+            [product(sku_id=77), product(sku_id=88)],
+            [detail],
+            [],
+            shop_id=41000,
+        )
+        self.assertEqual(len(result.rows), 1)
+        self.assertEqual(result.rows[0]["sku_id"], 77)
+        self.assertEqual(result.rows[0]["missing"], 3)
+
+    def test_canceled_invoice_and_return_are_ignored(self) -> None:
+        canceled_invoice = {
+            "status": "CANCELED",
+            **invoice_detail(accepted=100),
+        }
+        canceled_return = {
+            "status": "CANCELED",
+            "returnItems": [
+                {"skuTitle": "Widget / Blue", "packedAmount": 100}
+            ],
+        }
+        result = reconcile_historical_fbo(
+            [product()],
+            [invoice_detail(), canceled_invoice],
+            [canceled_return],
+            shop_id=41000,
+        )
+        self.assertEqual(result.rows[0]["accepted"], 10)
+        self.assertEqual(result.rows[0]["seller_returns"], 0)
+        self.assertEqual(result.rows[0]["missing"], 3)
 
 
 class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
@@ -47,38 +229,37 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
             self,
             token: str = "token",
             *,
-            full_first_page: bool = False,
+            full_invoice_page: bool = False,
             fail: bool = False,
         ) -> None:
             self.token = token
-            self.full_first_page = full_first_page
+            self.full_invoice_page = full_invoice_page
             self.fail = fail
             self.invoice_calls: list[tuple[int, int, int]] = []
             self.return_calls: list[tuple[int, int, int]] = []
+            self.fbs_calls: list[tuple[str | None, int, int]] = []
+            self.finance_calls: list[tuple[int, int]] = []
             self.detail_calls = 0
             self.started: set[str] = set()
 
         async def get_seller_invoices(
-            self,
-            shop_id: int,
-            *,
-            page: int,
-            size: int,
-        ) -> list[dict[str, int]]:
+            self, shop_id: int, *, page: int, size: int
+        ) -> list[dict[str, object]]:
             self.invoice_calls.append((shop_id, page, size))
             self.started.add("invoice")
             if self.fail:
                 raise RuntimeError("boom")
-            if self.full_first_page and page == 0:
-                return [{"id": index} for index in range(50)]
+            if self.full_invoice_page and page == 0:
+                return [
+                    {"id": index + 1, "invoiceStatus": {"value": "ACCEPTED"}}
+                    for index in range(size)
+                ]
+            if page == 0:
+                return [{"id": 11, "invoiceStatus": {"value": "ACCEPTED"}}]
             return []
 
         async def get_seller_returns(
-            self,
-            shop_id: int,
-            *,
-            page: int,
-            size: int,
+            self, shop_id: int, *, page: int, size: int
         ) -> list[dict[str, int]]:
             self.return_calls.append((shop_id, page, size))
             self.started.add("return")
@@ -87,96 +268,262 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
             return []
 
         async def get_fbo_invoice_products(
-            self,
-            shop_id: int,
-            invoice_id: int,
-        ) -> list[dict[str, int]]:
+            self, shop_id: int, invoice_id: int
+        ) -> list[dict[str, object]]:
             del shop_id, invoice_id
             self.detail_calls += 1
-            return []
+            return [invoice_detail()]
+
+        async def get_return(self, shop_id: int, return_id: int) -> dict[str, object]:
+            del shop_id, return_id
+            return {"payload": {"returnItems": []}}
+
+        async def get_fbs_orders(
+            self,
+            shop_id: int,
+            *,
+            page: int,
+            size: int,
+            status: str,
+            statuses: object,
+            scheme: str | None,
+            places: object,
+            sort_by: str,
+            sort_order: str,
+        ) -> dict[str, object]:
+            del shop_id, status, statuses, places, sort_by, sort_order
+            self.fbs_calls.append((scheme, page, size))
+            return {"payload": {"orders": []}}
+
+        async def get_finance_orders(
+            self, *, shop_id: int, page: int, size: int
+        ) -> dict[str, object]:
+            del shop_id
+            self.finance_calls.append((page, size))
+            return {"orderItems": []}
 
     def setUp(self) -> None:
         clear_history_cache()
 
-    async def test_loader_is_diagnostic_only(self) -> None:
+    async def test_loader_fetches_details_and_returns_working_rows(self) -> None:
         client = self.Client()
+        result = await load_historical_fbo_losses(client, 41000, [product()])
+        self.assertEqual(result.rows[0]["missing"], 3)
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(client.detail_calls, 1)
+        self.assertEqual(client.invoice_calls[0], (41000, 0, HISTORY_INVOICE_PAGE_SIZE))
+
+    async def test_manager_client_supplies_fast_invoice_and_return_history(self) -> None:
+        class Cabinet:
+            access_token = "manager-token"
+
+            def __init__(self) -> None:
+                self.invoice_calls = 0
+                self.return_calls = 0
+                self.detail_calls = 0
+
+            async def get_seller_invoices(
+                self,
+                shop_id: int,
+                *,
+                page: int,
+                size: int,
+                language: str,
+            ) -> list[dict[str, object]]:
+                del shop_id, size, language
+                self.invoice_calls += 1
+                return (
+                    [{"id": 11, "invoiceStatus": {"value": "ACCEPTED"}}]
+                    if page == 0
+                    else []
+                )
+
+            async def get_seller_returns(
+                self,
+                shop_id: int,
+                *,
+                page: int,
+                size: int,
+                language: str,
+            ) -> list[dict[str, object]]:
+                del shop_id, page, size, language
+                self.return_calls += 1
+                return []
+
+            async def get_fbo_invoice_products(
+                self,
+                shop_id: int,
+                invoice_id: int,
+                *,
+                language: str,
+            ) -> list[dict[str, object]]:
+                del shop_id, invoice_id, language
+                self.detail_calls += 1
+                return [invoice_detail()]
+
+            async def get_return(
+                self,
+                shop_id: int,
+                return_id: int,
+                *,
+                language: str,
+            ) -> dict[str, object]:
+                del shop_id, return_id, language
+                return {"returnItems": []}
+
+        client = self.Client()
+        cabinet = Cabinet()
         result = await load_historical_fbo_losses(
             client,
             41000,
-            [{"id": 1}],
+            [product()],
+            cabinet_client=cabinet,
         )
-        self.assertEqual(result.rows, [])
-        self.assertTrue(result.status["history_available"])
-        self.assertFalse(result.status["history_authoritative"])
-
-    async def test_loader_never_requests_invoice_details(self) -> None:
-        client = self.Client()
-        await load_historical_fbo_losses(client, 41000, [])
+        self.assertEqual(result.rows[0]["missing"], 3)
+        self.assertEqual(client.invoice_calls, [])
+        self.assertEqual(client.return_calls, [])
         self.assertEqual(client.detail_calls, 0)
-        self.assertEqual(client.invoice_calls[0], (41000, 0, 50))
-        self.assertEqual(client.return_calls[0], (41000, 0, 50))
+        self.assertEqual(cabinet.invoice_calls, 1)
+        self.assertEqual(cabinet.return_calls, 1)
+        self.assertEqual(cabinet.detail_calls, 1)
+        self.assertEqual(len(client.fbs_calls), 2)
+        self.assertEqual(len(client.finance_calls), 1)
 
     async def test_loader_marks_page_limit_as_unavailable(self) -> None:
-        client = self.Client(full_first_page=True)
+        client = self.Client(full_invoice_page=True)
         result = await load_historical_fbo_losses(
-            client,
-            41000,
-            [],
-            max_pages=1,
+            client, 41000, [product()], max_pages=1
         )
+        self.assertEqual(result.rows, [])
         self.assertFalse(result.status["history_available"])
         self.assertTrue(result.status["history_truncated"])
-        self.assertEqual(result.status["history_error"], "history_page_limit")
+        self.assertIn("invoices", result.status["history_error"])
+        self.assertEqual(client.detail_calls, 0)
 
     async def test_loader_fails_closed_on_api_error(self) -> None:
         client = self.Client(fail=True)
-        result = await load_historical_fbo_losses(client, 41000, [])
+        result = await load_historical_fbo_losses(client, 41000, [product()])
         self.assertEqual(result.rows, [])
         self.assertFalse(result.status["history_available"])
         self.assertEqual(result.status["history_error"], "RuntimeError")
 
-    async def test_cache_avoids_duplicate_scans(self) -> None:
+    async def test_cache_reuses_movements_but_recalculates_current_stock(self) -> None:
         client = self.Client()
-        await load_historical_fbo_losses(client, 41000, [])
-        result = await load_historical_fbo_losses(client, 41000, [])
+        first = await load_historical_fbo_losses(client, 41000, [product()])
+        second = await load_historical_fbo_losses(
+            client,
+            41000,
+            [product(accepted_state={"quantityActive": 6})],
+        )
+        self.assertEqual(first.rows[0]["missing"], 3)
+        self.assertEqual(second.rows[0]["missing"], 2)
         self.assertEqual(len(client.invoice_calls), 1)
-        self.assertEqual(len(client.return_calls), 1)
-        self.assertTrue(result.status["history_cache_hit"])
+        self.assertEqual(client.detail_calls, 1)
+        self.assertTrue(second.status["history_cache_hit"])
 
     async def test_single_flight_avoids_duplicate_parallel_scans(self) -> None:
         client = self.Client()
         first, second = await asyncio.gather(
-            load_historical_fbo_losses(client, 41000, []),
-            load_historical_fbo_losses(client, 41000, []),
+            load_historical_fbo_losses(client, 41000, [product()]),
+            load_historical_fbo_losses(client, 41000, [product()]),
         )
         self.assertEqual(len(client.invoice_calls), 1)
-        self.assertEqual(len(client.return_calls), 1)
-        self.assertEqual(first.rows, [])
-        self.assertEqual(second.rows, [])
+        self.assertEqual(client.detail_calls, 1)
+        self.assertEqual(first.rows[0]["missing"], 3)
+        self.assertEqual(second.rows[0]["missing"], 3)
 
-    async def test_cache_is_scoped_by_token(self) -> None:
+    async def test_cache_is_scoped_by_token_and_shop(self) -> None:
         one = self.Client(token="one")
         two = self.Client(token="two")
-        await load_historical_fbo_losses(one, 41000, [])
-        await load_historical_fbo_losses(two, 41000, [])
-        self.assertEqual(len(one.invoice_calls), 1)
+        await load_historical_fbo_losses(one, 41000, [product()])
+        await load_historical_fbo_losses(two, 41000, [product()])
+        await load_historical_fbo_losses(one, 41001, [product()])
+        self.assertEqual(len(one.invoice_calls), 2)
         self.assertEqual(len(two.invoice_calls), 1)
 
-    async def test_cache_is_scoped_by_shop(self) -> None:
+    async def test_invoice_return_fbs_and_finance_scans_start_together(self) -> None:
         client = self.Client()
-        await load_historical_fbo_losses(client, 41000, [])
-        await load_historical_fbo_losses(client, 41001, [])
+        await load_historical_fbo_losses(client, 41000, [product()])
+        self.assertEqual(client.started, {"invoice", "return"})
+        self.assertEqual(len(client.fbs_calls), 2)
+        self.assertEqual(len(client.finance_calls), 1)
+
+    async def test_pagination_metadata_overrides_clamped_page_size(self) -> None:
+        class ClampedClient(self.Client):
+            async def get_finance_orders(
+                self, *, shop_id: int, page: int, size: int
+            ) -> dict[str, object]:
+                del shop_id
+                self.finance_calls.append((page, size))
+                return {
+                    "orderItems": [
+                        {
+                            "skuTitle": "Widget / Blue",
+                            "amount": 1,
+                            "amountReturns": 0,
+                            "sellPrice": 125_000,
+                        }
+                    ],
+                    "totalPages": 2,
+                }
+
+        client = ClampedClient()
+        result = await load_historical_fbo_losses(client, 41000, [product()])
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual([page for page, _size in client.finance_calls], [0, 1])
+
+    async def test_merge_adds_complete_history_rows(self) -> None:
+        client = self.Client()
+        status: dict[str, object] = {
+            "missing_data_available": False,
+            "missing_source": "unavailable",
+            "cabinet_access_required": True,
+        }
+        merged: dict[str, dict[str, object]] = {}
+        result = await merge_historical_fbo_fallback(
+            client,
+            41000,
+            [product()],
+            status,
+            merged,
+            lambda row: f"sku:{row['sku_id']}",
+        )
+        self.assertEqual(result.rows[0]["missing"], 3)
+        self.assertEqual(merged["sku:77"]["missing"], 3)
+        self.assertTrue(status["missing_data_available"])
+        self.assertEqual(status["missing_source"], "historical_fbo_reconciliation")
+        self.assertFalse(status["cabinet_access_required"])
+
+    async def test_merge_preserves_defect_quantity_on_same_sku(self) -> None:
+        client = self.Client()
+        status: dict[str, object] = {
+            "missing_data_available": False,
+            "missing_source": "unavailable",
+        }
+        merged: dict[str, dict[str, object]] = {
+            "sku:77": {
+                "sku_id": 77,
+                "missing": 0,
+                "defected": 4,
+                "defected_source": "seller_openapi",
+                "source_filters": ["DEFECTED"],
+            }
+        }
+        await merge_historical_fbo_fallback(
+            client,
+            41000,
+            [product()],
+            status,
+            merged,
+            lambda row: f"sku:{row['sku_id']}",
+        )
+        self.assertEqual(merged["sku:77"]["missing"], 3)
+        self.assertEqual(merged["sku:77"]["defected"], 4)
         self.assertEqual(
-            [call[0] for call in client.invoice_calls],
-            [41000, 41001],
+            merged["sku:77"]["defected_source"], "seller_openapi"
         )
 
-    async def test_invoice_and_return_indexes_start_together(self) -> None:
-        client = self.Client()
-        await load_historical_fbo_losses(client, 41000, [])
-        self.assertEqual(client.started, {"invoice", "return"})
-
-    async def test_merge_never_adds_diagnostics_to_claim_rows(self) -> None:
+    async def test_complete_zero_marks_data_available_and_clears_stale_path(self) -> None:
         client = self.Client()
         status: dict[str, object] = {
             "missing_data_available": False,
@@ -186,16 +533,16 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         result = await merge_historical_fbo_fallback(
             client,
             41000,
-            [],
+            [product(accepted_state={"quantityActive": 8})],
             status,
             merged,
-            lambda row: str(row),
+            lambda row: f"sku:{row['sku_id']}",
         )
         self.assertEqual(result.rows, [])
         self.assertEqual(merged, {})
-        self.assertFalse(status["missing_data_available"])
-        self.assertEqual(status["missing_source"], "unavailable")
-        self.assertFalse(status["history_authoritative"])
+        self.assertTrue(status["history_authoritative"])
+        self.assertTrue(status["missing_data_available"])
+        self.assertEqual(status["missing_source"], "historical_fbo_reconciliation")
 
 
 if __name__ == "__main__":

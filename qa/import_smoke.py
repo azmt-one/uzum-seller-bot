@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.12-premium-r51-loss-report-ux"
+    == "2026.08.12-premium-r52-historical-fbo-losses"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -971,8 +971,8 @@ assert fallback_status["missing_source"] == "manager_cabinet"
 
 
 # An API-only shop must not be probed through the shared service-manager
-# session. It receives an actionable upgrade state instead of a predictable
-# cabinet 403 and a long diagnostic-only FBO scan.
+# session. The independent Seller OpenAPI history scan may still run, while
+# the client receives an actionable upgrade state for cabinet-only features.
 scoped_loss_user = 43990
 scoped_loss_shop = 9910
 main.set_shop_connection_mode(
@@ -1014,7 +1014,8 @@ assert scoped_status["manager_connection_enabled"] is False
 assert scoped_status["cabinet_access_required"] is True
 assert scoped_status["cabinet_fallback_attempted"] is False
 assert scoped_status["cabinet_fallback_error"] == "manager_connection_required"
-assert scoped_status["history_attempted"] is False
+assert scoped_status["history_attempted"] is True
+assert scoped_status["history_authoritative"] is False
 
 
 untrusted_zero_calls = []
@@ -1075,8 +1076,8 @@ untrusted_text = main._empty_loss_report_text(
     status=untrusted_status,
     unavailable_filters=[],
 )
-assert "Потерянные товары не обнаружены" in untrusted_text
-assert "автоматически проверит магазин повторно" in untrusted_text
+assert "Проверка пока не завершена" in untrusted_text
+assert "повторит полную сверку" in untrusted_text
 assert "потерь нет" not in untrusted_text.lower()
 assert "quantityMissing" not in untrusted_text
 assert "diagnostic_only" not in untrusted_text

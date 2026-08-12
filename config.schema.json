@@ -401,9 +401,87 @@
       "type": "string",
       "x-value-type": "integer-string"
     },
+    "LOSS_BUYER_RETURN_GRACE_DAYS": {
+      "default": "25",
+      "description": "Recent buyer-return window protected from being classified as an FBO loss.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
     "LOSS_DEFECT_CHECK_INTERVAL_SECONDS": {
       "default": "1800",
       "description": "Interval between checks for new loss and defect counter increases.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_CABINET_RETRIES": {
+      "default": "3",
+      "description": "Retries for transient 429/network/server errors during manager-session history reads.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_CACHE_MAX_ENTRIES": {
+      "default": "32",
+      "description": "Maximum in-memory movement snapshots retained across shops and API tokens.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_CACHE_TTL_SECONDS": {
+      "default": "21600",
+      "description": "Lifetime of the expensive invoice/return/FBS/finance movement snapshot.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_DETAIL_CONCURRENCY": {
+      "default": "4",
+      "description": "Maximum concurrent invoice and return detail requests before the global API scheduler.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_FBS_MAX_PAGES": {
+      "default": "300",
+      "description": "Maximum pages scanned per FBS or DBS scheme for loss reconciliation.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_FBS_PAGE_SIZE": {
+      "default": "100",
+      "description": "Requested FBS/DBS order page size for loss reconciliation.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_FINANCE_KEEP_DAYS": {
+      "default": "400",
+      "description": "Finance-order lookback retained for return protection and recent sale prices.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_FINANCE_MAX_PAGES": {
+      "default": "2",
+      "description": "Safety page limit for the large finance-order export.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_FINANCE_PAGE_SIZE": {
+      "default": "1000000",
+      "description": "Requested finance-order export size; pagination metadata still controls continuation.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_INVOICE_PAGE_SIZE": {
+      "default": "200",
+      "description": "Requested FBO supply-invoice page size for the historical ledger.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_MAX_PAGES": {
+      "default": "100",
+      "description": "Safety page limit for FBO supply invoices and seller returns.",
+      "type": "string",
+      "x-value-type": "integer-string"
+    },
+    "LOSS_HISTORY_RETURN_PAGE_SIZE": {
+      "default": "50",
+      "description": "Requested seller-return page size for the historical ledger.",
       "type": "string",
       "x-value-type": "integer-string"
     },

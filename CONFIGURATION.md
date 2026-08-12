@@ -57,6 +57,34 @@ Manager-cabinet traffic uses separate limits:
 - every request is recorded without tokens in `cabinet_api_audit` and scoped
   to the exact shop.
 
+## Historical FBO loss reconciliation
+
+The loss register reconciles every uniquely matched SKU as:
+
+```text
+accepted by FBO invoices
+- FBO sales
+- current/archived/photo-studio stock
+- current and withdrawn returns/defects
+- recent buyer returns in transit
+- already recorded compensation
+= calculated loss
+```
+
+It fails closed: a truncated page set, failed invoice/return detail, incomplete
+catalogue, invalid quantity or an unmatched outbound SKU prevents calculated
+rows from entering claim documents. The current-stock-only balance remains a
+separate investigation report.
+
+Keep `LOSS_HISTORY_DETAIL_CONCURRENCY=4` below the global Uzum request limit.
+Manager-session history reads retry transient failures up to
+`LOSS_HISTORY_CABINET_RETRIES=3` times.
+The expensive immutable movement snapshot is cached for six hours with
+`LOSS_HISTORY_CACHE_TTL_SECONDS=21600`; fresh product counters are reconciled
+against that snapshot on every background scan. `LOSS_BUYER_RETURN_GRACE_DAYS`
+defaults to 25 days. Page limits and page sizes are listed in `.env.example`;
+raise a limit only after logs show the corresponding `history_page_limit`.
+
 ## Full manager access
 
 `FBO_SERVICE_PHONE`, `FBO_CABINET_ACCESS_TOKEN` and

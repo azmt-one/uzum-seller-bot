@@ -210,9 +210,20 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_available": False,
         "history_authoritative": False,
         "history_error": "",
+        "history_formula_version": 0,
+        "history_current_products": 0,
+        "history_current_skus": 0,
         "history_complete_skus": 0,
         "history_inconsistent_skus": 0,
         "history_missing_invoice_skus": 0,
+        "history_unmatched_outbound_rows": 0,
+        "history_ambiguous_movements": 0,
+        "history_invalid_movements": 0,
+        "history_invoices": 0,
+        "history_returns": 0,
+        "history_fbs_orders": 0,
+        "history_finance_orders": 0,
+        "history_cache_hit": False,
         "history_candidate_rows": 0,
         "history_candidate_units": 0,
         "history_diagnostic_rows": 0,
@@ -236,7 +247,31 @@ def stock_balance_source_note(lang: str, missing_source: Any) -> str:
         "mixed",
     }:
         return ""
-    if str(lang or "").strip().lower().startswith("uz"):
+    uz = str(lang or "").strip().lower().startswith("uz")
+    if missing_source == "historical_fbo_reconciliation":
+        if uz:
+            return (
+                "\nℹ️ Natija to‘liq FBO tarixi bo‘yicha hisoblandi: qabul "
+                "qilingan miqdor − sotuvlar, qoldiq, qaytarish/brak va hisobga "
+                "olingan kompensatsiyalar. Yakuniy qarorni Uzum qabul qiladi."
+            )
+        return (
+            "\nℹ️ Результат рассчитан по полной истории FBO: принято − продажи, "
+            "остатки, возвраты/брак и учтённые компенсации. Окончательное "
+            "решение о возмещении принимает Uzum."
+        )
+    if missing_source == "mixed":
+        if uz:
+            return (
+                "\nℹ️ Hisobot Uzum hisoblagichlari va to‘liq FBO tarixiy "
+                "solishtiruvi natijalarini birlashtiradi. Yakuniy qarorni "
+                "Uzum qabul qiladi."
+            )
+        return (
+            "\nℹ️ Реестр объединяет счётчики Uzum и результаты полной "
+            "исторической FBO-сверки. Окончательное решение принимает Uzum."
+        )
+    if uz:
         return (
             "\n⚠️ FBO tarixiy solishtiruvi faqat diagnostika uchun; u Uzum "
             "tomonidan tasdiqlangan yo‘qotish hisoblanmaydi."
@@ -389,6 +424,8 @@ def finalize_loss_scan(
         "balance_rows=%s balance_complete=%s balance_inconsistent=%s "
         "balance_conflicts=%s balance_candidates=%s balance_candidate_units=%s "
         "history_available=%s history_authoritative=%s history_error=%s "
+        "history_skus=%s history_candidates=%s history_candidate_units=%s "
+        "history_unmatched_outbound=%s history_cache_hit=%s "
         "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
         "force_refresh=%s",
         shop_id,
@@ -410,6 +447,11 @@ def finalize_loss_scan(
         bool(scan_status.get("history_available")),
         bool(scan_status.get("history_authoritative")),
         str(scan_status.get("history_error") or "none"),
+        int(scan_status.get("history_complete_skus") or 0),
+        int(scan_status.get("history_candidate_rows") or 0),
+        int(scan_status.get("history_candidate_units") or 0),
+        int(scan_status.get("history_unmatched_outbound_rows") or 0),
+        bool(scan_status.get("history_cache_hit")),
         ",".join(scan_status.get("truncated_filters") or []) or "none",
         ",".join(unavailable_filters) or "none",
         str(scan_status.get("cabinet_fallback_error") or "none"),
@@ -728,6 +770,8 @@ def empty_loss_report_text(
     cabinet_error = str(status.get("cabinet_fallback_error") or "")
     manager_required = bool(status.get("cabinet_access_required"))
     history_attempted = bool(status.get("history_attempted"))
+    history_authoritative = bool(status.get("history_authoritative"))
+    history_complete_skus = int(status.get("history_complete_skus") or 0)
     balance_candidates = int(status.get("stock_balance_candidate_rows") or 0)
     balance_candidate_units = int(
         status.get("stock_balance_candidate_units") or 0
@@ -738,7 +782,21 @@ def empty_loss_report_text(
         status.get("stock_balance_inconsistent_rows") or 0
     )
 
-    if not available and loss:
+    if loss and history_authoritative:
+        title = (
+            "✅ <b>Yo‘qolgan tovarlar topilmadi</b>"
+            if uz
+            else "✅ <b>Потерянных товаров не найдено</b>"
+        )
+        detail = (
+            f"To‘liq FBO tarixi bo‘yicha {history_complete_skus} ta SKU "
+            "solishtirildi. Bot do‘konni avtomatik tekshirishda davom etadi."
+            if uz
+            else f"Полная FBO-сверка завершена: проверено SKU — "
+            f"{history_complete_skus}. Бот продолжит проверять магазин "
+            "автоматически."
+        )
+    elif not available and loss:
         if balance_candidates > 0 and balance_candidate_units > 0:
             title = (
                 "🧭 <b>Tafovutni tekshirish kerak</b>"
@@ -824,16 +882,16 @@ def empty_loss_report_text(
             )
         elif history_attempted:
             title = (
-                "✅ <b>Yo‘qolgan tovarlar aniqlanmadi</b>"
+                "ℹ️ <b>Tekshiruv hali yakunlanmadi</b>"
                 if uz
-                else "✅ <b>Потерянные товары не обнаружены</b>"
+                else "ℹ️ <b>Проверка пока не завершена</b>"
             )
             detail = (
-                "Bot do‘konni avtomatik tekshirishda davom etadi va yangi "
-                "yo‘qotish aniqlansa, xabar beradi."
+                "Tarixiy ma’lumotlarning bir qismi hozir mavjud emas. Bot "
+                "to‘liq solishtirishni avtomatik takrorlaydi."
                 if uz
-                else "Бот продолжит проверять магазин автоматически и сообщит, "
-                "если обнаружит новые потери."
+                else "Часть исторических данных сейчас недоступна. Бот "
+                "автоматически повторит полную сверку."
             )
         elif cabinet_attempted and not cabinet_error:
             title = (

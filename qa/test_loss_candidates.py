@@ -7,6 +7,7 @@ from pathlib import Path
 from openpyxl import load_workbook
 
 from seller_reports import (
+    build_compensation_workbook,
     build_loss_candidate_workbook,
     loss_candidate_caption,
     prepare_compensation_rows,
@@ -58,6 +59,106 @@ class LossCandidateReportTests(unittest.TestCase):
         )
         self.assertEqual(claim_rows, [])
         self.assertEqual(claim_summary["quantity"], 0)
+
+    def test_complete_historical_reconciliation_becomes_claim_evidence(self) -> None:
+        source = self._candidate(
+            missing=2,
+            accepted=12,
+            accounted=10,
+            fbo_sold=4,
+            current_stock=6,
+            seller_returns=0,
+            buyer_returns_in_transit=0,
+            compensated=0,
+            confirmed_loss=False,
+            claim_eligible=True,
+            reconciliation_complete=True,
+            evidence_level="historical_fbo_reconciliation",
+            data_source="historical_fbo_reconciliation",
+        )
+        rows, summary = prepare_compensation_rows([source], kind="loss")
+        self.assertEqual(summary["quantity"], 2)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["accepted"], 12)
+        self.assertEqual(rows[0]["accounted"], 10)
+        self.assertEqual(
+            rows[0]["evidence_level"], "historical_fbo_reconciliation"
+        )
+
+    def test_incomplete_historical_reconciliation_never_becomes_claim(self) -> None:
+        source = self._candidate(
+            missing=2,
+            accepted=12,
+            accounted=10,
+            fbo_sold=4,
+            current_stock=6,
+            seller_returns=0,
+            buyer_returns_in_transit=0,
+            compensated=0,
+            confirmed_loss=False,
+            claim_eligible=True,
+            reconciliation_complete=False,
+            evidence_level="historical_fbo_reconciliation",
+            data_source="historical_fbo_reconciliation",
+        )
+        rows, summary = prepare_compensation_rows([source], kind="loss")
+        self.assertEqual(rows, [])
+        self.assertEqual(summary["quantity"], 0)
+
+    def test_tampered_historical_arithmetic_never_becomes_claim(self) -> None:
+        source = self._candidate(
+            missing=2,
+            accepted=12,
+            accounted=9,
+            fbo_sold=4,
+            current_stock=5,
+            seller_returns=0,
+            buyer_returns_in_transit=0,
+            compensated=0,
+            confirmed_loss=False,
+            claim_eligible=True,
+            reconciliation_complete=True,
+            evidence_level="historical_fbo_reconciliation",
+            data_source="historical_fbo_reconciliation",
+        )
+        rows, summary = prepare_compensation_rows([source], kind="loss")
+        self.assertEqual(rows, [])
+        self.assertEqual(summary["quantity"], 0)
+
+    def test_historical_claim_workbook_labels_its_calculated_source(self) -> None:
+        source = self._candidate(
+            missing=2,
+            accepted=12,
+            accounted=10,
+            fbo_sold=4,
+            current_stock=6,
+            seller_returns=0,
+            buyer_returns_in_transit=0,
+            compensated=0,
+            confirmed_loss=False,
+            claim_eligible=True,
+            reconciliation_complete=True,
+            evidence_level="historical_fbo_reconciliation",
+            data_source="historical_fbo_reconciliation",
+        )
+        rows, _summary = prepare_compensation_rows([source], kind="loss")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "historical-loss.xlsx"
+            build_compensation_workbook(rows, output, kind="loss", lang="ru")
+            workbook = load_workbook(output, data_only=False)
+            try:
+                self.assertIn(
+                    "полной истории FBO",
+                    workbook.active.oddFooter.center.text,
+                )
+                self.assertEqual(workbook.active["D2"].value, 2)
+                self.assertIn("FBO сверка", workbook.sheetnames)
+                evidence = workbook["FBO сверка"]
+                self.assertEqual(evidence["D2"].value, 12)
+                self.assertEqual(evidence["J2"].value, 10)
+                self.assertEqual(evidence["K2"].value, 2)
+            finally:
+                workbook.close()
 
     def test_invalid_or_untrusted_candidate_is_rejected(self) -> None:
         wrong_balance = self._candidate(gap=3)

@@ -356,7 +356,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             stock_balance_source_note("ru", "historical_fbo_diagnostic"),
         )
 
-    def test_empty_report_hides_internal_diagnostics(self) -> None:
+    def test_incomplete_history_report_hides_internal_diagnostics(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
@@ -368,14 +368,14 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Потерянные товары не обнаружены", text)
-        self.assertIn("продолжит проверять магазин автоматически", text)
+        self.assertIn("Проверка пока не завершена", text)
+        self.assertIn("повторит полную сверку", text)
         self.assertNotIn("потерь нет", text.lower())
         self.assertNotIn("quantityMissing", text)
         self.assertNotIn("diagnostic_only", text)
         self.assertNotIn("Excel", text)
 
-    def test_empty_report_uzbek_is_also_client_friendly(self) -> None:
+    def test_incomplete_history_report_uzbek_is_also_client_friendly(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
@@ -387,10 +387,35 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Yo‘qolgan tovarlar aniqlanmadi", text)
-        self.assertIn("avtomatik tekshirishda davom etadi", text)
+        self.assertIn("Tekshiruv hali yakunlanmadi", text)
+        self.assertIn("to‘liq solishtirishni avtomatik takrorlaydi", text)
         self.assertNotIn("diagnostic_only", text)
         self.assertNotIn("Excel", text)
+
+    def test_complete_history_zero_is_a_finished_result(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "history_attempted": True,
+                "history_authoritative": True,
+                "history_complete_skus": 528,
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("Потерянных товаров не найдено", text)
+        self.assertIn("Полная FBO-сверка завершена", text)
+        self.assertIn("528", text)
+
+    def test_complete_history_source_note_explains_formula(self) -> None:
+        note = stock_balance_source_note(
+            "ru", "historical_fbo_reconciliation"
+        )
+        self.assertIn("полной истории FBO", note)
+        self.assertIn("Окончательное решение", note)
+        self.assertNotIn("только для диагностики", note)
 
     def test_loading_message_does_not_promise_an_excel_file(self) -> None:
         text = compensation_report_loading_text(kind="loss", lang="ru")
