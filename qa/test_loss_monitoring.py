@@ -41,7 +41,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             self.assertIsNone(observed.missing)
             self.assertFalse(missing_quantity_is_reportable(observed))
 
-    def test_stock_balance_remains_diagnostic(self) -> None:
+    def test_complete_stock_balance_gap_is_promoted_to_loss_register(self) -> None:
         source = {
             "quantityCreated": 10,
             "quantityActive": 9,
@@ -73,9 +73,10 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             row_key=lambda row: str(row["sku_id"]),
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        self.assertEqual(merged, {})
+        self.assertEqual(merged["1"]["missing"], 1)
+        self.assertTrue(status["missing_data_available"])
 
-    def test_stock_balance_diagnostic_is_deduplicated_by_sku(self) -> None:
+    def test_promoted_stock_balance_is_deduplicated_by_sku(self) -> None:
         source = {
             "skuId": 1,
             "barcode": 1000000000001,
@@ -103,7 +104,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         merge_loss_products([product], "ALL", **common)
         merge_loss_products([product], "DEFECTED", **common)
         finalize_loss_scan(
-            [],
+            list(merged.values()),
             scan_status=status,
             shop_id=1,
             filters=("ALL", "DEFECTED"),
@@ -112,19 +113,12 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
         self.assertEqual(status["stock_balance_rows_scanned"], 1)
-        self.assertEqual(status["stock_balance_candidate_rows"], 1)
-        self.assertEqual(status["stock_balance_candidate_units"], 1)
+        self.assertEqual(status["stock_balance_candidate_rows"], 0)
+        self.assertEqual(status["stock_balance_candidate_units"], 0)
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 0)
         self.assertNotIn("_stock_balance_diagnostics", status)
-        self.assertEqual(merged, {})
-        candidates = stock_balance_candidate_rows(status)
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0]["gap"], 1)
-        self.assertFalse(candidates[0]["confirmed_loss"])
-        self.assertEqual(
-            candidates[0]["evidence_level"],
-            "calculated_fbo_balance",
-        )
+        self.assertEqual(merged["1"]["missing"], 1)
+        self.assertEqual(stock_balance_candidate_rows(status), [])
 
     def test_stock_balance_conflicting_duplicate_is_not_a_candidate(self) -> None:
         def product(active: int) -> dict[str, object]:
@@ -173,7 +167,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 1)
         self.assertEqual(stock_balance_candidate_rows(status), [])
 
-    def test_balance_candidate_keeps_product_metadata_for_user_report(self) -> None:
+    def test_promoted_balance_keeps_product_metadata_for_user_report(self) -> None:
         raw = {
             "skuId": 77,
             "barcode": "1000000000077",
@@ -192,18 +186,19 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             "quantityMissing": 0,
         }
         status = new_loss_scan_status()
+        merged: dict[str, dict[str, object]] = {}
         merge_loss_products(
             [{"productId": 7, "title": "Universal product", "skuList": [raw]}],
             "ALL",
             source="seller_openapi",
             language="ru",
-            merged={},
+            merged=merged,
             scan_status=status,
             row_key=lambda row: f"sku:{row['sku_id']}",
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
         finalize_loss_scan(
-            [],
+            list(merged.values()),
             scan_status=status,
             shop_id=999,
             filters=("ALL",),
@@ -211,13 +206,15 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             force_refresh=False,
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        candidate = stock_balance_candidate_rows(status)[0]
-        self.assertEqual(candidate["product_title"], "Universal product")
-        self.assertEqual(str(candidate["sku_id"]), "77")
-        self.assertEqual(str(candidate["barcode"]), "1000000000077")
-        self.assertEqual(candidate["created"], 12)
-        self.assertEqual(candidate["accounted"], 10)
-        self.assertEqual(candidate["gap"], 2)
+        promoted = merged["sku:77"]
+        self.assertEqual(promoted["product_title"], "Universal product")
+        self.assertEqual(str(promoted["sku_id"]), "77")
+        self.assertEqual(str(promoted["barcode"]), "1000000000077")
+        self.assertEqual(promoted["missing"], 2)
+        self.assertTrue(promoted["missing_derived"])
+        self.assertEqual(promoted["raw"]["_sellerProMissingCreated"], 12)
+        self.assertEqual(promoted["raw"]["_sellerProMissingAccounted"], 10)
+        self.assertEqual(stock_balance_candidate_rows(status), [])
 
     def test_positive_official_missing_is_not_duplicated_as_candidate(self) -> None:
         raw = {
