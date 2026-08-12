@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.12-premium-r49-loss-manager-scope"
+    == "2026.08.12-premium-r50-loss-candidate-report"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -814,6 +814,81 @@ finally:
 assert unavailable_rows == []
 assert unavailable_status["missing_data_available"] is False
 assert unavailable_status["defected_data_available"] is True
+
+
+async def _loss_products_with_complete_balance_gap(
+    client,
+    shop_id,
+    *,
+    max_pages,
+    page_size,
+    product_filter,
+):
+    return [{
+        "productId": 563,
+        "title": "QA calculated FBO gap",
+        "skuList": [{
+            "skuId": 564,
+            "barcode": "1000000000564",
+            "price": 100000,
+            "commission": 10,
+            "quantityCreated": 10,
+            "quantityActive": 7,
+            "quantityAdditional": 0,
+            "quantityOnPhotoStudio": 0,
+            "quantityArchived": 0,
+            "quantitySold": 1,
+            "quantityReturned": 0,
+            "quantityDefected": 0,
+            "quantityPending": 0,
+            "quantityMissing": 0,
+        }],
+    }]
+
+
+main._LOSS_REPORT_CACHE.clear()
+main._LOSS_REPORT_STATUS.clear()
+main.load_products = _loss_products_with_complete_balance_gap
+candidate_user = 43992
+main.set_shop_connection_mode(
+    candidate_user,
+    9911,
+    main.CONNECTION_MODE_API,
+)
+try:
+    candidate_client = main.UzumClient("loss-candidate-token")
+    candidate_loss_rows, candidate_unavailable = asyncio.run(
+        main._load_all_time_loss_rows(
+            candidate_client,
+            9911,
+            telegram_id=candidate_user,
+            force_refresh=True,
+        )
+    )
+    candidate_status = main._loss_report_scan_status(
+        candidate_client,
+        9911,
+        telegram_id=candidate_user,
+    )
+finally:
+    main.load_products = original_load_products
+assert candidate_loss_rows == []
+assert candidate_unavailable == []
+assert candidate_status["stock_balance_candidate_rows"] == 1
+assert candidate_status["stock_balance_candidate_units"] == 2
+candidate_sources = main.stock_balance_candidate_rows(candidate_status)
+assert len(candidate_sources) == 1
+assert candidate_sources[0]["gap"] == 2
+candidate_report_rows, candidate_report_summary = (
+    main.prepare_loss_candidate_rows(candidate_sources)
+)
+assert candidate_report_summary["known_estimated_value"] == 180000
+assert candidate_report_rows[0]["estimated_compensation"] == 90000
+claim_rows, _claim_summary = main.prepare_compensation_rows(
+    candidate_sources,
+    kind="loss",
+)
+assert claim_rows == []
 
 complete_zero_calls = []
 cabinet_loss_calls = []

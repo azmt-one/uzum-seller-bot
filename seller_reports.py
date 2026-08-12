@@ -288,6 +288,14 @@ def prepare_compensation_rows(
     total_value = 0
 
     for source in stock_rows:
+        if (
+            source.get("confirmed_loss") is False
+            or source.get("evidence_level") == "calculated_fbo_balance"
+            or source.get("data_source") == "seller_openapi_stock_balance"
+        ):
+            # A complete arithmetic balance is useful for investigation, but
+            # it is not an Uzum confirmation and must never become a claim.
+            continue
         qty = _qty(source.get(quantity_field))
         if qty <= 0:
             continue
@@ -313,8 +321,8 @@ def prepare_compensation_rows(
                 # Uzum claims are denominated in whole sums.  Keep the shown
                 # per-unit value conservative (never round it above the exact
                 # value), while rounding the exact line total once.  This also
-                # preserves a half-sum across multiple units, as in the shop
-                # 41000 control report: 143713 x 2 -> 287427.
+                # preserves a half-sum across multiple units, for example
+                # 143713.5 x 2 -> 287427.
                 compensation = int(
                     compensation_exact.to_integral_value(rounding=ROUND_FLOOR)
                 )
@@ -375,6 +383,169 @@ def prepare_compensation_rows(
         "missing_compensation": missing_compensation,
         "complete": missing_compensation == 0,
     }
+
+
+def prepare_loss_candidate_rows(
+    source_rows: Iterable[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Normalize calculated FBO gaps for a non-claim investigation report."""
+
+    rows: list[dict[str, Any]] = []
+    total_qty = 0
+    known_estimated_value = 0
+    missing_compensation = 0
+    seen: set[str] = set()
+    for source in source_rows:
+        if not isinstance(source, dict):
+            continue
+        if (
+            source.get("confirmed_loss") is not False
+            or source.get("evidence_level") != "calculated_fbo_balance"
+            or source.get("data_source") != "seller_openapi_stock_balance"
+        ):
+            continue
+        gap = _qty(source.get("gap"))
+        created = _qty(source.get("created"))
+        accounted = _qty(source.get("accounted"))
+        if gap <= 0 or accounted > created or created - accounted != gap:
+            continue
+        key = _clean(
+            source.get("sku_key")
+            or source.get("sku_id")
+            or source.get("barcode")
+        )
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        price = _num(source.get("price"))
+        commission = _num(source.get("commission"))
+        estimated_compensation: int | None = None
+        estimated_compensation_exact: Decimal | None = None
+        if (
+            price is not None
+            and price > 0
+            and commission is not None
+            and 0 <= commission <= 100
+        ):
+            try:
+                estimated_compensation_exact = max(
+                    Decimal("0"),
+                    Decimal(str(price))
+                    * (Decimal("100") - Decimal(str(commission)))
+                    / Decimal("100"),
+                )
+                estimated_compensation = int(
+                    estimated_compensation_exact.to_integral_value(
+                        rounding=ROUND_FLOOR
+                    )
+                )
+            except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+                estimated_compensation_exact = None
+                estimated_compensation = None
+        estimated_value = (
+            int(
+                (estimated_compensation_exact * gap).to_integral_value(
+                    rounding=ROUND_HALF_UP
+                )
+            )
+            if estimated_compensation_exact is not None
+            else None
+        )
+        if estimated_value is None:
+            missing_compensation += 1
+        else:
+            known_estimated_value += estimated_value
+        total_qty += gap
+        rows.append(
+            {
+                "sku_key": key,
+                "product_id": _identifier(source.get("product_id")),
+                "title": _clean(source.get("product_title") or "—"),
+                "sku": _clean(
+                    source.get("seller_item_code")
+                    or source.get("sku_title")
+                    or source.get("sku_id")
+                ),
+                "sku_id": _identifier(source.get("sku_id")),
+                "barcode": _identifier(source.get("barcode")),
+                "created": created,
+                "accounted": accounted,
+                "quantity": gap,
+                "price": price,
+                "commission_percent": commission,
+                "estimated_compensation": estimated_compensation,
+                "estimated_value": estimated_value,
+                "confirmed_loss": False,
+                "evidence_level": "calculated_fbo_balance",
+            }
+        )
+    rows.sort(
+        key=lambda item: (
+            -int(item.get("quantity") or 0),
+            str(item.get("title") or "").casefold(),
+            str(item.get("sku_id") or item.get("barcode") or ""),
+        )
+    )
+    return rows, {
+        "rows": len(rows),
+        "quantity": total_qty,
+        "known_estimated_value": known_estimated_value,
+        "missing_compensation": missing_compensation,
+        "confirmed": False,
+        "claim_eligible": False,
+    }
+
+
+def loss_candidate_caption(
+    lang: str,
+    summary: dict[str, Any],
+    *,
+    incomplete: bool = False,
+) -> str:
+    """Explain a calculated gap without presenting it as an Uzum decision."""
+
+    uz = str(lang).lower() == "uz"
+    rows = int(summary.get("rows") or 0)
+    quantity = int(summary.get("quantity") or 0)
+    known_value = int(summary.get("known_estimated_value") or 0)
+    missing_value = int(summary.get("missing_compensation") or 0)
+    text = (
+        f"🧭 FBO balansi bo‘yicha hisobiy tafovut: {rows} SKU / "
+        f"{quantity} dona.\nHisob: yaratilgan FBO − barcha joriy holatlar.\n"
+        "⚠️ Bu topilgan ombor tafovuti, ammo Uzum uni alohida yo‘qotish "
+        "hisoblagichi bilan tasdiqlamagan. Bot bu jadvalni pretenziya "
+        "hujjatlariga avtomatik qo‘shmaydi."
+        if uz
+        else f"🧭 Расчётное расхождение FBO: {rows} SKU / {quantity} шт.\n"
+        "Расчёт: создано FBO − все текущие состояния.\n"
+        "⚠️ Это найденное складское расхождение, но Uzum не подтвердил его "
+        "отдельным счётчиком потерь. Бот не включает этот список в "
+        "претензионные документы автоматически."
+    )
+    if known_value:
+        money = f"{known_value:,.0f}".replace(",", " ") + " сум"
+        text += (
+            f"\n💰 Taxminiy kompensatsiya: {money}"
+            if uz
+            else f"\n💰 Оценка возможного возмещения: {money}"
+        )
+    if missing_value:
+        text += (
+            f"\nℹ️ {missing_value} ta qatorda aniq narx yoki komissiya yo‘q; "
+            "taxminiy kompensatsiya hisoblanmadi."
+            if uz
+            else f"\nℹ️ В {missing_value} строках нет точной цены или "
+            "комиссии; оценка возмещения не рассчитана."
+        )
+    if incomplete:
+        text += (
+            "\n⚠️ Uzum ma’lumotlarining bir qismi mavjud emas; ro‘yxat "
+            "to‘liq bo‘lmasligi mumkin."
+            if uz
+            else "\n⚠️ Часть данных Uzum недоступна; список может быть "
+            "неполным."
+        )
+    return text
 
 
 def _style_report_sheet(ws, *, widths: list[float], freeze: str = "A4") -> None:
@@ -1119,6 +1290,158 @@ def _build_legacy_compensation_workbook(
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = f"{header_row}:{header_row}"
+    wb.calculation.fullCalcOnLoad = True
+    wb.calculation.forceFullCalc = True
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def build_loss_candidate_workbook(
+    rows: list[dict[str, Any]],
+    output: str | Path | None = None,
+    *,
+    lang: str = "ru",
+) -> Path:
+    """Create a clearly labeled investigation sheet for calculated FBO gaps."""
+
+    rows = excel_safe_data(rows)
+    path = _resolve_output(output, "sellerpro_loss_candidates_", ".xlsx")
+    uz = str(lang).lower() == "uz"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Hisobiy tafovut" if uz else "Расчётная недостача"
+    headers = (
+        [
+            "Tovar nomi",
+            "SKU",
+            "Shtrix-kod",
+            "FBO yaratilgan",
+            "Holatlar bo‘yicha hisoblangan",
+            "Hisobiy tafovut",
+            "Joriy narx",
+            "Komissiya, %",
+            "1 dona uchun taxminiy kompensatsiya",
+            "Taxminiy jami kompensatsiya",
+            "Holat",
+        ]
+        if uz
+        else [
+            "Название товара",
+            "SKU",
+            "Штрих-код",
+            "Создано FBO",
+            "Учтено по состояниям",
+            "Расчётная недостача",
+            "Текущая цена",
+            "Комиссия, %",
+            "Оценочное возмещение за 1 шт.",
+            "Оценочная сумма возмещения",
+            "Статус",
+        ]
+    )
+    note = (
+        "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Jadval to‘liq FBO "
+        "balansidagi hisobiy tafovutlarni ko‘rsatadi va pretenziya uchun "
+        "avtomatik ishlatilmaydi."
+        if uz
+        else "ВАЖНО: это не подтверждённые Uzum потери. Таблица показывает "
+        "расчётные расхождения полного FBO-баланса и автоматически не "
+        "используется для претензий."
+    )
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+    note_cell = ws.cell(1, 1, note)
+    note_cell.font = Font(name="Arial", size=10, bold=True, color="7F6000")
+    note_cell.fill = PatternFill("solid", fgColor="FFF2CC")
+    note_cell.alignment = Alignment(vertical="center", wrap_text=True)
+    ws.row_dimensions[1].height = 44
+
+    header_row = 3
+    edge = Side(style="thin", color="A6A6A6")
+    border = Border(left=edge, right=edge, top=edge, bottom=edge)
+    for column, header in enumerate(headers, start=1):
+        cell = ws.cell(header_row, column, header)
+        cell.font = Font(name="Arial", size=10, bold=True, color=WHITE)
+        cell.fill = PatternFill("solid", fgColor="5B6065")
+        cell.alignment = Alignment(
+            horizontal="center",
+            vertical="center",
+            wrap_text=True,
+        )
+        cell.border = border
+    ws.row_dimensions[header_row].height = 34
+
+    status_text = "Tekshirish kerak" if uz else "Требует проверки"
+    for item in rows:
+        ws.append(
+            [
+                item.get("title"),
+                item.get("sku") or _identifier(item.get("sku_id")),
+                _identifier(item.get("barcode")),
+                _qty(item.get("created")),
+                _qty(item.get("accounted")),
+                _qty(item.get("quantity")),
+                _num(item.get("price")),
+                _num(item.get("commission_percent")),
+                _num(item.get("estimated_compensation")),
+                _num(item.get("estimated_value")),
+                status_text,
+            ]
+        )
+        row_number = ws.max_row
+        for cell in ws[row_number]:
+            cell.font = Font(name="Arial", size=9)
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.border = border
+        ws.row_dimensions[row_number].height = 32
+
+    total_row = ws.max_row + 1
+    ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
+    ws.cell(
+        total_row,
+        6,
+        f"=SUM(F{header_row + 1}:F{total_row - 1})",
+    )
+    ws.cell(
+        total_row,
+        10,
+        f"=SUM(J{header_row + 1}:J{total_row - 1})",
+    )
+    for cell in ws[total_row]:
+        cell.font = Font(name="Arial", size=9, bold=True)
+        cell.fill = PatternFill("solid", fgColor="E7E7E7")
+        cell.border = border
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+    for column in (7, 9, 10):
+        for cell in ws[get_column_letter(column)][header_row:]:
+            cell.number_format = '#,##0;[Red]-#,##0;–'
+    for cell in ws[get_column_letter(8)][header_row:]:
+        cell.number_format = '0.00'
+    for column in (2, 3):
+        for cell in ws[get_column_letter(column)][header_row:total_row - 1]:
+            cell.number_format = "@"
+    ws.freeze_panes = f"A{header_row + 1}"
+    ws.auto_filter.ref = (
+        f"A{header_row}:{get_column_letter(len(headers))}{max(header_row, total_row - 1)}"
+    )
+    ws.sheet_view.showGridLines = False
+    for index, width in enumerate(
+        [52, 22, 20, 15, 20, 18, 17, 14, 22, 24, 20],
+        start=1,
+    ):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.page_setup.orientation = "landscape"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.print_title_rows = f"{header_row}:{header_row}"
+    ws.oddFooter.center.text = (
+        "Seller.pro.uz · hisobiy FBO tafovuti"
+        if uz
+        else "Seller.pro.uz · расчётное расхождение FBO"
+    )
+    ws.oddFooter.right.text = "Стр. &P / &N"
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
     wb.save(path)

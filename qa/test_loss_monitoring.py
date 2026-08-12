@@ -12,6 +12,7 @@ from loss_monitoring import (
     new_loss_scan_status,
     observe_loss_quantities,
     preserve_unavailable_quantities,
+    stock_balance_candidate_rows,
     stock_balance_source_note,
 )
 
@@ -115,6 +116,14 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 0)
         self.assertNotIn("_stock_balance_diagnostics", status)
         self.assertEqual(merged, {})
+        candidates = stock_balance_candidate_rows(status)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["gap"], 1)
+        self.assertFalse(candidates[0]["confirmed_loss"])
+        self.assertEqual(
+            candidates[0]["evidence_level"],
+            "calculated_fbo_balance",
+        )
 
     def test_stock_balance_conflicting_duplicate_is_not_a_candidate(self) -> None:
         def product(active: int) -> dict[str, object]:
@@ -161,6 +170,104 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_rows_scanned"], 1)
         self.assertEqual(status["stock_balance_candidate_rows"], 0)
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 1)
+        self.assertEqual(stock_balance_candidate_rows(status), [])
+
+    def test_balance_candidate_keeps_product_metadata_for_user_report(self) -> None:
+        raw = {
+            "skuId": 77,
+            "barcode": "1000000000077",
+            "sellerItemCode": "SELLER-77",
+            "price": 125000,
+            "commission": 17,
+            "quantityCreated": 12,
+            "quantityActive": 10,
+            "quantityAdditional": 0,
+            "quantityOnPhotoStudio": 0,
+            "quantityArchived": 0,
+            "quantitySold": 0,
+            "quantityReturned": 0,
+            "quantityDefected": 0,
+            "quantityPending": 0,
+            "quantityMissing": 0,
+        }
+        status = new_loss_scan_status()
+        merge_loss_products(
+            [{"productId": 7, "title": "Universal product", "skuList": [raw]}],
+            "ALL",
+            source="seller_openapi",
+            language="ru",
+            merged={},
+            scan_status=status,
+            row_key=lambda row: f"sku:{row['sku_id']}",
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        finalize_loss_scan(
+            [],
+            scan_status=status,
+            shop_id=999,
+            filters=("ALL",),
+            unavailable_filters=(),
+            force_refresh=False,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        candidate = stock_balance_candidate_rows(status)[0]
+        self.assertEqual(candidate["product_title"], "Universal product")
+        self.assertEqual(str(candidate["sku_id"]), "77")
+        self.assertEqual(str(candidate["barcode"]), "1000000000077")
+        self.assertEqual(candidate["created"], 12)
+        self.assertEqual(candidate["accounted"], 10)
+        self.assertEqual(candidate["gap"], 2)
+
+    def test_positive_official_missing_is_not_duplicated_as_candidate(self) -> None:
+        raw = {
+            "skuId": 77,
+            "quantityCreated": 12,
+            "quantityActive": 10,
+            "quantityAdditional": 0,
+            "quantityOnPhotoStudio": 0,
+            "quantityArchived": 0,
+            "quantitySold": 0,
+            "quantityReturned": 0,
+            "quantityDefected": 0,
+            "quantityPending": 0,
+            "quantityMissing": 2,
+        }
+        status = new_loss_scan_status()
+        merged: dict[str, dict[str, object]] = {}
+        merge_loss_products(
+            [{"productId": 7, "title": "Official", "skuList": [raw]}],
+            "ALL",
+            source="seller_openapi",
+            language="ru",
+            merged=merged,
+            scan_status=status,
+            row_key=lambda row: f"sku:{row['sku_id']}",
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        finalize_loss_scan(
+            list(merged.values()),
+            scan_status=status,
+            shop_id=999,
+            filters=("ALL",),
+            unavailable_filters=(),
+            force_refresh=False,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        self.assertEqual(status["stock_balance_candidate_rows"], 0)
+        self.assertEqual(stock_balance_candidate_rows(status), [])
+
+    def test_tampered_candidate_balance_is_rejected(self) -> None:
+        status = {
+            "stock_balance_candidates": [
+                {
+                    "sku_key": "sku:1",
+                    "created": 10,
+                    "accounted": 9,
+                    "gap": 4,
+                }
+            ]
+        }
+        self.assertEqual(stock_balance_candidate_rows(status), [])
 
     def test_manager_catalog_positive_quantity_is_labeled_precisely(self) -> None:
         merged: dict[str, dict[str, object]] = {}
@@ -289,6 +396,59 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertIn("полное подключение API + менеджер", text)
         self.assertNotIn("quantityMissing", text)
         self.assertNotIn("diagnostic_only", text)
+
+    def test_calculated_gap_is_shown_before_manager_upgrade_prompt(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=31492,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "stock_balance_candidate_rows": 3,
+                "stock_balance_candidate_units": 4,
+                "cabinet_access_required": True,
+                "cabinet_fallback_error": "manager_connection_required",
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("3 SKU / 4 шт.", text)
+        self.assertIn("расчётное расхождение", text)
+        self.assertNotIn("полное подключение API + менеджер", text)
+
+    def test_complete_zero_balance_is_reported_without_manager_upgrade(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=31492,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "stock_balance_rows_scanned": 8,
+                "stock_balance_complete_rows": 8,
+                "stock_balance_inconsistent_rows": 0,
+                "cabinet_access_required": True,
+                "cabinet_fallback_error": "manager_connection_required",
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("По 8 SKU проверен полный FBO-баланс", text)
+        self.assertIn("расхождений", text)
+        self.assertNotIn("API + менеджер", text)
+
+    def test_partial_zero_balance_does_not_overstate_result(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=31492,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "stock_balance_rows_scanned": 8,
+                "stock_balance_complete_rows": 7,
+                "stock_balance_inconsistent_rows": 0,
+            },
+            unavailable_filters=["ARCHIVE"],
+        )
+        self.assertIn("Часть данных неполная", text)
+        self.assertIn("нулевой результат не подтверждён", text)
 
     def test_wrong_manager_shop_access_gets_reconnect_instruction(self) -> None:
         text = empty_loss_report_text(

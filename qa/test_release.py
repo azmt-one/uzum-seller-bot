@@ -689,9 +689,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r49-loss-manager-scope"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r50-loss-candidate-report"',
             MAIN_SOURCE,
         )
+        self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)
         self.assertIn("LOSS_MANAGER_SCOPE_R49_LOADED", MAIN_SOURCE)
         self.assertIn("DETAIL_PDF_R26_LOADED", MAIN_SOURCE)
         self.assertIn("REPORT_RELIABILITY_R35_LOADED", MAIN_SOURCE)

@@ -45,8 +45,11 @@ from seller_reports import (
     build_compensation_workbook,
     build_daily_finance_pdf,
     build_daily_finance_workbook,
+    build_loss_candidate_workbook,
     build_stock_products_pdf,
+    loss_candidate_caption,
     prepare_compensation_rows,
+    prepare_loss_candidate_rows,
     prepare_stock_product_rows,
 )
 from review_auto_reply import (
@@ -91,6 +94,7 @@ from loss_monitoring import (
     merge_loss_products,
     new_loss_scan_status,
     preserve_unavailable_quantities,
+    stock_balance_candidate_rows,
     stock_balance_source_note,
 )
 from loss_history import merge_historical_fbo_fallback
@@ -12905,6 +12909,49 @@ def _split_long_message(text: str, limit: int = 3900) -> list[str]:
     return parts
 
 
+async def _send_loss_candidate_register(
+    message: Message, *, telegram_id: int, shop_id: int, lang: str,
+    source_rows: list[dict[str, Any]],
+    unavailable_filters: list[str],
+    truncated: bool,
+) -> bool:
+    """Send calculated FBO gaps without presenting them as an Uzum claim."""
+    rows, summary = prepare_loss_candidate_rows(source_rows)
+    if not rows:
+        return False
+    stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
+    public_name = f"Raschetnaya_nedostacha_FBO_{shop_id}_{stamp}.xlsx"
+    with private_artifact_workspace(
+        telegram_id=telegram_id,
+        shop_id=shop_id,
+        purpose="loss_candidates",
+    ) as workspace:
+        output = artifact_path(workspace, public_name)
+        await asyncio.to_thread(build_loss_candidate_workbook, rows, output, lang=lang)
+        validate_xlsx_file(output)
+        enforce_private_file(output)
+        caption = loss_candidate_caption(
+            lang,
+            summary,
+            incomplete=bool(unavailable_filters or truncated),
+        )
+        await message.answer_document(
+            FSInputFile(str(output), filename=public_name),
+            caption=caption,
+            reply_markup=stock_menu_for_message(message),
+        )
+    logging.info(
+        "Calculated FBO gap report sent user=%s shop=%s rows=%s units=%s "
+        "known_estimated_value=%s",
+        telegram_id,
+        shop_id,
+        int(summary.get("rows") or 0),
+        int(summary.get("quantity") or 0),
+        int(summary.get("known_estimated_value") or 0),
+    )
+    return True
+
+
 async def _send_compensation_register(message: Message, *, kind: str) -> None:
     req = await require_connection(message)
     if req is None:
@@ -12953,6 +13000,18 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 scan_status["missing_data_available"] = True
                 scan_status["missing_source"] = "last_known_snapshot"
                 scan_status["missing_data_stale"] = True
+        candidate_sources: list[dict[str, Any]] = []
+        if kind == "loss":
+            confirmed_keys = {
+                _loss_row_key(row)
+                for row in stock_rows
+                if _loss_qty(row, "missing") > 0
+            }
+            candidate_sources = [
+                row
+                for row in stock_balance_candidate_rows(scan_status)
+                if str(row.get("sku_key") or "") not in confirmed_keys
+            ]
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
         logging.info(
             "Compensation report prepared shop=%s kind=%s rows=%s units=%s "
@@ -12966,6 +13025,16 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
             str(scan_status.get("missing_source") or "unavailable"),
         )
         if not rows:
+            if kind == "loss" and await _send_loss_candidate_register(
+                message,
+                telegram_id=telegram_id,
+                shop_id=shop_id,
+                lang=lang,
+                source_rows=candidate_sources,
+                unavailable_filters=unavailable_filters,
+                truncated=bool(scan_status.get("truncated_filters")),
+            ):
+                return
             text = _empty_loss_report_text(
                 kind=kind,
                 shop_id=shop_id,
@@ -12974,9 +13043,13 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 unavailable_filters=unavailable_filters,
             )
             cabinet_error = str(scan_status.get("cabinet_fallback_error") or "")
-            needs_manager_action = kind == "loss" and (
-                bool(scan_status.get("cabinet_access_required"))
-                or cabinet_error.startswith(("cabinet_403", "cabinet_404"))
+            needs_manager_action = (
+                kind == "loss"
+                and int(scan_status.get("stock_balance_complete_rows") or 0) <= 0
+                and (
+                    bool(scan_status.get("cabinet_access_required"))
+                    or cabinet_error.startswith(("cabinet_403", "cabinet_404"))
+                )
             )
             await answer_message(
                 message,
@@ -13042,6 +13115,16 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 FSInputFile(str(output), filename=public_name),
                 caption=caption,
                 reply_markup=stock_menu_for_message(message),
+            )
+        if kind == "loss":
+            await _send_loss_candidate_register(
+                message,
+                telegram_id=telegram_id,
+                shop_id=shop_id,
+                lang=lang,
+                source_rows=candidate_sources,
+                unavailable_filters=unavailable_filters,
+                truncated=bool(scan_status.get("truncated_filters")),
             )
     except Exception as error:
         await send_api_error(message, error)
@@ -13127,7 +13210,30 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             return
         loss_rows, loss_summary = prepare_compensation_rows(stock_rows, kind="loss")
         damage_rows, damage_summary = prepare_compensation_rows(stock_rows, kind="damage")
+        candidate_rows, candidate_summary = prepare_loss_candidate_rows(
+            stock_balance_candidate_rows(scan_status)
+        )
         if not loss_rows and not damage_rows:
+            if candidate_rows:
+                await answer_message(
+                    message,
+                    (
+                        f"🧭 FBO balansida {candidate_summary['rows']} SKU / "
+                        f"{candidate_summary['quantity']} dona hisobiy tafovut bor. "
+                        "Uzum yo‘qotishni tasdiqlamagan, shuning uchun bot "
+                        "pretenziya yaratmaydi. Tafsilotlar: «Yo‘qolgan "
+                        "tovarlar» bo‘limi."
+                        if lang == "uz"
+                        else f"🧭 В FBO-балансе найдено расчётное расхождение: "
+                        f"{candidate_summary['rows']} SKU / "
+                        f"{candidate_summary['quantity']} шт. Uzum не подтвердил "
+                        "эти единицы как потерянные, поэтому бот не создаёт "
+                        "претензию. Подробности доступны в разделе "
+                        "«Потерянные товары»."
+                    ),
+                    reply_markup=stock_menu_for_message(message),
+                )
+                return
             text = _empty_loss_report_text(
                 kind="loss",
                 shop_id=shop_id,
@@ -13220,6 +13326,16 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 "\n⚠️ Uzum API yo‘qotish hisoblagichini bermadi; yo‘qotish hujjati yaratilmagan."
                 if lang == "uz"
                 else "\n⚠️ Uzum API не передал счётчик потерь; документ по потерям не создан."
+            )
+        if candidate_rows:
+            caption += (
+                f"\n🧭 Bundan tashqari, {candidate_summary['rows']} SKU / "
+                f"{candidate_summary['quantity']} dona hisobiy FBO tafovuti "
+                "topildi. U pretenziyaga qo‘shilmadi."
+                if lang == "uz"
+                else f"\n🧭 Дополнительно найдено расчётное расхождение FBO: "
+                f"{candidate_summary['rows']} SKU / "
+                f"{candidate_summary['quantity']} шт. В претензию оно не включено."
             )
         await answer_message(message, caption, reply_markup=stock_menu_for_message(message))
         for path in paths:
@@ -38651,8 +38767,6 @@ async def _load_all_time_loss_rows(
         await merge_historical_fbo_fallback(
             client, shop_id, history_products, scan_status, merged, _loss_row_key
         )
-    _LOSS_REPORT_STATUS[cache_key] = scan_status
-
     rows = list(merged.values())
     finalize_loss_scan(
         rows,
@@ -38663,6 +38777,7 @@ async def _load_all_time_loss_rows(
         force_refresh=force_refresh,
         quantity=_loss_qty,
     )
+    _LOSS_REPORT_STATUS[cache_key] = scan_status
     # quantityMissing=0 is not cacheable proof of no losses because Uzum marks
     # that field as deprecated. Positive rows remain cacheable, while an empty
     # result is rechecked instead of becoming a long-lived false negative.
@@ -38771,7 +38886,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r49-loss-manager-scope"
+PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r50-loss-candidate-report"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39709,6 +39824,10 @@ async def main() -> None:
     logging.info(
         "LOSS_MANAGER_SCOPE_R49_LOADED: cabinet_only_for_verified_manager_shop "
         "api_only_upgrade_prompt=True cabinet_403_reconnect_prompt=True"
+    )
+    logging.info(
+        "CALCULATED_FBO_GAP_R50_LOADED: complete_balance_only=True "
+        "claim_isolation=True estimated_compensation=True"
     )
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
