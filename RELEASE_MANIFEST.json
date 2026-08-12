@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.09-premium-r48-full-trial",
-  "built_at": "2026-08-09T20:08:00+05:00",
-  "source_revision": "tree-sha256:9d0db097ca26bf3f3451909a485ce0b7bab5225475a7010ee2db8171938fe68b",
+  "release_version": "2026.08.12-premium-r49-loss-manager-scope",
+  "built_at": "2026-08-12T11:36:10+05:00",
+  "source_revision": "tree-sha256:8814a6dec1f22f01dbab894751337bed62637f08f7312599a1e6d82033304354",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 199,
+    "unit_regression_integration_tests": 202,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 13,
     "pdf_font_fallback": "passed",
@@ -32,6 +32,7 @@
     "pyright_errors": 0,
     "pip_check": "passed",
     "manager_cabinet_loss_fallback": "passed",
+    "manager_loss_shop_scope": "passed",
     "historical_fbo_reconciliation": "passed",
     "seller_history_shop_scope": "passed",
     "invoice_detail_hydration": "passed"
