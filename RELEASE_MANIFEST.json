@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r52-historical-fbo-losses",
   "built_at": "2026-08-12T18:17:34+05:00",
-  "source_revision": "tree-sha256:6e1ea6967f8a6ff3060630b48779b072d08762203d1d28bfa77fd0ccc880112e",
+  "source_revision": "tree-sha256:76fe8cab7b7823e3deef62d78f3111fb6e4873be58452a090e5873984b53a309",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
