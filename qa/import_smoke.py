@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.12-premium-r50-loss-candidate-report"
+    == "2026.08.12-premium-r51-loss-report-ux"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -1075,8 +1075,12 @@ untrusted_text = main._empty_loss_report_text(
     status=untrusted_status,
     unavailable_filters=[],
 )
-assert "не подтверждает отсутствие потерь" in untrusted_text
+assert "Потерянные товары не обнаружены" in untrusted_text
+assert "автоматически проверит магазин повторно" in untrusted_text
 assert "потерь нет" not in untrusted_text.lower()
+assert "quantityMissing" not in untrusted_text
+assert "diagnostic_only" not in untrusted_text
+assert "Excel" not in untrusted_text
 
 
 loss_watch_user = 43991

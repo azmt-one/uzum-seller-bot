@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from loss_monitoring import (
+    compensation_report_loading_text,
     empty_loss_report_text,
     finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
@@ -296,7 +297,11 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         )
         self.assertEqual(merged["1"]["missing"], 2)
         self.assertIn(
-            "каталога",
+            "подтверждены в кабинете магазина",
+            loss_report_source_note("ru", "manager_cabinet"),
+        )
+        self.assertNotIn(
+            "quantityMissing",
             loss_report_source_note("ru", "manager_cabinet"),
         )
 
@@ -351,7 +356,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             stock_balance_source_note("ru", "historical_fbo_diagnostic"),
         )
 
-    def test_empty_report_never_claims_history_is_a_loss_or_absence(self) -> None:
+    def test_empty_report_hides_internal_diagnostics(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
@@ -363,11 +368,14 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("только для диагностики", text)
-        self.assertIn("не подтверждает отсутствие потерь", text)
+        self.assertIn("Потерянные товары не обнаружены", text)
+        self.assertIn("продолжит проверять магазин автоматически", text)
         self.assertNotIn("потерь нет", text.lower())
+        self.assertNotIn("quantityMissing", text)
+        self.assertNotIn("diagnostic_only", text)
+        self.assertNotIn("Excel", text)
 
-    def test_empty_report_uzbek_also_denies_absence(self) -> None:
+    def test_empty_report_uzbek_is_also_client_friendly(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
@@ -379,7 +387,15 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", text)
+        self.assertIn("Yo‘qolgan tovarlar aniqlanmadi", text)
+        self.assertIn("avtomatik tekshirishda davom etadi", text)
+        self.assertNotIn("diagnostic_only", text)
+        self.assertNotIn("Excel", text)
+
+    def test_loading_message_does_not_promise_an_excel_file(self) -> None:
+        text = compensation_report_loading_text(kind="loss", lang="ru")
+        self.assertEqual(text, "⌛ Проверяю потерянные товары...")
+        self.assertNotIn("Excel", text)
 
     def test_api_only_shop_gets_full_connection_instruction(self) -> None:
         text = empty_loss_report_text(
@@ -430,8 +446,8 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("По 8 SKU проверен полный FBO-баланс", text)
-        self.assertIn("расхождений", text)
+        self.assertIn("Потерянных товаров не найдено", text)
+        self.assertIn("Проверено SKU: 8", text)
         self.assertNotIn("API + менеджер", text)
 
     def test_partial_zero_balance_does_not_overstate_result(self) -> None:
@@ -447,8 +463,9 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=["ARCHIVE"],
         )
-        self.assertIn("Часть данных неполная", text)
-        self.assertIn("нулевой результат не подтверждён", text)
+        self.assertIn("Потерянные товары не обнаружены", text)
+        self.assertIn("Часть проверки сейчас недоступна", text)
+        self.assertIn("проверит магазин повторно", text)
 
     def test_wrong_manager_shop_access_gets_reconnect_instruction(self) -> None:
         text = empty_loss_report_text(
