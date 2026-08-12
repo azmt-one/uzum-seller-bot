@@ -98,7 +98,7 @@ from loss_monitoring import (
     stock_balance_candidate_rows,
     stock_balance_source_note,
 )
-from loss_history import merge_historical_fbo_fallback
+from loss_history import merge_historical_fbo_report
 from uzum_client import UzumClient
 from uzum_cabinet import (
     CabinetApiError,
@@ -38639,11 +38639,7 @@ async def _load_all_time_loss_rows(
     )
     scan_status = new_loss_scan_status()
     scan_status["manager_connection_enabled"] = manager_connection_enabled
-    cabinet = (
-        get_fbo_cabinet_client()
-        if manager_connection_enabled
-        else None
-    )
+    cabinet = get_fbo_cabinet_client() if manager_connection_enabled else None
 
     for product_filter in filters:
         try:
@@ -38763,45 +38759,20 @@ async def _load_all_time_loss_rows(
                         type(error).__name__,
                     )
                     break
-    # The full-history ledger is an independent source: run it even when
-    # quantityMissing or the manager catalogue returned rows.  This detects
-    # losses that are absent from the deprecated current counter and allows
-    # the stronger official value to win when both sources identify one SKU.
-    seller_truncated = any(
-        not str(value).startswith("CABINET_")
-        for value in scan_status.get("truncated_filters") or []
-    )
-    seller_unavailable = any(
-        not str(value).startswith("CABINET_")
-        for value in unavailable_filters
-    )
-    await merge_historical_fbo_fallback(
+    unavailable_filters = await merge_historical_fbo_report(
         client,
         shop_id,
         history_products,
         scan_status,
         merged,
         _loss_row_key,
-        catalog_complete=(
-            successful_filters == len(filters)
-            and not seller_truncated
-            and not seller_unavailable
-        ),
-        cabinet_client=(
-            cabinet
-            if cabinet is not None
-            and not scan_status.get("cabinet_fallback_error")
-            else None
-        ),
+        successful_filters=successful_filters,
+        total_filters=len(filters),
+        unavailable_filters=unavailable_filters,
+        cabinet_client=cabinet
+        if cabinet is not None and not scan_status.get("cabinet_fallback_error")
+        else None,
     )
-    if scan_status.get("history_authoritative"):
-        # A failed optional manager fallback does not make the independent
-        # Seller OpenAPI history ledger incomplete.
-        unavailable_filters = [
-            value
-            for value in unavailable_filters
-            if not str(value).startswith("CABINET_")
-        ]
     rows = list(merged.values())
     finalize_loss_scan(
         rows,
@@ -38813,11 +38784,7 @@ async def _load_all_time_loss_rows(
         quantity=_loss_qty,
     )
     _LOSS_REPORT_STATUS[cache_key] = scan_status
-    # quantityMissing=0 alone is not proof of no losses.  A complete historical
-    # ledger, however, is safe to cache even when its result is empty.
-    if not unavailable_filters and (
-        rows or scan_status.get("history_authoritative")
-    ):
+    if not unavailable_filters and (rows or scan_status.get("history_authoritative")):
         import copy
         _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
@@ -39869,10 +39836,7 @@ async def main() -> None:
         "LOSS_REPORT_UX_R51_LOADED: client_safe_copy=True "
         "neutral_progress=True automatic_recheck=True"
     )
-    logging.info(
-        "HISTORICAL_FBO_LOSSES_R52_LOADED: full_ledger=True "
-        "fail_closed=True formula_version=1"
-    )
+    logging.info("HISTORICAL_FBO_LOSSES_R52_LOADED: full_ledger=True fail_closed=True formula_version=1")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "

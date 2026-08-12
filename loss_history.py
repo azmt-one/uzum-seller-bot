@@ -1287,3 +1287,46 @@ async def merge_historical_fbo_fallback(
         scan_status["missing_source"] = "mixed"
     scan_status["cabinet_access_required"] = False
     return result
+
+
+async def merge_historical_fbo_report(
+    client: Any,
+    shop_id: int,
+    products: Iterable[Any],
+    scan_status: dict[str, Any],
+    merged: dict[str, dict[str, Any]],
+    row_key: Callable[[dict[str, Any]], str],
+    *,
+    successful_filters: int,
+    total_filters: int,
+    unavailable_filters: Iterable[str],
+    cabinet_client: Any | None = None,
+) -> list[str]:
+    """Attach the full ledger and discard failures from an optional cabinet scan."""
+
+    remaining = [str(value) for value in unavailable_filters]
+    seller_truncated = any(
+        not str(value).startswith("CABINET_")
+        for value in scan_status.get("truncated_filters") or []
+    )
+    result = await merge_historical_fbo_fallback(
+        client,
+        shop_id,
+        products,
+        scan_status,
+        merged,
+        row_key,
+        catalog_complete=(
+            successful_filters == total_filters
+            and not seller_truncated
+            and not any(
+                not value.startswith("CABINET_") for value in remaining
+            )
+        ),
+        cabinet_client=cabinet_client,
+    )
+    if result.status.get("history_authoritative"):
+        remaining = [
+            value for value in remaining if not value.startswith("CABINET_")
+        ]
+    return remaining
