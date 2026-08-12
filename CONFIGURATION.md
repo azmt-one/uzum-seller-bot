@@ -79,6 +79,10 @@ separate investigation report.
 Keep `LOSS_HISTORY_DETAIL_CONCURRENCY=4` below the global Uzum request limit.
 Manager-session history reads retry transient failures up to
 `LOSS_HISTORY_CABINET_RETRIES=3` times.
+FBS and DBS orders are loaded with the official singular `status` filter and
+the documented 50-row page limit; finance orders use bounded ungrouped pages.
+Safe source diagnostics identify `invoices`, `returns`, `fbs:<scheme>:<status>`
+or `finance` without logging response bodies or credentials.
 The expensive immutable movement snapshot is cached for six hours with
 `LOSS_HISTORY_CACHE_TTL_SECONDS=21600`; fresh product counters are reconciled
 against that snapshot on every background scan. `LOSS_BUYER_RETURN_GRACE_DAYS`

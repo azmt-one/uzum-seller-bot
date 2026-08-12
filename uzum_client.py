@@ -267,6 +267,7 @@ class UzumClient:
         date_to: int | None = None,
         page: int = 0,
         size: int = 1000,
+        group: bool | None = False,
     ) -> Any:
         """Return sale/return order items used by the FBO history ledger."""
 
@@ -277,8 +278,14 @@ class UzumClient:
             "page": int(page),
             "size": int(size),
         }
+        if group is not None:
+            params["group"] = "true" if group else "false"
         if resolved_shop_ids:
-            params["shopIds"] = resolved_shop_ids
+            params["shopIds"] = (
+                resolved_shop_ids[0]
+                if len(resolved_shop_ids) == 1
+                else resolved_shop_ids
+            )
         if date_from is not None:
             params["dateFrom"] = int(date_from)
         if date_to is not None:

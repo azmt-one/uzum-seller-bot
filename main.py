@@ -38889,7 +38889,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r52-historical-fbo-losses"
+PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r53-historical-fbo-contracts"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39836,7 +39836,7 @@ async def main() -> None:
         "LOSS_REPORT_UX_R51_LOADED: client_safe_copy=True "
         "neutral_progress=True automatic_recheck=True"
     )
-    logging.info("HISTORICAL_FBO_LOSSES_R52_LOADED: full_ledger=True fail_closed=True formula_version=1")
+    logging.info("HISTORICAL_FBO_SOURCES_R53_LOADED: full_ledger=True fail_closed=True fbs_page_size=50 finance_page_size=100")
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
