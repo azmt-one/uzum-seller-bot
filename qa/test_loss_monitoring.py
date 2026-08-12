@@ -184,6 +184,37 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         )
         self.assertIn("yo‘qotishlar yo‘qligini tasdiqlamaydi", text)
 
+    def test_api_only_shop_gets_full_connection_instruction(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=31492,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "cabinet_access_required": True,
+                "cabinet_fallback_error": "manager_connection_required",
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("полное подключение API + менеджер", text)
+        self.assertNotIn("quantityMissing", text)
+        self.assertNotIn("diagnostic_only", text)
+
+    def test_wrong_manager_shop_access_gets_reconnect_instruction(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=31492,
+            lang="ru",
+            status={
+                "missing_data_available": False,
+                "cabinet_fallback_attempted": True,
+                "cabinet_fallback_error": "cabinet_403_forbidden",
+            },
+            unavailable_filters=["CABINET_ALL"],
+        )
+        self.assertIn("именно к этому магазину", text)
+        self.assertNotIn("403", text)
+
     def test_quantity_defected_contract_field_is_supported(self) -> None:
         observed = observe_loss_quantities({"quantityDefected": 2})
         self.assertTrue(observed.defected_available)
