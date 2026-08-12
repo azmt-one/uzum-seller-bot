@@ -87,6 +87,7 @@ from formatters import (
     status_display,
 )
 from loss_monitoring import (
+    compensation_report_loading_text,
     empty_loss_report_text as _empty_loss_report_text,
     finalize_loss_scan,
     loss_report_source_note,
@@ -12970,10 +12971,8 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
         if kind == "loss"
         else "брак"
     )
-    await answer_message(message, 
-        f"⌛ {label.capitalize()} hisoboti tayyorlanmoqda..."
-        if uz
-        else f"⌛ Готовлю простой Excel-отчёт: {label}...",
+    await answer_message(message,
+        compensation_report_loading_text(kind=kind, lang=lang),
         reply_markup=stock_menu_for_message(message),
     )
     try:
@@ -38886,7 +38885,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r50-loss-candidate-report"
+PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r51-loss-report-ux"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39828,6 +39827,10 @@ async def main() -> None:
     logging.info(
         "CALCULATED_FBO_GAP_R50_LOADED: complete_balance_only=True "
         "claim_isolation=True estimated_compensation=True"
+    )
+    logging.info(
+        "LOSS_REPORT_UX_R51_LOADED: client_safe_copy=True "
+        "neutral_progress=True automatic_recheck=True"
     )
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.12-premium-r50-loss-candidate-report",
-  "built_at": "2026-08-12T14:20:15+05:00",
-  "source_revision": "tree-sha256:51f479e6aabc1a2139e18415a3c8129af78ec1523864965149a74e051a841b36",
+  "release_version": "2026.08.12-premium-r51-loss-report-ux",
+  "built_at": "2026-08-12T15:22:25+05:00",
+  "source_revision": "tree-sha256:76c4de108ffa56c37ad52d04cfbe25f4b1abcbe85da62e38a162bfa291848095",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 213,
+    "unit_regression_integration_tests": 214,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",

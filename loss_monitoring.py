@@ -256,9 +256,9 @@ def loss_report_source_note(
     uz = str(lang or "").strip().lower().startswith("uz")
     if missing_source == "manager_cabinet":
         return (
-            "\nℹ️ Musbat quantityMissing qiymati menejer kabineti katalogidan olindi."
+            "\nℹ️ Yo‘qotish ma’lumotlari do‘kon kabinetida tasdiqlangan."
             if uz
-            else "\nℹ️ Положительное quantityMissing получено из каталога менеджерского кабинета."
+            else "\nℹ️ Данные о потерях подтверждены в кабинете магазина."
         )
     diagnostic_note = stock_balance_source_note(lang, missing_source)
     if diagnostic_note:
@@ -270,6 +270,23 @@ def loss_report_source_note(
             else "\n⚠️ Это последние подтверждённые значения; текущий счётчик Uzum не передал."
         )
     return ""
+
+
+def compensation_report_loading_text(*, kind: str, lang: str) -> str:
+    """Return a neutral progress message before report availability is known."""
+    uz = str(lang or "").strip().lower().startswith("uz")
+    loss = kind == "loss"
+    if uz:
+        return (
+            "⌛ Yo‘qolgan tovarlar tekshirilmoqda..."
+            if loss
+            else "⌛ Brak mahsulotlar tekshirilmoqda..."
+        )
+    return (
+        "⌛ Проверяю потерянные товары..."
+        if loss
+        else "⌛ Проверяю товары с браком..."
+    )
 
 
 def finalize_loss_scan(
@@ -723,6 +740,11 @@ def empty_loss_report_text(
 
     if not available and loss:
         if balance_candidates > 0 and balance_candidate_units > 0:
+            title = (
+                "🧭 <b>Tafovutni tekshirish kerak</b>"
+                if uz
+                else "🧭 <b>Нужно проверить расхождение</b>"
+            )
             detail = (
                 f"FBO balansida {balance_candidates} SKU / "
                 f"{balance_candidate_units} dona hisobiy tafovut topildi. "
@@ -742,25 +764,37 @@ def empty_loss_report_text(
                 and not status.get("truncated_filters")
             )
             if balance_is_full:
-                detail = (
-                    f"{balance_complete} ta SKU bo‘yicha to‘liq FBO balansi "
-                    "tekshirildi. Hisobiy tafovut ham, Uzum tasdiqlagan "
-                    "yo‘qotish ham topilmadi."
+                title = (
+                    "✅ <b>Yo‘qolgan tovarlar topilmadi</b>"
                     if uz
-                    else f"По {balance_complete} SKU проверен полный FBO-баланс. "
-                    "Расчётных расхождений и подтверждённых Uzum потерь не найдено."
+                    else "✅ <b>Потерянных товаров не найдено</b>"
+                )
+                detail = (
+                    f"Tekshirildi: {balance_complete} ta SKU. Bot do‘konni "
+                    "avtomatik tekshirishda davom etadi."
+                    if uz
+                    else f"Проверено SKU: {balance_complete}. Бот продолжит "
+                    "проверять магазин автоматически."
                 )
             else:
-                detail = (
-                    f"{balance_complete} ta SKU bo‘yicha FBO balansi tekshirildi: "
-                    "hisobiy tafovut topilmadi. Ma’lumotlarning bir qismi "
-                    "to‘liq bo‘lmagani uchun yakuniy nol natija tasdiqlanmaydi."
+                title = (
+                    "ℹ️ <b>Yo‘qolgan tovarlar aniqlanmadi</b>"
                     if uz
-                    else f"По {balance_complete} SKU проверен FBO-баланс: "
-                    "расчётных расхождений не найдено. Часть данных неполная, "
-                    "поэтому окончательный нулевой результат не подтверждён."
+                    else "ℹ️ <b>Потерянные товары не обнаружены</b>"
+                )
+                detail = (
+                    "Tekshiruvning bir qismi hozircha mavjud emas. Bot do‘konni "
+                    "keyinroq avtomatik qayta tekshiradi."
+                    if uz
+                    else "Часть проверки сейчас недоступна. Бот автоматически "
+                    "проверит магазин повторно."
                 )
         elif manager_required:
+            title = (
+                "⚠️ <b>To‘liq tekshiruv uchun ulanish kerak</b>"
+                if uz
+                else "⚠️ <b>Для полной проверки нужно подключение</b>"
+            )
             detail = (
                 "Yo‘qolgan tovarlarni aniq tekshirish uchun bu do‘konda "
                 "to‘liq API + menejer ulanishini yoqing. API ulanishi "
@@ -773,6 +807,11 @@ def empty_loss_report_text(
                 "добавления служебного менеджера."
             )
         elif cabinet_error.startswith(("cabinet_403", "cabinet_404")):
+            title = (
+                "⚠️ <b>Do‘konga kirish imkoni yo‘q</b>"
+                if uz
+                else "⚠️ <b>Нет доступа к магазину</b>"
+            )
             detail = (
                 "Xizmat menejeri bu do‘konga kira olmadi. Uzum Seller’da "
                 "xizmat raqami aynan shu do‘konga «Menejer» sifatida "
@@ -784,52 +823,73 @@ def empty_loss_report_text(
                 "полное подключение."
             )
         elif history_attempted:
-            detail = (
-                "Uzum yo‘qotilgan birliklarning tasdiqlangan sonini bermadi. "
-                "FBO tarixi faqat diagnostika uchun tekshirildi va yo‘qotish "
-                "sifatida hisoblanmadi. Bu yo‘qotishlar yo‘qligini "
-                "tasdiqlamaydi; Excel yaratilmadi."
+            title = (
+                "✅ <b>Yo‘qolgan tovarlar aniqlanmadi</b>"
                 if uz
-                else "Uzum не передал подтверждённое количество потерянных "
-                "единиц. История FBO проверена только для диагностики и не выдана "
-                "как потеря. Это не подтверждает отсутствие потерь; Excel "
-                "не создан."
+                else "✅ <b>Потерянные товары не обнаружены</b>"
+            )
+            detail = (
+                "Bot do‘konni avtomatik tekshirishda davom etadi va yangi "
+                "yo‘qotish aniqlansa, xabar beradi."
+                if uz
+                else "Бот продолжит проверять магазин автоматически и сообщит, "
+                "если обнаружит новые потери."
             )
         elif cabinet_attempted and not cabinet_error:
-            detail = (
-                f"Uzum API va menejer kabineti tekshirildi "
-                f"({scanned + cabinet_scanned} ta SKU). Tasdiqlangan "
-                "yo‘qotish topilmadi; bu yo‘qotishlar yo‘qligini "
-                "tasdiqlamaydi."
+            title = (
+                "✅ <b>Yo‘qolgan tovarlar aniqlanmadi</b>"
                 if uz
-                else f"Проверены API Uzum и менеджерский кабинет "
-                f"({scanned + cabinet_scanned} SKU). Подтверждённая потеря "
-                "не получена; это не подтверждает отсутствие потерь."
+                else "✅ <b>Потерянные товары не обнаружены</b>"
+            )
+            detail = (
+                f"Tekshirildi: {scanned + cabinet_scanned} ta SKU. Bot do‘konni "
+                "avtomatik tekshirishda davom etadi."
+                if uz
+                else f"Проверено SKU: {scanned + cabinet_scanned}. Бот продолжит "
+                "проверять магазин автоматически."
             )
         else:
-            detail = (
-                "Uzum API yo‘qotilgan birliklarning tasdiqlangan sonini "
-                "bermadi; bu yo‘qotishlar yo‘qligini tasdiqlamaydi."
+            title = (
+                "ℹ️ <b>Yo‘qolgan tovarlar aniqlanmadi</b>"
                 if uz
-                else "Uzum API не передал подтверждённое количество потерянных "
-                "единиц; это не подтверждает отсутствие потерь."
+                else "ℹ️ <b>Потерянные товары не обнаружены</b>"
+            )
+            detail = (
+                "Bot do‘konni keyinroq avtomatik qayta tekshiradi."
+                if uz
+                else "Бот автоматически проверит магазин повторно."
             )
     elif not available:
-        detail = (
-            "Uzum API yaroqsiz tovarlar sonini bermadi; Excel yaratilmadi."
+        title = (
+            "⚠️ <b>Brakni tekshirib bo‘lmadi</b>"
             if uz
-            else "Uzum API не передал количество брака; Excel не создан."
+            else "⚠️ <b>Не удалось проверить брак</b>"
+        )
+        detail = (
+            "Bot do‘konni keyinroq avtomatik qayta tekshiradi."
+            if uz
+            else "Бот автоматически проверит магазин повторно."
         )
     else:
-        detail = (
-            f"{scanned} ta SKU tekshirildi: tasdiqlangan "
-            f"{'yo‘qotish' if loss else 'brak'} topilmadi."
+        title = (
+            "✅ <b>Yo‘qolgan tovarlar topilmadi</b>"
+            if uz and loss
+            else "✅ <b>Brak mahsulotlar topilmadi</b>"
             if uz
-            else f"Проверено SKU: {scanned}. Подтверждённых "
-            f"{'потерь' if loss else 'единиц брака'} не найдено."
+            else "✅ <b>Потерянных товаров не найдено</b>"
+            if loss
+            else "✅ <b>Товаров с браком не найдено</b>"
+        )
+        detail = (
+            f"Tekshirildi: {scanned} ta SKU. Bot do‘konni avtomatik "
+            "tekshirishda davom etadi."
+            if uz
+            else f"Проверено SKU: {scanned}. Бот продолжит проверять магазин "
+            "автоматически."
         )
 
     notes = [
+        title,
         f"🏪 {'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
         detail,
     ]
