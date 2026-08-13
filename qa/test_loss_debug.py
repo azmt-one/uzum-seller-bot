@@ -32,6 +32,7 @@ class LossDebugTests(unittest.TestCase):
             unavailable_filters=["HISTORY_FINANCE"],
             status={
                 "missing_data_available": False,
+                "history_attempted": True,
                 "history_authoritative": False,
                 "history_error": "outbound_sku_mapping_incomplete",
             },
@@ -39,6 +40,48 @@ class LossDebugTests(unittest.TestCase):
         self.assertIn("НЕПОЛНАЯ СВЕРКА", text)
         self.assertIn("нулевой результат нельзя считать отсутствием потерь", text)
         self.assertNotIn("Положительных строк потерь после полной сверки нет", text)
+
+    def test_openapi_signal_does_not_hide_failed_history_scan(self) -> None:
+        text = format_loss_debug(
+            shop_id=41000,
+            shop_title="ZAKAZ.UZ",
+            source_user_id=123,
+            rows=[
+                {
+                    "sku_id": 44,
+                    "sku_title": "OpenAPI SKU",
+                    "missing": 1,
+                    "data_source": "seller_openapi",
+                }
+            ],
+            unavailable_filters=[],
+            status={
+                "missing_data_available": True,
+                "history_attempted": True,
+                "history_authoritative": False,
+                "history_error": "invoices:RuntimeError",
+            },
+        )
+        self.assertIn("НЕПОЛНАЯ СВЕРКА", text)
+        self.assertIn("authoritative: <b>нет</b>", text)
+        self.assertIn("Строк потерь: <b>1</b> · единиц: <b>1</b>", text)
+
+    def test_truncated_filter_marks_scan_incomplete(self) -> None:
+        text = format_loss_debug(
+            shop_id=41000,
+            shop_title="ZAKAZ.UZ",
+            source_user_id=123,
+            rows=[],
+            unavailable_filters=[],
+            status={
+                "missing_data_available": True,
+                "history_attempted": True,
+                "history_authoritative": True,
+                "truncated_filters": ["ARCHIVE"],
+            },
+        )
+        self.assertIn("НЕПОЛНАЯ СВЕРКА", text)
+        self.assertIn("ARCHIVE", text)
 
     def test_authoritative_zero_is_reported_as_complete_zero(self) -> None:
         text = format_loss_debug(
@@ -49,6 +92,7 @@ class LossDebugTests(unittest.TestCase):
             unavailable_filters=[],
             status={
                 "missing_data_available": True,
+                "history_attempted": True,
                 "history_authoritative": True,
                 "history_error": "",
             },
@@ -86,6 +130,7 @@ class LossDebugTests(unittest.TestCase):
             unavailable_filters=[],
             status={
                 "missing_data_available": True,
+                "history_attempted": True,
                 "history_authoritative": True,
                 "missing_source": "mixed",
                 "history_candidate_rows": 1,
