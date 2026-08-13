@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from html import escape
-from typing import Any, Mapping
+from typing import Any
 
 from aiogram.filters import Command
 from aiogram.types import Message
@@ -342,7 +343,7 @@ def register_loss_debug(app: Any) -> None:
                 },
             )
             await app.answer_message(message, text)
-        except Exception as error:  # noqa: BLE001 - owner diagnostics must not crash polling
+        except Exception as error:
             LOGGER.exception(
                 "Loss debug failed shop=%s error_type=%s",
                 shop_id,
@@ -355,4 +356,4 @@ def register_loss_debug(app: Any) -> None:
                 "Нулевой результат не зафиксирован.",
             )
 
-    setattr(app.dp, "_sellerpro_loss_debug_registered", True)
+    app.dp._sellerpro_loss_debug_registered = True
