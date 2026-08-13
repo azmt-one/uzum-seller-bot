@@ -45,16 +45,39 @@ def _invoice(sku_id: int, title: str = "Universal / L") -> dict:
     }
 
 
+def _finance(
+    *,
+    row_id: int,
+    product_id: int = 700,
+    title: str = "Universal / L",
+    amount: int = 2,
+    amount_returns: int = 0,
+) -> dict:
+    return {
+        "id": row_id,
+        "orderId": 10_000 + row_id,
+        "productId": product_id,
+        "productTitle": f"Product {product_id}",
+        "skuTitle": title,
+        "amount": amount,
+        "amountReturns": amount_returns,
+        "cancelled": 0,
+        "status": "TO_WITHDRAW",
+        "sellerPrice": 100_000,
+    }
+
+
 class R55DocumentedSkuMappingTests(unittest.TestCase):
     def test_invoice_id_maps_even_when_sku_titles_are_ambiguous(self) -> None:
         result = reconcile_historical_fbo(
             [_product(700, 77), _product(800, 88)],
             [_invoice(77)],
             [],
+            finance_orders=[_finance(row_id=1)],
             shop_id=41000,
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 5)
+        self.assertEqual(result.status["history_formula_version"], 6)
         self.assertEqual(result.status["history_missing_invoice_skus"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)
@@ -73,8 +96,10 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
                     "productId": 700,
                     "productTitle": "Product 700",
                     "skuTitle": "Universal / L",
-                    "amount": 1,
+                    "amount": 3,
                     "amountReturns": 1,
+                    "cancelled": 0,
+                    "status": "TO_WITHDRAW",
                     "date": int((now - 86_400) * 1000),
                 }
             ],
@@ -95,13 +120,17 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             [_invoice(77)],
             [],
             finance_orders=[
+                _finance(row_id=1),
                 {
                     # A stable productId absent from the current catalogue is
                     # an old/removed SKU, not an ambiguous current movement.
                     "productId": 999,
                     "productTitle": "Removed product",
                     "skuTitle": "Universal / L",
+                    "amount": 1,
                     "amountReturns": 1,
+                    "cancelled": 0,
+                    "status": "TO_WITHDRAW",
                     "date": int((now - 86_400) * 1000),
                 }
             ],
@@ -143,30 +172,31 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         self.assertEqual(result.status["history_missing_invoice_skus"], 0)
         self.assertEqual(result.rows[0]["accepted"], 10)
 
-    def test_title_only_unknown_outbound_still_fails_closed(self) -> None:
+    def test_title_only_unknown_old_outbound_is_scoped_out(self) -> None:
         now = 2_000_000_000.0
         result = reconcile_historical_fbo(
             [_product(700, 77)],
             [_invoice(77)],
             [],
             finance_orders=[
+                _finance(row_id=1),
                 {
                     "skuTitle": "Unknown variant",
+                    "amount": 1,
                     "amountReturns": 1,
+                    "cancelled": 0,
+                    "status": "TO_WITHDRAW",
                     "date": int((now - 86_400) * 1000),
                 }
             ],
             shop_id=41000,
             now=now,
         )
-        self.assertFalse(result.status["history_authoritative"])
-        self.assertEqual(
-            result.status["history_error"],
-            "outbound_sku_mapping_incomplete",
-        )
-        self.assertEqual(result.status["history_unmatched_outbound_rows"], 1)
-        self.assertEqual(result.status["history_orphan_outbound_rows"], 0)
-        self.assertEqual(result.rows, [])
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_error"], "")
+        self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
+        self.assertEqual(result.status["history_orphan_outbound_rows"], 1)
+        self.assertEqual(result.rows[0]["missing"], 3)
 
     def test_product_characteristic_disambiguates_generic_sku_title(self) -> None:
         now = 2_000_000_000.0
@@ -185,8 +215,10 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
                     "skuTitle": "Universal",
                     "skuCharTitle": "Размер",
                     "skuCharValue": "L",
-                    "amount": 1,
+                    "amount": 3,
                     "amountReturns": 1,
+                    "cancelled": 0,
+                    "status": "TO_WITHDRAW",
                     "date": int((now - 86_400) * 1000),
                 }
             ],
@@ -195,7 +227,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 5)
+        self.assertEqual(result.status["history_formula_version"], 6)
         self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)
