@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-"""R55 compatibility layer for historical FBO loss reconciliation.
+"""Compatibility layer for historical FBO loss reconciliation.
 
-The legacy implementation remains in ``loss_history.py``. This package loads
-that implementation under an internal name and upgrades only SKU identity
-matching used by the historical ledger.
-
-R55 addresses the live shop 41000 failure where 43 outbound rows could not be
-mapped even though the cabinet/history scan itself completed.
+The legacy implementation remains in ``loss_history.py``. R55 added
+documented SKU identity matching. R59 additionally scopes stable IDs that no
+longer exist in the current catalogue and maps documented SKU characteristics.
+Ambiguous current-catalogue movements still fail closed.
 """
 
 import importlib.util
@@ -68,6 +66,41 @@ def _product_title_values(source: Mapping[str, Any]) -> list[str]:
     return values
 
 
+def _characteristic_values(source: Mapping[str, Any]) -> list[str]:
+    values: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, Mapping):
+            for nested in value.values():
+                add(nested)
+            return
+        if isinstance(value, (list, tuple, set)):
+            for nested in value:
+                add(nested)
+            return
+        normalized = _legacy._normal_text(value)
+        if not normalized:
+            return
+        candidates = [normalized]
+        separated = normalized.replace(";", "|").replace(",", "|")
+        candidates.extend(part.strip() for part in separated.split("|"))
+        for part in list(candidates):
+            for separator in (":", "="):
+                if separator in part:
+                    candidates.append(part.split(separator, 1)[1].strip())
+        for candidate in candidates:
+            if candidate and candidate not in values:
+                values.append(candidate)
+
+    for field in (
+        "skuCharValue",
+        "sku_char_value",
+        "characteristics",
+    ):
+        add(_legacy._first(source, field))
+    return values
+
+
 def _enhanced_aliases(source: Mapping[str, Any]) -> tuple[str, ...]:
     aliases = list(_original_aliases(source))
 
@@ -84,6 +117,12 @@ def _enhanced_aliases(source: Mapping[str, Any]) -> tuple[str, ...]:
         _append_alias(aliases, "product", product_id)
         for title in sku_titles:
             _append_alias(aliases, "productsku", f"{product_id}|{title}")
+        for characteristic in _characteristic_values(source):
+            _append_alias(
+                aliases,
+                "productchar",
+                f"{product_id}|{characteristic}",
+            )
 
     # Finance rows document productTitle + skuTitle and can lack skuId.
     for product_title in _product_title_values(source):
@@ -128,6 +167,7 @@ def _enhanced_resolve_alias(
     ambiguous = False
     for prefixes in (
         ("productsku:",),
+        ("productchar:",),
         ("titlesku:",),
         ("photo:",),
         ("title:",),
@@ -207,10 +247,12 @@ def _enhanced_invoice_items(
         yield copied
 
 
-def _reconcile_historical_fbo_r55(*args: Any, **kwargs: Any) -> Any:
+def _reconcile_historical_fbo_r59(*args: Any, **kwargs: Any) -> Any:
     result = _original_reconcile_historical_fbo(*args, **kwargs)
-    result.status["history_formula_version"] = 2
-    result.status["history_mapping_strategy"] = "r55_documented_sku_identity"
+    result.status["history_formula_version"] = 3
+    result.status["history_mapping_strategy"] = (
+        "r59_scoped_outbound_sku_identity"
+    )
     return result
 
 
@@ -221,14 +263,14 @@ _legacy._aliases = _enhanced_aliases
 _legacy._catalog = _enhanced_catalog
 _legacy._resolve_alias = _enhanced_resolve_alias
 _legacy._invoice_items = _enhanced_invoice_items
-_legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r55
+_legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r59
 
 for _name in dir(_legacy):
     if _name.startswith("__"):
         continue
     globals()[_name] = getattr(_legacy, _name)
 
-reconcile_historical_fbo = _reconcile_historical_fbo_r55
+reconcile_historical_fbo = _reconcile_historical_fbo_r59
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE

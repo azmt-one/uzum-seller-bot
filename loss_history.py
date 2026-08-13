@@ -949,8 +949,9 @@ def reconcile_historical_fbo(
     """Reconcile accepted FBO units against every known outbound/current state.
 
     A row is claim-eligible only when the four movement sources were loaded in
-    full and every outbound line that can increase a shortage was matched to a
-    unique current SKU. Ambiguous or incomplete data therefore fails closed.
+    full and every outbound line that can affect a current SKU was mapped.
+    Stable IDs absent from the current catalogue are scoped out; ambiguous or
+    identity-free movements still fail closed.
     """
 
     product_rows = [item for item in products if isinstance(item, Mapping)]
@@ -970,11 +971,86 @@ def reconcile_historical_fbo(
     finance_prices: dict[str, tuple[float, float]] = {}
     invoice_unmatched: set[str] = set()
     outbound_unmatched = 0
+    outbound_orphans = 0
     ambiguous_movements = 0
     invalid_movements = 0
+    unmatched_sources: defaultdict[str, int] = defaultdict(int)
+    orphan_sources: defaultdict[str, int] = defaultdict(int)
+    unmatched_samples: list[str] = []
+    orphan_samples: list[str] = []
 
     def movement_key(source: Mapping[str, Any]) -> str:
         return next(iter(_aliases(source)), "unknown")
+
+    def stable_identity_state(source: Mapping[str, Any]) -> tuple[bool, bool]:
+        aliases = [
+            alias
+            for alias in _aliases(source)
+            if alias.startswith(
+                ("sku:", "barcode:", "seller:", "product:", "productsku:")
+            )
+        ]
+        candidates: set[str] = set()
+        for alias in aliases:
+            candidates.update(alias_index.get(alias, set()))
+        return bool(aliases), bool(candidates)
+
+    def movement_sample(source: Mapping[str, Any], source_name: str) -> str:
+        parts = [source_name]
+        for label, fields in (
+            ("sku", ("skuId", "sku_id")),
+            ("product", ("productId", "product_id")),
+            ("barcode", ("barcode", "barCode")),
+            ("seller", ("sellerItemCode", "seller_item_code", "article")),
+        ):
+            value = _identifier(_first(source, *fields))
+            if value:
+                parts.append(f"{label}={value[:60]}")
+        title = _normal_text(
+            _first(
+                source,
+                "skuFullTitle",
+                "skuTitle",
+                "skuCharValue",
+                "characteristics",
+            )
+        )
+        if title:
+            parts.append(f"title={title[:80]}")
+        return ",".join(parts)
+
+    def resolve_outbound(
+        source: Mapping[str, Any],
+        source_name: str,
+        *,
+        required: bool = True,
+    ) -> str | None:
+        nonlocal outbound_unmatched, outbound_orphans, ambiguous_movements
+        key, ambiguous = _resolve_alias(source, alias_index)
+        if ambiguous:
+            ambiguous_movements += 1
+        if key is not None or not required:
+            return key
+        sample = movement_sample(source, source_name)
+        stable_present, stable_matches = stable_identity_state(source)
+        if stable_present and not stable_matches:
+            # A stable identity missing from the current catalogue takes
+            # precedence over weak title ambiguity caused by reused names.
+            outbound_orphans += 1
+            orphan_sources[source_name] += 1
+            if len(orphan_samples) < 8:
+                orphan_samples.append(sample)
+        elif ambiguous or not stable_present:
+            outbound_unmatched += 1
+            unmatched_sources[source_name] += 1
+            if len(unmatched_samples) < 8:
+                unmatched_samples.append(sample)
+        else:
+            outbound_unmatched += 1
+            unmatched_sources[source_name] += 1
+            if len(unmatched_samples) < 8:
+                unmatched_samples.append(sample)
+        return None
 
     for record in invoice_rows:
         for item in _invoice_items(record):
@@ -1003,11 +1079,8 @@ def reconcile_historical_fbo(
                 continue
             if amount <= 0:
                 continue
-            key, ambiguous = _resolve_alias(item, alias_index)
-            if ambiguous:
-                ambiguous_movements += 1
+            key = resolve_outbound(item, "returns")
             if key is None:
-                outbound_unmatched += 1
                 continue
             seller_returns[key] += amount
 
@@ -1031,11 +1104,8 @@ def reconcile_historical_fbo(
                 continue
             if amount <= 0:
                 continue
-            key, ambiguous = _resolve_alias(item, alias_index)
-            if ambiguous:
-                ambiguous_movements += 1
+            key = resolve_outbound(item, "fbs")
             if key is None:
-                outbound_unmatched += 1
                 continue
             fbs_sold[key] += amount
 
@@ -1058,12 +1128,12 @@ def reconcile_historical_fbo(
         )
         if not (relevant_return or relevant_compensation or relevant_price):
             continue
-        key, ambiguous = _resolve_alias(item, alias_index)
-        if ambiguous:
-            ambiguous_movements += 1
+        key = resolve_outbound(
+            item,
+            "finance",
+            required=bool(relevant_return or relevant_compensation),
+        )
         if key is None:
-            if relevant_return or relevant_compensation:
-                outbound_unmatched += 1
             continue
         if relevant_return:
             buyer_returns[key] += int(amount_returns or 0)
@@ -1187,6 +1257,8 @@ def reconcile_historical_fbo(
     status.update(
         {
             "history_attempted": True,
+            "history_sources_loaded": bool(movement_complete),
+            "history_catalog_complete": bool(catalog_complete),
             "history_available": authoritative,
             "history_authoritative": authoritative,
             "history_error": error,
@@ -1198,6 +1270,15 @@ def reconcile_historical_fbo(
             "history_inconsistent_skus": inconsistent_skus,
             "history_missing_invoice_skus": len(invoice_unmatched),
             "history_unmatched_outbound_rows": outbound_unmatched,
+            "history_orphan_outbound_rows": outbound_orphans,
+            "history_unmatched_outbound_by_source": dict(
+                sorted(unmatched_sources.items())
+            ),
+            "history_orphan_outbound_by_source": dict(
+                sorted(orphan_sources.items())
+            ),
+            "history_unmatched_samples": unmatched_samples,
+            "history_orphan_samples": orphan_samples,
             "history_ambiguous_movements": ambiguous_movements,
             "history_invalid_movements": invalid_movements,
             "history_candidate_rows": len(rows),
