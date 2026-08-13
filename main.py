@@ -136,6 +136,7 @@ from app.artifacts import (
 from app.billing import extend_subscription_atomic, record_manual_payment_atomic
 from app.connection_notifications import build_connection_admin_notice
 from app.metrics import ApiMetrics
+from admin_loss_diagnostics import build_admin_loss_diagnostic_text
 from app.observability import BackgroundSupervisor, persist_worker_state
 from app.pdf_support import (
     resolve_pdf_font_paths,
@@ -7068,6 +7069,7 @@ ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="💳 Оплаты")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
+        [KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="📦 Бэкап базы")],
         [KeyboardButton(text="📢 Рассылка"), KeyboardButton(text="⬅️ Главное меню")],
     ],
@@ -7081,6 +7083,7 @@ ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="💳 To‘lovlar")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
+        [KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="📦 Baza zaxirasi")],
         [KeyboardButton(text="📢 Xabar yuborish"), KeyboardButton(text="⬅️ Asosiy menyu")],
     ],
@@ -7094,6 +7097,7 @@ ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="💳 Оплаты")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
+        [KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="📢 Рассылка"), KeyboardButton(text="⬅️ Главное меню")],
     ],
     resize_keyboard=True,
@@ -7106,6 +7110,7 @@ ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="💳 To‘lovlar")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
+        [KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="📢 Xabar yuborish"), KeyboardButton(text="⬅️ Asosiy menyu")],
     ],
     resize_keyboard=True,
@@ -7826,6 +7831,10 @@ class FboSlotStates(StatesGroup):
 
 class ReviewReplyStates(StatesGroup):
     waiting_for_text = State()
+
+
+class AdminLossDiagnosticStates(StatesGroup):
+    waiting_for_shop_id = State()
 
 
 class BroadcastStates(StatesGroup):
@@ -21985,7 +21994,8 @@ async def admin_panel(message: Message) -> None:
         "• <code>/paid1 ID</code> — 1 месяц / 300 000 сум\n"
         "• <code>/paid3 ID</code> — 3 месяца / 800 000 сум\n"
         "• <code>/paid6 ID</code> — 6 месяцев / 1 500 000 сум\n"
-        "• <code>/expiring</code> — кто скоро заканчивается"
+        "• <code>/expiring</code> — кто скоро заканчивается\n"
+        "• <code>/loss_diag SHOP_ID</code> — диагностика потерь"
         + backup_hint,
         reply_markup=admin_menu_for_message(message),
     )
@@ -22841,6 +22851,361 @@ async def admin_health(message: Message) -> None:
         + "\n".join(worker_lines),
         reply_markup=admin_menu_for_user(actor_id),
     )
+
+
+_ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
+
+
+def _admin_loss_diag_targets(
+    shop_id: int,
+    *,
+    owner_id: int | None = None,
+) -> list[dict[str, Any]]:
+    params: list[Any] = [int(shop_id), int(shop_id)]
+    owner_clause = ""
+    if owner_id is not None:
+        owner_clause = " AND u.telegram_id = ?"
+        params.append(int(owner_id))
+    with db.connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT u.telegram_id, u.username, u.first_name,
+                   COALESCE(s.title, '—') AS shop_title
+            FROM users AS u
+            LEFT JOIN shops AS s
+              ON s.telegram_id = u.telegram_id AND s.shop_id = ?
+            WHERE TRIM(COALESCE(u.uzum_token_encrypted, '')) <> ''
+              AND (s.shop_id IS NOT NULL OR u.default_shop_id = ?)
+            """
+            + owner_clause
+            + """
+            ORDER BY
+              CASE WHEN u.default_shop_id = ? THEN 0 ELSE 1 END,
+              u.updated_at DESC,
+              u.telegram_id
+            """,
+            (*params, int(shop_id)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _admin_loss_diag_owner_label(target: dict[str, Any]) -> str:
+    username = str(target.get("username") or "").strip().lstrip("@")
+    first_name = str(target.get("first_name") or "").strip()
+    parts = [f"@{username}"] if username else []
+    if first_name:
+        parts.append(first_name)
+    return " · ".join(parts) or "без имени"
+
+
+def _admin_loss_diag_retry_markup(
+    shop_id: int,
+    owner_id: int,
+) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Повторить диагностику",
+                    callback_data=f"admin_loss_diag:{int(shop_id)}:{int(owner_id)}",
+                )
+            ]
+        ]
+    )
+
+
+async def _admin_loss_diag_prompt(
+    message: Message,
+    state: FSMContext,
+    actor_id: int,
+) -> None:
+    await state.set_state(AdminLossDiagnosticStates.waiting_for_shop_id)
+    await answer_message(
+        message,
+        "🧪 <b>Диагностика потерь</b>\n\n"
+        "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
+        "Проверка выполняется от имени сохранённого подключения, "
+        "но клиенту ничего не отправляется.",
+        reply_markup=cancel_input_menu_for_user(actor_id),
+    )
+
+
+async def _run_admin_loss_diagnostic(
+    message: Any,
+    *,
+    actor_id: int,
+    shop_id: int,
+    requested_owner_id: int | None = None,
+) -> None:
+    targets = _admin_loss_diag_targets(
+        int(shop_id),
+        owner_id=requested_owner_id,
+    )
+    if not targets:
+        suffix = (
+            f" у пользователя <code>{int(requested_owner_id)}</code>"
+            if requested_owner_id is not None
+            else ""
+        )
+        await answer_message(
+            message,
+            f"❌ Магазин <code>{int(shop_id)}</code>{suffix} не найден "
+            "среди сохранённых API-подключений.",
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        return
+
+    if len(targets) > 1 and requested_owner_id is None:
+        choices = []
+        for target in targets[:20]:
+            target_owner_id = int(target["telegram_id"])
+            label = escape(_admin_loss_diag_owner_label(target))
+            choices.append(
+                f"• <code>{target_owner_id}</code> · {label}\n"
+                f"  <code>/loss_diag {int(shop_id)} {target_owner_id}</code>"
+            )
+        await answer_message(
+            message,
+            "⚠️ Этот Shop ID сохранён у нескольких пользователей. "
+            "Выберите нужное подключение:\n\n"
+            + "\n".join(choices),
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        return
+
+    target = targets[0]
+    owner_id = int(target["telegram_id"])
+    lock_key = (owner_id, int(shop_id))
+    lock = _ADMIN_LOSS_DIAG_LOCKS.setdefault(lock_key, asyncio.Lock())
+    if lock.locked():
+        await answer_message(
+            message,
+            "⏳ Диагностика этого магазина уже выполняется. "
+            "Дождитесь результата.",
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        return
+
+    async with lock:
+        await answer_message(
+            message,
+            f"⏳ Проверяю потери магазина <code>{int(shop_id)}</code> "
+            "по всем доступным источникам. Это может занять несколько минут.",
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        started = time.monotonic()
+        try:
+            client = get_uzum_for_user(owner_id)
+            if client is None:
+                raise RuntimeError("saved_api_token_missing")
+            rows, unavailable_filters = await asyncio.wait_for(
+                _load_all_time_loss_rows(
+                    client,
+                    int(shop_id),
+                    telegram_id=owner_id,
+                    force_refresh=True,
+                ),
+                timeout=300,
+            )
+            status = _loss_report_scan_status(
+                client,
+                int(shop_id),
+                telegram_id=owner_id,
+            )
+            lost_rows = [
+                row for row in rows if _loss_qty(row, "missing") > 0
+            ]
+            lost_units = sum(
+                _loss_qty(row, "missing") for row in lost_rows
+            )
+            elapsed = time.monotonic() - started
+            text = build_admin_loss_diagnostic_text(
+                shop_id=int(shop_id),
+                shop_title=str(target.get("shop_title") or "—"),
+                owner_id=owner_id,
+                owner_label=_admin_loss_diag_owner_label(target),
+                lost_skus=len(lost_rows),
+                lost_units=lost_units,
+                merged_rows=len(rows),
+                status=status,
+                unavailable_filters=unavailable_filters,
+                elapsed_seconds=elapsed,
+            )
+            access_control.audit(
+                actor_id=actor_id,
+                action="loss.diagnostic",
+                target_type="shop",
+                target_id=str(int(shop_id)),
+                details={
+                    "owner_id": owner_id,
+                    "lost_skus": len(lost_rows),
+                    "lost_units": lost_units,
+                    "history_authoritative": bool(
+                        status.get("history_authoritative")
+                    ),
+                    "history_error": str(status.get("history_error") or ""),
+                    "unavailable_filters": list(unavailable_filters),
+                },
+            )
+            logging.info(
+                "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
+                "lost_skus=%s lost_units=%s authoritative=%s",
+                actor_id,
+                owner_id,
+                shop_id,
+                len(lost_rows),
+                lost_units,
+                bool(status.get("history_authoritative")),
+            )
+            await answer_message(
+                message,
+                text,
+                reply_markup=_admin_loss_diag_retry_markup(
+                    int(shop_id),
+                    owner_id,
+                ),
+            )
+        except asyncio.TimeoutError:
+            logging.warning(
+                "Admin loss diagnostic timed out actor=%s owner=%s shop=%s",
+                actor_id,
+                owner_id,
+                shop_id,
+            )
+            await answer_message(
+                message,
+                "❌ Диагностика не завершилась за 5 минут. "
+                "Клиенту сообщения не отправлялись. Повторите проверку позже.",
+                reply_markup=_admin_loss_diag_retry_markup(
+                    int(shop_id),
+                    owner_id,
+                ),
+            )
+        except Exception as error:
+            logging.exception(
+                "Admin loss diagnostic failed actor=%s owner=%s shop=%s",
+                actor_id,
+                owner_id,
+                shop_id,
+            )
+            status_code = getattr(error, "status", None)
+            status_text = (
+                f" · HTTP {int(status_code)}"
+                if isinstance(status_code, int)
+                else ""
+            )
+            safe_error = escape(redact_sensitive(error, limit=180))
+            await answer_message(
+                message,
+                "❌ <b>Диагностика не выполнена</b>\n\n"
+                f"Ошибка: <code>{escape(type(error).__name__)}</code>"
+                f"{status_text}\n"
+                f"Детали: <code>{safe_error}</code>\n\n"
+                "Клиенту сообщения не отправлялись.",
+                reply_markup=_admin_loss_diag_retry_markup(
+                    int(shop_id),
+                    owner_id,
+                ),
+            )
+        finally:
+            _ADMIN_LOSS_DIAG_LOCKS.pop(lock_key, None)
+
+
+@dp.message(Command("loss_diag"))
+async def admin_loss_diag_command(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "health.view"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+
+    args = parse_args(message.text or "").split()
+    if not args:
+        await _admin_loss_diag_prompt(message, state, actor_id)
+        return
+    if (
+        len(args) > 2
+        or not args[0].isdigit()
+        or (len(args) == 2 and not args[1].isdigit())
+    ):
+        await answer_message(
+            message,
+            "Формат: <code>/loss_diag SHOP_ID</code> или "
+            "<code>/loss_diag SHOP_ID TELEGRAM_ID</code>.",
+            reply_markup=admin_menu_for_user(actor_id),
+        )
+        return
+
+    await state.clear()
+    await _run_admin_loss_diagnostic(
+        message,
+        actor_id=actor_id,
+        shop_id=int(args[0]),
+        requested_owner_id=int(args[1]) if len(args) == 2 else None,
+    )
+
+
+@dp.message(
+    F.text.in_({"🧪 Диагностика потерь", "🧪 Yo‘qotish diagnostikasi"})
+)
+async def admin_loss_diag_button(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "health.view"):
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    await _admin_loss_diag_prompt(message, state, actor_id)
+
+
+@dp.message(AdminLossDiagnosticStates.waiting_for_shop_id, F.text)
+async def admin_loss_diag_shop_input(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    actor_id = upsert_from_message(message)
+    if not has_admin_permission(actor_id, "health.view"):
+        await state.clear()
+        await answer_message(message, "⛔ Недостаточно прав.")
+        return
+    value = str(message.text or "").strip()
+    if not value.isdigit() or int(value) <= 0:
+        await answer_message(
+            message,
+            "Введите только Shop ID цифрами, например: <code>41000</code>.",
+            reply_markup=cancel_input_menu_for_user(actor_id),
+        )
+        return
+
+    await state.clear()
+    await _run_admin_loss_diagnostic(
+        message,
+        actor_id=actor_id,
+        shop_id=int(value),
+    )
+
+
+@dp.callback_query(F.data.startswith("admin_loss_diag:"))
+async def admin_loss_diag_retry(callback: CallbackQuery) -> None:
+    actor_id = int(callback.from_user.id) if callback.from_user else 0
+    if not has_admin_permission(actor_id, "health.view"):
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+    parts = str(callback.data or "").split(":")
+    if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        await callback.answer("Некорректная команда", show_alert=True)
+        return
+    await callback.answer("Запускаю диагностику")
+    if callback.message:
+        await _run_admin_loss_diagnostic(
+            callback.message,
+            actor_id=actor_id,
+            shop_id=int(parts[1]),
+            requested_owner_id=int(parts[2]),
+        )
 
 
 @dp.message(Command("product_metrics"))
