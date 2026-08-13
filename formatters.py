@@ -15,16 +15,6 @@ from app.stock_availability import (
 )
 
 STATUS_KEYS = ("status", "state", "productStatus", "skuStatus", "availability")
-FBO_LOSS_BALANCE_FIELDS = (
-    "quantityActive",
-    "quantityAdditional",
-    "quantityOnPhotoStudio",
-    "quantityArchived",
-    "quantitySold",
-    "quantityReturned",
-    "quantityDefected",
-    "quantityPending",
-)
 
 
 def extract_items(data: Any) -> list[Any]:
@@ -425,54 +415,19 @@ def first_number(obj: dict[str, Any], *keys: str) -> float | None:
 def derive_fbo_missing_quantity(
     sku: dict[str, Any],
 ) -> tuple[float | None, bool, float | None, float | None]:
-    """Return a conservative loss gap from a complete Uzum SKU stock balance.
+    """Return only Uzum's explicit missing counter.
 
-    A positive Uzum ``quantityMissing`` always wins.  When that deprecated
-    counter is absent or zero, a gap is promoted only if every documented FBO
-    counter is present, non-negative and integer-valued. ``quantityReturned``
-    is a subset of ``quantitySold`` (the API also exposes its percentage of
-    sold units), so the terminal sales state is ``sold - returned``. Returned
-    units can be present in an active/archived/defected stock state again;
-    keeping gross sales would count them twice. Incomplete or inconsistent
-    rows therefore fail closed instead of inventing a loss.
+    ``quantityCreated`` and the other product counters do not form a lifetime
+    inventory ledger.  Real shops can legitimately have sold/current totals
+    above ``quantityCreated``; deriving a loss from those fields produced large
+    false positives.  The compatibility tuple is retained for callers, but a
+    calculated value is never promoted to ``quantityMissing``.
     """
 
     official = first_number(sku, "quantityMissing")
-    if official is not None and official > 0:
-        return official, False, None, None
-
-    created = first_number(sku, "quantityCreated")
-    values = {
-        field: first_number(sku, field) for field in FBO_LOSS_BALANCE_FIELDS
-    }
-    if created is None or any(value is None for value in values.values()):
-        return official, False, None, None
-
-    numeric_values = {
-        field: float(value)
-        for field, value in values.items()
-        if value is not None
-    }
-    all_values = [float(created), *numeric_values.values()]
-    if any(value < 0 or not value.is_integer() for value in all_values):
-        return official, False, None, None
-
-    sold = numeric_values["quantitySold"]
-    returned = numeric_values["quantityReturned"]
-    if returned > sold:
-        return official, False, float(created), None
-    accounted = (sold - returned) + sum(
-        value
-        for field, value in numeric_values.items()
-        if field not in {"quantitySold", "quantityReturned"}
-    )
-    if accounted > float(created):
-        return official, False, float(created), accounted
-
-    gap = float(created) - accounted
-    if gap <= 0:
-        return official, False, float(created), accounted
-    return gap, True, float(created), accounted
+    if official is None or official < 0 or not float(official).is_integer():
+        official = None
+    return official, False, None, None
 
 
 def format_shop_line(shop: Any) -> str:
@@ -524,15 +479,9 @@ def flatten_sku_rows(
             if not isinstance(sku, dict):
                 continue
             raw_sku = dict(sku)
-            missing, missing_derived, balance_created, balance_accounted = (
+            missing, missing_derived, _balance_created, _balance_accounted = (
                 derive_fbo_missing_quantity(raw_sku)
             )
-            if missing_derived and missing is not None:
-                raw_sku["quantityMissing"] = int(missing)
-                raw_sku["_sellerProMissingDerived"] = True
-                raw_sku["_sellerProMissingSource"] = "calculated_fbo_balance"
-                raw_sku["_sellerProMissingCreated"] = int(balance_created or 0)
-                raw_sku["_sellerProMissingAccounted"] = int(balance_accounted or 0)
 
             sku_block_reason = sku.get("skuBlockReason")
             total = first_number(sku, "quantityAvailable", "quantityActive", "availableQuantity", "availableAmount", "quantity")
@@ -610,9 +559,7 @@ def flatten_sku_rows(
                 "returned": first_number(sku, "quantityReturned"),
                 "missing": missing,
                 "missing_derived": missing_derived,
-                "missing_source_hint": (
-                    "calculated_fbo_balance" if missing_derived else "quantityMissing"
-                ),
+                "missing_source_hint": "quantityMissing",
                 "defected": first_number(sku, "quantityDefected"),
                 "pending": first_number(sku, "quantityPending"),
                 "status": sku_status,
