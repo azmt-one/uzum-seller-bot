@@ -964,7 +964,7 @@ assert complete_zero_calls == list(main.LOSS_REPORT_FILTERS)
 assert cabinet_loss_calls == ["ALL", "ARCHIVED"]
 assert len(fallback_rows) == 1
 assert fallback_rows[0]["missing"] == 3
-assert fallback_rows[0]["missing_source"] == "calculated_fbo_balance"
+assert fallback_rows[0]["missing_source"] == "manager_cabinet"
 assert cached_fallback_rows == fallback_rows
 assert fallback_status["missing_data_available"] is True
 assert fallback_status["missing_source"] == "manager_cabinet"

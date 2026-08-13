@@ -653,8 +653,11 @@ def merge_loss_products(
                 scan_status["missing_field_present"] = True
             if missing_quantity_is_reportable(observation):
                 row["missing"] = observation.missing
+                source_hint = row.get("missing_source_hint")
                 row["missing_source"] = (
-                    row.get("missing_source_hint") or source
+                    "calculated_fbo_balance"
+                    if source_hint == "calculated_fbo_balance"
+                    else source
                 )
                 scan_status["missing_data_available"] = True
                 _record_missing_source(
