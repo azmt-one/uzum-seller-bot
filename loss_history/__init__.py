@@ -4,9 +4,11 @@ from __future__ import annotations
 
 The legacy implementation remains in ``loss_history.py``. R55 added
 documented SKU identity matching. R59 scopes stable IDs that no longer exist
-in the current catalogue and maps documented SKU characteristics. R63 replaces
-the disproved current-counter model with the documented movement ledger:
-accepted FBO invoices, finance order items, current FBO stock and returns.
+in the current catalogue and maps documented SKU characteristics. R63's
+finance-order inference is retained below only for offline investigation. R64
+quarantines it from production because the finance endpoint can return a
+partial sales history and therefore cannot be subtracted from all-time FBO
+acceptance safely.
 """
 
 import importlib.util
@@ -812,7 +814,7 @@ _legacy._catalog = _enhanced_catalog
 _legacy._resolve_alias = _enhanced_resolve_alias
 _legacy._invoice_items = _enhanced_invoice_items
 _legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r63
-_legacy.HISTORICAL_FBO_REPORT_ENABLED = True
+_legacy.HISTORICAL_FBO_REPORT_ENABLED = False
 
 for _name in dir(_legacy):
     if _name.startswith("__"):
@@ -828,12 +830,11 @@ HISTORY_INVOICE_PAGE_SIZE = _legacy.HISTORY_INVOICE_PAGE_SIZE
 clear_history_cache = _legacy.clear_history_cache
 load_historical_fbo_losses = _legacy.load_historical_fbo_losses
 merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
-merge_historical_fbo_report = _merge_historical_fbo_report_r63
+merge_historical_fbo_report = _legacy.merge_historical_fbo_report
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R63_LOADED: formula_version=6 "
-    "balance=accepted-(finance_net_fbo_sales+current_stock+returns) "
-    "per_sku_quarantine=True"
+    "LOSS_RECONCILIATION_R64_LOADED: production_history_inference=False "
+    "reason=finance_order_history_incomplete official_quantity_missing_only=True"
 )
 
 __all__ = [

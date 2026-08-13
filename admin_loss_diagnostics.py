@@ -5,7 +5,6 @@ import logging
 import math
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
-from contextlib import suppress
 from html import escape
 from io import BytesIO
 from typing import Any
@@ -31,11 +30,16 @@ class AdminLossDiagnosticStates(StatesGroup):
 
 
 _DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60
-_PROGRESS_INTERVAL_SECONDS = 30
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _ADMIN_LOSS_DIAG_TASKS: set[asyncio.Task[None]] = set()
 _REGISTERED_DISPATCHERS: set[int] = set()
 LOGGER = logging.getLogger("admin_loss_diagnostics")
+
+_TRUSTED_MISSING_SOURCES = {
+    "seller_openapi",
+    "manager_cabinet",
+    "mixed",
+}
 
 
 def _integer(value: Any) -> int:
@@ -94,22 +98,29 @@ def loss_diagnostic_verdict(
     truncated = bool(_items(status.get("truncated_filters")))
     source_incomplete = bool(unavailable_filters) or truncated
 
+    missing_source = str(status.get("missing_source") or "unavailable")
+    source_trusted = missing_source in _TRUSTED_MISSING_SOURCES
+
+    if int(lost_skus) > 0 and not source_trusted:
+        return (
+            "failure",
+            "Расчётные строки отклонены: точный реестр потерь недоступен",
+        )
+
     if int(lost_skus) > 0:
         if source_incomplete:
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
 
-    missing_source = str(status.get("missing_source") or "unavailable")
     direct_zero = missing_source in {
         "seller_openapi",
         "manager_cabinet",
         "mixed",
     }
-    history_zero = bool(status.get("history_zero_authoritative"))
     if (
         bool(status.get("missing_data_available"))
         and not source_incomplete
-        and (direct_zero or history_zero)
+        and direct_zero
     ):
         return "success", "Полная проверка завершена: потери не обнаружены"
 
@@ -185,28 +196,13 @@ def build_admin_loss_diagnostic_text(
         ),
         "",
         (
-            "• Полная FBO-сверка: принято по накладным − чистые продажи "
-            "по строкам заказов − текущий остаток − возвраты."
+            "• Исторический расчёт по <code>finance/orders</code> отключён: "
+            "источник не гарантирует полную историю продаж и создавал "
+            "ложные потери."
         ),
         (
-            f"• История загружена: {_yes_no(status.get('history_sources_loaded'))} · "
-            f"модель поддерживается: {_yes_no(status.get('history_model_supported'))} · "
-            f"формула: <b>v{_integer(status.get('history_formula_version'))}</b>."
-        ),
-        (
-            f"• Принято по FBO: <b>{_integer(status.get('history_accepted_skus'))}</b> SKU · "
-            f"полностью сверено: <b>{_integer(status.get('history_complete_skus'))}</b> · "
-            f"пропущено: <b>{_integer(status.get('history_skipped_skus'))}</b>."
-        ),
-        (
-            f"• Строк финансовых заказов FBO: "
-            f"<b>{_integer(status.get('history_finance_fbo_rows'))}</b> · "
-            f"исключено FBS/DBS: "
-            f"<b>{_integer(status.get('history_finance_fbs_excluded_rows'))}</b>."
-        ),
-        (
-            "• Неоднозначный старый SKU исключает только себя; "
-            "проверенные SKU остаются в результате."
+            "• Неподтверждённые расчётные разрывы не включаются ни в итог, "
+            "ни в Excel-список."
         ),
         "",
         "<b>Диагностика текущих счётчиков:</b>",
@@ -236,7 +232,7 @@ def build_admin_loss_diagnostic_text(
         "",
         "<b>Автономный снимок:</b>",
         (
-            f"• SKU в приложенном Excel: <b>{snapshot_rows}</b>. "
+            f"• SKU в приложенном Excel-аудите: <b>{snapshot_rows}</b>. "
             "Файл содержит идентификаторы, исходные счётчики и причины "
             "отбраковки формулы."
         ),
@@ -441,7 +437,7 @@ def build_admin_loss_diagnostic_workbook(
             bool(status.get("stock_balance_model_supported")),
         ),
         (
-            "Историческая модель поддерживается",
+            "Историческая модель допущена в результат",
             bool(status.get("history_model_supported")),
         ),
         ("Версия исторической формулы", status.get("history_formula_version") or 0),
@@ -451,8 +447,9 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "Лист «Потерянные SKU» содержит только строки с полной "
-                "поштучной сверкой; решение о компенсации принимает Uzum."
+                "Лист «Потерянные SKU» содержит только прямые значения "
+                "quantityMissing от Uzum. Расчёт по неполной истории "
+                "finance/orders исключён."
             ),
         ),
     ]
@@ -549,8 +546,8 @@ async def _send_snapshot(
     delivery: Any = answer_document(
         buffered_input_file(content, filename=filename),
         caption=(
-            "📎 Администраторский Excel: список потерянных SKU, поштучная "
-            "FBO-сверка и исходный снимок текущих счётчиков."
+            "📎 Администраторский Excel: подтверждённые Uzum потери и "
+            "исходный снимок текущих счётчиков."
         ),
     )
     await delivery
@@ -568,60 +565,11 @@ async def _prompt(
         message,
         "🧪 <b>Диагностика потерь</b>\n\n"
         "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
-        "Бот сверит накладные FBO, строки заказов, остатки и возвраты, "
-        "затем приложит Excel со списком потерянных SKU и исходными "
-        "счётчиками. Клиенту ничего не отправляется.",
+        "Бот проверит подтверждённое поле потерь Uzum и приложит Excel "
+        "с исходными счётчиками. Неполная история finance/orders не "
+        "используется. Клиенту ничего не отправляется.",
         reply_markup=runtime["cancel_input_menu_for_user"](actor_id),
     )
-
-
-async def _progress(
-    runtime: Mapping[str, Any],
-    message: Any,
-    *,
-    actor_id: int,
-    owner_id: int,
-    shop_id: int,
-    started: float,
-) -> None:
-    while True:
-        await asyncio.sleep(_PROGRESS_INTERVAL_SECONDS)
-        elapsed_seconds = max(0.0, time.monotonic() - started)
-        elapsed_label = (
-            f"{int(elapsed_seconds)} сек."
-            if elapsed_seconds < 60
-            else f"{max(1, int(elapsed_seconds // 60))} мин."
-        )
-        LOGGER.info(
-            "Admin loss diagnostic in progress actor=%s owner=%s shop=%s "
-            "elapsed_seconds=%.1f stage=full_fbo_reconciliation",
-            actor_id,
-            owner_id,
-            shop_id,
-            elapsed_seconds,
-        )
-        try:
-            await runtime["answer_message"](
-                message,
-                f"⏳ Диагностика магазина <code>{int(shop_id)}</code> "
-                f"продолжается уже <b>{elapsed_label}</b>\n"
-                "Сейчас загружаются накладные, строки заказов, остатки и "
-                "возвраты FBO. Результат и Excel-список придут сюда "
-                "автоматически.\n\n"
-                "Клиенту сообщения не отправляются.",
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            LOGGER.warning(
-                "Admin loss diagnostic progress notice failed "
-                "actor=%s owner=%s shop=%s",
-                actor_id,
-                owner_id,
-                shop_id,
-                exc_info=True,
-            )
-            return
 
 
 def _finish_scheduled(task: asyncio.Task[None]) -> None:
@@ -717,23 +665,11 @@ async def _run(
             message,
             f"⏳ Проверка магазина <code>{int(shop_id)}</code> запущена "
             "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
-            "Первая полная проверка большого магазина может занять несколько "
-            "минут; предельное время — 12 минут. Итог и Excel-список "
-            "появятся здесь автоматически.",
+            "Итог и Excel-список появятся здесь автоматически. Повторных "
+            "уведомлений во время проверки не будет.",
             reply_markup=admin_menu(actor_id),
         )
         started = time.monotonic()
-        progress_task = asyncio.create_task(
-            _progress(
-                runtime,
-                message,
-                actor_id=actor_id,
-                owner_id=owner_id,
-                shop_id=int(shop_id),
-                started=started,
-            ),
-            name=f"admin-loss-progress-{actor_id}-{owner_id}-{int(shop_id)}",
-        )
         try:
             client = runtime["get_uzum_for_user"](owner_id)
             if client is None:
@@ -753,7 +689,31 @@ async def _run(
                 telegram_id=owner_id,
             )
             quantity = runtime["_loss_qty"]
-            lost_rows = [row for row in rows if quantity(row, "missing") > 0]
+            reported_loss_rows = [
+                row for row in rows if quantity(row, "missing") > 0
+            ]
+            lost_rows = [
+                row
+                for row in reported_loss_rows
+                if str(
+                    row.get("missing_source")
+                    or row.get("data_source")
+                    or ""
+                )
+                in _TRUSTED_MISSING_SOURCES
+            ]
+            rejected_loss_rows = len(reported_loss_rows) - len(lost_rows)
+            if rejected_loss_rows:
+                status["admin_rejected_untrusted_loss_rows"] = rejected_loss_rows
+                LOGGER.warning(
+                    "Admin loss diagnostic rejected untrusted rows "
+                    "actor=%s owner=%s shop=%s rows=%s source=%s",
+                    actor_id,
+                    owner_id,
+                    shop_id,
+                    rejected_loss_rows,
+                    str(status.get("missing_source") or "unavailable"),
+                )
             lost_units = sum(quantity(row, "missing") for row in lost_rows)
             elapsed = time.monotonic() - started
             text = build_admin_loss_diagnostic_text(
@@ -871,9 +831,6 @@ async def _run(
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
         finally:
-            progress_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await progress_task
             _ADMIN_LOSS_DIAG_LOCKS.pop(lock_key, None)
 
 
@@ -890,8 +847,8 @@ def register_admin_loss_diagnostics(
         return
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R63_LOADED: official quantityMissing + "
-        "finance-order FBO ledger + admin loss workbook"
+        "LOSS_DIAGNOSTICS_R64_LOADED: official quantityMissing only + "
+        "finance-order inference quarantined + no progress spam"
     )
 
     @dispatcher.message(Command("loss_diag"))
