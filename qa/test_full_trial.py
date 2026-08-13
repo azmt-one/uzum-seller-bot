@@ -365,7 +365,7 @@ class FullTrialSourceTests(unittest.TestCase):
         self.assertNotIn("Открыты 3 базовые функции", MAIN_SOURCE)
         self.assertNotIn("Остальные возможности открываются", MAIN_SOURCE)
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r53-historical-fbo-contracts"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.14-r65-documented-fbo-loss-ledger"',
             MAIN_SOURCE,
         )
 
