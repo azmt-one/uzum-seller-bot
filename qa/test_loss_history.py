@@ -404,6 +404,25 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invoices", result.status["history_error"])
         self.assertEqual(client.detail_calls, 0)
 
+    async def test_loader_logs_each_history_source_stage(self) -> None:
+        client = self.Client()
+        with self.assertLogs(level="INFO") as captured:
+            await load_historical_fbo_losses(client, 41000, [product()])
+
+        output = "\n".join(captured.output)
+        self.assertIn(
+            "Historical source scan started source=invoices",
+            output,
+        )
+        self.assertIn(
+            "Historical source scan completed source=invoices",
+            output,
+        )
+        self.assertIn(
+            "Historical source scan completed source=finance",
+            output,
+        )
+
     async def test_loader_fails_closed_on_api_error(self) -> None:
         client = self.Client(fail=True)
         result = await load_historical_fbo_losses(client, 41000, [product()])

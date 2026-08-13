@@ -95,6 +95,20 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             module_source,
         )
 
+    def test_long_scan_runs_in_background_with_progress_and_extended_deadline(
+        self,
+    ) -> None:
+        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
+        self.assertIn("asyncio.create_task", module_source)
+        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 30 * 60", module_source)
+        self.assertIn("_PROGRESS_INTERVAL_SECONDS = 2 * 60", module_source)
+        self.assertIn("stage=full_fbo_history", module_source)
+        self.assertNotIn("timeout=300", module_source)
+
 
 if __name__ == "__main__":
     unittest.main()
