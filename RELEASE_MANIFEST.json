@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.14-r65-documented-fbo-loss-ledger",
   "built_at": "2026-08-14T02:57:32+05:00",
-  "source_revision": "tree-sha256:34694e0afaf46e991982409a55dff1ab8004695660fbec8e37c91acc8a5d3807",
+  "source_revision": "tree-sha256:0e91422d555aa9d01a8773460ca5d659188730ac8f5c870a625214499c655045",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
