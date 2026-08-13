@@ -108,7 +108,7 @@ class R54FboBalancePriorityTests(unittest.TestCase):
         self.assertEqual(merged["77"]["missing"], 3)
         self.assertTrue(status["missing_data_available"])
         self.assertTrue(status["missing_field_present"])
-        self.assertEqual(status["missing_source"], "seller_openapi")
+        self.assertEqual(status["missing_source"], "calculated_fbo_balance")
 
 
 if __name__ == "__main__":

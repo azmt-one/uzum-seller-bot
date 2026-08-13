@@ -54,7 +54,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             shop_id=41000,
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 3)
+        self.assertEqual(result.status["history_formula_version"], 4)
         self.assertEqual(result.status["history_missing_invoice_skus"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)
@@ -170,7 +170,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 3)
+        self.assertEqual(result.status["history_formula_version"], 4)
         self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)

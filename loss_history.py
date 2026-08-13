@@ -1146,7 +1146,11 @@ def reconcile_historical_fbo(
                 finance_prices[key] = (timestamp, price)
 
     inputs_complete = bool(movement_complete and catalog_complete)
-    mapping_complete = outbound_unmatched == 0 and invalid_movements == 0
+    mapping_complete = (
+        outbound_unmatched == 0
+        and invalid_movements == 0
+        and not invoice_unmatched
+    )
     authoritative = inputs_complete and mapping_complete
     if not movement_complete:
         error = str((status_seed or {}).get("history_error") or "movement_incomplete")
@@ -1156,6 +1160,8 @@ def reconcile_historical_fbo(
         error = "invalid_movement_quantity"
     elif outbound_unmatched:
         error = "outbound_sku_mapping_incomplete"
+    elif invoice_unmatched:
+        error = "invoice_sku_mapping_incomplete"
     else:
         error = ""
 
@@ -1171,8 +1177,9 @@ def reconcile_historical_fbo(
             continue
         counters = item.get("counters") or {}
         sold = int(counters.get("sold") or 0)
+        returned = int(counters.get("returned") or 0)
         sku_fbs = int(fbs_sold.get(key) or 0)
-        if sku_fbs > sold:
+        if returned > sold or sku_fbs > sold:
             inconsistent_skus += 1
             continue
         fbo_sold = sold - sku_fbs
@@ -1182,7 +1189,6 @@ def reconcile_historical_fbo(
                 "active",
                 "photo_studio",
                 "archived",
-                "returned",
                 "defected",
                 "additional",
                 "pending",

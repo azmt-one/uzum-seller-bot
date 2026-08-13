@@ -97,7 +97,7 @@ def _numeric_field(
 
 
 def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservation:
-    """Calculate an informational residual without making it reportable."""
+    """Calculate the FBO residual while counting buyer returns only once."""
 
     if not isinstance(source, Mapping):
         return FboStockBalanceObservation(
@@ -126,8 +126,12 @@ def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservat
             unavailable_fields=tuple(unavailable),
         )
     created = counters["created"]
-    accounted = sum(value for name, value in counters.items() if name != "created")
-    if accounted > created:
+    accounted = sum(
+        value
+        for name, value in counters.items()
+        if name not in {"created", "returned"}
+    )
+    if counters["returned"] > counters["sold"] or accounted > created:
         return FboStockBalanceObservation(
             missing=None,
             complete=True,
@@ -649,9 +653,14 @@ def merge_loss_products(
                 scan_status["missing_field_present"] = True
             if missing_quantity_is_reportable(observation):
                 row["missing"] = observation.missing
-                row["missing_source"] = source
+                row["missing_source"] = (
+                    row.get("missing_source_hint") or source
+                )
                 scan_status["missing_data_available"] = True
-                _record_missing_source(scan_status, source)
+                _record_missing_source(
+                    scan_status,
+                    str(row["missing_source"]),
+                )
             else:
                 row["missing"] = 0
             if observation.defected is not None:
@@ -689,7 +698,7 @@ def merge_loss_products(
                 scan_status["quantity_conflicts"] += 1
             if row["missing"] > previous_missing:
                 current["missing"] = row["missing"]
-                current["missing_source"] = source
+                current["missing_source"] = row.get("missing_source") or source
                 current["data_source"] = source
             if row["defected"] > previous_defected:
                 current["defected"] = row["defected"]
@@ -780,6 +789,7 @@ def empty_loss_report_text(
     manager_required = bool(status.get("cabinet_access_required"))
     history_attempted = bool(status.get("history_attempted"))
     history_authoritative = bool(status.get("history_authoritative"))
+    history_current_skus = int(status.get("history_current_skus") or 0)
     history_complete_skus = int(status.get("history_complete_skus") or 0)
     balance_candidates = int(status.get("stock_balance_candidate_rows") or 0)
     balance_candidate_units = int(
@@ -790,21 +800,46 @@ def empty_loss_report_text(
     balance_inconsistent = int(
         status.get("stock_balance_inconsistent_rows") or 0
     )
+    balance_conflicts = int(
+        status.get("stock_balance_duplicate_conflicts") or 0
+    )
+    balance_is_full = bool(
+        balance_rows > 0
+        and balance_complete == balance_rows
+        and balance_inconsistent == 0
+        and balance_conflicts == 0
+        and not unavailable_filters
+        and not status.get("truncated_filters")
+    )
+    history_is_full = bool(
+        history_authoritative
+        and history_current_skus > 0
+        and history_complete_skus >= history_current_skus
+    )
 
-    if loss and history_authoritative:
+    if loss and (balance_is_full or history_is_full):
         title = (
             "✅ <b>Yo‘qolgan tovarlar topilmadi</b>"
             if uz
             else "✅ <b>Потерянных товаров не найдено</b>"
         )
-        detail = (
-            f"To‘liq FBO tarixi bo‘yicha {history_complete_skus} ta SKU "
-            "solishtirildi. Bot do‘konni avtomatik tekshirishda davom etadi."
-            if uz
-            else f"Полная FBO-сверка завершена: проверено SKU — "
-            f"{history_complete_skus}. Бот продолжит проверять магазин "
-            "автоматически."
-        )
+        if balance_is_full:
+            detail = (
+                f"Tekshirildi: {balance_complete} ta SKU. Bot do‘konni "
+                "avtomatik tekshirishda davom etadi."
+                if uz
+                else f"Проверено SKU: {balance_complete}. Бот продолжит "
+                "проверять магазин автоматически."
+            )
+        else:
+            detail = (
+                f"To‘liq FBO tarixi bo‘yicha {history_complete_skus} ta SKU "
+                "solishtirildi. Bot do‘konni avtomatik tekshirishda davom etadi."
+                if uz
+                else f"Полная FBO-сверка завершена: проверено SKU — "
+                f"{history_complete_skus}. Бот продолжит проверять магазин "
+                "автоматически."
+            )
     elif not available and loss:
         if balance_candidates > 0 and balance_candidate_units > 0:
             title = (
@@ -824,12 +859,6 @@ def empty_loss_report_text(
                 "отчёт для проверки."
             )
         elif balance_complete > 0:
-            balance_is_full = (
-                balance_complete == balance_rows
-                and balance_inconsistent == 0
-                and not unavailable_filters
-                and not status.get("truncated_filters")
-            )
             if balance_is_full:
                 title = (
                     "✅ <b>Yo‘qolgan tovarlar topilmadi</b>"

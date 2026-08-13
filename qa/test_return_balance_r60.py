@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import unittest
+
+from formatters import derive_fbo_missing_quantity
+from loss_history import reconcile_historical_fbo
+from loss_monitoring import (
+    finalize_loss_scan,
+    infer_fbo_missing_from_stock_balance,
+    merge_loss_products,
+    new_loss_scan_status,
+)
+
+
+def _sku(**overrides: int) -> dict[str, int | str]:
+    source: dict[str, int | str] = {
+        "skuId": 77,
+        "barcode": "1000000000077",
+        "skuTitle": "Widget / Blue",
+        "quantityCreated": 10,
+        "quantityActive": 5,
+        "quantityAdditional": 0,
+        "quantityOnPhotoStudio": 0,
+        "quantityArchived": 0,
+        "quantitySold": 2,
+        "quantityReturned": 2,
+        "quantityDefected": 0,
+        "quantityPending": 0,
+        "quantityMissing": 0,
+    }
+    source.update(overrides)
+    return source
+
+
+def _product(**overrides: int) -> dict[str, object]:
+    return {
+        "productId": 7,
+        "title": "Widget",
+        "skuList": [_sku(**overrides)],
+    }
+
+
+class ReturnedQuantityBalanceTests(unittest.TestCase):
+    def test_returned_breakdown_is_not_added_twice(self) -> None:
+        missing, derived, created, accounted = derive_fbo_missing_quantity(
+            _sku()
+        )
+
+        self.assertEqual(missing, 3)
+        self.assertTrue(derived)
+        self.assertEqual(created, 10)
+        self.assertEqual(accounted, 7)
+
+    def test_returned_cannot_exceed_sold(self) -> None:
+        missing, derived, created, accounted = derive_fbo_missing_quantity(
+            _sku(quantityReturned=3)
+        )
+
+        self.assertEqual(missing, 0)
+        self.assertFalse(derived)
+        self.assertEqual(created, 10)
+        self.assertEqual(accounted, 7)
+
+    def test_monitoring_uses_the_same_non_overlapping_balance(self) -> None:
+        observation = infer_fbo_missing_from_stock_balance(_sku())
+
+        self.assertTrue(observation.complete)
+        self.assertTrue(observation.consistent)
+        self.assertEqual(observation.created, 10)
+        self.assertEqual(observation.accounted, 7)
+        self.assertEqual(observation.missing, 3)
+
+    def test_history_does_not_add_current_returned_counter_twice(self) -> None:
+        result = reconcile_historical_fbo(
+            [_product()],
+            [
+                {
+                    "skuForInvoiceDtoList": [
+                        {
+                            "skuId": 77,
+                            "skuTitle": "Widget / Blue",
+                            "quantityAccepted": 10,
+                        }
+                    ]
+                }
+            ],
+            [],
+            shop_id=41000,
+        )
+
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_formula_version"], 4)
+        self.assertEqual(result.rows[0]["missing"], 3)
+
+    def test_unmatched_accepted_invoice_blocks_authoritative_zero(self) -> None:
+        result = reconcile_historical_fbo(
+            [_product()],
+            [
+                {
+                    "skuForInvoiceDtoList": [
+                        {
+                            "skuId": 999,
+                            "skuTitle": "Removed SKU",
+                            "quantityAccepted": 4,
+                        }
+                    ]
+                }
+            ],
+            [],
+            shop_id=41000,
+        )
+
+        self.assertFalse(result.status["history_authoritative"])
+        self.assertEqual(
+            result.status["history_error"],
+            "invoice_sku_mapping_incomplete",
+        )
+        self.assertEqual(result.status["history_missing_invoice_skus"], 1)
+        self.assertEqual(result.rows, [])
+
+    def test_shop_41000_shape_recovers_94_skus_and_213_units(self) -> None:
+        products: list[dict[str, object]] = []
+        expected_units = [25, 4, *([2] * 92)]
+        for index in range(409):
+            gap = expected_units[index] if index < len(expected_units) else 0
+            returned = 30 if index < 318 else 0
+            sold = 30 if index < 318 else 1
+            created = sold + gap
+            products.append(
+                {
+                    "productId": index + 1,
+                    "title": f"Product {index + 1}",
+                    "skuList": [
+                        _sku(
+                            skuId=index + 1,
+                            quantityCreated=created,
+                            quantityActive=0,
+                            quantitySold=sold,
+                            quantityReturned=returned,
+                        )
+                    ],
+                }
+            )
+
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+        merge_loss_products(
+            products,
+            "ALL",
+            source="seller_openapi",
+            language="ru",
+            merged=merged,
+            scan_status=status,
+            row_key=lambda row: str(row.get("sku_id") or ""),
+            quantity=lambda row, field: max(0, int(row.get(field) or 0)),
+        )
+        rows = list(merged.values())
+        finalize_loss_scan(
+            rows,
+            scan_status=status,
+            shop_id=41000,
+            filters=["ALL"],
+            unavailable_filters=[],
+            force_refresh=False,
+            quantity=lambda row, field: max(0, int(row.get(field) or 0)),
+        )
+
+        self.assertEqual(len(rows), 94)
+        self.assertEqual(sum(int(row["missing"]) for row in rows), 213)
+        self.assertEqual(status["stock_balance_rows_scanned"], 409)
+        self.assertEqual(status["stock_balance_complete_rows"], 409)
+        self.assertEqual(status["stock_balance_inconsistent_rows"], 0)
+        self.assertEqual(status["missing_source"], "calculated_fbo_balance")
+
+
+if __name__ == "__main__":
+    unittest.main()

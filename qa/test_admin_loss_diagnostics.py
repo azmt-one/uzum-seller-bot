@@ -27,6 +27,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             "history_finance_orders": 2014,
             "history_current_skus": 409,
             "history_complete_skus": 409,
+            "history_missing_invoice_skus": 0,
             "history_candidate_rows": 94,
             "history_candidate_units": 213,
             "history_diagnostic_rows": 94,
@@ -57,6 +58,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("Потерянных единиц: <b>213</b>", text)
         self.assertIn("Источники истории загружены ✅ да", text)
         self.assertIn("Текущий каталог: SKU <b>409</b>", text)
+        self.assertIn("накладных без сопоставления: <b>0</b>", text)
         self.assertIn("накладных <b>1144</b>", text)
         self.assertIn("старых SKU пропущено <b>43</b>", text)
         self.assertIn("Баланс FBO: строк <b>409</b>", text)
@@ -68,6 +70,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             status={
                 "history_authoritative": True,
                 "history_error": None,
+                "history_current_skus": 409,
+                "history_complete_skus": 409,
                 "truncated_filters": [],
             },
             unavailable_filters=[],
@@ -105,6 +109,27 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertEqual(verdict[0], "failure")
         self.assertIn("недостоверен", verdict[1])
+
+    def test_partial_history_and_inconsistent_balance_cannot_claim_full_zero(
+        self,
+    ) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status={
+                "history_authoritative": True,
+                "history_error": None,
+                "history_current_skus": 409,
+                "history_complete_skus": 8,
+                "stock_balance_rows_scanned": 409,
+                "stock_balance_complete_rows": 409,
+                "stock_balance_inconsistent_rows": 318,
+                "stock_balance_duplicate_conflicts": 0,
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("не все SKU", verdict[1])
 
     def test_main_registers_admin_command_button_state_and_retry(self) -> None:
         main_source = (ROOT / "main.py").read_text(encoding="utf-8")
