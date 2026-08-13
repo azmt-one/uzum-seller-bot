@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.12-premium-r53-historical-fbo-contracts"
+    == "2026.08.14-r65-documented-fbo-loss-ledger"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
