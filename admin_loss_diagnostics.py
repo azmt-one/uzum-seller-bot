@@ -7,7 +7,7 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from html import escape
 from typing import Any
 
-from aiogram import F, Dispatcher
+from aiogram import Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -25,6 +25,7 @@ class AdminLossDiagnosticStates(StatesGroup):
 
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _REGISTERED_DISPATCHERS: set[int] = set()
+LOGGER = logging.getLogger("admin_loss_diagnostics")
 
 
 def _integer(value: Any) -> int:
@@ -116,10 +117,14 @@ def build_admin_loss_diagnostic_text(
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
         "",
-        f"🏪 Магазин: <b>{escape(str(shop_title or '—'))}</b> "
-        f"(<code>{int(shop_id)}</code>)",
-        f"👤 Подключение: <code>{int(owner_id)}</code> · "
-        f"{escape(str(owner_label or '—'))}",
+        (
+            f"🏪 Магазин: <b>{escape(str(shop_title or '—'))}</b> "
+            f"(<code>{int(shop_id)}</code>)"
+        ),
+        (
+            f"👤 Подключение: <code>{int(owner_id)}</code> · "
+            f"{escape(str(owner_label or '—'))}"
+        ),
         f"⏱ Время проверки: <b>{max(0.0, float(elapsed_seconds)):.1f} сек.</b>",
         "",
         f"{verdict_icon} <b>{escape(verdict)}</b>",
@@ -128,20 +133,34 @@ def build_admin_loss_diagnostic_text(
         f"• Строк после объединения: <b>{_integer(merged_rows)}</b>",
         "",
         "<b>Источники и полнота:</b>",
-        f"• quantityMissing: <b>{missing_source}</b> · "
-        f"доступен {_yes_no(status.get('missing_data_available'))}",
-        f"• История FBO: доступна {_yes_no(status.get('history_available'))} · "
-        f"полная {_yes_no(status.get('history_authoritative'))}",
-        f"• SKU в истории: <b>{_integer(status.get('history_skus'))}</b> · "
-        f"кандидатов <b>{_integer(status.get('history_candidates'))}</b> · "
-        f"единиц <b>{_integer(status.get('history_candidate_units'))}</b>",
-        f"• Несопоставленных списаний: "
-        f"<b>{_integer(status.get('history_unmatched_outbound'))}</b>",
-        f"• Баланс FBO: строк <b>{_integer(status.get('stock_balance_rows'))}</b> · "
-        f"полных <b>{_integer(status.get('stock_balance_complete_rows'))}</b> · "
-        f"расхождений <b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>",
-        f"• Менеджерский режим: "
-        f"{_yes_no(status.get('manager_connection_enabled'))}",
+        (
+            f"• quantityMissing: <b>{missing_source}</b> · "
+            f"доступен {_yes_no(status.get('missing_data_available'))}"
+        ),
+        (
+            f"• История FBO: доступна {_yes_no(status.get('history_available'))} · "
+            f"полная {_yes_no(status.get('history_authoritative'))}"
+        ),
+        (
+            f"• SKU в истории: <b>{_integer(status.get('history_skus'))}</b> · "
+            f"кандидатов <b>{_integer(status.get('history_candidates'))}</b> · "
+            f"единиц <b>{_integer(status.get('history_candidate_units'))}</b>"
+        ),
+        (
+            "• Несопоставленных списаний: "
+            f"<b>{_integer(status.get('history_unmatched_outbound'))}</b>"
+        ),
+        (
+            "• Баланс FBO: строк "
+            f"<b>{_integer(status.get('stock_balance_rows'))}</b> · "
+            f"полных <b>{_integer(status.get('stock_balance_complete_rows'))}</b> · "
+            "расхождений "
+            f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>"
+        ),
+        (
+            "• Менеджерский режим: "
+            f"{_yes_no(status.get('manager_connection_enabled'))}"
+        ),
         "",
         f"Ошибка истории: <code>{history_error}</code>",
         f"Ошибка кабинета: <code>{cabinet_error}</code>",
@@ -351,7 +370,7 @@ async def _run(
                     "unavailable_filters": list(unavailable_filters),
                 },
             )
-            logging.info(
+            LOGGER.info(
                 "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
                 "lost_skus=%s lost_units=%s authoritative=%s",
                 actor_id,
@@ -367,7 +386,7 @@ async def _run(
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
         except asyncio.TimeoutError:
-            logging.warning(
+            LOGGER.warning(
                 "Admin loss diagnostic timed out actor=%s owner=%s shop=%s",
                 actor_id,
                 owner_id,
@@ -380,7 +399,7 @@ async def _run(
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
         except Exception as error:
-            logging.exception(
+            LOGGER.exception(
                 "Admin loss diagnostic failed actor=%s owner=%s shop=%s",
                 actor_id,
                 owner_id,
