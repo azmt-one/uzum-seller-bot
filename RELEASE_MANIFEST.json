@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r53-historical-fbo-contracts",
-  "built_at": "2026-08-12T21:46:00+05:00",
-  "source_revision": "tree-sha256:684883de2a8bc615ae0727fc76576803a2c79b947941be5ba75b1c5a6f9b5d26",
+  "built_at": "2026-08-13T14:24:17+05:00",
+  "source_revision": "tree-sha256:ecd9783161f437f6c456be388678372f2f62eabb5e5bc89fe9c0afb74fa2d489",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 240,
+    "unit_regression_integration_tests": 246,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
@@ -42,7 +42,8 @@
     "bounded_finance_pagination": "passed",
     "historical_source_diagnostics": "passed",
     "seller_history_shop_scope": "passed",
-    "invoice_detail_hydration": "passed"
+    "invoice_detail_hydration": "passed",
+    "loss_debug_fail_closed": "passed"
   },
   "safety_defaults": {
     "fbo_live_booking": false,
