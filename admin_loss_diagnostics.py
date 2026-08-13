@@ -58,6 +58,17 @@ def _items(value: Any) -> list[str]:
     return []
 
 
+def _counts(value: Any) -> str:
+    if not isinstance(value, Mapping) or not value:
+        return "none"
+    parts = []
+    for key, count in sorted(value.items(), key=lambda item: str(item[0])):
+        normalized = _integer(count)
+        if normalized > 0:
+            parts.append(f"{key}={normalized}")
+    return ", ".join(parts) or "none"
+
+
 def _error_present(value: Any) -> bool:
     return str(value or "").strip().lower() not in {"", "none", "null"}
 
@@ -86,13 +97,22 @@ def loss_diagnostic_verdict(
         and balance_inconsistent == 0
         and balance_conflicts == 0
     )
-    history_current = _integer(status.get("history_current_skus"))
+    history_accepted = _integer(
+        status.get("history_accepted_skus")
+        or status.get("history_current_skus")
+    )
     history_complete = _integer(status.get("history_complete_skus"))
+    history_scope_complete = bool(
+        status.get("history_scope_complete")
+        if "history_scope_complete" in status
+        else history_accepted > 0 and history_complete >= history_accepted
+    )
     history_full = bool(
         status.get("history_authoritative")
+        and history_scope_complete
         and not _error_present(status.get("history_error"))
-        and history_current > 0
-        and history_complete >= history_current
+        and history_accepted > 0
+        and history_complete >= history_accepted
     )
 
     if int(lost_skus) > 0:
@@ -148,6 +168,9 @@ def build_admin_loss_diagnostic_text(
     cabinet_error = _safe_text(status.get("cabinet_fallback_error"))
     missing_source = _safe_text(status.get("missing_source") or "unavailable")
     unmatched_samples = _items(status.get("history_unmatched_samples"))
+    invoice_unmatched_samples = _items(
+        status.get("history_invoice_unmatched_samples")
+    )
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -169,6 +192,10 @@ def build_admin_loss_diagnostic_text(
         "",
         "<b>Источники и полнота:</b>",
         (
+            "• Формула баланса: <code>created − (sold − returned + stock)</code> "
+            f"· версия <b>{_integer(status.get('stock_balance_formula_version'))}</b>"
+        ),
+        (
             f"• quantityMissing: <b>{missing_source}</b> · "
             f"доступен {_yes_no(status.get('missing_data_available'))}"
         ),
@@ -187,12 +214,16 @@ def build_admin_loss_diagnostic_text(
         (
             "• Текущий каталог: SKU "
             f"<b>{_integer(status.get('history_current_skus'))}</b> · "
-            "полностью сверено "
-            f"<b>{_integer(status.get('history_complete_skus'))}</b>"
+            "принято по FBO <b>"
+            f"{_integer(status.get('history_accepted_skus'))}</b> · "
+            "полностью сверено <b>"
+            f"{_integer(status.get('history_complete_skus'))}</b>"
         ),
         (
             "• SKU из принятых накладных без сопоставления: "
-            f"<b>{_integer(status.get('history_missing_invoice_skus'))}</b>"
+            f"<b>{_integer(status.get('history_missing_invoice_skus'))}</b> · "
+            "старых удалённых SKU <b>"
+            f"{_integer(status.get('history_orphan_invoice_skus'))}</b>"
         ),
         (
             "• Подтверждённые кандидаты: "
@@ -218,6 +249,14 @@ def build_admin_loss_diagnostic_text(
             f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>"
         ),
         (
+            "• Причины баланса: <code>"
+            + _safe_text(
+                _counts(status.get("stock_balance_reason_counts")),
+                limit=500,
+            )
+            + "</code>"
+        ),
+        (
             "• Кандидаты по балансу FBO: "
             f"<b>{_integer(status.get('stock_balance_candidate_rows'))}</b> SKU · "
             f"<b>{_integer(status.get('stock_balance_candidate_units'))}</b> ед."
@@ -228,6 +267,20 @@ def build_admin_loss_diagnostic_text(
         ),
         "",
         f"Ошибка истории: <code>{history_error}</code>",
+        "Причины исторической сверки: <code>"
+        + _safe_text(
+            _counts(status.get("history_balance_reason_counts")),
+            limit=500,
+        )
+        + "</code>",
+        "Примеры накладных без сопоставления: <code>"
+        + _safe_text(
+            "; ".join(invoice_unmatched_samples)
+            if invoice_unmatched_samples
+            else "none",
+            limit=500,
+        )
+        + "</code>",
         "Примеры несопоставленных: <code>"
         + _safe_text(
             "; ".join(unmatched_samples) if unmatched_samples else "none",
@@ -532,13 +585,24 @@ async def _run(
             )
             LOGGER.info(
                 "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
-                "lost_skus=%s lost_units=%s authoritative=%s",
+                "lost_skus=%s lost_units=%s authoritative=%s "
+                "balance_formula_version=%s balance_reasons=%s "
+                "history_accepted=%s history_complete=%s history_inconsistent=%s "
+                "invoice_unmatched=%s invoice_orphans=%s history_error=%s",
                 actor_id,
                 owner_id,
                 shop_id,
                 len(lost_rows),
                 lost_units,
                 bool(status.get("history_authoritative")),
+                _integer(status.get("stock_balance_formula_version")),
+                _counts(status.get("stock_balance_reason_counts")),
+                _integer(status.get("history_accepted_skus")),
+                _integer(status.get("history_complete_skus")),
+                _integer(status.get("history_inconsistent_skus")),
+                _integer(status.get("history_missing_invoice_skus")),
+                _integer(status.get("history_orphan_invoice_skus")),
+                str(status.get("history_error") or "none"),
             )
             await answer_message(
                 message,

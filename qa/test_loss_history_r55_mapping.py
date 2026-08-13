@@ -54,7 +54,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             shop_id=41000,
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 4)
+        self.assertEqual(result.status["history_formula_version"], 5)
         self.assertEqual(result.status["history_missing_invoice_skus"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)
@@ -118,6 +118,31 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["missing"], 3)
 
+    def test_removed_stable_sku_is_not_reattached_by_reused_title(self) -> None:
+        result = reconcile_historical_fbo(
+            [_product(700, 77)],
+            [
+                _invoice(77),
+                {
+                    "skuForInvoiceDtoList": [
+                        {
+                            "id": 999,
+                            "skuTitle": "Universal / L",
+                            "quantityAccepted": 4,
+                        }
+                    ]
+                },
+            ],
+            [],
+            shop_id=41000,
+        )
+
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_accepted_skus"], 1)
+        self.assertEqual(result.status["history_orphan_invoice_skus"], 1)
+        self.assertEqual(result.status["history_missing_invoice_skus"], 0)
+        self.assertEqual(result.rows[0]["accepted"], 10)
+
     def test_title_only_unknown_outbound_still_fails_closed(self) -> None:
         now = 2_000_000_000.0
         result = reconcile_historical_fbo(
@@ -170,7 +195,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 4)
+        self.assertEqual(result.status["history_formula_version"], 5)
         self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)

@@ -430,9 +430,11 @@ def derive_fbo_missing_quantity(
     A positive Uzum ``quantityMissing`` always wins.  When that deprecated
     counter is absent or zero, a gap is promoted only if every documented FBO
     counter is present, non-negative and integer-valued. ``quantityReturned``
-    is a breakdown of ``quantitySold`` (the API also exposes its percentage of
-    sold units), so it is validated but not added a second time. Incomplete or
-    inconsistent rows therefore fail closed instead of inventing a loss.
+    is a subset of ``quantitySold`` (the API also exposes its percentage of
+    sold units), so the terminal sales state is ``sold - returned``. Returned
+    units can be present in an active/archived/defected stock state again;
+    keeping gross sales would count them twice. Incomplete or inconsistent
+    rows therefore fail closed instead of inventing a loss.
     """
 
     official = first_number(sku, "quantityMissing")
@@ -455,13 +457,15 @@ def derive_fbo_missing_quantity(
     if any(value < 0 or not value.is_integer() for value in all_values):
         return official, False, None, None
 
-    accounted = sum(
+    sold = numeric_values["quantitySold"]
+    returned = numeric_values["quantityReturned"]
+    if returned > sold:
+        return official, False, float(created), None
+    accounted = (sold - returned) + sum(
         value
         for field, value in numeric_values.items()
-        if field != "quantityReturned"
+        if field not in {"quantitySold", "quantityReturned"}
     )
-    if numeric_values["quantityReturned"] > numeric_values["quantitySold"]:
-        return official, False, float(created), accounted
     if accounted > float(created):
         return official, False, float(created), accounted
 

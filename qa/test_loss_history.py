@@ -122,6 +122,46 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
         self.assertEqual(result.rows[0]["fbo_sold"], 2)
         self.assertEqual(result.rows[0]["missing"], 3)
 
+    def test_in_progress_fbs_order_is_not_counted_as_a_sale(self) -> None:
+        result = reconcile_historical_fbo(
+            [product(accepted_state={"quantitySold": 3})],
+            [invoice_detail()],
+            [],
+            fbs_orders=[
+                {
+                    "id": 1,
+                    "scheme": "FBS",
+                    "status": "PACKING",
+                    "orderItems": [{"skuTitle": "Widget / Blue", "amount": 1}],
+                }
+            ],
+            shop_id=41000,
+        )
+
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.rows[0]["fbs_net_sold"], 0)
+        self.assertEqual(result.rows[0]["fbo_net_sold"], 3)
+        self.assertEqual(result.rows[0]["missing"], 2)
+
+    def test_history_scope_is_based_on_accepted_fbo_skus(self) -> None:
+        unrelated = product(sku_id=88)
+        del unrelated["skuList"][0]["quantityPending"]  # type: ignore[index]
+
+        accepted = invoice_detail()
+        accepted["skuForInvoiceDtoList"][0]["skuId"] = 77  # type: ignore[index]
+        result = reconcile_historical_fbo(
+            [product(), unrelated],
+            [accepted],
+            [],
+            shop_id=41000,
+        )
+
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertTrue(result.status["history_scope_complete"])
+        self.assertEqual(result.status["history_current_skus"], 2)
+        self.assertEqual(result.status["history_accepted_skus"], 1)
+        self.assertEqual(result.status["history_complete_skus"], 1)
+
     def test_recent_buyer_return_protects_goods_in_transit(self) -> None:
         now = 2_000_000_000.0
         result = reconcile_historical_fbo(
@@ -308,6 +348,24 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         clear_history_cache()
+
+    def test_fbs_scan_covers_every_documented_order_status(self) -> None:
+        self.assertEqual(
+            set(FBS_STATUSES),
+            {
+                "CREATED",
+                "PACKING",
+                "PENDING_DELIVERY",
+                "DELIVERING",
+                "DELIVERED",
+                "ACCEPTED_AT_DP",
+                "DELIVERED_TO_CUSTOMER_DELIVERY_POINT",
+                "COMPLETED",
+                "CANCELED",
+                "PENDING_CANCELLATION",
+                "RETURNED",
+            },
+        )
 
     async def test_loader_fetches_details_and_returns_working_rows(self) -> None:
         client = self.Client()
@@ -630,6 +688,37 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merged["sku:77"]["defected"], 4)
         self.assertEqual(
             merged["sku:77"]["defected_source"], "seller_openapi"
+        )
+
+    async def test_complete_current_balance_has_priority_over_history(self) -> None:
+        client = self.Client()
+        status: dict[str, object] = {
+            "missing_data_available": True,
+            "missing_source": "calculated_fbo_balance",
+        }
+        merged: dict[str, dict[str, object]] = {
+            "sku:77": {
+                "sku_id": 77,
+                "missing": 1,
+                "missing_source": "calculated_fbo_balance",
+                "source_filters": ["ALL"],
+            }
+        }
+
+        await merge_historical_fbo_fallback(
+            client,
+            41000,
+            [product()],
+            status,
+            merged,
+            lambda row: f"sku:{row['sku_id']}",
+        )
+
+        self.assertEqual(merged["sku:77"]["missing"], 1)
+        self.assertEqual(merged["sku:77"]["historical_gap"], 3)
+        self.assertEqual(
+            merged["sku:77"]["missing_source"],
+            "calculated_fbo_balance",
         )
 
     async def test_complete_zero_marks_data_available_and_clears_stale_path(self) -> None:

@@ -17,7 +17,10 @@ from typing import Any
 from formatters import flatten_sku_rows
 
 LOGGER = logging.getLogger(__name__)
-LOGGER.info("LOSS_MONITOR_HISTORY_RECONCILIATION_LOADED: formula_version=1")
+LOGGER.info(
+    "LOSS_RECONCILIATION_R61_LOADED: formula_version=5 "
+    "balance=created-(sold-returned+current_stock) autonomous_diagnostics=True"
+)
 
 
 def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -64,7 +67,20 @@ BUYER_RETURN_GRACE_DAYS = _env_int(
     "LOSS_BUYER_RETURN_GRACE_DAYS", 25, 1, 90
 )
 FBS_SCHEMES = ("FBS", "DBS")
-FBS_STATUSES = ("CREATED", "PACKING", "DELIVERING", "DELIVERED", "COMPLETED")
+FBS_STATUSES = (
+    "CREATED",
+    "PACKING",
+    "PENDING_DELIVERY",
+    "DELIVERING",
+    "DELIVERED",
+    "ACCEPTED_AT_DP",
+    "DELIVERED_TO_CUSTOMER_DELIVERY_POINT",
+    "COMPLETED",
+    "CANCELED",
+    "PENDING_CANCELLATION",
+    "RETURNED",
+)
+FBS_NET_SALE_STATUSES = {"COMPLETED"}
 RETURN_TYPES = {"RETURN", "DEFECTED"}
 
 
@@ -970,6 +986,9 @@ def reconcile_historical_fbo(
     compensated: defaultdict[str, int] = defaultdict(int)
     finance_prices: dict[str, tuple[float, float]] = {}
     invoice_unmatched: set[str] = set()
+    invoice_orphans: set[str] = set()
+    invoice_unmatched_samples: list[str] = []
+    invoice_orphan_samples: list[str] = []
     outbound_unmatched = 0
     outbound_orphans = 0
     ambiguous_movements = 0
@@ -1064,7 +1083,17 @@ def reconcile_historical_fbo(
             if ambiguous:
                 ambiguous_movements += 1
             if key is None:
-                invoice_unmatched.add(movement_key(item))
+                sample = movement_sample(item, "invoices")
+                stable_present, stable_matches = stable_identity_state(item)
+                identity = movement_key(item)
+                if stable_present and not stable_matches:
+                    invoice_orphans.add(identity)
+                    if len(invoice_orphan_samples) < 8:
+                        invoice_orphan_samples.append(sample)
+                else:
+                    invoice_unmatched.add(identity)
+                    if len(invoice_unmatched_samples) < 8:
+                        invoice_unmatched_samples.append(sample)
                 continue
             accepted[key] += amount
 
@@ -1085,6 +1114,7 @@ def reconcile_historical_fbo(
             seller_returns[key] += amount
 
     seen_fbs_orders: set[str] = set()
+    fbs_order_ids: set[str] = set()
     for order_index, order in enumerate(fbs_rows):
         order_id = _identifier(
             _first(order, "id", "orderId", "customerOrderId")
@@ -1094,7 +1124,10 @@ def reconcile_historical_fbo(
         if dedupe_key in seen_fbs_orders:
             continue
         seen_fbs_orders.add(dedupe_key)
-        if _is_canceled(order):
+        if not order_id.startswith("row:"):
+            fbs_order_ids.add(order_id)
+        order_status = _status_code(_first(order, "status", "state"))
+        if _is_canceled(order) or order_status not in FBS_NET_SALE_STATUSES:
             continue
         for item in _order_items(order):
             amount = _quantity(item, "amount", "quantity")
@@ -1117,8 +1150,14 @@ def reconcile_historical_fbo(
         amount = _quantity(item, "amount", "quantity")
         price = _number(item, "sellPrice", "price")
         event_time = _timestamp(_first(item, "dateIssued", "date", "createdAt"))
+        finance_order_id = _identifier(_first(item, "orderId", "order_id"))
+        belongs_to_fbs = bool(
+            finance_order_id and finance_order_id in fbs_order_ids
+        )
         relevant_return = bool(
-            amount_returns and (event_time is None or event_time >= grace_cutoff)
+            amount_returns
+            and not belongs_to_fbs
+            and (event_time is None or event_time >= grace_cutoff)
         )
         relevant_compensation = _compensated_status(item) and bool(
             (amount or 0) > 0 or (amount_returns or 0) > 0
@@ -1145,44 +1184,41 @@ def reconcile_historical_fbo(
             if previous is None or timestamp >= previous[0]:
                 finance_prices[key] = (timestamp, price)
 
-    inputs_complete = bool(movement_complete and catalog_complete)
-    mapping_complete = (
-        outbound_unmatched == 0
-        and invalid_movements == 0
-        and not invoice_unmatched
-    )
-    authoritative = inputs_complete and mapping_complete
-    if not movement_complete:
-        error = str((status_seed or {}).get("history_error") or "movement_incomplete")
-    elif not catalog_complete:
-        error = "catalog_incomplete"
-    elif invalid_movements:
-        error = "invalid_movement_quantity"
-    elif outbound_unmatched:
-        error = "outbound_sku_mapping_incomplete"
-    elif invoice_unmatched:
-        error = "invoice_sku_mapping_incomplete"
-    else:
-        error = ""
-
-    rows: list[dict[str, Any]] = []
+    provisional_rows: list[dict[str, Any]] = []
+    accepted_skus = len(accepted)
     complete_skus = 0
-    inconsistent_skus = duplicate_conflicts
+    inconsistent_skus = 0
+    balance_reasons: defaultdict[str, int] = defaultdict(int)
     diagnostic_rows = 0
     diagnostic_units = 0
     for key, accepted_qty in accepted.items():
         item = catalog.get(key)
-        if item is None or not item.get("complete") or item.get("duplicate_conflict"):
+        if item is None:
             inconsistent_skus += 1
+            balance_reasons["catalog_row_missing"] += 1
+            continue
+        if not item.get("complete"):
+            inconsistent_skus += 1
+            balance_reasons["stock_counters_incomplete"] += 1
+            continue
+        if item.get("duplicate_conflict"):
+            inconsistent_skus += 1
+            balance_reasons["duplicate_catalog_conflict"] += 1
             continue
         counters = item.get("counters") or {}
         sold = int(counters.get("sold") or 0)
         returned = int(counters.get("returned") or 0)
         sku_fbs = int(fbs_sold.get(key) or 0)
-        if returned > sold or sku_fbs > sold:
+        if returned > sold:
             inconsistent_skus += 1
+            balance_reasons["returned_gt_sold"] += 1
             continue
-        fbo_sold = sold - sku_fbs
+        net_sold = sold - returned
+        if sku_fbs > net_sold:
+            inconsistent_skus += 1
+            balance_reasons["fbs_net_sold_gt_total_net_sold"] += 1
+            continue
+        fbo_sold = net_sold - sku_fbs
         current_stock = sum(
             int(counters.get(name) or 0)
             for name in (
@@ -1206,17 +1242,17 @@ def reconcile_historical_fbo(
         )
         if accounted > accepted_qty:
             inconsistent_skus += 1
+            balance_reasons["accounted_gt_accepted"] += 1
             continue
         complete_skus += 1
+        balance_reasons["complete"] += 1
         gap = accepted_qty - accounted
         if gap <= 0:
             continue
         diagnostic_rows += 1
         diagnostic_units += gap
-        if not authoritative:
-            continue
         price = finance_prices.get(key, (0.0, 0.0))[1] or item.get("price")
-        rows.append(
+        provisional_rows.append(
             {
                 "sku_key": key,
                 "product_id": item.get("product_id"),
@@ -1230,8 +1266,13 @@ def reconcile_historical_fbo(
                 "commission": item.get("commission"),
                 "accepted": accepted_qty,
                 "sold": sold,
+                "gross_sold": sold,
+                "buyer_returned": returned,
+                "net_sold": net_sold,
                 "fbs_sold": sku_fbs,
+                "fbs_net_sold": sku_fbs,
                 "fbo_sold": fbo_sold,
+                "fbo_net_sold": fbo_sold,
                 "current_stock": current_stock,
                 "seller_returns": returned_qty,
                 "buyer_returns_in_transit": buyer_return_qty,
@@ -1252,6 +1293,36 @@ def reconcile_historical_fbo(
             }
         )
 
+    inputs_complete = bool(movement_complete and catalog_complete)
+    mapping_complete = (
+        outbound_unmatched == 0
+        and invalid_movements == 0
+        and not invoice_unmatched
+    )
+    scope_complete = bool(
+        accepted_skus > 0
+        and complete_skus == accepted_skus
+        and inconsistent_skus == 0
+    )
+    authoritative = inputs_complete and mapping_complete and scope_complete
+    if not movement_complete:
+        error = str((status_seed or {}).get("history_error") or "movement_incomplete")
+    elif not catalog_complete:
+        error = "catalog_incomplete"
+    elif invalid_movements:
+        error = "invalid_movement_quantity"
+    elif outbound_unmatched:
+        error = "outbound_sku_mapping_incomplete"
+    elif invoice_unmatched:
+        error = "invoice_sku_mapping_incomplete"
+    elif accepted_skus <= 0:
+        error = "accepted_baseline_empty"
+    elif not scope_complete:
+        error = "accepted_sku_balance_incomplete"
+    else:
+        error = ""
+
+    rows = provisional_rows if authoritative else []
     rows.sort(
         key=lambda row: (
             -int(row.get("missing") or 0),
@@ -1269,12 +1340,20 @@ def reconcile_historical_fbo(
             "history_authoritative": authoritative,
             "history_error": error,
             "history_shop_id": int(shop_id),
-            "history_formula_version": 1,
+            "history_formula_version": 5,
+            "history_mapping_strategy": "r61_net_sold_scoped_ledger",
             "history_current_products": len(product_rows),
             "history_current_skus": len(catalog),
+            "history_accepted_skus": accepted_skus,
             "history_complete_skus": complete_skus,
             "history_inconsistent_skus": inconsistent_skus,
+            "history_scope_complete": scope_complete,
+            "history_catalog_duplicate_conflicts": duplicate_conflicts,
+            "history_balance_reason_counts": dict(sorted(balance_reasons.items())),
             "history_missing_invoice_skus": len(invoice_unmatched),
+            "history_orphan_invoice_skus": len(invoice_orphans),
+            "history_invoice_unmatched_samples": invoice_unmatched_samples,
+            "history_invoice_orphan_samples": invoice_orphan_samples,
             "history_unmatched_outbound_rows": outbound_unmatched,
             "history_orphan_outbound_rows": outbound_orphans,
             "history_unmatched_outbound_by_source": dict(
@@ -1384,18 +1463,25 @@ async def load_historical_fbo_losses(
     result.status["history_cache_hit"] = cache_hit
     LOGGER.info(
         "Historical FBO reconciliation completed shop=%s invoices=%s returns=%s "
-        "fbs_orders=%s finance_orders=%s complete_skus=%s rows=%s units=%s "
-        "cache_hit=%s authoritative=%s error=%s",
+        "fbs_orders=%s finance_orders=%s accepted_skus=%s complete_skus=%s "
+        "inconsistent_skus=%s invoice_unmatched=%s invoice_orphans=%s "
+        "rows=%s units=%s cache_hit=%s authoritative=%s formula_version=%s "
+        "error=%s",
         shop_id,
         int(result.status.get("history_invoices") or 0),
         int(result.status.get("history_returns") or 0),
         int(result.status.get("history_fbs_orders") or 0),
         int(result.status.get("history_finance_orders") or 0),
+        int(result.status.get("history_accepted_skus") or 0),
         int(result.status.get("history_complete_skus") or 0),
+        int(result.status.get("history_inconsistent_skus") or 0),
+        int(result.status.get("history_missing_invoice_skus") or 0),
+        int(result.status.get("history_orphan_invoice_skus") or 0),
         len(result.rows),
         sum(int(row.get("missing") or 0) for row in result.rows),
         cache_hit,
         bool(result.status.get("history_authoritative")),
+        int(result.status.get("history_formula_version") or 0),
         str(result.status.get("history_error") or "none"),
     )
     return result
@@ -1434,10 +1520,24 @@ async def merge_historical_fbo_fallback(
             continue
         historical_gap = int(row.get("missing") or 0)
         official_gap = int(current.get("missing") or 0)
+        current_evidence = str(
+            current.get("missing_source")
+            or current.get("data_source")
+            or ""
+        )
+        current_balance_is_primary = bool(
+            official_gap > 0
+            and current_evidence
+            in {
+                "calculated_fbo_balance",
+                "seller_openapi",
+                "manager_cabinet",
+            }
+        )
         current["historical_gap"] = historical_gap
         current["historical_accepted"] = row.get("accepted")
         current["historical_accounted"] = row.get("accounted")
-        if historical_gap > official_gap:
+        if historical_gap > official_gap and not current_balance_is_primary:
             preserved_defected = int(current.get("defected") or 0)
             preserved_defected_source = current.get("defected_source")
             for field, value in row.items():

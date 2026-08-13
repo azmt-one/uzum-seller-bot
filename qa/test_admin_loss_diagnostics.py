@@ -26,8 +26,11 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             "history_fbs_orders": 516,
             "history_finance_orders": 2014,
             "history_current_skus": 409,
+            "history_accepted_skus": 166,
             "history_complete_skus": 409,
+            "history_scope_complete": True,
             "history_missing_invoice_skus": 0,
+            "history_orphan_invoice_skus": 1,
             "history_candidate_rows": 94,
             "history_candidate_units": 213,
             "history_diagnostic_rows": 94,
@@ -37,6 +40,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             "stock_balance_rows_scanned": 409,
             "stock_balance_complete_rows": 94,
             "stock_balance_inconsistent_rows": 94,
+            "stock_balance_formula_version": 5,
+            "stock_balance_reason_counts": {"balanced": 315, "gap": 94},
             "manager_connection_enabled": True,
         }
 
@@ -62,6 +67,9 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("накладных <b>1144</b>", text)
         self.assertIn("старых SKU пропущено <b>43</b>", text)
         self.assertIn("Баланс FBO: строк <b>409</b>", text)
+        self.assertIn("created − (sold − returned + stock)", text)
+        self.assertIn("balanced=315, gap=94", text)
+        self.assertIn("старых удалённых SKU <b>1</b>", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
     def test_authoritative_zero_is_distinguished_from_failed_zero(self) -> None:
@@ -71,7 +79,9 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
                 "history_authoritative": True,
                 "history_error": None,
                 "history_current_skus": 409,
-                "history_complete_skus": 409,
+                "history_accepted_skus": 166,
+                "history_complete_skus": 166,
+                "history_scope_complete": True,
                 "truncated_filters": [],
             },
             unavailable_filters=[],
