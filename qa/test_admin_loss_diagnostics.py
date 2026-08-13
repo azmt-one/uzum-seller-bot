@@ -17,14 +17,23 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         status = {
             "missing_data_available": False,
             "missing_source": "historical_fbo",
+            "history_sources_loaded": True,
             "history_available": True,
             "history_authoritative": True,
             "history_error": None,
-            "history_skus": 94,
-            "history_candidates": 94,
+            "history_invoices": 1144,
+            "history_returns": 49,
+            "history_fbs_orders": 516,
+            "history_finance_orders": 2014,
+            "history_current_skus": 409,
+            "history_complete_skus": 409,
+            "history_candidate_rows": 94,
             "history_candidate_units": 213,
-            "history_unmatched_outbound": 0,
-            "stock_balance_rows": 94,
+            "history_diagnostic_rows": 94,
+            "history_diagnostic_units": 213,
+            "history_unmatched_outbound_rows": 0,
+            "history_orphan_outbound_rows": 43,
+            "stock_balance_rows_scanned": 409,
             "stock_balance_complete_rows": 94,
             "stock_balance_inconsistent_rows": 94,
             "manager_connection_enabled": True,
@@ -46,6 +55,11 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn("Потерянных SKU: <b>94</b>", text)
         self.assertIn("Потерянных единиц: <b>213</b>", text)
+        self.assertIn("Источники истории загружены ✅ да", text)
+        self.assertIn("Текущий каталог: SKU <b>409</b>", text)
+        self.assertIn("накладных <b>1144</b>", text)
+        self.assertIn("старых SKU пропущено <b>43</b>", text)
+        self.assertIn("Баланс FBO: строк <b>409</b>", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
     def test_authoritative_zero_is_distinguished_from_failed_zero(self) -> None:
@@ -63,6 +77,21 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             verdict,
             ("success", "Полная проверка завершена: потери не обнаружены"),
         )
+
+    def test_raw_gaps_are_visible_even_when_mapping_is_incomplete(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status={
+                "history_authoritative": False,
+                "history_error": "outbound_sku_mapping_incomplete",
+                "history_diagnostic_rows": 94,
+                "history_diagnostic_units": 213,
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "warning")
+        self.assertIn("Расчётные расхождения найдены", verdict[1])
 
     def test_incomplete_zero_is_never_presented_as_success(self) -> None:
         verdict = loss_diagnostic_verdict(
