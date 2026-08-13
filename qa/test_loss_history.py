@@ -406,7 +406,7 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_loader_logs_each_history_source_stage(self) -> None:
         client = self.Client()
-        with self.assertLogs("loss_history", level="INFO") as captured:
+        with self.assertLogs(level="INFO") as captured:
             await load_historical_fbo_losses(client, 41000, [product()])
 
         output = "\n".join(captured.output)
