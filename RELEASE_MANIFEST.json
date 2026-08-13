@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 272,
+    "unit_regression_integration_tests": 273,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
@@ -37,7 +37,7 @@
     "authoritative_loss_field_only": "passed",
     "unsupported_counter_model_guard": "passed",
     "claim_candidate_isolation": "passed",
-    "historical_fbo_reconciliation_production": "passed",
+    "historical_fbo_reconciliation_production": "quarantined_incomplete_finance_history",
     "historical_sku_identity_mapping": "passed",
     "fbs_dbs_swagger_contract": "passed",
     "bounded_finance_pagination": "passed",
@@ -62,12 +62,14 @@
     "terminal_fbs_sales_only": "passed",
     "autonomous_loss_reason_diagnostics": "passed",
     "current_balance_history_priority": "passed",
-    "finance_order_item_loss_ledger": "passed",
+    "finance_order_item_loss_ledger": "diagnostic_only_not_production",
     "finance_order_deduplication": "passed",
     "finance_partial_cancel_handling": "passed",
     "per_sku_history_quarantine": "passed",
     "admin_loss_list_workbook": "passed",
-    "synthetic_control_shape_regression": "94_skus_213_units"
+    "market_plus_control_report": "94_skus_213_units_24935621_uzs",
+    "admin_progress_notifications": "start_and_final_only",
+    "untrusted_positive_loss_guard": "passed"
   },
   "safety_defaults": {
     "fbo_live_booking": false,

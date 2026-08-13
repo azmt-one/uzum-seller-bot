@@ -477,7 +477,7 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         clear_history_cache()
 
-    async def test_production_report_uses_finance_order_item_ledger(
+    async def test_production_report_rejects_incomplete_finance_order_history(
         self,
     ) -> None:
         client = self.Client()
@@ -496,14 +496,16 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertTrue(client.invoice_calls)
-        self.assertTrue(client.return_calls)
-        self.assertTrue(client.fbs_calls)
-        self.assertTrue(client.finance_calls)
-        self.assertTrue(status["history_model_supported"])
-        self.assertTrue(status["history_authoritative"])
-        self.assertEqual(status["history_formula_version"], 6)
-        self.assertEqual(merged["sku:77"]["missing"], 3)
+        self.assertEqual(client.invoice_calls, [])
+        self.assertEqual(client.return_calls, [])
+        self.assertEqual(client.fbs_calls, [])
+        self.assertEqual(client.finance_calls, [])
+        self.assertFalse(status["history_model_supported"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(status["history_formula_version"], 0)
+        self.assertEqual(status["history_candidate_rows"], 0)
+        self.assertEqual(status["history_candidate_units"], 0)
+        self.assertEqual(merged, {})
 
     def test_fbs_scan_covers_every_documented_order_status(self) -> None:
         self.assertEqual(

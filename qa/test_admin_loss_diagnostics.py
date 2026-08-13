@@ -21,12 +21,12 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         status = {
             "missing_data_available": True,
             "missing_field_present": True,
-            "missing_source": "historical_fbo_reconciliation",
-            "history_model_supported": True,
-            "history_sources_loaded": True,
-            "history_formula_version": 6,
-            "history_mapping_strategy": "r63_finance_order_item_ledger",
-            "history_error": "partial_sku_coverage",
+            "missing_source": "manager_cabinet",
+            "history_model_supported": False,
+            "history_sources_loaded": False,
+            "history_formula_version": 0,
+            "history_mapping_strategy": "diagnostic_only_no_loss_inference",
+            "history_error": "historical_counter_semantics_unsupported",
             "history_current_skus": 409,
             "history_accepted_skus": 317,
             "history_complete_skus": 316,
@@ -63,18 +63,17 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn("Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.", text)
-        self.assertIn("Полная FBO-сверка", text)
-        self.assertIn("чистые продажи", text)
-        self.assertIn("полностью сверено: <b>316</b>", text)
-        self.assertIn("исключено FBS/DBS: <b>791</b>", text)
+        self.assertIn("finance/orders", text)
+        self.assertIn("ложные потери", text)
+        self.assertIn("не включаются ни в итог", text)
         self.assertIn("Расчётные разрывы исключены из потерь", text)
         self.assertIn("<b>296</b> SKU · <b>27780</b> ед.", text)
         self.assertIn("accounted_gt_created=312", text)
-        self.assertIn("SKU в приложенном Excel: <b>409</b>", text)
+        self.assertIn("SKU в приложенном Excel-аудите: <b>409</b>", text)
         self.assertNotIn("created − (sold − returned + stock)", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
-    def test_complete_finance_ledger_zero_is_trusted(self) -> None:
+    def test_finance_ledger_zero_is_not_trusted(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=0,
             status={
@@ -86,8 +85,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             unavailable_filters=[],
         )
 
-        self.assertEqual(verdict[0], "success")
-        self.assertIn("потери не обнаружены", verdict[1])
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("нулевой результат не сформирован", verdict[1])
 
     def test_legacy_authoritative_zero_is_not_trusted(self) -> None:
         verdict = loss_diagnostic_verdict(
@@ -174,7 +173,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             module_source,
         )
 
-    def test_long_scan_runs_in_background_with_progress_and_extended_deadline(
+    def test_scan_runs_in_background_without_progress_message_spam(
         self,
     ) -> None:
         module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
@@ -184,8 +183,23 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
         self.assertIn("asyncio.create_task", module_source)
         self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
-        self.assertIn("_PROGRESS_INTERVAL_SECONDS = 30", module_source)
-        self.assertIn("stage=full_fbo_reconciliation", module_source)
+        self.assertNotIn("_PROGRESS_INTERVAL_SECONDS", module_source)
+        self.assertNotIn("Admin loss diagnostic in progress", module_source)
+        self.assertNotIn("продолжается уже", module_source)
+
+    def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=295,
+            status={
+                "missing_data_available": True,
+                "missing_source": "historical_fbo_reconciliation",
+                "history_authoritative": True,
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("Расчётные строки отклонены", verdict[1])
 
     def test_admin_workbook_contains_raw_sku_audit_without_formulas(self) -> None:
         content = build_admin_loss_diagnostic_workbook(
