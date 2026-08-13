@@ -54,7 +54,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             shop_id=41000,
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 2)
+        self.assertEqual(result.status["history_formula_version"], 3)
         self.assertEqual(result.status["history_missing_invoice_skus"], 0)
         self.assertEqual(len(result.rows), 1)
         self.assertEqual(result.rows[0]["sku_id"], 77)
@@ -88,7 +88,7 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
         self.assertEqual(result.rows[0]["buyer_returns_in_transit"], 1)
         self.assertEqual(result.rows[0]["missing"], 2)
 
-    def test_wrong_product_id_still_fails_closed(self) -> None:
+    def test_removed_product_outbound_does_not_block_current_catalog(self) -> None:
         now = 2_000_000_000.0
         result = reconcile_historical_fbo(
             [_product(700, 77), _product(800, 88)],
@@ -96,9 +96,37 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             [],
             finance_orders=[
                 {
+                    # A stable productId absent from the current catalogue is
+                    # an old/removed SKU, not an ambiguous current movement.
                     "productId": 999,
-                    "productTitle": "Unknown",
+                    "productTitle": "Removed product",
                     "skuTitle": "Universal / L",
+                    "amountReturns": 1,
+                    "date": int((now - 86_400) * 1000),
+                }
+            ],
+            shop_id=41000,
+            now=now,
+        )
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
+        self.assertEqual(result.status["history_orphan_outbound_rows"], 1)
+        self.assertEqual(
+            result.status["history_orphan_outbound_by_source"],
+            {"finance": 1},
+        )
+        self.assertEqual(len(result.rows), 1)
+        self.assertEqual(result.rows[0]["missing"], 3)
+
+    def test_title_only_unknown_outbound_still_fails_closed(self) -> None:
+        now = 2_000_000_000.0
+        result = reconcile_historical_fbo(
+            [_product(700, 77)],
+            [_invoice(77)],
+            [],
+            finance_orders=[
+                {
+                    "skuTitle": "Unknown variant",
                     "amountReturns": 1,
                     "date": int((now - 86_400) * 1000),
                 }
@@ -112,7 +140,42 @@ class R55DocumentedSkuMappingTests(unittest.TestCase):
             "outbound_sku_mapping_incomplete",
         )
         self.assertEqual(result.status["history_unmatched_outbound_rows"], 1)
+        self.assertEqual(result.status["history_orphan_outbound_rows"], 0)
         self.assertEqual(result.rows, [])
+
+    def test_product_characteristic_disambiguates_generic_sku_title(self) -> None:
+        now = 2_000_000_000.0
+        small = _product(700, 77, title="Universal")
+        large = _product(700, 88, title="Universal")
+        small["skuList"][0]["characteristics"] = "Размер: L"
+        large["skuList"][0]["characteristics"] = "Размер: XL"
+
+        result = reconcile_historical_fbo(
+            [small, large],
+            [_invoice(77, title="Universal")],
+            [],
+            finance_orders=[
+                {
+                    "productId": 700,
+                    "skuTitle": "Universal",
+                    "skuCharTitle": "Размер",
+                    "skuCharValue": "L",
+                    "amount": 1,
+                    "amountReturns": 1,
+                    "date": int((now - 86_400) * 1000),
+                }
+            ],
+            shop_id=41000,
+            now=now,
+        )
+
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_formula_version"], 3)
+        self.assertEqual(result.status["history_unmatched_outbound_rows"], 0)
+        self.assertEqual(len(result.rows), 1)
+        self.assertEqual(result.rows[0]["sku_id"], 77)
+        self.assertEqual(result.rows[0]["buyer_returns_in_transit"], 1)
+        self.assertEqual(result.rows[0]["missing"], 2)
 
 
 if __name__ == "__main__":
