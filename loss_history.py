@@ -18,8 +18,8 @@ from formatters import flatten_sku_rows
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.info(
-    "LOSS_RECONCILIATION_R61_LOADED: formula_version=5 "
-    "balance=created-(sold-returned+current_stock) autonomous_diagnostics=True"
+    "LOSS_RECONCILIATION_R65_LOADED: formula_version=7 "
+    "balance=accepted-(total_sold-terminal_fbs+stock+seller_returns+pending_returns+compensation)"
 )
 
 
@@ -83,9 +83,11 @@ FBS_STATUSES = (
 FBS_NET_SALE_STATUSES = {"COMPLETED"}
 RETURN_TYPES = {"RETURN", "DEFECTED"}
 
-# Production reports do not use this historical reconstruction. The legacy
-# reconciler stays available for offline contract/mapping diagnostics only.
-HISTORICAL_FBO_REPORT_ENABLED = False
+# The R65 reconciler uses all-time accepted FBO invoice quantities and the
+# documented all-time quantitySold counter.  Finance orders are support data
+# only (recent returns in transit, compensation and price), never the sales
+# baseline.
+HISTORICAL_FBO_REPORT_ENABLED = True
 
 
 @dataclass(frozen=True)
@@ -1063,6 +1065,14 @@ def reconcile_historical_fbo(
             orphan_sources[source_name] += 1
             if len(orphan_samples) < 8:
                 orphan_samples.append(sample)
+        elif source_name == "finance" and not ambiguous:
+            # Finance is optional support data (pending returns, compensation,
+            # price), not the sales ledger. A title-only row that belongs to a
+            # removed SKU must not invalidate every current SKU.
+            outbound_orphans += 1
+            orphan_sources[source_name] += 1
+            if len(orphan_samples) < 8:
+                orphan_samples.append(sample)
         elif ambiguous or not stable_present:
             outbound_unmatched += 1
             unmatched_sources[source_name] += 1
@@ -1149,10 +1159,35 @@ def reconcile_historical_fbo(
     current_time = float(now if now is not None else time.time())
     grace_cutoff = current_time - BUYER_RETURN_GRACE_DAYS * 86_400
     finance_cutoff = current_time - HISTORY_FINANCE_KEEP_DAYS * 86_400
-    for item in finance_rows:
+    seen_finance_rows: set[str] = set()
+    finance_support_rows = 0
+    finance_return_units = 0
+    finance_cancelled_rows = 0
+    for index, item in enumerate(finance_rows):
+        row_id = _identifier(_first(item, "id"))
+        if row_id:
+            dedupe_key = f"id:{row_id}"
+        else:
+            dedupe_key = "row:" + "|".join(
+                (
+                    _identifier(_first(item, "orderId", "order_id")),
+                    _identifier(_first(item, "productId", "product_id")),
+                    _normal_text(_first(item, "skuTitle", "skuFullTitle")),
+                    _identifier(_first(item, "dateIssued", "date")),
+                    _identifier(_first(item, "amount", "quantity")),
+                    _identifier(_first(item, "amountReturns", "returnAmount")),
+                    str(index) if not item else "",
+                )
+            )
+        if dedupe_key in seen_finance_rows:
+            continue
+        seen_finance_rows.add(dedupe_key)
+        if _is_canceled(item):
+            finance_cancelled_rows += 1
+            continue
         amount_returns = _quantity(item, "amountReturns", "returnAmount")
         amount = _quantity(item, "amount", "quantity")
-        price = _number(item, "sellPrice", "price")
+        price = _number(item, "sellerPrice", "sellPrice", "price")
         event_time = _timestamp(_first(item, "dateIssued", "date", "createdAt"))
         finance_order_id = _identifier(_first(item, "orderId", "order_id"))
         belongs_to_fbs = bool(
@@ -1178,8 +1213,10 @@ def reconcile_historical_fbo(
         )
         if key is None:
             continue
+        finance_support_rows += 1
         if relevant_return:
             buyer_returns[key] += int(amount_returns or 0)
+            finance_return_units += int(amount_returns or 0)
         if relevant_compensation:
             compensated[key] += max(int(amount or 0), int(amount_returns or 0))
         if relevant_price and price is not None:
@@ -1211,18 +1248,16 @@ def reconcile_historical_fbo(
             continue
         counters = item.get("counters") or {}
         sold = int(counters.get("sold") or 0)
-        returned = int(counters.get("returned") or 0)
         sku_fbs = int(fbs_sold.get(key) or 0)
-        if returned > sold:
+        if sku_fbs > sold:
             inconsistent_skus += 1
-            balance_reasons["returned_gt_sold"] += 1
+            balance_reasons["terminal_fbs_gt_total_sold"] += 1
             continue
-        net_sold = sold - returned
-        if sku_fbs > net_sold:
-            inconsistent_skus += 1
-            balance_reasons["fbs_net_sold_gt_total_net_sold"] += 1
-            continue
-        fbo_sold = net_sold - sku_fbs
+        # Uzum documents quantitySold as the total number of sold SKU units.
+        # quantityReturned is a separate cumulative diagnostic counter; it is
+        # not subtracted here because doing so counts returned units twice.
+        # Completed FBS/DBS units are removed from the total to isolate FBO.
+        fbo_sold = sold - sku_fbs
         current_stock = sum(
             int(counters.get(name) or 0)
             for name in (
@@ -1271,8 +1306,8 @@ def reconcile_historical_fbo(
                 "accepted": accepted_qty,
                 "sold": sold,
                 "gross_sold": sold,
-                "buyer_returned": returned,
-                "net_sold": net_sold,
+                "buyer_returned": int(counters.get("returned") or 0),
+                "net_sold": sold,
                 "fbs_sold": sku_fbs,
                 "fbs_net_sold": sku_fbs,
                 "fbo_sold": fbo_sold,
@@ -1297,18 +1332,103 @@ def reconcile_historical_fbo(
             }
         )
 
-    inputs_complete = bool(movement_complete and catalog_complete)
     mapping_complete = (
         outbound_unmatched == 0
         and invalid_movements == 0
         and not invoice_unmatched
     )
+    sku_diagnostics: list[dict[str, Any]] = []
+    for key, item in catalog.items():
+        counters = item.get("counters") or {}
+        accepted_qty = int(accepted.get(key) or 0)
+        sold_value = counters.get("sold")
+        required_stock_values = [
+            counters.get(name)
+            for name in (
+                "active",
+                "photo_studio",
+                "archived",
+                "defected",
+                "additional",
+                "pending",
+            )
+        ]
+        counters_complete = bool(
+            sold_value is not None
+            and all(value is not None for value in required_stock_values)
+        )
+        total_sold = int(sold_value or 0)
+        terminal_fbs = int(fbs_sold.get(key) or 0)
+        fbo_sold = total_sold - terminal_fbs
+        current_stock = sum(int(value or 0) for value in required_stock_values)
+        seller_returned = int(seller_returns.get(key) or 0)
+        pending_return = int(buyer_returns.get(key) or 0)
+        compensated_qty = int(compensated.get(key) or 0)
+        accounted = (
+            fbo_sold
+            + current_stock
+            + seller_returned
+            + pending_return
+            + compensated_qty
+        )
+        if accepted_qty <= 0:
+            reason = "accepted_baseline_missing"
+        elif not counters_complete:
+            reason = "stock_counters_incomplete"
+        elif item.get("duplicate_conflict"):
+            reason = "duplicate_catalog_conflict"
+        elif terminal_fbs > total_sold:
+            reason = "terminal_fbs_gt_total_sold"
+        elif accounted > accepted_qty:
+            reason = "accounted_gt_accepted"
+        elif not movement_complete:
+            reason = "movement_incomplete"
+        elif not catalog_complete:
+            reason = "catalog_incomplete"
+        elif not mapping_complete:
+            reason = "movement_mapping_incomplete"
+        else:
+            reason = "complete"
+        complete = reason == "complete"
+        sku_diagnostics.append(
+            {
+                "sku_key": key,
+                "product_id": item.get("product_id"),
+                "sku_id": item.get("sku_id"),
+                "barcode": item.get("barcode"),
+                "seller_item_code": item.get("seller_item_code"),
+                "product_title": item.get("product_title"),
+                "sku_title": item.get("sku_title"),
+                "accepted": accepted_qty,
+                "total_sold": total_sold,
+                "buyer_returned_counter": int(counters.get("returned") or 0),
+                "terminal_fbs_dbs": terminal_fbs,
+                "fbo_sold": fbo_sold,
+                "current_stock": current_stock,
+                "seller_returns": seller_returned,
+                "buyer_returns_in_transit": pending_return,
+                "compensated": compensated_qty,
+                "accounted": accounted,
+                "calculated_missing": (
+                    max(0, accepted_qty - accounted) if complete else 0
+                ),
+                "complete": complete,
+                "reason": reason,
+            }
+        )
+
+    inputs_complete = bool(movement_complete and catalog_complete)
     scope_complete = bool(
         accepted_skus > 0
         and complete_skus == accepted_skus
         and inconsistent_skus == 0
     )
-    authoritative = inputs_complete and mapping_complete and scope_complete
+    # Positive rows from fully reconciled SKUs remain usable even when another
+    # SKU is quarantined.  A zero is authoritative only for a complete scope.
+    authoritative = bool(
+        inputs_complete and mapping_complete and complete_skus > 0
+    )
+    zero_authoritative = bool(authoritative and scope_complete)
     if not movement_complete:
         error = str((status_seed or {}).get("history_error") or "movement_incomplete")
     elif not catalog_complete:
@@ -1342,10 +1462,13 @@ def reconcile_historical_fbo(
             "history_catalog_complete": bool(catalog_complete),
             "history_available": authoritative,
             "history_authoritative": authoritative,
+            "history_zero_authoritative": zero_authoritative,
+            "history_model_supported": True,
+            "history_scan_skipped_reason": "",
             "history_error": error,
             "history_shop_id": int(shop_id),
-            "history_formula_version": 5,
-            "history_mapping_strategy": "r61_net_sold_scoped_ledger",
+            "history_formula_version": 7,
+            "history_mapping_strategy": "r65_documented_counter_fbo_ledger",
             "history_current_products": len(product_rows),
             "history_current_skus": len(catalog),
             "history_accepted_skus": accepted_skus,
@@ -1370,10 +1493,14 @@ def reconcile_historical_fbo(
             "history_orphan_samples": orphan_samples,
             "history_ambiguous_movements": ambiguous_movements,
             "history_invalid_movements": invalid_movements,
+            "history_finance_support_rows": finance_support_rows,
+            "history_finance_return_units": finance_return_units,
+            "history_finance_cancelled_rows": finance_cancelled_rows,
             "history_candidate_rows": len(rows),
             "history_candidate_units": sum(int(row["missing"]) for row in rows),
             "history_diagnostic_rows": diagnostic_rows,
             "history_diagnostic_units": diagnostic_units,
+            "history_sku_diagnostics": sku_diagnostics,
         }
     )
     return HistoricalLossResult(rows, status)
@@ -1556,6 +1683,12 @@ async def merge_historical_fbo_fallback(
             source_filters.append("HISTORICAL_FBO")
         current["source_filters"] = source_filters
 
+    usable_result = bool(result.rows) or bool(
+        result.status.get("history_zero_authoritative")
+    )
+    if not usable_result:
+        return result
+
     # A complete zero is data too: it must clear stale snapshots and prevent
     # the caller from falling back to an older positive quantity.
     scan_status["missing_data_available"] = True
@@ -1581,54 +1714,24 @@ async def merge_historical_fbo_report(
     unavailable_filters: Iterable[str],
     cabinet_client: Any | None = None,
 ) -> list[str]:
-    """Skip the disproved lifetime-ledger model in production reports.
-
-    The former scan downloaded thousands of movements, took several minutes,
-    and could still produce a false loss total because its accepted-invoice
-    baseline is not comparable with current product counters. Keeping the
-    status explicit lets UI and diagnostics explain the limitation without
-    contacting every historical endpoint.
-    """
+    """Merge the R65 documented-counter ledger into a production report."""
 
     remaining = [str(value) for value in unavailable_filters]
-    product_rows = [item for item in products if isinstance(item, Mapping)]
-    current_skus = sum(
-        len(item.get("skuList") or [])
-        for item in product_rows
-        if isinstance(item.get("skuList"), list)
+    catalog_complete = bool(
+        successful_filters == total_filters
+        and not scan_status.get("truncated_filters")
     )
-    scan_status.update(
-        {
-            "history_attempted": True,
-            "history_sources_loaded": False,
-            "history_catalog_complete": bool(
-                successful_filters == total_filters
-            ),
-            "history_available": False,
-            "history_authoritative": False,
-            "history_model_supported": False,
-            "history_scan_skipped_reason": (
-                "unsupported_counter_semantics"
-            ),
-            "history_error": "historical_counter_semantics_unsupported",
-            "history_formula_version": 0,
-            "history_mapping_strategy": (
-                "diagnostic_only_no_loss_inference"
-            ),
-            "history_current_products": len(product_rows),
-            "history_current_skus": current_skus,
-            "history_candidate_rows": 0,
-            "history_candidate_units": 0,
-            "history_diagnostic_rows": 0,
-            "history_diagnostic_units": 0,
-        }
-    )
-    LOGGER.info(
-        "Historical FBO loss inference skipped shop=%s reason=%s "
-        "products=%s skus=%s",
+    result = await merge_historical_fbo_fallback(
+        client,
         shop_id,
-        scan_status["history_scan_skipped_reason"],
-        len(product_rows),
-        current_skus,
+        products,
+        scan_status,
+        merged,
+        row_key,
+        catalog_complete=catalog_complete,
+        cabinet_client=cabinet_client,
     )
-    return remaining
+    usable_result = bool(result.rows) or bool(
+        result.status.get("history_zero_authoritative")
+    )
+    return [] if usable_result else remaining

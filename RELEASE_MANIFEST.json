@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.12-premium-r53-historical-fbo-contracts",
-  "built_at": "2026-08-14T00:19:44+05:00",
+  "release_version": "2026.08.14-r65-documented-fbo-loss-ledger",
+  "built_at": "2026-08-14T02:57:32+05:00",
   "source_revision": "tree-sha256:eb797a86e83ad114f9471d479362d04f3d5e41626f91f62c77454e17b6007b85",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 273,
+    "unit_regression_integration_tests": 275,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
@@ -69,7 +69,14 @@
     "admin_loss_list_workbook": "passed",
     "market_plus_control_report": "94_skus_213_units_24935621_uzs",
     "admin_progress_notifications": "start_and_final_only",
-    "untrusted_positive_loss_guard": "passed"
+    "untrusted_positive_loss_guard": "passed",
+    "documented_quantity_sold_loss_formula": "passed",
+    "finance_sales_baseline_disabled": "passed",
+    "terminal_fbs_dbs_sales_adjustment": "passed",
+    "buyer_return_counter_not_double_subtracted": "passed",
+    "historical_zero_requires_full_scope": "passed",
+    "admin_full_fbo_ledger_workbook": "passed",
+    "market_plus_control_static_reconciliation": "94_skus_213_units_60_exact_before_fbs_return_adjustments"
   },
   "safety_defaults": {
     "fbo_live_booking": false,

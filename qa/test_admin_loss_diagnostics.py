@@ -64,8 +64,9 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn("Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.", text)
         self.assertIn("finance/orders", text)
-        self.assertIn("ложные потери", text)
-        self.assertIn("не включаются ни в итог", text)
+        self.assertIn("quantitySold", text)
+        self.assertIn("завершённые FBS/DBS", text)
+        self.assertIn("Формула FBO", text)
         self.assertIn("Расчётные разрывы исключены из потерь", text)
         self.assertIn("<b>296</b> SKU · <b>27780</b> ед.", text)
         self.assertIn("accounted_gt_created=312", text)
@@ -201,6 +202,22 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertEqual(verdict[0], "failure")
         self.assertIn("Расчётные строки отклонены", verdict[1])
 
+    def test_complete_r65_historical_positive_is_trusted(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=94,
+            status={
+                "missing_data_available": True,
+                "missing_source": "historical_fbo_reconciliation",
+                "history_model_supported": True,
+                "history_sources_loaded": True,
+                "history_authoritative": True,
+                "history_formula_version": 7,
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict, ("success", "Потери найдены"))
+
     def test_admin_workbook_contains_raw_sku_audit_without_formulas(self) -> None:
         content = build_admin_loss_diagnostic_workbook(
             shop_id=41000,
@@ -212,6 +229,25 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
                 "history_model_supported": False,
                 "history_scan_skipped_reason": "unsupported_counter_semantics",
                 "history_error": "historical_counter_semantics_unsupported",
+                "history_sku_diagnostics": [
+                    {
+                        "sku_key": "sku:77",
+                        "sku_id": 77,
+                        "barcode": "1000000000077",
+                        "accepted": 10,
+                        "total_sold": 2,
+                        "terminal_fbs_dbs": 0,
+                        "fbo_sold": 2,
+                        "current_stock": 5,
+                        "seller_returns": 0,
+                        "buyer_returns_in_transit": 0,
+                        "compensated": 0,
+                        "accounted": 7,
+                        "calculated_missing": 3,
+                        "complete": True,
+                        "reason": "complete",
+                    }
+                ],
                 "stock_counter_diagnostics": [
                     {
                         "sku_key": "sku:77",
@@ -245,7 +281,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         workbook = load_workbook(BytesIO(content), data_only=False)
         self.assertEqual(
             workbook.sheetnames,
-            ["Потерянные SKU", "SKU audit", "Статус"],
+            ["Потерянные SKU", "FBO ledger", "SKU audit", "Статус"],
         )
         loss_sheet = workbook["Потерянные SKU"]
         self.assertEqual(loss_sheet.max_row, 2)
@@ -259,6 +295,11 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertEqual(worksheet["D2"].value, "1000000000077")
         self.assertEqual(worksheet["F2"].data_type, "s")
         self.assertTrue(str(worksheet["F2"].value).startswith("'="))
+        ledger = workbook["FBO ledger"]
+        self.assertEqual(ledger.max_row, 2)
+        self.assertEqual(ledger["C2"].value, 77)
+        self.assertEqual(ledger["R2"].value, 3)
+        self.assertEqual(ledger["R2"].data_type, "n")
 
 
 if __name__ == "__main__":

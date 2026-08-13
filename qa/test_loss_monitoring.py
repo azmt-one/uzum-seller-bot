@@ -440,18 +440,34 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertIn("не показывает ложный ноль", text)
         self.assertNotIn("Потерянных товаров не найдено", text)
 
-    def test_complete_history_source_note_explains_finance_ledger(self) -> None:
+    def test_complete_history_source_note_explains_counter_ledger(self) -> None:
         note = stock_balance_source_note(
             "ru", "historical_fbo_reconciliation"
         )
         self.assertIn("полной сверке FBO", note)
-        self.assertIn("чистые продажи по строкам заказов", note)
+        self.assertIn("накопительные продажи FBO", note)
+        self.assertIn("FBS/DBS отделены", note)
         self.assertIn("решение о компенсации принимает Uzum", note)
 
     def test_loading_message_does_not_promise_an_excel_file(self) -> None:
         text = compensation_report_loading_text(kind="loss", lang="ru")
         self.assertEqual(text, "⌛ Проверяю потерянные товары...")
         self.assertNotIn("Excel", text)
+
+    def test_authoritative_history_zero_is_not_called_uzum_confirmed(self) -> None:
+        text = empty_loss_report_text(
+            kind="loss",
+            shop_id=41000,
+            lang="ru",
+            status={
+                "missing_data_available": True,
+                "missing_source": "historical_fbo_reconciliation",
+            },
+            unavailable_filters=[],
+        )
+        self.assertIn("Полная FBO-сверка завершена", text)
+        self.assertIn("Расчётных потерь не найдено", text)
+        self.assertNotIn("Uzum подтвердил", text)
 
     def test_api_only_shop_gets_full_connection_instruction(self) -> None:
         text = empty_loss_report_text(
