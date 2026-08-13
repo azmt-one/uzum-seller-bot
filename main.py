@@ -37,6 +37,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from admin_loss_diagnostics import build_admin_loss_diagnostic_text
 from app.trial_upgrade import reset_historical_trials_once
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
@@ -136,7 +137,6 @@ from app.artifacts import (
 from app.billing import extend_subscription_atomic, record_manual_payment_atomic
 from app.connection_notifications import build_connection_admin_notice
 from app.metrics import ApiMetrics
-from admin_loss_diagnostics import build_admin_loss_diagnostic_text
 from app.observability import BackgroundSupervisor, persist_worker_state
 from app.pdf_support import (
     resolve_pdf_font_paths,
