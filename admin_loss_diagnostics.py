@@ -79,6 +79,12 @@ def loss_diagnostic_verdict(
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
 
+    if _integer(status.get("history_diagnostic_rows")) > 0:
+        return (
+            "warning",
+            "Расчётные расхождения найдены, но подтверждение неполное",
+        )
+
     if bool(status.get("history_authoritative")) and not incomplete:
         return "success", "Полная проверка завершена: потери не обнаружены"
 
@@ -117,6 +123,7 @@ def build_admin_loss_diagnostic_text(
     history_error = _safe_text(status.get("history_error"))
     cabinet_error = _safe_text(status.get("cabinet_fallback_error"))
     missing_source = _safe_text(status.get("missing_source") or "unavailable")
+    unmatched_samples = _items(status.get("history_unmatched_samples"))
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -142,21 +149,42 @@ def build_admin_loss_diagnostic_text(
             f"доступен {_yes_no(status.get('missing_data_available'))}"
         ),
         (
-            f"• История FBO: доступна {_yes_no(status.get('history_available'))} · "
-            f"полная {_yes_no(status.get('history_authoritative'))}"
+            "• Источники истории загружены "
+            f"{_yes_no(status.get('history_sources_loaded'))} · "
+            f"полная сверка {_yes_no(status.get('history_authoritative'))}"
         ),
         (
-            f"• SKU в истории: <b>{_integer(status.get('history_skus'))}</b> · "
-            f"кандидатов <b>{_integer(status.get('history_candidates'))}</b> · "
-            f"единиц <b>{_integer(status.get('history_candidate_units'))}</b>"
+            "• Движения: накладных "
+            f"<b>{_integer(status.get('history_invoices'))}</b> · возвратов "
+            f"<b>{_integer(status.get('history_returns'))}</b> · FBS/DBS "
+            f"<b>{_integer(status.get('history_fbs_orders'))}</b> · финансы "
+            f"<b>{_integer(status.get('history_finance_orders'))}</b>"
         ),
         (
-            "• Несопоставленных списаний: "
-            f"<b>{_integer(status.get('history_unmatched_outbound'))}</b>"
+            "• Текущий каталог: SKU "
+            f"<b>{_integer(status.get('history_current_skus'))}</b> · "
+            "полностью сверено "
+            f"<b>{_integer(status.get('history_complete_skus'))}</b>"
+        ),
+        (
+            "• Подтверждённые кандидаты: "
+            f"<b>{_integer(status.get('history_candidate_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('history_candidate_units'))}</b> ед."
+        ),
+        (
+            "• Расчётные расхождения до проверки полноты: "
+            f"<b>{_integer(status.get('history_diagnostic_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('history_diagnostic_units'))}</b> ед."
+        ),
+        (
+            "• Несопоставленных актуальных списаний: "
+            f"<b>{_integer(status.get('history_unmatched_outbound_rows'))}</b> · "
+            "старых SKU пропущено "
+            f"<b>{_integer(status.get('history_orphan_outbound_rows'))}</b>"
         ),
         (
             "• Баланс FBO: строк "
-            f"<b>{_integer(status.get('stock_balance_rows'))}</b> · "
+            f"<b>{_integer(status.get('stock_balance_rows_scanned'))}</b> · "
             f"полных <b>{_integer(status.get('stock_balance_complete_rows'))}</b> · "
             "расхождений "
             f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>"
@@ -167,6 +195,12 @@ def build_admin_loss_diagnostic_text(
         ),
         "",
         f"Ошибка истории: <code>{history_error}</code>",
+        "Примеры несопоставленных: <code>"
+        + _safe_text(
+            "; ".join(unmatched_samples) if unmatched_samples else "none",
+            limit=500,
+        )
+        + "</code>",
         f"Ошибка кабинета: <code>{cabinet_error}</code>",
         "Недоступные фильтры: <code>"
         + _safe_text(",".join(unavailable) if unavailable else "none")
