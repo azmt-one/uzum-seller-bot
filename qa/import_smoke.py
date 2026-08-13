@@ -3,12 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 
-# R54 changes the intended result of one legacy integration scenario: a complete,
-# internally consistent FBO balance gap is now a reportable loss row instead of
-# a diagnostic-only candidate. Keep the rest of the long import smoke byte-for-
-# byte identical and replace only that assertion block at execution time. This
-# makes the migration explicit without weakening any of the existing smoke
-# coverage.
+# R62 rejects the former current-counter formula after real shop data proved
+# that its fields are not one lifetime ledger. Keep the rest of the long import
+# smoke byte-for-byte identical and replace only that historical migration
+# block at execution time.
 legacy_path = Path(__file__).with_name("import_smoke_base.py")
 source = legacy_path.read_text(encoding="utf-8")
 
@@ -32,28 +30,45 @@ assert claim_rows == []
 '''
 
 new_block = '''assert candidate_unavailable == []
-assert len(candidate_loss_rows) == 1
-assert candidate_loss_rows[0]["missing"] == 2
-assert candidate_loss_rows[0]["missing_derived"] is True
-assert candidate_loss_rows[0]["missing_source_hint"] == "calculated_fbo_balance"
-assert candidate_status["missing_data_available"] is True
+assert candidate_loss_rows == []
+assert candidate_status["missing_data_available"] is False
+assert candidate_status["stock_balance_model_supported"] is False
 assert candidate_status["stock_balance_candidate_rows"] == 0
 assert candidate_status["stock_balance_candidate_units"] == 0
+assert candidate_status["stock_balance_untrusted_gap_rows"] == 1
+assert candidate_status["stock_balance_untrusted_gap_units"] == 2
+assert len(candidate_status["stock_counter_diagnostics"]) == 1
+assert candidate_status["stock_counter_diagnostics"][0]["audit_gap"] == 2
 candidate_sources = main.stock_balance_candidate_rows(candidate_status)
 assert candidate_sources == []
-claim_rows, claim_summary = main.prepare_compensation_rows(
+claim_rows, _claim_summary = main.prepare_compensation_rows(
     candidate_loss_rows,
     kind="loss",
 )
-assert len(claim_rows) == 1
-assert claim_rows[0]["quantity"] == 2
-assert claim_summary["quantity"] == 2
+assert claim_rows == []
 '''
 
 if source.count(old_block) != 1:
-    raise AssertionError("R54 import smoke migration block was not found exactly once")
+    raise AssertionError("R62 import smoke migration block was not found exactly once")
 
-compiled = compile(source.replace(old_block, new_block), str(legacy_path), "exec")
+legacy_unavailable_assertions = '''assert "Проверка пока не завершена" in untrusted_text
+assert "повторит полную сверку" in untrusted_text
+'''
+
+authoritative_unavailable_assertions = '''assert "Точная проверка потерь недоступна" in untrusted_text
+assert "не восстанавливают прошлые потери" in untrusted_text
+'''
+
+if source.count(legacy_unavailable_assertions) != 1:
+    raise AssertionError(
+        "R62 unavailable-source smoke assertions were not found exactly once"
+    )
+
+migrated_source = source.replace(old_block, new_block).replace(
+    legacy_unavailable_assertions,
+    authoritative_unavailable_assertions,
+)
+compiled = compile(migrated_source, str(legacy_path), "exec")
 namespace = {
     "__name__": "__main__",
     "__file__": str(legacy_path),

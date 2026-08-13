@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-"""Compatibility layer for historical FBO loss reconciliation.
+"""Compatibility layer for historical FBO movement diagnostics.
 
 The legacy implementation remains in ``loss_history.py``. R55 added
 documented SKU identity matching. R59 scopes stable IDs that no longer exist
-in the current catalogue and maps documented SKU characteristics. R61 uses
-net sales (sold minus buyer returns), scopes deleted invoice SKUs, and requires
-the complete accepted-FBO SKU scope before a zero is trusted.
+in the current catalogue and maps documented SKU characteristics. R62 keeps
+those identity diagnostics but disables loss inference: the underlying Uzum
+counters are not one comparable lifetime ledger.
 """
 
 import importlib.util

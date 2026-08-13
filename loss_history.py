@@ -83,6 +83,10 @@ FBS_STATUSES = (
 FBS_NET_SALE_STATUSES = {"COMPLETED"}
 RETURN_TYPES = {"RETURN", "DEFECTED"}
 
+# Production reports do not use this historical reconstruction. The legacy
+# reconciler stays available for offline contract/mapping diagnostics only.
+HISTORICAL_FBO_REPORT_ENABLED = False
+
 
 @dataclass(frozen=True)
 class HistoricalLossResult:
@@ -1577,31 +1581,54 @@ async def merge_historical_fbo_report(
     unavailable_filters: Iterable[str],
     cabinet_client: Any | None = None,
 ) -> list[str]:
-    """Attach the full ledger and discard failures from an optional cabinet scan."""
+    """Skip the disproved lifetime-ledger model in production reports.
+
+    The former scan downloaded thousands of movements, took several minutes,
+    and could still produce a false loss total because its accepted-invoice
+    baseline is not comparable with current product counters. Keeping the
+    status explicit lets UI and diagnostics explain the limitation without
+    contacting every historical endpoint.
+    """
 
     remaining = [str(value) for value in unavailable_filters]
-    seller_truncated = any(
-        not str(value).startswith("CABINET_")
-        for value in scan_status.get("truncated_filters") or []
+    product_rows = [item for item in products if isinstance(item, Mapping)]
+    current_skus = sum(
+        len(item.get("skuList") or [])
+        for item in product_rows
+        if isinstance(item.get("skuList"), list)
     )
-    result = await merge_historical_fbo_fallback(
-        client,
+    scan_status.update(
+        {
+            "history_attempted": True,
+            "history_sources_loaded": False,
+            "history_catalog_complete": bool(
+                successful_filters == total_filters
+            ),
+            "history_available": False,
+            "history_authoritative": False,
+            "history_model_supported": False,
+            "history_scan_skipped_reason": (
+                "unsupported_counter_semantics"
+            ),
+            "history_error": "historical_counter_semantics_unsupported",
+            "history_formula_version": 0,
+            "history_mapping_strategy": (
+                "diagnostic_only_no_loss_inference"
+            ),
+            "history_current_products": len(product_rows),
+            "history_current_skus": current_skus,
+            "history_candidate_rows": 0,
+            "history_candidate_units": 0,
+            "history_diagnostic_rows": 0,
+            "history_diagnostic_units": 0,
+        }
+    )
+    LOGGER.info(
+        "Historical FBO loss inference skipped shop=%s reason=%s "
+        "products=%s skus=%s",
         shop_id,
-        products,
-        scan_status,
-        merged,
-        row_key,
-        catalog_complete=(
-            successful_filters == total_filters
-            and not seller_truncated
-            and not any(
-                not value.startswith("CABINET_") for value in remaining
-            )
-        ),
-        cabinet_client=cabinet_client,
+        scan_status["history_scan_skipped_reason"],
+        len(product_rows),
+        current_skus,
     )
-    if result.status.get("history_authoritative"):
-        remaining = [
-            value for value in remaining if not value.startswith("CABINET_")
-        ]
     return remaining

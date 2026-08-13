@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from typing import Any
 
 from loss_history import (
     FBS_STATUSES,
@@ -11,6 +12,7 @@ from loss_history import (
     clear_history_cache,
     load_historical_fbo_losses,
     merge_historical_fbo_fallback,
+    merge_historical_fbo_report,
     reconcile_historical_fbo,
 )
 
@@ -348,6 +350,35 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         clear_history_cache()
+
+    async def test_production_report_skips_disproved_historical_model(
+        self,
+    ) -> None:
+        client = self.Client(fail=True)
+        status: dict[str, Any] = {"truncated_filters": []}
+        remaining = await merge_historical_fbo_report(
+            client,
+            41000,
+            [product()],
+            status,
+            {},
+            lambda row: str(row.get("sku_id") or ""),
+            successful_filters=3,
+            total_filters=3,
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(remaining, [])
+        self.assertEqual(client.invoice_calls, [])
+        self.assertEqual(client.return_calls, [])
+        self.assertEqual(client.fbs_calls, [])
+        self.assertEqual(client.finance_calls, [])
+        self.assertFalse(status["history_model_supported"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(
+            status["history_error"],
+            "historical_counter_semantics_unsupported",
+        )
 
     def test_fbs_scan_covers_every_documented_order_status(self) -> None:
         self.assertEqual(

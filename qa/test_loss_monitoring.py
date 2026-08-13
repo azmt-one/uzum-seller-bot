@@ -7,6 +7,7 @@ from loss_monitoring import (
     empty_loss_report_text,
     finalize_loss_scan,
     infer_fbo_missing_from_stock_balance,
+    loss_rows_from_snapshot,
     loss_report_source_note,
     merge_loss_products,
     missing_quantity_is_reportable,
@@ -41,7 +42,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             self.assertIsNone(observed.missing)
             self.assertFalse(missing_quantity_is_reportable(observed))
 
-    def test_complete_stock_balance_gap_is_promoted_to_loss_register(self) -> None:
+    def test_complete_stock_balance_gap_is_audited_not_promoted(self) -> None:
         source = {
             "quantityCreated": 10,
             "quantityActive": 9,
@@ -73,10 +74,22 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             row_key=lambda row: str(row["sku_id"]),
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        self.assertEqual(merged["1"]["missing"], 1)
-        self.assertTrue(status["missing_data_available"])
+        finalize_loss_scan(
+            list(merged.values()),
+            scan_status=status,
+            shop_id=1,
+            filters=("ALL",),
+            unavailable_filters=(),
+            force_refresh=False,
+            quantity=lambda row, key: max(0, int(row.get(key) or 0)),
+        )
+        self.assertEqual(merged, {})
+        self.assertFalse(status["missing_data_available"])
+        self.assertFalse(status["stock_balance_model_supported"])
+        self.assertEqual(status["stock_balance_untrusted_gap_rows"], 1)
+        self.assertEqual(status["stock_balance_untrusted_gap_units"], 1)
 
-    def test_promoted_stock_balance_is_deduplicated_by_sku(self) -> None:
+    def test_counter_audit_is_deduplicated_by_sku(self) -> None:
         source = {
             "skuId": 1,
             "barcode": 1000000000001,
@@ -117,7 +130,10 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_candidate_units"], 0)
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 0)
         self.assertNotIn("_stock_balance_diagnostics", status)
-        self.assertEqual(merged["1"]["missing"], 1)
+        self.assertEqual(merged, {})
+        self.assertEqual(status["stock_balance_untrusted_gap_rows"], 1)
+        self.assertEqual(status["stock_balance_untrusted_gap_units"], 1)
+        self.assertEqual(len(status["stock_counter_diagnostics"]), 1)
         self.assertEqual(stock_balance_candidate_rows(status), [])
 
     def test_stock_balance_conflicting_duplicate_is_not_a_candidate(self) -> None:
@@ -167,7 +183,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_duplicate_conflicts"], 1)
         self.assertEqual(stock_balance_candidate_rows(status), [])
 
-    def test_promoted_balance_keeps_product_metadata_for_user_report(self) -> None:
+    def test_counter_audit_keeps_metadata_outside_user_report(self) -> None:
         raw = {
             "skuId": 77,
             "barcode": "1000000000077",
@@ -206,14 +222,14 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             force_refresh=False,
             quantity=lambda row, key: max(0, int(row.get(key) or 0)),
         )
-        promoted = merged["sku:77"]
-        self.assertEqual(promoted["product_title"], "Universal product")
-        self.assertEqual(str(promoted["sku_id"]), "77")
-        self.assertEqual(str(promoted["barcode"]), "1000000000077")
-        self.assertEqual(promoted["missing"], 2)
-        self.assertTrue(promoted["missing_derived"])
-        self.assertEqual(promoted["raw"]["_sellerProMissingCreated"], 12)
-        self.assertEqual(promoted["raw"]["_sellerProMissingAccounted"], 10)
+        self.assertEqual(merged, {})
+        self.assertEqual(len(status["stock_counter_diagnostics"]), 1)
+        audit = status["stock_counter_diagnostics"][0]
+        self.assertEqual(audit["product_title"], "Universal product")
+        self.assertEqual(str(audit["sku_id"]), "77")
+        self.assertEqual(str(audit["barcode"]), "1000000000077")
+        self.assertEqual(audit["audit_gap"], 2)
+        self.assertEqual(audit["official_missing"], 0)
         self.assertEqual(stock_balance_candidate_rows(status), [])
 
     def test_positive_official_missing_is_not_duplicated_as_candidate(self) -> None:
@@ -338,14 +354,26 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertEqual(merged["1"]["missing"], 3)
         self.assertEqual(status["quantity_conflicts"], 1)
 
-    def test_snapshot_preserves_confirmed_value_only_when_field_unavailable(self) -> None:
+    def test_unavailable_missing_field_clears_provenance_free_value(self) -> None:
         result = preserve_unavailable_quantities(
             {"x": {"missing_qty": 4}},
             {"x": {"missing_qty": 0}},
             missing_available=False,
             defected_available=True,
         )
-        self.assertEqual(result["x"]["missing_qty"], 4)
+        self.assertEqual(result["x"]["missing_qty"], 0)
+
+    def test_provenance_free_old_snapshot_is_never_returned_to_client(self) -> None:
+        rows = loss_rows_from_snapshot(
+            {
+                "sku:77": {
+                    "product_title": "Old calculated row",
+                    "missing_qty": 999,
+                }
+            }
+        )
+
+        self.assertEqual(rows, [])
 
     def test_history_source_note_warns_that_it_is_diagnostic(self) -> None:
         self.assertIn(
@@ -353,10 +381,10 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             stock_balance_source_note("ru", "historical_fbo_diagnostic"),
         )
 
-    def test_calculated_balance_note_exposes_net_sales_formula(self) -> None:
+    def test_calculated_balance_note_rejects_loss_inference(self) -> None:
         note = loss_report_source_note("ru", "calculated_fbo_balance")
-        self.assertIn("продано − возвращено", note)
-        self.assertIn("расчётное расхождение", note)
+        self.assertIn("не используется как потеря", note)
+        self.assertIn("не образуют единый исторический баланс", note)
 
     def test_incomplete_history_report_hides_internal_diagnostics(self) -> None:
         text = empty_loss_report_text(
@@ -370,8 +398,8 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Проверка пока не завершена", text)
-        self.assertIn("повторит полную сверку", text)
+        self.assertIn("Точная проверка потерь недоступна", text)
+        self.assertIn("не показывает ложный ноль", text)
         self.assertNotIn("потерь нет", text.lower())
         self.assertNotIn("quantityMissing", text)
         self.assertNotIn("diagnostic_only", text)
@@ -389,12 +417,12 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Tekshiruv hali yakunlanmadi", text)
-        self.assertIn("to‘liq solishtirishni avtomatik takrorlaydi", text)
+        self.assertIn("Yo‘qotishlarni aniq tekshirib bo‘lmadi", text)
+        self.assertIn("yolg‘on nol", text)
         self.assertNotIn("diagnostic_only", text)
         self.assertNotIn("Excel", text)
 
-    def test_complete_history_zero_is_a_finished_result(self) -> None:
+    def test_complete_legacy_history_zero_is_not_trusted(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=41000,
@@ -408,17 +436,16 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Потерянных товаров не найдено", text)
-        self.assertIn("Полная FBO-сверка завершена", text)
-        self.assertIn("528", text)
+        self.assertIn("Точная проверка потерь недоступна", text)
+        self.assertIn("не показывает ложный ноль", text)
+        self.assertNotIn("Потерянных товаров не найдено", text)
 
-    def test_complete_history_source_note_explains_formula(self) -> None:
+    def test_complete_history_source_note_rejects_formula(self) -> None:
         note = stock_balance_source_note(
             "ru", "historical_fbo_reconciliation"
         )
-        self.assertIn("полной истории FBO", note)
-        self.assertIn("Окончательное решение", note)
-        self.assertNotIn("только для диагностики", note)
+        self.assertIn("не используется как потеря", note)
+        self.assertIn("не образуют один исторический баланс", note)
 
     def test_loading_message_does_not_promise_an_excel_file(self) -> None:
         text = compensation_report_loading_text(kind="loss", lang="ru")
@@ -441,7 +468,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertNotIn("quantityMissing", text)
         self.assertNotIn("diagnostic_only", text)
 
-    def test_calculated_gap_is_shown_before_manager_upgrade_prompt(self) -> None:
+    def test_calculated_gap_is_hidden_from_client_result(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=31492,
@@ -455,11 +482,11 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("3 SKU / 4 шт.", text)
-        self.assertIn("расчётное расхождение", text)
-        self.assertNotIn("полное подключение API + менеджер", text)
+        self.assertNotIn("3 SKU / 4 шт.", text)
+        self.assertNotIn("расчётное расхождение", text)
+        self.assertIn("полное подключение API + менеджер", text)
 
-    def test_complete_zero_balance_is_reported_without_manager_upgrade(self) -> None:
+    def test_complete_zero_balance_is_not_treated_as_proof(self) -> None:
         text = empty_loss_report_text(
             kind="loss",
             shop_id=31492,
@@ -474,9 +501,9 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
-        self.assertIn("Потерянных товаров не найдено", text)
-        self.assertIn("Проверено SKU: 8", text)
-        self.assertNotIn("API + менеджер", text)
+        self.assertIn("Для точной проверки нужен менеджер", text)
+        self.assertNotIn("Потерянных товаров не найдено", text)
+        self.assertIn("API + менеджер", text)
 
     def test_partial_zero_balance_does_not_overstate_result(self) -> None:
         text = empty_loss_report_text(
@@ -491,9 +518,9 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             },
             unavailable_filters=["ARCHIVE"],
         )
-        self.assertIn("Потерянные товары не обнаружены", text)
-        self.assertIn("Часть проверки сейчас недоступна", text)
-        self.assertIn("проверит магазин повторно", text)
+        self.assertIn("Точная проверка потерь недоступна", text)
+        self.assertIn("не показывает ложный ноль", text)
+        self.assertNotIn("Потерянные товары не обнаружены", text)
 
     def test_wrong_manager_shop_access_gets_reconnect_instruction(self) -> None:
         text = empty_loss_report_text(

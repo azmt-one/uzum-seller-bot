@@ -41,15 +41,15 @@ def _product(**overrides: int) -> dict[str, object]:
 
 
 class ReturnedQuantityBalanceTests(unittest.TestCase):
-    def test_returned_units_are_removed_from_gross_sales(self) -> None:
+    def test_returned_units_do_not_enable_missing_derivation(self) -> None:
         missing, derived, created, accounted = derive_fbo_missing_quantity(
             _sku()
         )
 
-        self.assertEqual(missing, 5)
-        self.assertTrue(derived)
-        self.assertEqual(created, 10)
-        self.assertEqual(accounted, 5)
+        self.assertEqual(missing, 0)
+        self.assertFalse(derived)
+        self.assertIsNone(created)
+        self.assertIsNone(accounted)
 
     def test_returned_cannot_exceed_sold(self) -> None:
         missing, derived, created, accounted = derive_fbo_missing_quantity(
@@ -58,7 +58,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
 
         self.assertEqual(missing, 0)
         self.assertFalse(derived)
-        self.assertEqual(created, 10)
+        self.assertIsNone(created)
         self.assertIsNone(accounted)
 
     def test_monitoring_uses_the_same_non_overlapping_balance(self) -> None:
@@ -130,7 +130,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertEqual(result.status["history_complete_skus"], 1)
         self.assertEqual(result.rows[0]["missing"], 5)
 
-    def test_shop_41000_shape_recovers_94_skus_and_213_units(self) -> None:
+    def test_shop_41000_synthetic_shape_is_not_accepted_as_proof(self) -> None:
         products: list[dict[str, object]] = []
         expected_units = [25, 4, *([2] * 92)]
         for index in range(409):
@@ -180,12 +180,15 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
             quantity=lambda row, field: max(0, int(row.get(field) or 0)),
         )
 
-        self.assertEqual(len(rows), 94)
-        self.assertEqual(sum(int(row["missing"]) for row in rows), 213)
+        self.assertEqual(rows, [])
         self.assertEqual(status["stock_balance_rows_scanned"], 409)
         self.assertEqual(status["stock_balance_complete_rows"], 409)
         self.assertEqual(status["stock_balance_inconsistent_rows"], 0)
-        self.assertEqual(status["missing_source"], "calculated_fbo_balance")
+        self.assertFalse(status["stock_balance_model_supported"])
+        self.assertEqual(status["stock_balance_untrusted_gap_rows"], 94)
+        self.assertEqual(status["stock_balance_untrusted_gap_units"], 213)
+        self.assertEqual(len(status["stock_counter_diagnostics"]), 409)
+        self.assertEqual(status["missing_source"], "unavailable")
 
 
 if __name__ == "__main__":

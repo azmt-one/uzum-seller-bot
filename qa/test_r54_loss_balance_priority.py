@@ -41,22 +41,16 @@ def _quantity(row: dict[str, object], key: str) -> int:
 
 
 class R54FboBalancePriorityTests(unittest.TestCase):
-    def test_complete_balance_promotes_gap_when_quantity_missing_is_zero(self) -> None:
+    def test_complete_balance_does_not_replace_quantity_missing_zero(self) -> None:
         product = _product()
         original_sku = product["skuList"][0]  # type: ignore[index]
         row = flatten_sku_rows([product])[0]
 
-        self.assertEqual(row["missing"], 3)
-        self.assertTrue(row["missing_derived"])
-        self.assertEqual(row["missing_source_hint"], "calculated_fbo_balance")
-        self.assertEqual(row["raw"]["quantityMissing"], 3)
-        self.assertTrue(row["raw"]["_sellerProMissingDerived"])
-        self.assertEqual(
-            row["raw"]["_sellerProMissingSource"],
-            "calculated_fbo_balance",
-        )
-        self.assertEqual(row["raw"]["_sellerProMissingCreated"], 10)
-        self.assertEqual(row["raw"]["_sellerProMissingAccounted"], 7)
+        self.assertEqual(row["missing"], 0)
+        self.assertFalse(row["missing_derived"])
+        self.assertEqual(row["missing_source_hint"], "quantityMissing")
+        self.assertEqual(row["raw"]["quantityMissing"], 0)
+        self.assertNotIn("_sellerProMissingDerived", row["raw"])
         # Flattening must not mutate the original API object shared by other reports.
         self.assertEqual(original_sku["quantityMissing"], 0)  # type: ignore[index]
 
@@ -89,7 +83,7 @@ class R54FboBalancePriorityTests(unittest.TestCase):
         self.assertFalse(row["missing_derived"])
         self.assertNotIn("_sellerProMissingDerived", row["raw"])
 
-    def test_loss_monitoring_now_reports_the_complete_balance_gap(self) -> None:
+    def test_loss_monitoring_excludes_the_calculated_balance_gap(self) -> None:
         merged: dict[str, dict[str, object]] = {}
         status = new_loss_scan_status()
 
@@ -104,11 +98,10 @@ class R54FboBalancePriorityTests(unittest.TestCase):
             quantity=_quantity,
         )
 
-        self.assertIn("77", merged)
-        self.assertEqual(merged["77"]["missing"], 3)
-        self.assertTrue(status["missing_data_available"])
+        self.assertEqual(merged, {})
+        self.assertFalse(status["missing_data_available"])
         self.assertTrue(status["missing_field_present"])
-        self.assertEqual(status["missing_source"], "calculated_fbo_balance")
+        self.assertEqual(status["missing_source"], "unavailable")
 
 
 if __name__ == "__main__":

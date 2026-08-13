@@ -6,8 +6,10 @@ import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from html import escape
+from io import BytesIO
 from typing import Any
 
+import aiogram.types as aiogram_types
 from aiogram import Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -18,14 +20,17 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 
 class AdminLossDiagnosticStates(StatesGroup):
     waiting_for_shop_id = State()
 
 
-_DIAGNOSTIC_TIMEOUT_SECONDS = 30 * 60
-_PROGRESS_INTERVAL_SECONDS = 2 * 60
+_DIAGNOSTIC_TIMEOUT_SECONDS = 5 * 60
+_PROGRESS_INTERVAL_SECONDS = 30
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _ADMIN_LOSS_DIAG_TASKS: set[asyncio.Task[None]] = set()
 _REGISTERED_DISPATCHERS: set[int] = set()
@@ -69,72 +74,25 @@ def _counts(value: Any) -> str:
     return ", ".join(parts) or "none"
 
 
-def _error_present(value: Any) -> bool:
-    return str(value or "").strip().lower() not in {"", "none", "null"}
-
-
 def loss_diagnostic_verdict(
     *,
     lost_skus: int,
     status: Mapping[str, Any],
     unavailable_filters: Sequence[str],
 ) -> tuple[str, str]:
-    """Return a conservative verdict: an incomplete zero is never called healthy."""
+    """Return a verdict based only on an authoritative Uzum loss field."""
 
     truncated = bool(_items(status.get("truncated_filters")))
     source_incomplete = bool(unavailable_filters) or truncated
-    balance_rows = _integer(status.get("stock_balance_rows_scanned"))
-    balance_complete = _integer(status.get("stock_balance_complete_rows"))
-    balance_inconsistent = _integer(
-        status.get("stock_balance_inconsistent_rows")
-    )
-    balance_conflicts = _integer(
-        status.get("stock_balance_duplicate_conflicts")
-    )
-    balance_full = bool(
-        balance_rows > 0
-        and balance_complete == balance_rows
-        and balance_inconsistent == 0
-        and balance_conflicts == 0
-    )
-    history_accepted = _integer(
-        status.get("history_accepted_skus")
-        or status.get("history_current_skus")
-    )
-    history_complete = _integer(status.get("history_complete_skus"))
-    history_scope_complete = bool(
-        status.get("history_scope_complete")
-        if "history_scope_complete" in status
-        else history_accepted > 0 and history_complete >= history_accepted
-    )
-    history_full = bool(
-        status.get("history_authoritative")
-        and history_scope_complete
-        and not _error_present(status.get("history_error"))
-        and history_accepted > 0
-        and history_complete >= history_accepted
-    )
 
     if int(lost_skus) > 0:
         if source_incomplete:
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
 
-    if (
-        _integer(status.get("history_diagnostic_rows")) > 0
-        or _integer(status.get("stock_balance_candidate_rows")) > 0
-    ):
-        return (
-            "warning",
-            "Расчётные расхождения найдены, но подтверждение неполное",
-        )
-
-    if (balance_full or history_full) and not source_incomplete:
-        return "success", "Полная проверка завершена: потери не обнаружены"
-
     return (
         "failure",
-        "Нулевой результат недостоверен: проверка охватывает не все SKU",
+        "Точный реестр потерь недоступен — нулевой результат не сформирован",
     )
 
 
@@ -165,12 +123,11 @@ def build_admin_loss_diagnostic_text(
     truncated = _items(status.get("truncated_filters"))
     unavailable = [str(item) for item in unavailable_filters if str(item).strip()]
     history_error = _safe_text(status.get("history_error"))
+    history_skip = _safe_text(status.get("history_scan_skipped_reason"))
     cabinet_error = _safe_text(status.get("cabinet_fallback_error"))
     missing_source = _safe_text(status.get("missing_source") or "unavailable")
-    unmatched_samples = _items(status.get("history_unmatched_samples"))
-    invoice_unmatched_samples = _items(
-        status.get("history_invoice_unmatched_samples")
-    )
+    diagnostic_rows = status.get("stock_counter_diagnostics")
+    snapshot_rows = len(diagnostic_rows) if isinstance(diagnostic_rows, list) else 0
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -186,70 +143,42 @@ def build_admin_loss_diagnostic_text(
         f"⏱ Время проверки: <b>{max(0.0, float(elapsed_seconds)):.1f} сек.</b>",
         "",
         f"{verdict_icon} <b>{escape(verdict)}</b>",
-        f"• Потерянных SKU: <b>{_integer(lost_skus)}</b>",
-        f"• Потерянных единиц: <b>{_integer(lost_units)}</b>",
-        f"• Строк после объединения: <b>{_integer(merged_rows)}</b>",
+        (
+            "• Подтверждено Uzum: "
+            f"<b>{_integer(lost_skus)}</b> SKU · "
+            f"<b>{_integer(lost_units)}</b> ед."
+        ),
+        f"• Строк клиентского результата: <b>{_integer(merged_rows)}</b>",
         "",
-        "<b>Источники и полнота:</b>",
+        "<b>Авторитетный источник:</b>",
         (
-            "• Формула баланса: <code>created − (sold − returned + stock)</code> "
-            f"· версия <b>{_integer(status.get('stock_balance_formula_version'))}</b>"
+            "• Используется только положительный <code>quantityMissing</code>, "
+            "полученный непосредственно от Uzum."
         ),
         (
-            f"• quantityMissing: <b>{missing_source}</b> · "
-            f"доступен {_yes_no(status.get('missing_data_available'))}"
+            f"• Поле присутствует: {_yes_no(status.get('missing_field_present'))} · "
+            f"пригодные значения: {_yes_no(status.get('missing_data_available'))} · "
+            f"источник: <code>{missing_source}</code>"
+        ),
+        "",
+        "<b>Отброшенные расчёты:</b>",
+        (
+            "• Текущие счётчики SKU: модель не поддерживается "
+            f"{_yes_no(status.get('stock_balance_model_supported'))}."
         ),
         (
-            "• Источники истории загружены "
-            f"{_yes_no(status.get('history_sources_loaded'))} · "
-            f"полная сверка {_yes_no(status.get('history_authoritative'))}"
-        ),
-        (
-            "• Движения: накладных "
-            f"<b>{_integer(status.get('history_invoices'))}</b> · возвратов "
-            f"<b>{_integer(status.get('history_returns'))}</b> · FBS/DBS "
-            f"<b>{_integer(status.get('history_fbs_orders'))}</b> · финансы "
-            f"<b>{_integer(status.get('history_finance_orders'))}</b>"
-        ),
-        (
-            "• Текущий каталог: SKU "
-            f"<b>{_integer(status.get('history_current_skus'))}</b> · "
-            "принято по FBO <b>"
-            f"{_integer(status.get('history_accepted_skus'))}</b> · "
-            "полностью сверено <b>"
-            f"{_integer(status.get('history_complete_skus'))}</b>"
-        ),
-        (
-            "• SKU из принятых накладных без сопоставления: "
-            f"<b>{_integer(status.get('history_missing_invoice_skus'))}</b> · "
-            "старых удалённых SKU <b>"
-            f"{_integer(status.get('history_orphan_invoice_skus'))}</b>"
-        ),
-        (
-            "• Подтверждённые кандидаты: "
-            f"<b>{_integer(status.get('history_candidate_rows'))}</b> SKU · "
-            f"<b>{_integer(status.get('history_candidate_units'))}</b> ед."
-        ),
-        (
-            "• Расчётные расхождения до проверки полноты: "
-            f"<b>{_integer(status.get('history_diagnostic_rows'))}</b> SKU · "
-            f"<b>{_integer(status.get('history_diagnostic_units'))}</b> ед."
-        ),
-        (
-            "• Несопоставленных актуальных списаний: "
-            f"<b>{_integer(status.get('history_unmatched_outbound_rows'))}</b> · "
-            "старых SKU пропущено "
-            f"<b>{_integer(status.get('history_orphan_outbound_rows'))}</b>"
-        ),
-        (
-            "• Баланс FBO: строк "
+            "• Проверено строк счётчиков: "
             f"<b>{_integer(status.get('stock_balance_rows_scanned'))}</b> · "
-            f"полных <b>{_integer(status.get('stock_balance_complete_rows'))}</b> · "
-            "расхождений "
-            f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>"
+            "несовместимых с формулой: "
+            f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>."
         ),
         (
-            "• Причины баланса: <code>"
+            "• Расчётные разрывы исключены из потерь: "
+            f"<b>{_integer(status.get('stock_balance_untrusted_gap_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('stock_balance_untrusted_gap_units'))}</b> ед."
+        ),
+        (
+            "• Причины несовместимости: <code>"
             + _safe_text(
                 _counts(status.get("stock_balance_reason_counts")),
                 limit=500,
@@ -257,36 +186,27 @@ def build_admin_loss_diagnostic_text(
             + "</code>"
         ),
         (
-            "• Кандидаты по балансу FBO: "
-            f"<b>{_integer(status.get('stock_balance_candidate_rows'))}</b> SKU · "
-            f"<b>{_integer(status.get('stock_balance_candidate_units'))}</b> ед."
+            "• Историческая формула: модель не поддерживается "
+            f"{_yes_no(status.get('history_model_supported'))} · "
+            f"скан пропущен: <code>{history_skip}</code>"
+        ),
+        (
+            "• Причина: принятые накладные и текущие счётчики Uzum "
+            "не являются сопоставимым пожизненным балансом."
+        ),
+        "",
+        "<b>Автономный снимок:</b>",
+        (
+            f"• SKU в приложенном Excel: <b>{snapshot_rows}</b>. "
+            "Файл содержит идентификаторы, исходные счётчики и причины "
+            "отбраковки формулы."
         ),
         (
             "• Менеджерский режим: "
             f"{_yes_no(status.get('manager_connection_enabled'))}"
         ),
         "",
-        f"Ошибка истории: <code>{history_error}</code>",
-        "Причины исторической сверки: <code>"
-        + _safe_text(
-            _counts(status.get("history_balance_reason_counts")),
-            limit=500,
-        )
-        + "</code>",
-        "Примеры накладных без сопоставления: <code>"
-        + _safe_text(
-            "; ".join(invoice_unmatched_samples)
-            if invoice_unmatched_samples
-            else "none",
-            limit=500,
-        )
-        + "</code>",
-        "Примеры несопоставленных: <code>"
-        + _safe_text(
-            "; ".join(unmatched_samples) if unmatched_samples else "none",
-            limit=500,
-        )
-        + "</code>",
+        f"Код ограничения истории: <code>{history_error}</code>",
         f"Ошибка кабинета: <code>{cabinet_error}</code>",
         "Недоступные фильтры: <code>"
         + _safe_text(",".join(unavailable) if unavailable else "none")
@@ -298,6 +218,154 @@ def build_admin_loss_diagnostic_text(
         "Клиенту сообщения не отправлялись.",
     ]
     return "\n".join(lines)
+
+
+def _excel_cell(value: Any) -> Any:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "да" if value else "нет"
+    if isinstance(value, (int, float)):
+        return value
+    text = str(value)
+    if text.startswith(("=", "+", "-", "@")):
+        return "'" + text
+    return text
+
+
+def build_admin_loss_diagnostic_workbook(
+    *,
+    shop_id: int,
+    shop_title: str,
+    owner_id: int,
+    status: Mapping[str, Any],
+) -> bytes:
+    """Build an admin-only, formula-free per-SKU source snapshot."""
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    if worksheet is None:  # pragma: no cover - openpyxl always creates one
+        worksheet = workbook.create_sheet("SKU audit")
+    worksheet.title = "SKU audit"
+    headers = [
+        ("sku_key", "Ключ SKU"),
+        ("product_id", "Product ID"),
+        ("sku_id", "SKU ID"),
+        ("barcode", "Штрих-код"),
+        ("seller_item_code", "Артикул продавца"),
+        ("product_title", "Товар"),
+        ("sku_title", "Вариант"),
+        ("created", "quantityCreated"),
+        ("active", "quantityActive"),
+        ("additional", "quantityAdditional"),
+        ("photo_studio", "quantityOnPhotoStudio"),
+        ("archived", "quantityArchived"),
+        ("sold", "quantitySold"),
+        ("returned", "quantityReturned"),
+        ("defected", "quantityDefected"),
+        ("pending", "quantityPending"),
+        ("official_missing", "quantityMissing"),
+        ("official_missing_present", "Поле missing присутствует"),
+        ("current_stock", "Сумма текущих состояний"),
+        ("accounted", "Расчёт accounted (аудит)"),
+        ("audit_gap", "Расчётный gap (не потеря)"),
+        ("complete", "Счётчики полные"),
+        ("consistent", "Формула совместима"),
+        ("reason", "Причина аудита"),
+        ("duplicate_conflict", "Конфликт дублей"),
+        ("source_filters", "Фильтры источника"),
+    ]
+    worksheet.append([label for _field, label in headers])
+    rows = status.get("stock_counter_diagnostics")
+    if not isinstance(rows, list):
+        rows = []
+    for source in rows:
+        if not isinstance(source, Mapping):
+            continue
+        values: list[Any] = []
+        for field, _label in headers:
+            value = source.get(field)
+            if (
+                field == "source_filters"
+                and isinstance(value, Sequence)
+                and not isinstance(value, (str, bytes, bytearray))
+            ):
+                value = ", ".join(str(item) for item in value)
+            values.append(_excel_cell(value))
+        worksheet.append(values)
+
+    header_fill = PatternFill("solid", fgColor="17365D")
+    header_font = Font(color="FFFFFF", bold=True)
+    for cell in worksheet[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = worksheet.dimensions
+    worksheet.row_dimensions[1].height = 30
+    widths = {
+        "A": 24,
+        "B": 14,
+        "C": 14,
+        "D": 20,
+        "E": 20,
+        "F": 42,
+        "G": 28,
+        "X": 34,
+        "Z": 22,
+    }
+    for column, width in widths.items():
+        worksheet.column_dimensions[column].width = width
+    for column in range(8, 26):
+        letter = get_column_letter(column)
+        if letter not in widths:
+            worksheet.column_dimensions[letter].width = 18
+
+    metadata = workbook.create_sheet("Статус")
+    metadata.append(["Параметр", "Значение"])
+    metadata_rows = [
+        ("Shop ID", int(shop_id)),
+        ("Магазин", shop_title or "—"),
+        ("Владелец подключения", int(owner_id)),
+        ("SKU в снимке", len(rows)),
+        ("Источник потерь", "positive quantityMissing only"),
+        (
+            "quantityMissing пригоден",
+            bool(status.get("missing_data_available")),
+        ),
+        (
+            "Модель текущего баланса поддерживается",
+            bool(status.get("stock_balance_model_supported")),
+        ),
+        (
+            "Историческая модель поддерживается",
+            bool(status.get("history_model_supported")),
+        ),
+        (
+            "Исторический скан пропущен",
+            status.get("history_scan_skipped_reason") or "",
+        ),
+        ("Код истории", status.get("history_error") or ""),
+        (
+            "Важно",
+            (
+                "Расчётные gap/accounted приведены только для диагностики и "
+                "не являются потерями."
+            ),
+        ),
+    ]
+    for key, value in metadata_rows:
+        metadata.append([key, _excel_cell(value)])
+    for cell in metadata[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+    metadata.column_dimensions["A"].width = 44
+    metadata.column_dimensions["B"].width = 90
+    metadata.freeze_panes = "A2"
+
+    output = BytesIO()
+    workbook.save(output)
+    return output.getvalue()
 
 
 def _allowed(runtime: Mapping[str, Any], actor_id: int) -> bool:
@@ -363,6 +431,30 @@ def _retry_markup(shop_id: int, owner_id: int) -> InlineKeyboardMarkup:
     )
 
 
+async def _send_snapshot(
+    message: Any,
+    *,
+    shop_id: int,
+    content: bytes,
+) -> bool:
+    answer_document: Any = getattr(message, "answer_document", None)
+    if not callable(answer_document):
+        return False
+    buffered_input_file = getattr(aiogram_types, "BufferedInputFile", None)
+    if not callable(buffered_input_file):
+        return False
+    filename = f"loss_diagnostic_{int(shop_id)}.xlsx"
+    delivery: Any = answer_document(
+        buffered_input_file(content, filename=filename),
+        caption=(
+            "📎 Исходный снимок SKU для администратора. Расчётные колонки "
+            "помечены как диагностические и не считаются потерями."
+        ),
+    )
+    await delivery
+    return True
+
+
 async def _prompt(
     runtime: Mapping[str, Any],
     message: Message,
@@ -374,8 +466,8 @@ async def _prompt(
         message,
         "🧪 <b>Диагностика потерь</b>\n\n"
         "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
-        "Проверка выполняется от имени сохранённого подключения, "
-        "но клиенту ничего не отправляется.",
+        "Бот проверит подтверждённые поля Uzum и приложит Excel со всеми "
+        "исходными счётчиками SKU. Клиенту ничего не отправляется.",
         reply_markup=runtime["cancel_input_menu_for_user"](actor_id),
     )
 
@@ -392,10 +484,14 @@ async def _progress(
     while True:
         await asyncio.sleep(_PROGRESS_INTERVAL_SECONDS)
         elapsed_seconds = max(0.0, time.monotonic() - started)
-        elapsed_minutes = max(1, int(elapsed_seconds // 60))
+        elapsed_label = (
+            f"{int(elapsed_seconds)} сек."
+            if elapsed_seconds < 60
+            else f"{max(1, int(elapsed_seconds // 60))} мин."
+        )
         LOGGER.info(
             "Admin loss diagnostic in progress actor=%s owner=%s shop=%s "
-            "elapsed_seconds=%.1f stage=full_fbo_history",
+            "elapsed_seconds=%.1f stage=catalog_source_audit",
             actor_id,
             owner_id,
             shop_id,
@@ -405,9 +501,10 @@ async def _progress(
             await runtime["answer_message"](
                 message,
                 f"⏳ Диагностика магазина <code>{int(shop_id)}</code> "
-                f"продолжается уже <b>{elapsed_minutes} мин.</b>\n"
-                "Сейчас загружается полная история FBO: накладные, возвраты, "
-                "FBS/DBS и финансы. Результат придёт сюда автоматически.\n\n"
+                f"продолжается уже <b>{elapsed_label}</b>\n"
+                "Сейчас завершается проверка каталога и менеджерского "
+                "источника. Результат и Excel-снимок придут сюда "
+                "автоматически.\n\n"
                 "Клиенту сообщения не отправляются.",
             )
         except asyncio.CancelledError:
@@ -517,8 +614,8 @@ async def _run(
             message,
             f"⏳ Проверка магазина <code>{int(shop_id)}</code> запущена "
             "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
-            "Полная история может загружаться до 30 минут; каждые 2 минуты "
-            "я буду присылать статус, а итог появится здесь автоматически.",
+            "Обычно проверка занимает меньше минуты; предельное время — "
+            "5 минут. Итог и Excel-снимок появятся здесь автоматически.",
             reply_markup=admin_menu(actor_id),
         )
         started = time.monotonic()
@@ -567,6 +664,18 @@ async def _run(
                 unavailable_filters=unavailable_filters,
                 elapsed_seconds=elapsed,
             )
+            snapshot = build_admin_loss_diagnostic_workbook(
+                shop_id=int(shop_id),
+                shop_title=str(target.get("shop_title") or "—"),
+                owner_id=owner_id,
+                status=status,
+            )
+            snapshot_rows_value = status.get("stock_counter_diagnostics")
+            snapshot_rows = (
+                len(snapshot_rows_value)
+                if isinstance(snapshot_rows_value, list)
+                else 0
+            )
             runtime["access_control"].audit(
                 actor_id=actor_id,
                 action="loss.diagnostic",
@@ -580,28 +689,24 @@ async def _run(
                         status.get("history_authoritative")
                     ),
                     "history_error": str(status.get("history_error") or ""),
+                    "snapshot_rows": snapshot_rows,
                     "unavailable_filters": list(unavailable_filters),
                 },
             )
             LOGGER.info(
                 "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
-                "lost_skus=%s lost_units=%s authoritative=%s "
-                "balance_formula_version=%s balance_reasons=%s "
-                "history_accepted=%s history_complete=%s history_inconsistent=%s "
-                "invoice_unmatched=%s invoice_orphans=%s history_error=%s",
+                "lost_skus=%s lost_units=%s snapshot_rows=%s "
+                "stock_model_supported=%s history_model_supported=%s "
+                "balance_reasons=%s history_error=%s",
                 actor_id,
                 owner_id,
                 shop_id,
                 len(lost_rows),
                 lost_units,
-                bool(status.get("history_authoritative")),
-                _integer(status.get("stock_balance_formula_version")),
+                snapshot_rows,
+                bool(status.get("stock_balance_model_supported")),
+                bool(status.get("history_model_supported")),
                 _counts(status.get("stock_balance_reason_counts")),
-                _integer(status.get("history_accepted_skus")),
-                _integer(status.get("history_complete_skus")),
-                _integer(status.get("history_inconsistent_skus")),
-                _integer(status.get("history_missing_invoice_skus")),
-                _integer(status.get("history_orphan_invoice_skus")),
                 str(status.get("history_error") or "none"),
             )
             await answer_message(
@@ -609,6 +714,21 @@ async def _run(
                 text,
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
+            try:
+                await _send_snapshot(
+                    message,
+                    shop_id=int(shop_id),
+                    content=snapshot,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "Admin loss diagnostic snapshot delivery failed "
+                    "actor=%s owner=%s shop=%s",
+                    actor_id,
+                    owner_id,
+                    shop_id,
+                    exc_info=True,
+                )
         except asyncio.TimeoutError:
             LOGGER.warning(
                 "Admin loss diagnostic timed out actor=%s owner=%s shop=%s",
@@ -618,7 +738,7 @@ async def _run(
             )
             await answer_message(
                 message,
-                "❌ Диагностика не завершилась за 30 минут. "
+                "❌ Диагностика не завершилась за 5 минут. "
                 "Клиенту сообщения не отправлялись. Повторите проверку позже.",
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
@@ -664,6 +784,10 @@ def register_admin_loss_diagnostics(
     if dispatcher_key in _REGISTERED_DISPATCHERS:
         return
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
+    LOGGER.info(
+        "LOSS_DIAGNOSTICS_R62_LOADED: explicit quantityMissing only + "
+        "unsupported ledger formulas disabled + admin SKU workbook"
+    )
 
     @dispatcher.message(Command("loss_diag"))
     async def command(message: Message, state: FSMContext) -> None:
