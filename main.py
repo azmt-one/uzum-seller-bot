@@ -37,6 +37,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from admin_loss_diagnostics import register_admin_loss_diagnostics
 from app.trial_upgrade import reset_historical_trials_once
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
@@ -7065,7 +7066,7 @@ ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="💳 Оплаты")],
+        [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
         [KeyboardButton(text="📦 Бэкап базы")],
@@ -7078,7 +7079,7 @@ ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="💳 To‘lovlar")],
+        [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
         [KeyboardButton(text="📦 Baza zaxirasi")],
@@ -7091,7 +7092,7 @@ ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="💳 Оплаты")],
+        [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
         [KeyboardButton(text="📢 Рассылка"), KeyboardButton(text="⬅️ Главное меню")],
@@ -7103,7 +7104,7 @@ ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="💳 To‘lovlar")],
+        [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
         [KeyboardButton(text="📢 Xabar yuborish"), KeyboardButton(text="⬅️ Asosiy menyu")],
@@ -7328,11 +7329,7 @@ def admin_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def admin_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
-    try:
-        telegram_id = message.from_user.id if message.from_user else None
-    except Exception:
-        telegram_id = None
-    return admin_menu_for_user(telegram_id)
+    return admin_menu_for_user(_message_user_id(message))
 
 
 # --- Универсальная постраничность для длинных списков ---
@@ -21985,7 +21982,7 @@ async def admin_panel(message: Message) -> None:
         "• <code>/paid1 ID</code> — 1 месяц / 300 000 сум\n"
         "• <code>/paid3 ID</code> — 3 месяца / 800 000 сум\n"
         "• <code>/paid6 ID</code> — 6 месяцев / 1 500 000 сум\n"
-        "• <code>/expiring</code> — кто скоро заканчивается"
+        "• <code>/expiring</code> — кто скоро заканчивается\n• <code>/loss_diag SHOP_ID</code> — диагностика потерь"
         + backup_hint,
         reply_markup=admin_menu_for_message(message),
     )
@@ -22841,6 +22838,9 @@ async def admin_health(message: Message) -> None:
         + "\n".join(worker_lines),
         reply_markup=admin_menu_for_user(actor_id),
     )
+
+
+register_admin_loss_diagnostics(globals())
 
 
 @dp.message(Command("product_metrics"))
