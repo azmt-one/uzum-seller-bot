@@ -33,4 +33,4 @@ USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["python", "-m", "app.healthcheck"]
 
-CMD ["python", "main.py"]
+CMD ["python", "-m", "app.entrypoint"]
