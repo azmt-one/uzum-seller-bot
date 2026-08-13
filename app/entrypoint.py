@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 
 import main as bot_main
-
 from app.loss_debug import register_loss_debug
 
 
