@@ -38889,7 +38889,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.12-premium-r53-historical-fbo-contracts"
+PREMIUM_RELEASE_VERSION = "2026.08.14-r65-documented-fbo-loss-ledger"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
