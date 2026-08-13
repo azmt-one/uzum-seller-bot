@@ -22856,6 +22856,13 @@ async def admin_health(message: Message) -> None:
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 
 
+def _admin_loss_diag_allowed(actor_id: int) -> bool:
+    return (
+        has_admin_permission(actor_id, "health.view")
+        and has_admin_permission(actor_id, "connections.view")
+    )
+
+
 def _admin_loss_diag_targets(
     shop_id: int,
     *,
@@ -23117,7 +23124,7 @@ async def admin_loss_diag_command(
     state: FSMContext,
 ) -> None:
     actor_id = upsert_from_message(message)
-    if not has_admin_permission(actor_id, "health.view"):
+    if not _admin_loss_diag_allowed(actor_id):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
 
@@ -23155,7 +23162,7 @@ async def admin_loss_diag_button(
     state: FSMContext,
 ) -> None:
     actor_id = upsert_from_message(message)
-    if not has_admin_permission(actor_id, "health.view"):
+    if not _admin_loss_diag_allowed(actor_id):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
     await _admin_loss_diag_prompt(message, state, actor_id)
@@ -23167,7 +23174,7 @@ async def admin_loss_diag_shop_input(
     state: FSMContext,
 ) -> None:
     actor_id = upsert_from_message(message)
-    if not has_admin_permission(actor_id, "health.view"):
+    if not _admin_loss_diag_allowed(actor_id):
         await state.clear()
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -23191,7 +23198,7 @@ async def admin_loss_diag_shop_input(
 @dp.callback_query(F.data.startswith("admin_loss_diag:"))
 async def admin_loss_diag_retry(callback: CallbackQuery) -> None:
     actor_id = int(callback.from_user.id) if callback.from_user else 0
-    if not has_admin_permission(actor_id, "health.view"):
+    if not _admin_loss_diag_allowed(actor_id):
         await callback.answer("Недостаточно прав", show_alert=True)
         return
     parts = str(callback.data or "").split(":")
