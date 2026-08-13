@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from admin_loss_diagnostics import (
+    build_admin_loss_diagnostic_text,
+    loss_diagnostic_verdict,
+)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class AdminLossDiagnosticTextTests(unittest.TestCase):
+    def test_found_losses_are_reported_with_control_totals(self) -> None:
+        status = {
+            "missing_data_available": False,
+            "missing_source": "historical_fbo",
+            "history_available": True,
+            "history_authoritative": True,
+            "history_error": None,
+            "history_skus": 94,
+            "history_candidates": 94,
+            "history_candidate_units": 213,
+            "history_unmatched_outbound": 0,
+            "stock_balance_rows": 94,
+            "stock_balance_complete_rows": 94,
+            "stock_balance_inconsistent_rows": 94,
+            "manager_connection_enabled": True,
+        }
+
+        text = build_admin_loss_diagnostic_text(
+            shop_id=41000,
+            shop_title="Test shop",
+            owner_id=123456,
+            owner_label="@seller",
+            lost_skus=94,
+            lost_units=213,
+            merged_rows=94,
+            status=status,
+            unavailable_filters=[],
+            elapsed_seconds=12.4,
+        )
+
+        self.assertIn("✅ <b>Потери найдены</b>", text)
+        self.assertIn("Потерянных SKU: <b>94</b>", text)
+        self.assertIn("Потерянных единиц: <b>213</b>", text)
+        self.assertIn("Клиенту сообщения не отправлялись", text)
+
+    def test_authoritative_zero_is_distinguished_from_failed_zero(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status={
+                "history_authoritative": True,
+                "history_error": None,
+                "truncated_filters": [],
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(
+            verdict,
+            ("success", "Полная проверка завершена: потери не обнаружены"),
+        )
+
+    def test_incomplete_zero_is_never_presented_as_success(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status={
+                "history_authoritative": False,
+                "history_error": "invoices:UzumApiError:400",
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("недостоверен", verdict[1])
+
+    def test_main_registers_admin_command_button_state_and_retry(self) -> None:
+        source = (ROOT / "main.py").read_text(encoding="utf-8")
+
+        self.assertIn('@dp.message(Command("loss_diag"))', source)
+        self.assertIn("AdminLossDiagnosticStates.waiting_for_shop_id", source)
+        self.assertIn("🧪 Диагностика потерь", source)
+        self.assertIn('F.data.startswith("admin_loss_diag:")', source)
+
+
+if __name__ == "__main__":
+    unittest.main()
