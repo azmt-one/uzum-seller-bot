@@ -51,7 +51,24 @@ assert claim_rows == []
 if source.count(old_block) != 1:
     raise AssertionError("R62 import smoke migration block was not found exactly once")
 
-compiled = compile(source.replace(old_block, new_block), str(legacy_path), "exec")
+legacy_unavailable_assertions = '''assert "Проверка пока не завершена" in untrusted_text
+assert "повторит полную сверку" in untrusted_text
+'''
+
+authoritative_unavailable_assertions = '''assert "Точная проверка потерь недоступна" in untrusted_text
+assert "не восстанавливают прошлые потери" in untrusted_text
+'''
+
+if source.count(legacy_unavailable_assertions) != 1:
+    raise AssertionError(
+        "R62 unavailable-source smoke assertions were not found exactly once"
+    )
+
+migrated_source = source.replace(old_block, new_block).replace(
+    legacy_unavailable_assertions,
+    authoritative_unavailable_assertions,
+)
+compiled = compile(migrated_source, str(legacy_path), "exec")
 namespace = {
     "__name__": "__main__",
     "__file__": str(legacy_path),
