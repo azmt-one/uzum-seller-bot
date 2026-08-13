@@ -207,6 +207,8 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_candidate_units": 0,
         "stock_balance_candidates": [],
         "history_attempted": False,
+        "history_sources_loaded": False,
+        "history_catalog_complete": False,
         "history_available": False,
         "history_authoritative": False,
         "history_error": "",
@@ -217,6 +219,11 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_inconsistent_skus": 0,
         "history_missing_invoice_skus": 0,
         "history_unmatched_outbound_rows": 0,
+        "history_orphan_outbound_rows": 0,
+        "history_unmatched_outbound_by_source": {},
+        "history_orphan_outbound_by_source": {},
+        "history_unmatched_samples": [],
+        "history_orphan_samples": [],
         "history_ambiguous_movements": 0,
         "history_invalid_movements": 0,
         "history_invoices": 0,
@@ -425,7 +432,8 @@ def finalize_loss_scan(
         "balance_conflicts=%s balance_candidates=%s balance_candidate_units=%s "
         "history_available=%s history_authoritative=%s history_error=%s "
         "history_skus=%s history_candidates=%s history_candidate_units=%s "
-        "history_unmatched_outbound=%s history_cache_hit=%s "
+        "history_unmatched_outbound=%s history_orphan_outbound=%s "
+        "history_cache_hit=%s "
         "truncated_filters=%s unavailable_filters=%s cabinet_error=%s "
         "force_refresh=%s",
         shop_id,
@@ -451,6 +459,7 @@ def finalize_loss_scan(
         int(scan_status.get("history_candidate_rows") or 0),
         int(scan_status.get("history_candidate_units") or 0),
         int(scan_status.get("history_unmatched_outbound_rows") or 0),
+        int(scan_status.get("history_orphan_outbound_rows") or 0),
         bool(scan_status.get("history_cache_hit")),
         ",".join(scan_status.get("truncated_filters") or []) or "none",
         ",".join(unavailable_filters) or "none",
