@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
+from contextlib import suppress
 from html import escape
 from typing import Any
 
@@ -23,7 +24,10 @@ class AdminLossDiagnosticStates(StatesGroup):
     waiting_for_shop_id = State()
 
 
+_DIAGNOSTIC_TIMEOUT_SECONDS = 30 * 60
+_PROGRESS_INTERVAL_SECONDS = 2 * 60
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
+_ADMIN_LOSS_DIAG_TASKS: set[asyncio.Task[None]] = set()
 _REGISTERED_DISPATCHERS: set[int] = set()
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
@@ -256,6 +260,82 @@ async def _prompt(
     )
 
 
+async def _progress(
+    runtime: Mapping[str, Any],
+    message: Any,
+    *,
+    actor_id: int,
+    owner_id: int,
+    shop_id: int,
+    started: float,
+) -> None:
+    while True:
+        await asyncio.sleep(_PROGRESS_INTERVAL_SECONDS)
+        elapsed_seconds = max(0.0, time.monotonic() - started)
+        elapsed_minutes = max(1, int(elapsed_seconds // 60))
+        LOGGER.info(
+            "Admin loss diagnostic in progress actor=%s owner=%s shop=%s "
+            "elapsed_seconds=%.1f stage=full_fbo_history",
+            actor_id,
+            owner_id,
+            shop_id,
+            elapsed_seconds,
+        )
+        try:
+            await runtime["answer_message"](
+                message,
+                f"⏳ Диагностика магазина <code>{int(shop_id)}</code> "
+                f"продолжается уже <b>{elapsed_minutes} мин.</b>\n"
+                "Сейчас загружается полная история FBO: накладные, возвраты, "
+                "FBS/DBS и финансы. Результат придёт сюда автоматически.\n\n"
+                "Клиенту сообщения не отправляются.",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.warning(
+                "Admin loss diagnostic progress notice failed "
+                "actor=%s owner=%s shop=%s",
+                actor_id,
+                owner_id,
+                shop_id,
+                exc_info=True,
+            )
+            return
+
+
+def _finish_scheduled(task: asyncio.Task[None]) -> None:
+    _ADMIN_LOSS_DIAG_TASKS.discard(task)
+    if task.cancelled():
+        return
+    try:
+        task.result()
+    except Exception:
+        LOGGER.exception("Admin loss diagnostic background task crashed")
+
+
+def _schedule(
+    runtime: Mapping[str, Any],
+    message: Any,
+    *,
+    actor_id: int,
+    shop_id: int,
+    requested_owner_id: int | None = None,
+) -> None:
+    task = asyncio.create_task(
+        _run(
+            runtime,
+            message,
+            actor_id=actor_id,
+            shop_id=shop_id,
+            requested_owner_id=requested_owner_id,
+        ),
+        name=f"admin-loss-diagnostic-{int(actor_id)}-{int(shop_id)}",
+    )
+    _ADMIN_LOSS_DIAG_TASKS.add(task)
+    task.add_done_callback(_finish_scheduled)
+
+
 async def _run(
     runtime: Mapping[str, Any],
     message: Any,
@@ -315,11 +395,24 @@ async def _run(
     async with lock:
         await answer_message(
             message,
-            f"⏳ Проверяю потери магазина <code>{int(shop_id)}</code> "
-            "по всем доступным источникам. Это может занять несколько минут.",
+            f"⏳ Проверка магазина <code>{int(shop_id)}</code> запущена "
+            "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
+            "Полная история может загружаться до 30 минут; каждые 2 минуты "
+            "я буду присылать статус, а итог появится здесь автоматически.",
             reply_markup=admin_menu(actor_id),
         )
         started = time.monotonic()
+        progress_task = asyncio.create_task(
+            _progress(
+                runtime,
+                message,
+                actor_id=actor_id,
+                owner_id=owner_id,
+                shop_id=int(shop_id),
+                started=started,
+            ),
+            name=f"admin-loss-progress-{actor_id}-{owner_id}-{int(shop_id)}",
+        )
         try:
             client = runtime["get_uzum_for_user"](owner_id)
             if client is None:
@@ -331,7 +424,7 @@ async def _run(
                     telegram_id=owner_id,
                     force_refresh=True,
                 ),
-                timeout=300,
+                timeout=_DIAGNOSTIC_TIMEOUT_SECONDS,
             )
             status = runtime["_loss_report_scan_status"](
                 client,
@@ -394,7 +487,7 @@ async def _run(
             )
             await answer_message(
                 message,
-                "❌ Диагностика не завершилась за 5 минут. "
+                "❌ Диагностика не завершилась за 30 минут. "
                 "Клиенту сообщения не отправлялись. Повторите проверку позже.",
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
@@ -422,6 +515,9 @@ async def _run(
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
         finally:
+            progress_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await progress_task
             _ADMIN_LOSS_DIAG_LOCKS.pop(lock_key, None)
 
 
@@ -463,7 +559,7 @@ def register_admin_loss_diagnostics(
             return
 
         await state.clear()
-        await _run(
+        _schedule(
             runtime,
             message,
             actor_id=actor_id,
@@ -498,7 +594,7 @@ def register_admin_loss_diagnostics(
             return
 
         await state.clear()
-        await _run(runtime, message, actor_id=actor_id, shop_id=int(value))
+        _schedule(runtime, message, actor_id=actor_id, shop_id=int(value))
 
     @dispatcher.callback_query(F.data.startswith("admin_loss_diag:"))
     async def retry(callback: CallbackQuery) -> None:
@@ -512,7 +608,7 @@ def register_admin_loss_diagnostics(
             return
         await callback.answer("Запускаю диагностику")
         if callback.message:
-            await _run(
+            _schedule(
                 runtime,
                 callback.message,
                 actor_id=actor_id,
