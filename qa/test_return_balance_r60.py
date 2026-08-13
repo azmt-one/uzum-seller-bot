@@ -91,9 +91,9 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 6)
-        self.assertEqual(result.rows[0]["net_sold"], 0)
-        self.assertEqual(result.rows[0]["missing"], 5)
+        self.assertEqual(result.status["history_formula_version"], 7)
+        self.assertEqual(result.rows[0]["net_sold"], 2)
+        self.assertEqual(result.rows[0]["missing"], 3)
 
     def test_removed_invoice_sku_is_scoped_out_of_current_catalog(self) -> None:
         result = reconcile_historical_fbo(
@@ -128,7 +128,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertEqual(result.status["history_orphan_invoice_skus"], 1)
         self.assertEqual(result.status["history_accepted_skus"], 1)
         self.assertEqual(result.status["history_complete_skus"], 1)
-        self.assertEqual(result.rows[0]["missing"], 5)
+        self.assertEqual(result.rows[0]["missing"], 3)
 
     def test_shop_41000_synthetic_shape_is_not_accepted_as_proof(self) -> None:
         products: list[dict[str, object]] = []
@@ -190,7 +190,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertEqual(len(status["stock_counter_diagnostics"]), 409)
         self.assertEqual(status["missing_source"], "unavailable")
 
-    def test_finance_ledger_emits_control_row_and_unit_shape(self) -> None:
+    def test_documented_counter_ledger_emits_control_row_and_unit_shape(self) -> None:
         gaps = [25, 4, *([2] * 92)]
         products: list[dict[str, object]] = []
         invoices: list[dict[str, object]] = []
@@ -206,7 +206,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
                             "skuId": sku_id,
                             "barcode": f"4780000{sku_id}",
                             "skuTitle": f"Variant {index}",
-                            "quantitySold": 99_999,
+                            "quantitySold": 2,
                             "quantityReturned": 99_999,
                             "quantityActive": 5,
                             "quantityAdditional": 0,

@@ -339,6 +339,8 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_finance_gross_units": 0,
         "history_finance_return_units": 0,
         "history_finance_cancelled_units": 0,
+        "history_finance_support_rows": 0,
+        "history_finance_cancelled_rows": 0,
         "history_invoices": 0,
         "history_returns": 0,
         "history_fbs_orders": 0,
@@ -348,6 +350,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_candidate_units": 0,
         "history_diagnostic_rows": 0,
         "history_diagnostic_units": 0,
+        "history_sku_diagnostics": [],
         "truncated_filters": [],
     }
 
@@ -384,14 +387,16 @@ def stock_balance_source_note(lang: str, missing_source: Any) -> str:
         if uz:
             return (
                 "\nℹ️ Ro‘yxat to‘liq FBO solishtiruvi asosida hisoblangan: "
-                "qabul qilingan tovarlar − buyurtma satrlaridagi sof savdo − "
-                "joriy qoldiq − qaytarishlar. Kompensatsiya bo‘yicha yakuniy "
+                "qabul qilingan tovarlar − FBO savdosi − joriy qoldiq − "
+                "sotuvchiga va yo‘ldagi qaytarishlar. FBS/DBS alohida "
+                "ajratilgan. Kompensatsiya bo‘yicha yakuniy "
                 "qarorni Uzum qabul qiladi."
             )
         return (
             "\nℹ️ Список рассчитан по полной сверке FBO: принято по "
-            "накладным − чистые продажи по строкам заказов − текущие остатки "
-            "− возвраты. Окончательное решение о компенсации принимает Uzum."
+            "накладным − накопительные продажи FBO − текущие остатки − "
+            "возвраты продавцу и в пути. FBS/DBS отделены. Окончательное "
+            "решение о компенсации принимает Uzum."
         )
     if missing_source == "mixed":
         if uz:
@@ -954,6 +959,7 @@ def empty_loss_report_text(
     available = bool(
         status.get("missing_data_available" if loss else "defected_data_available")
     )
+    missing_source = str(status.get("missing_source") or "unavailable")
     scanned = int(status.get("sku_rows_scanned") or 0)
     cabinet_scanned = int(status.get("cabinet_sku_rows_scanned") or 0)
     cabinet_error = str(status.get("cabinet_fallback_error") or "")
@@ -961,18 +967,32 @@ def empty_loss_report_text(
 
     if loss:
         if available:
-            title = (
-                "✅ <b>Uzum yo‘qolgan tovarlarni tasdiqladi</b>"
-                if uz
-                else "✅ <b>Uzum подтвердил данные о потерях</b>"
-            )
-            detail = (
-                "Tasdiqlangan ro‘yxat bo‘sh. Faqat Uzum bergan aniq "
-                "quantityMissing qiymati ishlatildi."
-                if uz
-                else "Подтверждённый реестр пуст. Использовалось только "
-                "явное значение quantityMissing от Uzum."
-            )
+            if missing_source == "historical_fbo_reconciliation":
+                title = (
+                    "✅ <b>To‘liq FBO solishtiruvi yakunlandi</b>"
+                    if uz
+                    else "✅ <b>Полная FBO-сверка завершена</b>"
+                )
+                detail = (
+                    "Barcha qabul qilish, FBO/FBS savdo, qoldiq va qaytarishlar "
+                    "solishtirildi. Hisoblangan yo‘qotishlar topilmadi."
+                    if uz
+                    else "Сопоставлены приёмки, продажи FBO/FBS, остатки и "
+                    "возвраты. Расчётных потерь не найдено."
+                )
+            else:
+                title = (
+                    "✅ <b>Uzum yo‘qolgan tovarlarni tasdiqladi</b>"
+                    if uz
+                    else "✅ <b>Uzum подтвердил данные о потерях</b>"
+                )
+                detail = (
+                    "Tasdiqlangan ro‘yxat bo‘sh. Faqat Uzum bergan aniq "
+                    "quantityMissing qiymati ishlatildi."
+                    if uz
+                    else "Подтверждённый реестр пуст. Использовалось только "
+                    "явное значение quantityMissing от Uzum."
+                )
         elif manager_required:
             title = (
                 "⚠️ <b>Aniq tekshiruv uchun menejer ulanishi kerak</b>"

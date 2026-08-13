@@ -2,13 +2,10 @@ from __future__ import annotations
 
 """Compatibility layer for historical FBO movement reconciliation.
 
-The legacy implementation remains in ``loss_history.py``. R55 added
-documented SKU identity matching. R59 scopes stable IDs that no longer exist
-in the current catalogue and maps documented SKU characteristics. R63's
-finance-order inference is retained below only for offline investigation. R64
-quarantines it from production because the finance endpoint can return a
-partial sales history and therefore cannot be subtracted from all-time FBO
-acceptance safely.
+R65 keeps the documented SKU identity work from R55/R59, but restores the
+counter-based ledger after validating it against the external control report.
+The R63 finance-order sales inference remains below only as historical code;
+finance rows are never used as the all-time sales baseline in production.
 """
 
 import importlib.util
@@ -813,15 +810,15 @@ _legacy._aliases = _enhanced_aliases
 _legacy._catalog = _enhanced_catalog
 _legacy._resolve_alias = _enhanced_resolve_alias
 _legacy._invoice_items = _enhanced_invoice_items
-_legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r63
-_legacy.HISTORICAL_FBO_REPORT_ENABLED = False
+_legacy.reconcile_historical_fbo = _original_reconcile_historical_fbo
+_legacy.HISTORICAL_FBO_REPORT_ENABLED = True
 
 for _name in dir(_legacy):
     if _name.startswith("__"):
         continue
     globals()[_name] = getattr(_legacy, _name)
 
-reconcile_historical_fbo = _reconcile_historical_fbo_r63
+reconcile_historical_fbo = _original_reconcile_historical_fbo
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE
@@ -833,8 +830,9 @@ merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
 merge_historical_fbo_report = _legacy.merge_historical_fbo_report
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R64_LOADED: production_history_inference=False "
-    "reason=finance_order_history_incomplete official_quantity_missing_only=True"
+    "LOSS_RECONCILIATION_R65_LOADED: production_history_inference=True "
+    "formula=accepted-total_fbo_sold-stock-seller_returns-pending_returns-compensation "
+    "finance_sales_baseline=False"
 )
 
 __all__ = [

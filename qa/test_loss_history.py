@@ -111,7 +111,7 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
         self.assertFalse(row["confirmed_loss"])
         self.assertEqual(row["evidence_level"], "historical_fbo_reconciliation")
 
-    def test_current_product_sales_counter_is_never_used(self) -> None:
+    def test_current_product_sales_counter_is_the_sales_baseline(self) -> None:
         result = reconcile_historical_fbo(
             [product(accepted_state={"quantitySold": 99_999})],
             [invoice_detail()],
@@ -120,11 +120,14 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
             shop_id=41000,
         )
 
-        self.assertEqual(result.rows[0]["fbo_net_sold"], 2)
-        self.assertEqual(result.rows[0]["missing"], 3)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(
+            result.status["history_balance_reason_counts"],
+            {"accounted_gt_accepted": 1},
+        )
         self.assertEqual(
             result.status["history_mapping_strategy"],
-            "r63_finance_order_item_ledger",
+            "r65_documented_counter_fbo_ledger",
         )
 
     def test_finance_rows_are_deduplicated_and_partial_cancels_are_removed(
@@ -146,11 +149,11 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
             now=4_000_000_000.0,
         )
 
-        self.assertEqual(result.rows[0]["gross_sold"], 3)
-        self.assertEqual(result.rows[0]["buyer_returned"], 1)
+        self.assertEqual(result.rows[0]["gross_sold"], 2)
+        self.assertEqual(result.rows[0]["buyer_returned"], 0)
         self.assertEqual(result.rows[0]["fbo_net_sold"], 2)
         self.assertEqual(result.rows[0]["missing"], 3)
-        self.assertEqual(result.status["history_finance_cancelled_units"], 2)
+        self.assertEqual(result.status["history_finance_support_rows"], 1)
 
     def test_cancelled_finance_row_does_not_quarantine_current_skus(self) -> None:
         result = reconcile_historical_fbo(
@@ -182,7 +185,7 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
 
         self.assertTrue(result.status["history_scope_complete"])
         self.assertEqual(result.rows[0]["missing"], 3)
-        self.assertEqual(result.status["history_finance_cancelled_units"], 100)
+        self.assertEqual(result.status["history_finance_cancelled_rows"], 1)
 
     def test_current_and_return_states_are_all_accounted(self) -> None:
         result = reconcile_historical_fbo(
@@ -299,7 +302,7 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
         self.assertEqual(result.rows[0]["missing"], 2)
         self.assertEqual(result.rows[0]["price"], 130_000)
 
-    def test_invalid_outbound_quarantines_only_affected_sku(self) -> None:
+    def test_invalid_required_movement_fails_closed(self) -> None:
         second_invoice = invoice_detail(title="Widget / Red")
         second_invoice["skuForInvoiceDtoList"][0]["skuId"] = 88  # type: ignore[index]
         first_invoice = invoice_detail()
@@ -308,25 +311,25 @@ class HistoricalFboReconciliationTests(unittest.TestCase):
             [product(), product(sku_id=88, title="Widget / Red")],
             [first_invoice, second_invoice],
             [],
-            finance_orders=[
-                finance_item(row_id=1, sku_id=77),
+            fbs_orders=[
                 {
-                    **finance_item(
-                        row_id=2,
-                        order_id=101,
-                        sku_id=88,
-                        title="Widget / Red",
-                    ),
-                    "amount": "invalid",
+                    "id": 101,
+                    "scheme": "FBS",
+                    "status": "COMPLETED",
+                    "orderItems": [
+                        {
+                            "skuId": 88,
+                            "skuTitle": "Widget / Red",
+                            "amount": "invalid",
+                        }
+                    ],
                 },
             ],
             shop_id=41000,
         )
-        self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual([row["sku_id"] for row in result.rows], [77])
-        self.assertEqual(result.rows[0]["missing"], 3)
-        self.assertEqual(result.status["history_error"], "partial_sku_coverage")
-        self.assertEqual(result.status["history_skipped_skus"], 1)
+        self.assertFalse(result.status["history_authoritative"])
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_error"], "invalid_movement_quantity")
 
     def test_incomplete_catalog_never_returns_claim_rows(self) -> None:
         result = reconcile_historical_fbo(
@@ -477,7 +480,7 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         clear_history_cache()
 
-    async def test_production_report_rejects_incomplete_finance_order_history(
+    async def test_production_report_uses_documented_counter_history(
         self,
     ) -> None:
         client = self.Client()
@@ -496,16 +499,16 @@ class HistoricalFboLoadingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertEqual(client.invoice_calls, [])
-        self.assertEqual(client.return_calls, [])
-        self.assertEqual(client.fbs_calls, [])
-        self.assertEqual(client.finance_calls, [])
-        self.assertFalse(status["history_model_supported"])
-        self.assertFalse(status["history_authoritative"])
-        self.assertEqual(status["history_formula_version"], 0)
-        self.assertEqual(status["history_candidate_rows"], 0)
-        self.assertEqual(status["history_candidate_units"], 0)
-        self.assertEqual(merged, {})
+        self.assertTrue(client.invoice_calls)
+        self.assertTrue(client.return_calls)
+        self.assertTrue(client.fbs_calls)
+        self.assertTrue(client.finance_calls)
+        self.assertTrue(status["history_model_supported"])
+        self.assertTrue(status["history_authoritative"])
+        self.assertEqual(status["history_formula_version"], 7)
+        self.assertEqual(status["history_candidate_rows"], 1)
+        self.assertEqual(status["history_candidate_units"], 3)
+        self.assertEqual(next(iter(merged.values()))["missing"], 3)
 
     def test_fbs_scan_covers_every_documented_order_status(self) -> None:
         self.assertEqual(

@@ -39,7 +39,22 @@ _TRUSTED_MISSING_SOURCES = {
     "seller_openapi",
     "manager_cabinet",
     "mixed",
+    "historical_fbo_reconciliation",
 }
+
+
+def _trusted_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
+    normalized = str(source or "unavailable")
+    if normalized in {"seller_openapi", "manager_cabinet", "mixed"}:
+        return True
+    if normalized != "historical_fbo_reconciliation":
+        return False
+    return bool(
+        status.get("history_model_supported")
+        and status.get("history_sources_loaded")
+        and status.get("history_authoritative")
+        and int(status.get("history_formula_version") or 0) >= 7
+    )
 
 
 def _integer(value: Any) -> int:
@@ -99,7 +114,7 @@ def loss_diagnostic_verdict(
     source_incomplete = bool(unavailable_filters) or truncated
 
     missing_source = str(status.get("missing_source") or "unavailable")
-    source_trusted = missing_source in _TRUSTED_MISSING_SOURCES
+    source_trusted = _trusted_missing_source(missing_source, status)
 
     if int(lost_skus) > 0 and not source_trusted:
         return (
@@ -117,10 +132,15 @@ def loss_diagnostic_verdict(
         "manager_cabinet",
         "mixed",
     }
+    historical_zero = bool(
+        missing_source == "historical_fbo_reconciliation"
+        and _trusted_missing_source(missing_source, status)
+        and status.get("history_zero_authoritative")
+    )
     if (
         bool(status.get("missing_data_available"))
         and not source_incomplete
-        and direct_zero
+        and (direct_zero or historical_zero)
     ):
         return "success", "Полная проверка завершена: потери не обнаружены"
 
@@ -162,6 +182,8 @@ def build_admin_loss_diagnostic_text(
     missing_source = _safe_text(status.get("missing_source") or "unavailable")
     diagnostic_rows = status.get("stock_counter_diagnostics")
     snapshot_rows = len(diagnostic_rows) if isinstance(diagnostic_rows, list) else 0
+    ledger_rows = status.get("history_sku_diagnostics")
+    ledger_count = len(ledger_rows) if isinstance(ledger_rows, list) else 0
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -196,13 +218,13 @@ def build_admin_loss_diagnostic_text(
         ),
         "",
         (
-            "• Исторический расчёт по <code>finance/orders</code> отключён: "
-            "источник не гарантирует полную историю продаж и создавал "
-            "ложные потери."
+            "• Продажи FBO берутся из накопительного <code>quantitySold</code>; "
+            "завершённые FBS/DBS вычитаются отдельно. "
+            "<code>finance/orders</code> не используется как история продаж."
         ),
         (
-            "• Неподтверждённые расчётные разрывы не включаются ни в итог, "
-            "ни в Excel-список."
+            "• Формула FBO: принято по накладным − продажи FBO − текущие "
+            "остатки − возвраты продавцу − возвраты в пути − компенсации."
         ),
         "",
         "<b>Диагностика текущих счётчиков:</b>",
@@ -235,6 +257,11 @@ def build_admin_loss_diagnostic_text(
             f"• SKU в приложенном Excel-аудите: <b>{snapshot_rows}</b>. "
             "Файл содержит идентификаторы, исходные счётчики и причины "
             "отбраковки формулы."
+        ),
+        (
+            f"• Строк в полном листе <code>FBO ledger</code>: "
+            f"<b>{ledger_count}</b>. По каждому SKU видны принятые единицы, "
+            "FBO/FBS продажи, остатки, возвраты и причина исключения."
         ),
         (
             "• Менеджерский режим: "
@@ -315,6 +342,40 @@ def build_admin_loss_diagnostic_workbook(
                 )
             values.append(_excel_cell(value))
         losses.append(values)
+
+    ledger = workbook.create_sheet("FBO ledger")
+    ledger_headers = [
+        ("sku_key", "Ключ SKU"),
+        ("product_id", "Product ID"),
+        ("sku_id", "SKU ID"),
+        ("barcode", "Штрих-код"),
+        ("seller_item_code", "Артикул продавца"),
+        ("product_title", "Товар"),
+        ("sku_title", "Вариант"),
+        ("accepted", "Принято FBO"),
+        ("total_sold", "quantitySold всего"),
+        ("buyer_returned_counter", "quantityReturned (справочно)"),
+        ("terminal_fbs_dbs", "Завершено FBS/DBS"),
+        ("fbo_sold", "Продажи FBO"),
+        ("current_stock", "Текущие состояния FBO"),
+        ("seller_returns", "Возвраты продавцу"),
+        ("buyer_returns_in_transit", "Возвраты в пути"),
+        ("compensated", "Компенсировано"),
+        ("accounted", "Учтено"),
+        ("calculated_missing", "Расчётная потеря"),
+        ("complete", "Строка полностью сверена"),
+        ("reason", "Причина/статус"),
+    ]
+    ledger.append([label for _field, label in ledger_headers])
+    ledger_rows = status.get("history_sku_diagnostics")
+    if not isinstance(ledger_rows, list):
+        ledger_rows = []
+    for source in ledger_rows:
+        if not isinstance(source, Mapping):
+            continue
+        ledger.append(
+            [_excel_cell(source.get(field)) for field, _label in ledger_headers]
+        )
 
     worksheet = workbook.create_sheet("SKU audit")
     headers = [
@@ -416,6 +477,30 @@ def build_admin_loss_diagnostic_workbook(
         if letter not in widths:
             worksheet.column_dimensions[letter].width = 18
 
+    for cell in ledger[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ledger.freeze_panes = "A2"
+    ledger.auto_filter.ref = ledger.dimensions
+    ledger.row_dimensions[1].height = 30
+    for column, width in {
+        "A": 24,
+        "B": 14,
+        "C": 14,
+        "D": 20,
+        "E": 20,
+        "F": 42,
+        "G": 28,
+        "J": 24,
+        "T": 34,
+    }.items():
+        ledger.column_dimensions[column].width = width
+    for column in range(8, 20):
+        letter = get_column_letter(column)
+        if letter not in {"J", "T"}:
+            ledger.column_dimensions[letter].width = 18
+
     metadata = workbook.create_sheet("Статус")
     metadata.append(["Параметр", "Значение"])
     metadata_rows = [
@@ -424,6 +509,7 @@ def build_admin_loss_diagnostic_workbook(
         ("Владелец подключения", int(owner_id)),
         ("Потерянных SKU", len(normalized_losses)),
         ("SKU в снимке", len(rows)),
+        ("SKU в FBO ledger", len(ledger_rows)),
         (
             "Источник потерь",
             status.get("missing_source") or "unavailable",
@@ -447,9 +533,9 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "Лист «Потерянные SKU» содержит только прямые значения "
-                "quantityMissing от Uzum. Расчёт по неполной истории "
-                "finance/orders исключён."
+                "Лист «Потерянные SKU» содержит прямые quantityMissing Uzum "
+                "или полностью сверенные строки исторического FBO-баланса "
+                "версии 7. finance/orders не используется как база продаж."
             ),
         ),
     ]
@@ -546,8 +632,8 @@ async def _send_snapshot(
     delivery: Any = answer_document(
         buffered_input_file(content, filename=filename),
         caption=(
-            "📎 Администраторский Excel: подтверждённые Uzum потери и "
-            "исходный снимок текущих счётчиков."
+            "📎 Администраторский Excel: сверенный реестр FBO-потерь и "
+            "исходные движения по каждому SKU."
         ),
     )
     await delivery
@@ -565,9 +651,9 @@ async def _prompt(
         message,
         "🧪 <b>Диагностика потерь</b>\n\n"
         "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
-        "Бот проверит подтверждённое поле потерь Uzum и приложит Excel "
-        "с исходными счётчиками. Неполная история finance/orders не "
-        "используется. Клиенту ничего не отправляется.",
+        "Бот проверит прямое поле Uzum и полный FBO-баланс, затем приложит "
+        "Excel с исходными движениями. finance/orders не используется как "
+        "история продаж. Клиенту ничего не отправляется.",
         reply_markup=runtime["cancel_input_menu_for_user"](actor_id),
     )
 
@@ -695,12 +781,12 @@ async def _run(
             lost_rows = [
                 row
                 for row in reported_loss_rows
-                if str(
+                if _trusted_missing_source(
                     row.get("missing_source")
                     or row.get("data_source")
-                    or ""
+                    or "",
+                    status,
                 )
-                in _TRUSTED_MISSING_SOURCES
             ]
             rejected_loss_rows = len(reported_loss_rows) - len(lost_rows)
             if rejected_loss_rows:
@@ -847,8 +933,8 @@ def register_admin_loss_diagnostics(
         return
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R64_LOADED: official quantityMissing only + "
-        "finance-order inference quarantined + no progress spam"
+        "LOSS_DIAGNOSTICS_R65_LOADED: official quantityMissing + "
+        "documented-counter FBO ledger + no progress spam"
     )
 
     @dispatcher.message(Command("loss_diag"))
