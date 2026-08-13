@@ -398,6 +398,7 @@ class LossMonitoringSafetyTests(unittest.TestCase):
                 "missing_data_available": False,
                 "history_attempted": True,
                 "history_authoritative": True,
+                "history_current_skus": 528,
                 "history_complete_skus": 528,
             },
             unavailable_filters=[],

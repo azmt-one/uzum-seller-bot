@@ -429,9 +429,10 @@ def derive_fbo_missing_quantity(
 
     A positive Uzum ``quantityMissing`` always wins.  When that deprecated
     counter is absent or zero, a gap is promoted only if every documented FBO
-    state counter is present, non-negative, integer-valued and their sum does
-    not exceed ``quantityCreated``.  Incomplete or inconsistent rows therefore
-    fail closed instead of inventing a loss.
+    counter is present, non-negative and integer-valued. ``quantityReturned``
+    is a breakdown of ``quantitySold`` (the API also exposes its percentage of
+    sold units), so it is validated but not added a second time. Incomplete or
+    inconsistent rows therefore fail closed instead of inventing a loss.
     """
 
     official = first_number(sku, "quantityMissing")
@@ -439,16 +440,28 @@ def derive_fbo_missing_quantity(
         return official, False, None, None
 
     created = first_number(sku, "quantityCreated")
-    values = [first_number(sku, field) for field in FBO_LOSS_BALANCE_FIELDS]
-    if created is None or any(value is None for value in values):
+    values = {
+        field: first_number(sku, field) for field in FBO_LOSS_BALANCE_FIELDS
+    }
+    if created is None or any(value is None for value in values.values()):
         return official, False, None, None
 
-    numeric_values = [float(value) for value in values if value is not None]
-    all_values = [float(created), *numeric_values]
+    numeric_values = {
+        field: float(value)
+        for field, value in values.items()
+        if value is not None
+    }
+    all_values = [float(created), *numeric_values.values()]
     if any(value < 0 or not value.is_integer() for value in all_values):
         return official, False, None, None
 
-    accounted = sum(numeric_values)
+    accounted = sum(
+        value
+        for field, value in numeric_values.items()
+        if field != "quantityReturned"
+    )
+    if numeric_values["quantityReturned"] > numeric_values["quantitySold"]:
+        return official, False, float(created), accounted
     if accounted > float(created):
         return official, False, float(created), accounted
 

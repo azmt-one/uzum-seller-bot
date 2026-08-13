@@ -70,27 +70,51 @@ def loss_diagnostic_verdict(
 ) -> tuple[str, str]:
     """Return a conservative verdict: an incomplete zero is never called healthy."""
 
-    history_error = _error_present(status.get("history_error"))
     truncated = bool(_items(status.get("truncated_filters")))
-    incomplete = bool(unavailable_filters) or history_error or truncated
+    source_incomplete = bool(unavailable_filters) or truncated
+    balance_rows = _integer(status.get("stock_balance_rows_scanned"))
+    balance_complete = _integer(status.get("stock_balance_complete_rows"))
+    balance_inconsistent = _integer(
+        status.get("stock_balance_inconsistent_rows")
+    )
+    balance_conflicts = _integer(
+        status.get("stock_balance_duplicate_conflicts")
+    )
+    balance_full = bool(
+        balance_rows > 0
+        and balance_complete == balance_rows
+        and balance_inconsistent == 0
+        and balance_conflicts == 0
+    )
+    history_current = _integer(status.get("history_current_skus"))
+    history_complete = _integer(status.get("history_complete_skus"))
+    history_full = bool(
+        status.get("history_authoritative")
+        and not _error_present(status.get("history_error"))
+        and history_current > 0
+        and history_complete >= history_current
+    )
 
     if int(lost_skus) > 0:
-        if incomplete:
+        if source_incomplete:
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
 
-    if _integer(status.get("history_diagnostic_rows")) > 0:
+    if (
+        _integer(status.get("history_diagnostic_rows")) > 0
+        or _integer(status.get("stock_balance_candidate_rows")) > 0
+    ):
         return (
             "warning",
             "Расчётные расхождения найдены, но подтверждение неполное",
         )
 
-    if bool(status.get("history_authoritative")) and not incomplete:
+    if (balance_full or history_full) and not source_incomplete:
         return "success", "Полная проверка завершена: потери не обнаружены"
 
     return (
         "failure",
-        "Нулевой результат недостоверен: один из источников недоступен",
+        "Нулевой результат недостоверен: проверка охватывает не все SKU",
     )
 
 
@@ -167,6 +191,10 @@ def build_admin_loss_diagnostic_text(
             f"<b>{_integer(status.get('history_complete_skus'))}</b>"
         ),
         (
+            "• SKU из принятых накладных без сопоставления: "
+            f"<b>{_integer(status.get('history_missing_invoice_skus'))}</b>"
+        ),
+        (
             "• Подтверждённые кандидаты: "
             f"<b>{_integer(status.get('history_candidate_rows'))}</b> SKU · "
             f"<b>{_integer(status.get('history_candidate_units'))}</b> ед."
@@ -188,6 +216,11 @@ def build_admin_loss_diagnostic_text(
             f"полных <b>{_integer(status.get('stock_balance_complete_rows'))}</b> · "
             "расхождений "
             f"<b>{_integer(status.get('stock_balance_inconsistent_rows'))}</b>"
+        ),
+        (
+            "• Кандидаты по балансу FBO: "
+            f"<b>{_integer(status.get('stock_balance_candidate_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('stock_balance_candidate_units'))}</b> ед."
         ),
         (
             "• Менеджерский режим: "
