@@ -78,12 +78,22 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("недостоверен", verdict[1])
 
     def test_main_registers_admin_command_button_state_and_retry(self) -> None:
-        source = (ROOT / "main.py").read_text(encoding="utf-8")
+        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
+        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
+            encoding="utf-8"
+        )
 
-        self.assertIn('@dp.message(Command("loss_diag"))', source)
-        self.assertIn("AdminLossDiagnosticStates.waiting_for_shop_id", source)
-        self.assertIn("🧪 Диагностика потерь", source)
-        self.assertIn('F.data.startswith("admin_loss_diag:")', source)
+        self.assertIn("register_admin_loss_diagnostics(globals())", main_source)
+        self.assertIn("🧪 Диагностика потерь", main_source)
+        self.assertIn('Command("loss_diag")', module_source)
+        self.assertIn(
+            "AdminLossDiagnosticStates.waiting_for_shop_id",
+            module_source,
+        )
+        self.assertIn(
+            'F.data.startswith("admin_loss_diag:")',
+            module_source,
+        )
 
 
 if __name__ == "__main__":
