@@ -311,12 +311,12 @@ class UzumClient:
     ) -> Any:
         """Return the seller-wide FBO invoice page scoped to one shop."""
 
-        params = {
-            "shopId": int(shop_id),
-            "page": int(page),
-            "size": int(size),
-        }
-        return await self._request("GET", "/v1/invoice", params=params)
+        params = {"page": int(page), "size": int(size)}
+        return await self._request(
+            "GET",
+            f"/v1/shop/{int(shop_id)}/invoice",
+            params=params,
+        )
 
     async def get_fbo_invoice_products(self, shop_id: int, invoice_id: int) -> Any:
         params = {"invoiceId": int(invoice_id)}
@@ -345,12 +345,12 @@ class UzumClient:
     ) -> Any:
         """Return seller warehouse returns scoped to one shop."""
 
-        params = {
-            "shopId": int(shop_id),
-            "page": int(page),
-            "size": int(size),
-        }
-        return await self._request("GET", "/v1/return", params=params)
+        params = {"page": int(page), "size": int(size)}
+        return await self._request(
+            "GET",
+            f"/v1/shop/{int(shop_id)}/return",
+            params=params,
+        )
 
     async def get_return(self, shop_id: int, return_id: int) -> Any:
         return await self._request(
