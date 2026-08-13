@@ -80,6 +80,18 @@ def _row_title(row: Mapping[str, Any]) -> str:
     return text[:70] + ("…" if len(text) > 70 else "")
 
 
+def _unique_text(values: list[Any]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
 def format_loss_debug(
     *,
     shop_id: int,
@@ -103,10 +115,16 @@ def format_loss_debug(
         if _row_source(row) not in {_HISTORICAL_SOURCE, _BALANCE_SOURCE}
     ]
 
+    history_attempted = bool(state.get("history_attempted"))
     history_authoritative = bool(state.get("history_authoritative"))
     missing_available = bool(state.get("missing_data_available"))
-    incomplete = bool(unavailable_filters) or (
-        not missing_available and not history_authoritative
+    source_gaps = _unique_text(
+        list(unavailable_filters) + list(state.get("truncated_filters") or [])
+    )
+    incomplete = (
+        bool(source_gaps)
+        or (history_attempted and not history_authoritative)
+        or (not missing_available and not history_authoritative)
     )
     verdict = (
         "⚠️ НЕПОЛНАЯ СВЕРКА — нулевой результат нельзя считать отсутствием потерь"
@@ -131,6 +149,7 @@ def format_loss_debug(
         f"missing_data_available: <b>{_bool_word(missing_available)}</b>",
         "",
         "<b>FBO history</b>",
+        f"attempted: <b>{_bool_word(history_attempted)}</b>",
         f"authoritative: <b>{_bool_word(history_authoritative)}</b>",
         f"error: <code>{escape(str(state.get('history_error') or '—'))}</code>",
         (
@@ -181,32 +200,33 @@ def format_loss_debug(
         ),
     ]
 
-    if unavailable_filters:
+    if source_gaps:
         lines.extend(
             [
                 "",
-                "Недоступные источники/фильтры: <code>"
-                + escape(", ".join(str(value) for value in unavailable_filters))
+                "Недоступные/обрезанные источники: <code>"
+                + escape(", ".join(source_gaps))
                 + "</code>",
             ]
         )
 
-    if loss_rows:
-        lines.extend(["", f"<b>Первые {min(len(loss_rows), max_rows)} расхождения</b>"])
-        for index, row in enumerate(loss_rows[: max(1, int(max_rows))], start=1):
+    row_limit = max(0, min(int(max_rows), 20))
+    if loss_rows and row_limit:
+        lines.extend(["", f"<b>Первые {min(len(loss_rows), row_limit)} расхождения</b>"])
+        for index, row in enumerate(loss_rows[:row_limit], start=1):
             source = _source_name(_row_source(row))
             gap = _int(row.get("missing") or row.get("gap"))
             created = row.get("created")
             accounted = row.get("accounted")
             balance = ""
             if created is not None or accounted is not None:
-                balance = f" · { _int(created) }→{ _int(accounted) }"
+                balance = f" · {_int(created)}→{_int(accounted)}"
             lines.append(
                 f"{index}. <code>{escape(_row_identity(row))}</code> · "
                 f"<b>{gap}</b> шт. · {escape(source)}{balance}\n"
                 f"   {escape(_row_title(row))}"
             )
-    elif not incomplete:
+    elif not loss_rows and not incomplete:
         lines.extend(["", "Положительных строк потерь после полной сверки нет."])
 
     return "\n".join(lines)[:3900]
