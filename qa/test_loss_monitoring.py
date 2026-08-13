@@ -353,6 +353,11 @@ class LossMonitoringSafetyTests(unittest.TestCase):
             stock_balance_source_note("ru", "historical_fbo_diagnostic"),
         )
 
+    def test_calculated_balance_note_exposes_net_sales_formula(self) -> None:
+        note = loss_report_source_note("ru", "calculated_fbo_balance")
+        self.assertIn("продано − возвращено", note)
+        self.assertIn("расчётное расхождение", note)
+
     def test_incomplete_history_report_hides_internal_diagnostics(self) -> None:
         text = empty_loss_report_text(
             kind="loss",

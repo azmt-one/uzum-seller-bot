@@ -4,9 +4,9 @@ from __future__ import annotations
 
 The legacy implementation remains in ``loss_history.py``. R55 added
 documented SKU identity matching. R59 scopes stable IDs that no longer exist
-in the current catalogue and maps documented SKU characteristics. R60 treats
-buyer-return counts as a breakdown of sold units instead of a second stock
-state and requires every accepted invoice SKU to map before a zero is trusted.
+in the current catalogue and maps documented SKU characteristics. R61 uses
+net sales (sold minus buyer returns), scopes deleted invoice SKUs, and requires
+the complete accepted-FBO SKU scope before a zero is trusted.
 """
 
 import importlib.util
@@ -155,6 +155,11 @@ def _enhanced_resolve_alias(
 ) -> tuple[str | None, bool]:
     aliases = _enhanced_aliases(source)
 
+    strong_aliases = [
+        alias
+        for alias in aliases
+        if alias.startswith(("sku:", "barcode:", "seller:"))
+    ]
     strong = _candidate_keys(
         aliases,
         alias_index,
@@ -164,6 +169,22 @@ def _enhanced_resolve_alias(
         return next(iter(strong)), False
     if len(strong) > 1:
         return None, True
+    if strong_aliases:
+        # A documented stable SKU identity that is absent from the current
+        # catalogue is an old/deleted SKU. Never reattach it to a current SKU
+        # merely because a reused title happens to match.
+        return None, False
+
+    product_aliases = [
+        alias for alias in aliases if alias.startswith("product:")
+    ]
+    product_candidates = _candidate_keys(
+        aliases,
+        alias_index,
+        ("product:",),
+    )
+    if product_aliases and not product_candidates:
+        return None, False
 
     ambiguous = False
     for prefixes in (
@@ -248,11 +269,11 @@ def _enhanced_invoice_items(
         yield copied
 
 
-def _reconcile_historical_fbo_r60(*args: Any, **kwargs: Any) -> Any:
+def _reconcile_historical_fbo_r61(*args: Any, **kwargs: Any) -> Any:
     result = _original_reconcile_historical_fbo(*args, **kwargs)
-    result.status["history_formula_version"] = 4
+    result.status["history_formula_version"] = 5
     result.status["history_mapping_strategy"] = (
-        "r60_non_overlapping_return_balance"
+        "r61_net_sold_scoped_ledger"
     )
     return result
 
@@ -264,14 +285,14 @@ _legacy._aliases = _enhanced_aliases
 _legacy._catalog = _enhanced_catalog
 _legacy._resolve_alias = _enhanced_resolve_alias
 _legacy._invoice_items = _enhanced_invoice_items
-_legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r60
+_legacy.reconcile_historical_fbo = _reconcile_historical_fbo_r61
 
 for _name in dir(_legacy):
     if _name.startswith("__"):
         continue
     globals()[_name] = getattr(_legacy, _name)
 
-reconcile_historical_fbo = _reconcile_historical_fbo_r60
+reconcile_historical_fbo = _reconcile_historical_fbo_r61
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE

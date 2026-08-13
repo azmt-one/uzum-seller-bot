@@ -36,8 +36,13 @@ FBO_BALANCE_CANDIDATE_FIELDS = (
     "price",
     "commission",
     "created",
+    "sold",
+    "returned",
+    "net_sold",
+    "current_stock",
     "accounted",
     "gap",
+    "reason",
     "source_filters",
 )
 
@@ -60,6 +65,11 @@ class FboStockBalanceObservation:
     created: int | None
     accounted: int | None
     unavailable_fields: tuple[str, ...]
+    reason: str
+    sold: int | None
+    returned: int | None
+    net_sold: int | None
+    current_stock: int | None
 
 
 def _nonnegative_integer_field(
@@ -97,7 +107,7 @@ def _numeric_field(
 
 
 def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservation:
-    """Calculate the FBO residual while counting buyer returns only once."""
+    """Calculate ``created - (sold - returned + current stock states)``."""
 
     if not isinstance(source, Mapping):
         return FboStockBalanceObservation(
@@ -107,6 +117,11 @@ def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservat
             created=None,
             accounted=None,
             unavailable_fields=tuple(name for name, _aliases in FBO_BALANCE_FIELDS),
+            reason="invalid_source",
+            sold=None,
+            returned=None,
+            net_sold=None,
+            current_stock=None,
         )
     counters: dict[str, int] = {}
     unavailable: list[str] = []
@@ -124,14 +139,37 @@ def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservat
             created=counters.get("created"),
             accounted=None,
             unavailable_fields=tuple(unavailable),
+            reason="missing_fields",
+            sold=counters.get("sold"),
+            returned=counters.get("returned"),
+            net_sold=None,
+            current_stock=None,
         )
     created = counters["created"]
-    accounted = sum(
+    sold = counters["sold"]
+    returned = counters["returned"]
+    current_stock = sum(
         value
         for name, value in counters.items()
-        if name not in {"created", "returned"}
+        if name not in {"created", "sold", "returned"}
     )
-    if counters["returned"] > counters["sold"] or accounted > created:
+    if returned > sold:
+        return FboStockBalanceObservation(
+            missing=None,
+            complete=True,
+            consistent=False,
+            created=created,
+            accounted=None,
+            unavailable_fields=(),
+            reason="returned_gt_sold",
+            sold=sold,
+            returned=returned,
+            net_sold=None,
+            current_stock=current_stock,
+        )
+    net_sold = sold - returned
+    accounted = net_sold + current_stock
+    if accounted > created:
         return FboStockBalanceObservation(
             missing=None,
             complete=True,
@@ -139,14 +177,25 @@ def infer_fbo_missing_from_stock_balance(source: Any) -> FboStockBalanceObservat
             created=created,
             accounted=accounted,
             unavailable_fields=(),
+            reason="accounted_gt_created",
+            sold=sold,
+            returned=returned,
+            net_sold=net_sold,
+            current_stock=current_stock,
         )
+    missing = created - accounted
     return FboStockBalanceObservation(
-        missing=created - accounted,
+        missing=missing,
         complete=True,
         consistent=True,
         created=created,
         accounted=accounted,
         unavailable_fields=(),
+        reason="gap" if missing > 0 else "balanced",
+        sold=sold,
+        returned=returned,
+        net_sold=net_sold,
+        current_stock=current_stock,
     )
 
 
@@ -207,6 +256,9 @@ def new_loss_scan_status() -> dict[str, Any]:
         "stock_balance_complete_rows": 0,
         "stock_balance_inconsistent_rows": 0,
         "stock_balance_duplicate_conflicts": 0,
+        "stock_balance_formula_version": 5,
+        "stock_balance_formula": "created-(sold-returned+current_stock)",
+        "stock_balance_reason_counts": {},
         "stock_balance_candidate_rows": 0,
         "stock_balance_candidate_units": 0,
         "stock_balance_candidates": [],
@@ -219,9 +271,14 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_formula_version": 0,
         "history_current_products": 0,
         "history_current_skus": 0,
+        "history_accepted_skus": 0,
         "history_complete_skus": 0,
         "history_inconsistent_skus": 0,
+        "history_scope_complete": False,
         "history_missing_invoice_skus": 0,
+        "history_orphan_invoice_skus": 0,
+        "history_invoice_unmatched_samples": [],
+        "history_invoice_orphan_samples": [],
         "history_unmatched_outbound_rows": 0,
         "history_orphan_outbound_rows": 0,
         "history_unmatched_outbound_by_source": {},
@@ -253,12 +310,26 @@ def _record_missing_source(scan_status: dict[str, Any], source: str) -> None:
 
 def stock_balance_source_note(lang: str, missing_source: Any) -> str:
     if missing_source not in {
+        "calculated_fbo_balance",
         "historical_fbo_reconciliation",
         "historical_fbo_diagnostic",
         "mixed",
     }:
         return ""
     uz = str(lang or "").strip().lower().startswith("uz")
+    if missing_source == "calculated_fbo_balance":
+        if uz:
+            return (
+                "\nℹ️ Natija to‘liq SKU balansi bo‘yicha hisoblandi: "
+                "yaratilgan − (sotilgan − xaridor qaytargan + joriy qoldiq "
+                "holatlari). Bu hisobiy tafovut; yakuniy qarorni Uzum qabul "
+                "qiladi."
+            )
+        return (
+            "\nℹ️ Результат рассчитан по полному балансу SKU: создано − "
+            "(продано − возвращено покупателем + текущие состояния остатка). "
+            "Это расчётное расхождение; окончательное решение принимает Uzum."
+        )
     if missing_source == "historical_fbo_reconciliation":
         if uz:
             return (
@@ -267,8 +338,9 @@ def stock_balance_source_note(lang: str, missing_source: Any) -> str:
                 "olingan kompensatsiyalar. Yakuniy qarorni Uzum qabul qiladi."
             )
         return (
-            "\nℹ️ Результат рассчитан по полной истории FBO: принято − продажи, "
-            "остатки, возвраты/брак и учтённые компенсации. Окончательное "
+            "\nℹ️ Результат рассчитан по полной истории FBO: принято − чистые "
+            "продажи, остатки, возвраты продавцу и учтённые компенсации. "
+            "Окончательное "
             "решение о возмещении принимает Uzum."
         )
     if missing_source == "mixed":
@@ -388,6 +460,21 @@ def finalize_loss_scan(
     scan_status["stock_balance_duplicate_conflicts"] = sum(
         1 for item in diagnostic_rows if bool(item.get("duplicate_conflict"))
     )
+    reason_counts: dict[str, int] = {}
+    for item in diagnostic_rows:
+        reason = (
+            "duplicate_conflict"
+            if bool(item.get("duplicate_conflict"))
+            else str(item.get("reason") or "unknown")
+        )
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+    scan_status["stock_balance_formula_version"] = 5
+    scan_status["stock_balance_formula"] = (
+        "created-(sold-returned+current_stock)"
+    )
+    scan_status["stock_balance_reason_counts"] = dict(
+        sorted(reason_counts.items())
+    )
     scan_status["stock_balance_candidate_rows"] = len(candidate_rows)
     scan_status["stock_balance_candidate_units"] = sum(
         int(item.get("gap") or item.get("missing") or 0)
@@ -408,11 +495,16 @@ def finalize_loss_scan(
         for item in candidate_rows[:20]:
             LOGGER.info(
                 "FBO balance diagnostic candidate shop=%s sku=%s barcode=%s "
-                "created=%s accounted=%s gap=%s",
+                "created=%s sold=%s returned=%s net_sold=%s current_stock=%s "
+                "accounted=%s gap=%s formula_version=5",
                 shop_id,
                 str(item.get("sku_id") or "none"),
                 str(item.get("barcode") or "none"),
                 int(item.get("created") or 0),
+                int(item.get("sold") or 0),
+                int(item.get("returned") or 0),
+                int(item.get("net_sold") or 0),
+                int(item.get("current_stock") or 0),
                 int(item.get("accounted") or 0),
                 int(item.get("gap") or item.get("missing") or 0),
             )
@@ -433,7 +525,8 @@ def finalize_loss_scan(
         "cabinet_sku_rows=%s missing_field_present=%s missing_available=%s "
         "missing_source=%s defected_available=%s quantity_conflicts=%s "
         "balance_rows=%s balance_complete=%s balance_inconsistent=%s "
-        "balance_conflicts=%s balance_candidates=%s balance_candidate_units=%s "
+        "balance_conflicts=%s balance_formula_version=%s balance_reasons=%s "
+        "balance_candidates=%s balance_candidate_units=%s "
         "history_available=%s history_authoritative=%s history_error=%s "
         "history_skus=%s history_candidates=%s history_candidate_units=%s "
         "history_unmatched_outbound=%s history_orphan_outbound=%s "
@@ -454,6 +547,14 @@ def finalize_loss_scan(
         int(scan_status.get("stock_balance_complete_rows") or 0),
         int(scan_status.get("stock_balance_inconsistent_rows") or 0),
         int(scan_status.get("stock_balance_duplicate_conflicts") or 0),
+        int(scan_status.get("stock_balance_formula_version") or 0),
+        ",".join(
+            f"{key}:{value}"
+            for key, value in dict(
+                scan_status.get("stock_balance_reason_counts") or {}
+            ).items()
+        )
+        or "none",
         int(scan_status.get("stock_balance_candidate_rows") or 0),
         int(scan_status.get("stock_balance_candidate_units") or 0),
         bool(scan_status.get("history_available")),
@@ -591,9 +692,14 @@ def merge_loss_products(
                     "complete": balance.complete,
                     "consistent": balance.consistent,
                     "created": balance.created,
+                    "sold": balance.sold,
+                    "returned": balance.returned,
+                    "net_sold": balance.net_sold,
+                    "current_stock": balance.current_stock,
                     "accounted": balance.accounted,
                     "gap": balance.missing,
                     "unavailable_fields": balance.unavailable_fields,
+                    "reason": balance.reason,
                     "duplicate_conflict": False,
                     "confirmed_missing": (
                         int(observation.missing or 0)
@@ -620,9 +726,14 @@ def merge_loss_products(
                         "complete",
                         "consistent",
                         "created",
+                        "sold",
+                        "returned",
+                        "net_sold",
+                        "current_stock",
                         "accounted",
                         "gap",
                         "unavailable_fields",
+                        "reason",
                         "confirmed_missing",
                     )
                     if any(
@@ -792,7 +903,11 @@ def empty_loss_report_text(
     manager_required = bool(status.get("cabinet_access_required"))
     history_attempted = bool(status.get("history_attempted"))
     history_authoritative = bool(status.get("history_authoritative"))
-    history_current_skus = int(status.get("history_current_skus") or 0)
+    history_accepted_skus = int(
+        status.get("history_accepted_skus")
+        or status.get("history_current_skus")
+        or 0
+    )
     history_complete_skus = int(status.get("history_complete_skus") or 0)
     balance_candidates = int(status.get("stock_balance_candidate_rows") or 0)
     balance_candidate_units = int(
@@ -814,10 +929,19 @@ def empty_loss_report_text(
         and not unavailable_filters
         and not status.get("truncated_filters")
     )
+    history_scope_complete = bool(
+        status.get("history_scope_complete")
+        if "history_scope_complete" in status
+        else (
+            history_accepted_skus > 0
+            and history_complete_skus >= history_accepted_skus
+        )
+    )
     history_is_full = bool(
         history_authoritative
-        and history_current_skus > 0
-        and history_complete_skus >= history_current_skus
+        and history_scope_complete
+        and history_accepted_skus > 0
+        and history_complete_skus >= history_accepted_skus
     )
 
     if loss and (balance_is_full or history_is_full):
@@ -836,11 +960,13 @@ def empty_loss_report_text(
             )
         else:
             detail = (
-                f"To‘liq FBO tarixi bo‘yicha {history_complete_skus} ta SKU "
+                f"To‘liq FBO tarixi bo‘yicha {history_complete_skus} ta qabul "
+                "qilingan SKU "
                 "solishtirildi. Bot do‘konni avtomatik tekshirishda davom etadi."
                 if uz
-                else f"Полная FBO-сверка завершена: проверено SKU — "
-                f"{history_complete_skus}. Бот продолжит проверять магазин "
+                else f"Полная FBO-сверка завершена: проверено принятых SKU — "
+                f"{history_complete_skus} из {history_accepted_skus}. "
+                "Бот продолжит проверять магазин "
                 "автоматически."
             )
     elif not available and loss:

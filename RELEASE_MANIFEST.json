@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r53-historical-fbo-contracts",
   "built_at": "2026-08-13T20:34:00+05:00",
-  "source_revision": "tree-sha256:0e4eee3721dc5e2e24d9f0edeb4314c15181fdd49e599562e37dd1ffc5260bda",
+  "source_revision": "tree-sha256:4f1ff020d188b4d746ffdab02bb92e6e30f856c7d6bfdc7d862f288601fc8a79",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 258,
+    "unit_regression_integration_tests": 264,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
@@ -52,7 +52,13 @@
     "non_overlapping_return_balance": "passed",
     "historical_invoice_mapping_completeness": "passed",
     "admin_loss_zero_coverage_guard": "passed",
-    "shop_41000_loss_control_totals": "passed"
+    "shop_41000_loss_control_totals": "passed",
+    "net_sold_return_conservation": "passed",
+    "accepted_fbo_scope_completeness": "passed",
+    "removed_invoice_sku_scoping": "passed",
+    "terminal_fbs_sales_only": "passed",
+    "autonomous_loss_reason_diagnostics": "passed",
+    "current_balance_history_priority": "passed"
   },
   "safety_defaults": {
     "fbo_live_booking": false,

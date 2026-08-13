@@ -41,15 +41,15 @@ def _product(**overrides: int) -> dict[str, object]:
 
 
 class ReturnedQuantityBalanceTests(unittest.TestCase):
-    def test_returned_breakdown_is_not_added_twice(self) -> None:
+    def test_returned_units_are_removed_from_gross_sales(self) -> None:
         missing, derived, created, accounted = derive_fbo_missing_quantity(
             _sku()
         )
 
-        self.assertEqual(missing, 3)
+        self.assertEqual(missing, 5)
         self.assertTrue(derived)
         self.assertEqual(created, 10)
-        self.assertEqual(accounted, 7)
+        self.assertEqual(accounted, 5)
 
     def test_returned_cannot_exceed_sold(self) -> None:
         missing, derived, created, accounted = derive_fbo_missing_quantity(
@@ -59,7 +59,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertEqual(missing, 0)
         self.assertFalse(derived)
         self.assertEqual(created, 10)
-        self.assertEqual(accounted, 7)
+        self.assertIsNone(accounted)
 
     def test_monitoring_uses_the_same_non_overlapping_balance(self) -> None:
         observation = infer_fbo_missing_from_stock_balance(_sku())
@@ -67,8 +67,10 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertTrue(observation.complete)
         self.assertTrue(observation.consistent)
         self.assertEqual(observation.created, 10)
-        self.assertEqual(observation.accounted, 7)
-        self.assertEqual(observation.missing, 3)
+        self.assertEqual(observation.net_sold, 0)
+        self.assertEqual(observation.current_stock, 5)
+        self.assertEqual(observation.accounted, 5)
+        self.assertEqual(observation.missing, 5)
 
     def test_history_does_not_add_current_returned_counter_twice(self) -> None:
         result = reconcile_historical_fbo(
@@ -89,13 +91,23 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 4)
-        self.assertEqual(result.rows[0]["missing"], 3)
+        self.assertEqual(result.status["history_formula_version"], 5)
+        self.assertEqual(result.rows[0]["net_sold"], 0)
+        self.assertEqual(result.rows[0]["missing"], 5)
 
-    def test_unmatched_accepted_invoice_blocks_authoritative_zero(self) -> None:
+    def test_removed_invoice_sku_is_scoped_out_of_current_catalog(self) -> None:
         result = reconcile_historical_fbo(
             [_product()],
             [
+                {
+                    "skuForInvoiceDtoList": [
+                        {
+                            "skuId": 77,
+                            "skuTitle": "Widget / Blue",
+                            "quantityAccepted": 10,
+                        }
+                    ]
+                },
                 {
                     "skuForInvoiceDtoList": [
                         {
@@ -110,13 +122,13 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
             shop_id=41000,
         )
 
-        self.assertFalse(result.status["history_authoritative"])
-        self.assertEqual(
-            result.status["history_error"],
-            "invoice_sku_mapping_incomplete",
-        )
-        self.assertEqual(result.status["history_missing_invoice_skus"], 1)
-        self.assertEqual(result.rows, [])
+        self.assertTrue(result.status["history_authoritative"])
+        self.assertEqual(result.status["history_error"], "")
+        self.assertEqual(result.status["history_missing_invoice_skus"], 0)
+        self.assertEqual(result.status["history_orphan_invoice_skus"], 1)
+        self.assertEqual(result.status["history_accepted_skus"], 1)
+        self.assertEqual(result.status["history_complete_skus"], 1)
+        self.assertEqual(result.rows[0]["missing"], 5)
 
     def test_shop_41000_shape_recovers_94_skus_and_213_units(self) -> None:
         products: list[dict[str, object]] = []
@@ -134,7 +146,10 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
                         _sku(
                             skuId=index + 1,
                             quantityCreated=created,
-                            quantityActive=0,
+                            # Returned units have re-entered a current stock
+                            # state. Gross sales + active would count them
+                            # twice; net sales + active conserves the balance.
+                            quantityActive=returned,
                             quantitySold=sold,
                             quantityReturned=returned,
                         )
