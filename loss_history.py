@@ -226,12 +226,41 @@ async def _load_pages(
 async def _load_source(source: str, request: Callable[[], Any]) -> Any:
     """Preserve source identity while keeping API response bodies out of logs."""
 
+    started = time.monotonic()
+    LOGGER.info("Historical source scan started source=%s", source)
     try:
-        return await request()
+        result = await request()
+    except asyncio.CancelledError:
+        LOGGER.warning(
+            "Historical source scan cancelled source=%s elapsed_seconds=%.1f",
+            source,
+            time.monotonic() - started,
+        )
+        raise
     except Exception as error:  # noqa: BLE001 - external APIs must fail closed
         if isinstance(error, _HistorySourceError):
             raise
         raise _HistorySourceError(source, error) from error
+
+    if isinstance(result, tuple) and len(result) == 3:
+        rows, truncated, pages = result
+        row_count = len(rows) if isinstance(rows, list) else 0
+        LOGGER.info(
+            "Historical source scan completed source=%s pages=%s rows=%s "
+            "truncated=%s elapsed_seconds=%.1f",
+            source,
+            pages,
+            row_count,
+            bool(truncated),
+            time.monotonic() - started,
+        )
+    else:
+        LOGGER.info(
+            "Historical source scan completed source=%s elapsed_seconds=%.1f",
+            source,
+            time.monotonic() - started,
+        )
+    return result
 
 
 def _cache_get(key: _CacheKey) -> _MovementSnapshot | None:
