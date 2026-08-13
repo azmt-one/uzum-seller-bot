@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import suppress
@@ -29,7 +30,7 @@ class AdminLossDiagnosticStates(StatesGroup):
     waiting_for_shop_id = State()
 
 
-_DIAGNOSTIC_TIMEOUT_SECONDS = 5 * 60
+_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60
 _PROGRESS_INTERVAL_SECONDS = 30
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _ADMIN_LOSS_DIAG_TASKS: set[asyncio.Task[None]] = set()
@@ -42,6 +43,14 @@ def _integer(value: Any) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _number(value: Any) -> float:
+    try:
+        number = float(str(value or 0).strip().replace(" ", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, number) if math.isfinite(number) else 0.0
 
 
 def _safe_text(value: Any, *, limit: int = 180) -> str:
@@ -80,7 +89,7 @@ def loss_diagnostic_verdict(
     status: Mapping[str, Any],
     unavailable_filters: Sequence[str],
 ) -> tuple[str, str]:
-    """Return a verdict based only on an authoritative Uzum loss field."""
+    """Return a verdict from an official field or the complete FBO ledger."""
 
     truncated = bool(_items(status.get("truncated_filters")))
     source_incomplete = bool(unavailable_filters) or truncated
@@ -89,6 +98,20 @@ def loss_diagnostic_verdict(
         if source_incomplete:
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
+
+    missing_source = str(status.get("missing_source") or "unavailable")
+    direct_zero = missing_source in {
+        "seller_openapi",
+        "manager_cabinet",
+        "mixed",
+    }
+    history_zero = bool(status.get("history_zero_authoritative"))
+    if (
+        bool(status.get("missing_data_available"))
+        and not source_incomplete
+        and (direct_zero or history_zero)
+    ):
+        return "success", "Полная проверка завершена: потери не обнаружены"
 
     return (
         "failure",
@@ -123,7 +146,7 @@ def build_admin_loss_diagnostic_text(
     truncated = _items(status.get("truncated_filters"))
     unavailable = [str(item) for item in unavailable_filters if str(item).strip()]
     history_error = _safe_text(status.get("history_error"))
-    history_skip = _safe_text(status.get("history_scan_skipped_reason"))
+    history_strategy = _safe_text(status.get("history_mapping_strategy"))
     cabinet_error = _safe_text(status.get("cabinet_fallback_error"))
     missing_source = _safe_text(status.get("missing_source") or "unavailable")
     diagnostic_rows = status.get("stock_counter_diagnostics")
@@ -144,16 +167,16 @@ def build_admin_loss_diagnostic_text(
         "",
         f"{verdict_icon} <b>{escape(verdict)}</b>",
         (
-            "• Подтверждено Uzum: "
+            "• Найдено в итоговом реестре: "
             f"<b>{_integer(lost_skus)}</b> SKU · "
             f"<b>{_integer(lost_units)}</b> ед."
         ),
         f"• Строк клиентского результата: <b>{_integer(merged_rows)}</b>",
         "",
-        "<b>Авторитетный источник:</b>",
+        "<b>Источники и полнота:</b>",
         (
-            "• Используется только положительный <code>quantityMissing</code>, "
-            "полученный непосредственно от Uzum."
+            "• Прямое поле Uzum <code>quantityMissing</code> используется, "
+            "когда оно доступно."
         ),
         (
             f"• Поле присутствует: {_yes_no(status.get('missing_field_present'))} · "
@@ -161,7 +184,32 @@ def build_admin_loss_diagnostic_text(
             f"источник: <code>{missing_source}</code>"
         ),
         "",
-        "<b>Отброшенные расчёты:</b>",
+        (
+            "• Полная FBO-сверка: принято по накладным − чистые продажи "
+            "по строкам заказов − текущий остаток − возвраты."
+        ),
+        (
+            f"• История загружена: {_yes_no(status.get('history_sources_loaded'))} · "
+            f"модель поддерживается: {_yes_no(status.get('history_model_supported'))} · "
+            f"формула: <b>v{_integer(status.get('history_formula_version'))}</b>."
+        ),
+        (
+            f"• Принято по FBO: <b>{_integer(status.get('history_accepted_skus'))}</b> SKU · "
+            f"полностью сверено: <b>{_integer(status.get('history_complete_skus'))}</b> · "
+            f"пропущено: <b>{_integer(status.get('history_skipped_skus'))}</b>."
+        ),
+        (
+            f"• Строк финансовых заказов FBO: "
+            f"<b>{_integer(status.get('history_finance_fbo_rows'))}</b> · "
+            f"исключено FBS/DBS: "
+            f"<b>{_integer(status.get('history_finance_fbs_excluded_rows'))}</b>."
+        ),
+        (
+            "• Неоднозначный старый SKU исключает только себя; "
+            "проверенные SKU остаются в результате."
+        ),
+        "",
+        "<b>Диагностика текущих счётчиков:</b>",
         (
             "• Текущие счётчики SKU: модель не поддерживается "
             f"{_yes_no(status.get('stock_balance_model_supported'))}."
@@ -185,15 +233,6 @@ def build_admin_loss_diagnostic_text(
             )
             + "</code>"
         ),
-        (
-            "• Историческая формула: модель не поддерживается "
-            f"{_yes_no(status.get('history_model_supported'))} · "
-            f"скан пропущен: <code>{history_skip}</code>"
-        ),
-        (
-            "• Причина: принятые накладные и текущие счётчики Uzum "
-            "не являются сопоставимым пожизненным балансом."
-        ),
         "",
         "<b>Автономный снимок:</b>",
         (
@@ -206,7 +245,8 @@ def build_admin_loss_diagnostic_text(
             f"{_yes_no(status.get('manager_connection_enabled'))}"
         ),
         "",
-        f"Код ограничения истории: <code>{history_error}</code>",
+        f"Стратегия истории: <code>{history_strategy}</code>",
+        f"Код состояния истории: <code>{history_error}</code>",
         f"Ошибка кабинета: <code>{cabinet_error}</code>",
         "Недоступные фильтры: <code>"
         + _safe_text(",".join(unavailable) if unavailable else "none")
@@ -239,14 +279,48 @@ def build_admin_loss_diagnostic_workbook(
     shop_title: str,
     owner_id: int,
     status: Mapping[str, Any],
+    loss_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> bytes:
-    """Build an admin-only, formula-free per-SKU source snapshot."""
+    """Build an admin-only loss list and formula-free source snapshot."""
 
     workbook = Workbook()
-    worksheet = workbook.active
-    if worksheet is None:  # pragma: no cover - openpyxl always creates one
-        worksheet = workbook.create_sheet("SKU audit")
-    worksheet.title = "SKU audit"
+    losses = workbook.active
+    if losses is None:  # pragma: no cover - openpyxl always creates one
+        losses = workbook.create_sheet("Потерянные SKU")
+    losses.title = "Потерянные SKU"
+    loss_headers = [
+        ("product_id", "Product ID"),
+        ("sku_id", "SKU ID"),
+        ("barcode", "Штрих-код"),
+        ("seller_item_code", "Артикул продавца"),
+        ("product_title", "Товар"),
+        ("sku_title", "Вариант"),
+        ("accepted", "Принято FBO"),
+        ("fbo_net_sold", "Чистые продажи FBO"),
+        ("current_stock", "Текущий остаток"),
+        ("seller_returns", "Возвраты продавцу"),
+        ("buyer_returns_in_transit", "Возвраты в пути"),
+        ("accounted", "Учтено"),
+        ("missing", "Потеряно"),
+        ("price", "Цена"),
+        ("estimated_amount", "Оценка суммы"),
+    ]
+    losses.append([label for _field, label in loss_headers])
+    normalized_losses = [
+        row for row in (loss_rows or []) if isinstance(row, Mapping)
+    ]
+    for source in normalized_losses:
+        values: list[Any] = []
+        for field, _label in loss_headers:
+            value = source.get(field)
+            if field == "estimated_amount":
+                value = _integer(source.get("missing")) * _number(
+                    source.get("price")
+                )
+            values.append(_excel_cell(value))
+        losses.append(values)
+
+    worksheet = workbook.create_sheet("SKU audit")
     headers = [
         ("sku_key", "Ключ SKU"),
         ("product_id", "Product ID"),
@@ -296,6 +370,31 @@ def build_admin_loss_diagnostic_workbook(
 
     header_fill = PatternFill("solid", fgColor="17365D")
     header_font = Font(color="FFFFFF", bold=True)
+    for cell in losses[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    losses.freeze_panes = "A2"
+    losses.auto_filter.ref = losses.dimensions
+    losses.row_dimensions[1].height = 30
+    for column, width in {
+        "A": 14,
+        "B": 14,
+        "C": 20,
+        "D": 20,
+        "E": 42,
+        "F": 28,
+        "G": 16,
+        "H": 20,
+        "I": 18,
+        "J": 20,
+        "K": 18,
+        "L": 14,
+        "M": 14,
+        "N": 16,
+        "O": 18,
+    }.items():
+        losses.column_dimensions[column].width = width
     for cell in worksheet[1]:
         cell.fill = header_fill
         cell.font = header_font
@@ -327,8 +426,12 @@ def build_admin_loss_diagnostic_workbook(
         ("Shop ID", int(shop_id)),
         ("Магазин", shop_title or "—"),
         ("Владелец подключения", int(owner_id)),
+        ("Потерянных SKU", len(normalized_losses)),
         ("SKU в снимке", len(rows)),
-        ("Источник потерь", "positive quantityMissing only"),
+        (
+            "Источник потерь",
+            status.get("missing_source") or "unavailable",
+        ),
         (
             "quantityMissing пригоден",
             bool(status.get("missing_data_available")),
@@ -341,16 +444,15 @@ def build_admin_loss_diagnostic_workbook(
             "Историческая модель поддерживается",
             bool(status.get("history_model_supported")),
         ),
-        (
-            "Исторический скан пропущен",
-            status.get("history_scan_skipped_reason") or "",
-        ),
+        ("Версия исторической формулы", status.get("history_formula_version") or 0),
+        ("Полностью сверено SKU", status.get("history_complete_skus") or 0),
+        ("Пропущено SKU", status.get("history_skipped_skus") or 0),
         ("Код истории", status.get("history_error") or ""),
         (
             "Важно",
             (
-                "Расчётные gap/accounted приведены только для диагностики и "
-                "не являются потерями."
+                "Лист «Потерянные SKU» содержит только строки с полной "
+                "поштучной сверкой; решение о компенсации принимает Uzum."
             ),
         ),
     ]
@@ -447,8 +549,8 @@ async def _send_snapshot(
     delivery: Any = answer_document(
         buffered_input_file(content, filename=filename),
         caption=(
-            "📎 Исходный снимок SKU для администратора. Расчётные колонки "
-            "помечены как диагностические и не считаются потерями."
+            "📎 Администраторский Excel: список потерянных SKU, поштучная "
+            "FBO-сверка и исходный снимок текущих счётчиков."
         ),
     )
     await delivery
@@ -466,8 +568,9 @@ async def _prompt(
         message,
         "🧪 <b>Диагностика потерь</b>\n\n"
         "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
-        "Бот проверит подтверждённые поля Uzum и приложит Excel со всеми "
-        "исходными счётчиками SKU. Клиенту ничего не отправляется.",
+        "Бот сверит накладные FBO, строки заказов, остатки и возвраты, "
+        "затем приложит Excel со списком потерянных SKU и исходными "
+        "счётчиками. Клиенту ничего не отправляется.",
         reply_markup=runtime["cancel_input_menu_for_user"](actor_id),
     )
 
@@ -491,7 +594,7 @@ async def _progress(
         )
         LOGGER.info(
             "Admin loss diagnostic in progress actor=%s owner=%s shop=%s "
-            "elapsed_seconds=%.1f stage=catalog_source_audit",
+            "elapsed_seconds=%.1f stage=full_fbo_reconciliation",
             actor_id,
             owner_id,
             shop_id,
@@ -502,8 +605,8 @@ async def _progress(
                 message,
                 f"⏳ Диагностика магазина <code>{int(shop_id)}</code> "
                 f"продолжается уже <b>{elapsed_label}</b>\n"
-                "Сейчас завершается проверка каталога и менеджерского "
-                "источника. Результат и Excel-снимок придут сюда "
+                "Сейчас загружаются накладные, строки заказов, остатки и "
+                "возвраты FBO. Результат и Excel-список придут сюда "
                 "автоматически.\n\n"
                 "Клиенту сообщения не отправляются.",
             )
@@ -614,8 +717,9 @@ async def _run(
             message,
             f"⏳ Проверка магазина <code>{int(shop_id)}</code> запущена "
             "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
-            "Обычно проверка занимает меньше минуты; предельное время — "
-            "5 минут. Итог и Excel-снимок появятся здесь автоматически.",
+            "Первая полная проверка большого магазина может занять несколько "
+            "минут; предельное время — 12 минут. Итог и Excel-список "
+            "появятся здесь автоматически.",
             reply_markup=admin_menu(actor_id),
         )
         started = time.monotonic()
@@ -669,6 +773,7 @@ async def _run(
                 shop_title=str(target.get("shop_title") or "—"),
                 owner_id=owner_id,
                 status=status,
+                loss_rows=lost_rows,
             )
             snapshot_rows_value = status.get("stock_counter_diagnostics")
             snapshot_rows = (
@@ -738,7 +843,7 @@ async def _run(
             )
             await answer_message(
                 message,
-                "❌ Диагностика не завершилась за 5 минут. "
+                "❌ Диагностика не завершилась за 12 минут. "
                 "Клиенту сообщения не отправлялись. Повторите проверку позже.",
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
@@ -785,8 +890,8 @@ def register_admin_loss_diagnostics(
         return
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R62_LOADED: explicit quantityMissing only + "
-        "unsupported ledger formulas disabled + admin SKU workbook"
+        "LOSS_DIAGNOSTICS_R63_LOADED: official quantityMissing + "
+        "finance-order FBO ledger + admin loss workbook"
     )
 
     @dispatcher.message(Command("loss_diag"))

@@ -91,7 +91,7 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         )
 
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.status["history_formula_version"], 5)
+        self.assertEqual(result.status["history_formula_version"], 6)
         self.assertEqual(result.rows[0]["net_sold"], 0)
         self.assertEqual(result.rows[0]["missing"], 5)
 
@@ -189,6 +189,72 @@ class ReturnedQuantityBalanceTests(unittest.TestCase):
         self.assertEqual(status["stock_balance_untrusted_gap_units"], 213)
         self.assertEqual(len(status["stock_counter_diagnostics"]), 409)
         self.assertEqual(status["missing_source"], "unavailable")
+
+    def test_finance_ledger_emits_control_row_and_unit_shape(self) -> None:
+        gaps = [25, 4, *([2] * 92)]
+        products: list[dict[str, object]] = []
+        invoices: list[dict[str, object]] = []
+        finance: list[dict[str, object]] = []
+        for index, gap in enumerate(gaps, start=1):
+            sku_id = 10_000 + index
+            products.append(
+                {
+                    "productId": index,
+                    "title": f"Product {index}",
+                    "skuList": [
+                        {
+                            "skuId": sku_id,
+                            "barcode": f"4780000{sku_id}",
+                            "skuTitle": f"Variant {index}",
+                            "quantitySold": 99_999,
+                            "quantityReturned": 99_999,
+                            "quantityActive": 5,
+                            "quantityAdditional": 0,
+                            "quantityOnPhotoStudio": 0,
+                            "quantityArchived": 0,
+                            "quantityDefected": 0,
+                            "quantityPending": 0,
+                            "price": 100_000,
+                        }
+                    ],
+                }
+            )
+            invoices.append(
+                {
+                    "skuForInvoiceDtoList": [
+                        {
+                            "id": sku_id,
+                            "skuTitle": f"Variant {index}",
+                            "quantityAccepted": gap + 7,
+                        }
+                    ]
+                }
+            )
+            finance.append(
+                {
+                    "id": index,
+                    "orderId": 50_000 + index,
+                    "skuId": sku_id,
+                    "productId": index,
+                    "skuTitle": f"Variant {index}",
+                    "amount": 2,
+                    "amountReturns": 0,
+                    "cancelled": 0,
+                    "status": "TO_WITHDRAW",
+                }
+            )
+
+        result = reconcile_historical_fbo(
+            products,
+            invoices,
+            [],
+            finance_orders=finance,
+            shop_id=41000,
+        )
+
+        self.assertTrue(result.status["history_scope_complete"])
+        self.assertEqual(len(result.rows), 94)
+        self.assertEqual(sum(int(row["missing"]) for row in result.rows), 213)
 
 
 if __name__ == "__main__":

@@ -312,6 +312,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_catalog_complete": False,
         "history_available": False,
         "history_authoritative": False,
+        "history_zero_authoritative": False,
         "history_error": "",
         "history_formula_version": 0,
         "history_current_products": 0,
@@ -319,6 +320,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_accepted_skus": 0,
         "history_complete_skus": 0,
         "history_inconsistent_skus": 0,
+        "history_skipped_skus": 0,
         "history_scope_complete": False,
         "history_missing_invoice_skus": 0,
         "history_orphan_invoice_skus": 0,
@@ -332,6 +334,11 @@ def new_loss_scan_status() -> dict[str, Any]:
         "history_orphan_samples": [],
         "history_ambiguous_movements": 0,
         "history_invalid_movements": 0,
+        "history_finance_fbo_rows": 0,
+        "history_finance_fbs_excluded_rows": 0,
+        "history_finance_gross_units": 0,
+        "history_finance_return_units": 0,
+        "history_finance_cancelled_units": 0,
         "history_invoices": 0,
         "history_returns": 0,
         "history_fbs_orders": 0,
@@ -376,14 +383,15 @@ def stock_balance_source_note(lang: str, missing_source: Any) -> str:
     if missing_source == "historical_fbo_reconciliation":
         if uz:
             return (
-                "\n⚠️ FBO tarixiy formulasi yo‘qotish sifatida "
-                "ishlatilmaydi: qabul qilingan miqdor va joriy hisoblagichlar "
-                "bitta tarixiy balans emas."
+                "\nℹ️ Ro‘yxat to‘liq FBO solishtiruvi asosida hisoblangan: "
+                "qabul qilingan tovarlar − buyurtma satrlaridagi sof savdo − "
+                "joriy qoldiq − qaytarishlar. Kompensatsiya bo‘yicha yakuniy "
+                "qarorni Uzum qabul qiladi."
             )
         return (
-            "\n⚠️ Историческая формула FBO не используется как потеря: "
-            "принятые количества и текущие счётчики не образуют один "
-            "исторический баланс."
+            "\nℹ️ Список рассчитан по полной сверке FBO: принято по "
+            "накладным − чистые продажи по строкам заказов − текущие остатки "
+            "− возвраты. Окончательное решение о компенсации принимает Uzum."
         )
     if missing_source == "mixed":
         if uz:

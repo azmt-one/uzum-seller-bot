@@ -21,11 +21,18 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         status = {
             "missing_data_available": True,
             "missing_field_present": True,
-            "missing_source": "manager_cabinet",
-            "history_model_supported": False,
-            "history_scan_skipped_reason": "unsupported_counter_semantics",
-            "history_error": "historical_counter_semantics_unsupported",
+            "missing_source": "historical_fbo_reconciliation",
+            "history_model_supported": True,
+            "history_sources_loaded": True,
+            "history_formula_version": 6,
+            "history_mapping_strategy": "r63_finance_order_item_ledger",
+            "history_error": "partial_sku_coverage",
             "history_current_skus": 409,
+            "history_accepted_skus": 317,
+            "history_complete_skus": 316,
+            "history_skipped_skus": 1,
+            "history_finance_fbo_rows": 23_000,
+            "history_finance_fbs_excluded_rows": 791,
             "stock_balance_model_supported": False,
             "stock_balance_rows_scanned": 409,
             "stock_balance_complete_rows": 409,
@@ -55,14 +62,32 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         )
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
-        self.assertIn("Подтверждено Uzum: <b>94</b> SKU · <b>213</b> ед.", text)
-        self.assertIn("Используется только положительный", text)
+        self.assertIn("Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.", text)
+        self.assertIn("Полная FBO-сверка", text)
+        self.assertIn("чистые продажи", text)
+        self.assertIn("полностью сверено: <b>316</b>", text)
+        self.assertIn("исключено FBS/DBS: <b>791</b>", text)
         self.assertIn("Расчётные разрывы исключены из потерь", text)
         self.assertIn("<b>296</b> SKU · <b>27780</b> ед.", text)
         self.assertIn("accounted_gt_created=312", text)
         self.assertIn("SKU в приложенном Excel: <b>409</b>", text)
         self.assertNotIn("created − (sold − returned + stock)", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
+
+    def test_complete_finance_ledger_zero_is_trusted(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status={
+                "missing_data_available": True,
+                "missing_source": "historical_fbo_reconciliation",
+                "history_zero_authoritative": True,
+                "truncated_filters": [],
+            },
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "success")
+        self.assertIn("потери не обнаружены", verdict[1])
 
     def test_legacy_authoritative_zero_is_not_trusted(self) -> None:
         verdict = loss_diagnostic_verdict(
@@ -158,10 +183,9 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
         self.assertIn("asyncio.create_task", module_source)
-        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 5 * 60", module_source)
+        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
         self.assertIn("_PROGRESS_INTERVAL_SECONDS = 30", module_source)
-        self.assertIn("stage=catalog_source_audit", module_source)
-        self.assertNotIn("stage=full_fbo_history", module_source)
+        self.assertIn("stage=full_fbo_reconciliation", module_source)
 
     def test_admin_workbook_contains_raw_sku_audit_without_formulas(self) -> None:
         content = build_admin_loss_diagnostic_workbook(
@@ -188,10 +212,33 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
                     }
                 ],
             },
+            loss_rows=[
+                {
+                    "product_id": 7,
+                    "sku_id": 77,
+                    "barcode": "1000000000077",
+                    "product_title": "=SUM(1,1)",
+                    "accepted": 10,
+                    "fbo_net_sold": 2,
+                    "current_stock": 5,
+                    "accounted": 7,
+                    "missing": 3,
+                    "price": 100_000,
+                }
+            ],
         )
 
         workbook = load_workbook(BytesIO(content), data_only=False)
-        self.assertEqual(workbook.sheetnames, ["SKU audit", "Статус"])
+        self.assertEqual(
+            workbook.sheetnames,
+            ["Потерянные SKU", "SKU audit", "Статус"],
+        )
+        loss_sheet = workbook["Потерянные SKU"]
+        self.assertEqual(loss_sheet.max_row, 2)
+        self.assertEqual(loss_sheet["M2"].value, 3)
+        self.assertEqual(loss_sheet["O2"].value, 300_000)
+        self.assertEqual(loss_sheet["E2"].data_type, "s")
+        self.assertTrue(str(loss_sheet["E2"].value).startswith("'="))
         worksheet = workbook["SKU audit"]
         self.assertEqual(worksheet.max_row, 2)
         self.assertEqual(worksheet["C2"].value, 77)

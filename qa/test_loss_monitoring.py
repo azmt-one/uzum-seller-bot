@@ -440,12 +440,13 @@ class LossMonitoringSafetyTests(unittest.TestCase):
         self.assertIn("не показывает ложный ноль", text)
         self.assertNotIn("Потерянных товаров не найдено", text)
 
-    def test_complete_history_source_note_rejects_formula(self) -> None:
+    def test_complete_history_source_note_explains_finance_ledger(self) -> None:
         note = stock_balance_source_note(
             "ru", "historical_fbo_reconciliation"
         )
-        self.assertIn("не используется как потеря", note)
-        self.assertIn("не образуют один исторический баланс", note)
+        self.assertIn("полной сверке FBO", note)
+        self.assertIn("чистые продажи по строкам заказов", note)
+        self.assertIn("решение о компенсации принимает Uzum", note)
 
     def test_loading_message_does_not_promise_an_excel_file(self) -> None:
         text = compensation_report_loading_text(kind="loss", lang="ru")

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "release_version": "2026.08.12-premium-r53-historical-fbo-contracts",
   "built_at": "2026-08-14T00:19:44+05:00",
-  "source_revision": "tree-sha256:0875f5ab65c98ff7bbdf9f765b7a6a727eeb954fd84c06a0914483f99cbc2876",
+  "source_revision": "tree-sha256:748a6695937f5bbabb9a24bdd3de51a4257110c824ddf14cdc7f2a0938ff873e",
   "artifact_sha256": null,
   "artifact_sha256_source": null,
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
@@ -16,7 +16,7 @@
     3405
   ],
   "validation": {
-    "unit_regression_integration_tests": 267,
+    "unit_regression_integration_tests": 272,
     "visual_pdf_pages": 67,
     "visual_spreadsheet_sheets": 14,
     "pdf_font_fallback": "passed",
@@ -37,7 +37,7 @@
     "authoritative_loss_field_only": "passed",
     "unsupported_counter_model_guard": "passed",
     "claim_candidate_isolation": "passed",
-    "historical_fbo_reconciliation_offline_only": "passed",
+    "historical_fbo_reconciliation_production": "passed",
     "historical_sku_identity_mapping": "passed",
     "fbs_dbs_swagger_contract": "passed",
     "bounded_finance_pagination": "passed",
@@ -47,7 +47,7 @@
     "historical_fbo_endpoint_contract": "passed",
     "admin_loss_diagnostics": "passed",
     "admin_loss_background_execution": "passed",
-    "historical_scan_short_circuit": "passed",
+    "historical_finance_order_scan": "passed",
     "scoped_outbound_sku_mapping": "passed",
     "admin_loss_counter_accuracy": "passed",
     "non_overlapping_return_balance": "passed",
@@ -61,7 +61,13 @@
     "removed_invoice_sku_scoping": "passed",
     "terminal_fbs_sales_only": "passed",
     "autonomous_loss_reason_diagnostics": "passed",
-    "current_balance_history_priority": "passed"
+    "current_balance_history_priority": "passed",
+    "finance_order_item_loss_ledger": "passed",
+    "finance_order_deduplication": "passed",
+    "finance_partial_cancel_handling": "passed",
+    "per_sku_history_quarantine": "passed",
+    "admin_loss_list_workbook": "passed",
+    "synthetic_control_shape_regression": "94_skus_213_units"
   },
   "safety_defaults": {
     "fbo_live_booking": false,
