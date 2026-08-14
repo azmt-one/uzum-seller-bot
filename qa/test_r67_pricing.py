@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 import loss_history
@@ -49,6 +50,18 @@ class R67CompensationPricingTests(unittest.TestCase):
 
         self.assertEqual(rows["official"]["price"], 1_000_000)
         self.assertNotIn("compensation_per_unit", rows["official"])
+
+    def test_clear_history_cache_also_clears_r67_invoice_cache(self) -> None:
+        cache = loss_history._r67_invoice_shortfall._CACHE
+        locks = loss_history._r67_invoice_shortfall._LOCKS
+        key = ("client", "manager", 41000, 100, "ru")
+        cache[key] = (0.0, object())
+        locks[key] = asyncio.Lock()
+
+        loss_history.clear_history_cache()
+
+        self.assertEqual(cache, {})
+        self.assertEqual(locks, {})
 
 
 if __name__ == "__main__":
