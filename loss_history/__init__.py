@@ -16,6 +16,7 @@ from . import r71_invoice_products_source as _r71_invoice_products_source
 from . import r72_invoice_detail_cache as _r72_invoice_detail_cache
 from . import r73_invoice_quantity_recovery as _r73_invoice_quantity_recovery
 from . import r73_runtime as _r73_runtime
+from . import r75_finance_reverse as _r75_finance_reverse
 from . import r75_flow_reconciliation as _r75_flow_reconciliation
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
@@ -44,6 +45,13 @@ _r73_runtime.install_detail_normalizer(
     _r71_invoice_products_source,
     _r73_invoice_quantity_recovery,
     _legacy,
+)
+
+# Finance exposes cancellation and return counts separately. R75 sums the two
+# reverse paths, capped by the order-line amount, instead of silently dropping
+# cancellations or taking only the larger counter.
+_r75_flow_reconciliation._finance_reverse_units = (
+    _r75_finance_reverse.finance_reverse_units
 )
 
 # R71 already filters the invoice snapshot to ACCEPTED headers. The first R75
@@ -322,7 +330,7 @@ _legacy.LOGGER.info(
     "shipment_baseline=max(quantityToStock,quantityAccepted) "
     "sales=quantitySold-minus-completed-FBS-DBS "
     "physical_stock=active+additional+photo+archive+defected+pending "
-    "buyer_reverse=current-finance-cancelled-or-returns "
+    "buyer_reverse=current-finance-cancelled-plus-returns-capped-by-order-amount "
     "seller_returns=packed-or-completed-return-invoices "
     "same_sku_resort_matching=False manager_required=False "
     "current_replenishment_cannot_erase_loss=True "
