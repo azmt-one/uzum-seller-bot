@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R71 historical FBO loss reconciliation package."""
+"""R72 historical FBO loss reconciliation package."""
 
 import importlib.util
 import math
@@ -12,6 +12,7 @@ from . import r69_full_invoice_source as _r69_full_invoice_source
 from . import r70_loss_reconciliation as _r70_loss_reconciliation
 from . import r70_quantity_precedence as _r70_quantity_precedence
 from . import r71_invoice_products_source as _r71_invoice_products_source
+from . import r72_invoice_detail_cache as _r72_invoice_detail_cache
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -35,7 +36,7 @@ _r70_loss_reconciliation._quantity_from_tree = (
 )
 
 # Preserve the R70 fail-closed contract for direct callers and regression
-# coverage. R71 applies the same rule in its own Seller invoice-products path.
+# coverage. R71/R72 apply the same rule in the Seller invoice-products path.
 _r70_original_load_full_invoice_losses = (
     _r70_loss_reconciliation.load_full_invoice_losses
 )
@@ -68,8 +69,9 @@ for _name in dir(_legacy):
         globals()[_name] = getattr(_legacy, _name)
 
 # R66 remains available for audit/backward compatibility. Fully connected
-# shops use R71: Seller OpenAPI invoice headers plus Seller OpenAPI
-# /invoice/products detail rows, followed by the hardened R70 event reconciler.
+# shops use R72: R71 Seller invoice headers + /invoice/products, with each
+# successful accepted-invoice detail cached immediately before the full
+# historical snapshot is assembled.
 reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
@@ -81,7 +83,13 @@ merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
 
 
 def clear_history_cache() -> None:
-    """Clear legacy and all invoice-event history caches."""
+    """Clear report/snapshot caches while preserving completed invoice details.
+
+    ``force_refresh`` must refresh catalogue/report state, but accepted invoice
+    details are historical and expensive. R72 deliberately keeps its
+    per-invoice cache so a cancelled long diagnostic can resume instead of
+    replaying all successful Seller API calls.
+    """
 
     _legacy.clear_history_cache()
     _r67_invoice_shortfall._CACHE.clear()
@@ -156,7 +164,7 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use R71 authoritative Seller invoice-product reconciliation."""
+    """Use R72 resumable Seller invoice-product reconciliation."""
 
     if cabinet_client is None:
         return await _legacy.merge_historical_fbo_report(
@@ -172,13 +180,13 @@ async def merge_historical_fbo_report(
             cabinet_client=None,
         )
 
-    # Manager connection is used only as the eligibility signal for the richer
-    # historical flow. Production quantities are read from the Seller OpenAPI
-    # client passed as ``client``; manager invoice-product details are never
-    # consulted by R71.
-    remaining = await _r71_invoice_products_source.merge_invoice_product_report(
+    # Manager connection remains only the eligibility signal. Production loss
+    # quantities come from Seller OpenAPI; R72 adds incremental caching around
+    # R71's /invoice/products calls.
+    remaining = await _r72_invoice_detail_cache.merge_invoice_product_report(
         _r67_invoice_shortfall,
         _r70_loss_reconciliation,
+        _r71_invoice_products_source,
         _legacy,
         _identity,
         client,
@@ -203,17 +211,18 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R71_LOADED: formula_version=13 "
+    "LOSS_RECONCILIATION_R72_LOADED: formula_version=14 "
     "production_source=seller_openapi_invoice_headers_plus_products "
     "detail_endpoint=/v1/shop/{shop}/invoice/products "
+    "detail_cache=incremental_per_accepted_invoice ttl=24h "
+    "force_refresh_preserves_completed_details=True "
     "manager_invoice_details=False pagination=probe_until_empty "
     "quantity_precedence=documented_then_aliases "
     "undated_full_rejects=fail_closed "
     "authoritative_merge=replace_nonofficial_not_max "
     "resort=forward_only_bounded_by_outstanding_rejects "
     "current_stock_cannot_erase_history=True "
-    "compensation_pricing=sale_price_minus_commission "
-    "force_refresh_clears_invoice_cache=True r66_audit_preserved=True"
+    "compensation_pricing=sale_price_minus_commission r66_audit_preserved=True"
 )
 
 __all__ = [

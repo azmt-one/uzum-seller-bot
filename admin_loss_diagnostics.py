@@ -29,7 +29,11 @@ class AdminLossDiagnosticStates(StatesGroup):
     waiting_for_shop_id = State()
 
 
-_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60
+# The 12-minute watchdog used to cancel a still-healthy R71 history scan and
+# discard all progress. Large shops can legitimately exceed that duration
+# because Seller OpenAPI is throttled per token. R72 keeps the task alive and
+# uses a 45-minute emergency ceiling only to prevent a permanently stuck job.
+_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60
 _ADMIN_LOSS_DIAG_LOCKS: dict[tuple[int, int], asyncio.Lock] = {}
 _ADMIN_LOSS_DIAG_TASKS: set[asyncio.Task[None]] = set()
 _REGISTERED_DISPATCHERS: set[int] = set()
@@ -218,13 +222,14 @@ def build_admin_loss_diagnostic_text(
         ),
         "",
         (
-            "• Продажи FBO берутся из накопительного <code>quantitySold</code>; "
-            "завершённые FBS/DBS вычитаются отдельно. "
-            "<code>finance/orders</code> не используется как история продаж."
+            "• Исторические FBO-потери считаются по принятым накладным: "
+            "для каждой накладной сверяются <code>quantityToStock</code> и "
+            "<code>quantityAccepted</code>. Текущие остатки и последующие продажи "
+            "не стирают уже подтверждённую недоприёмку."
         ),
         (
-            "• Формула FBO: принято по накладным − продажи FBO − текущие "
-            "остатки − возвраты продавцу − возвраты в пути − компенсации."
+            "• Полностью непринятые строки закрываются только доказанной "
+            "последующей переприёмкой того же SKU в допустимом окне."
         ),
         "",
         "<b>Диагностика текущих счётчиков:</b>",
@@ -534,8 +539,8 @@ def build_admin_loss_diagnostic_workbook(
             "Важно",
             (
                 "Лист «Потерянные SKU» содержит прямые quantityMissing Uzum "
-                "или полностью сверенные строки исторического FBO-баланса "
-                "версии 7. finance/orders не используется как база продаж."
+                "или подтверждённые исторические недоприёмки из FBO-накладных. "
+                "Текущие остатки и последующие продажи не стирают историю."
             ),
         ),
     ]
@@ -651,9 +656,8 @@ async def _prompt(
         message,
         "🧪 <b>Диагностика потерь</b>\n\n"
         "Отправьте Shop ID цифрами, например: <code>41000</code>.\n"
-        "Бот проверит прямое поле Uzum и полный FBO-баланс, затем приложит "
-        "Excel с исходными движениями. finance/orders не используется как "
-        "история продаж. Клиенту ничего не отправляется.",
+        "Бот проверит прямое поле Uzum и историю FBO-накладных, затем приложит "
+        "Excel с исходными данными. Клиенту ничего не отправляется.",
         reply_markup=runtime["cancel_input_menu_for_user"](actor_id),
     )
 
@@ -882,15 +886,17 @@ async def _run(
                 )
         except asyncio.TimeoutError:
             LOGGER.warning(
-                "Admin loss diagnostic timed out actor=%s owner=%s shop=%s",
+                "Admin loss diagnostic hard timeout actor=%s owner=%s shop=%s",
                 actor_id,
                 owner_id,
                 shop_id,
             )
             await answer_message(
                 message,
-                "❌ Диагностика не завершилась за 12 минут. "
-                "Клиенту сообщения не отправлялись. Повторите проверку позже.",
+                "❌ Диагностика не завершилась за 45 минут. "
+                "Это аварийный предел; успешно прочитанные накладные сохранены "
+                "в кэше и не будут загружаться заново при повторе. "
+                "Клиенту сообщения не отправлялись.",
                 reply_markup=_retry_markup(int(shop_id), owner_id),
             )
         except Exception as error:
@@ -933,8 +939,8 @@ def register_admin_loss_diagnostics(
         return
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R65_LOADED: official quantityMissing + "
-        "documented-counter FBO ledger + no progress spam"
+        "LOSS_DIAGNOSTICS_R72_LOADED: background_hard_timeout=45m "
+        "incremental_invoice_detail_cache=True no_progress_message_spam=True"
     )
 
     @dispatcher.message(Command("loss_diag"))

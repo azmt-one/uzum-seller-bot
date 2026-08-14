@@ -207,7 +207,7 @@ class R71InvoiceProductSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status["history_invoice_embedded_records"], 1)
         self.assertEqual(result.rows[0]["missing"], 2)
 
-    async def test_package_route_uses_r71_when_manager_connection_exists(self) -> None:
+    async def test_package_route_uses_latest_r72_when_manager_connection_exists(self) -> None:
         client = HeaderOnlyClient(
             [
                 {
@@ -245,7 +245,11 @@ class R71InvoiceProductSourceTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertEqual(status["history_formula_version"], 13)
+        self.assertEqual(status["history_formula_version"], 14)
+        self.assertEqual(
+            status["history_mapping_strategy"],
+            "r72_incremental_invoice_detail_cache",
+        )
         self.assertTrue(status["history_authoritative"])
         self.assertEqual(merged["sku:77"]["missing"], 2)
         self.assertEqual(status["history_stale_calculated_units_cleared"], 12)

@@ -63,10 +63,10 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn("Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.", text)
-        self.assertIn("finance/orders", text)
-        self.assertIn("quantitySold", text)
-        self.assertIn("завершённые FBS/DBS", text)
-        self.assertIn("Формула FBO", text)
+        self.assertIn("quantityToStock", text)
+        self.assertIn("quantityAccepted", text)
+        self.assertIn("Текущие остатки", text)
+        self.assertIn("переприёмкой", text)
         self.assertIn("Расчётные разрывы исключены из потерь", text)
         self.assertIn("<b>296</b> SKU · <b>27780</b> ед.", text)
         self.assertIn("accounted_gt_created=312", text)
@@ -174,7 +174,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             module_source,
         )
 
-    def test_scan_runs_in_background_without_progress_message_spam(
+    def test_scan_runs_in_background_without_12_minute_cancellation(
         self,
     ) -> None:
         module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
@@ -183,7 +183,9 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
         self.assertIn("asyncio.create_task", module_source)
-        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
+        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60", module_source)
+        self.assertNotIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
+        self.assertNotIn("не завершилась за 12 минут", module_source)
         self.assertNotIn("_PROGRESS_INTERVAL_SECONDS", module_source)
         self.assertNotIn("Admin loss diagnostic in progress", module_source)
         self.assertNotIn("продолжается уже", module_source)
@@ -300,6 +302,16 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertEqual(ledger["C2"].value, 77)
         self.assertEqual(ledger["R2"].value, 3)
         self.assertEqual(ledger["R2"].data_type, "n")
+
+        status_sheet = workbook["Статус"]
+        important = {
+            str(status_sheet.cell(row=row, column=1).value): str(
+                status_sheet.cell(row=row, column=2).value
+            )
+            for row in range(1, status_sheet.max_row + 1)
+        }
+        self.assertIn("исторические недоприёмки", important["Важно"])
+        self.assertNotIn("версии 7", important["Важно"])
 
 
 if __name__ == "__main__":
