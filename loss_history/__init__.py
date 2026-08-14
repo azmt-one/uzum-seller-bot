@@ -10,6 +10,7 @@ from pathlib import Path
 from . import r67_invoice_shortfall as _r67_invoice_shortfall
 from . import r69_full_invoice_source as _r69_full_invoice_source
 from . import r70_loss_reconciliation as _r70_loss_reconciliation
+from . import r70_quantity_precedence as _r70_quantity_precedence
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -24,6 +25,13 @@ _spec.loader.exec_module(_legacy)
 
 _identity = install_identity(_legacy)
 _reconcile_r66 = install_reconciler(_legacy, _identity)
+
+# Keep documented invoice quantity fields ahead of generic aliases.  This is an
+# explicit compatibility boundary rather than a permissive parser: conflicts
+# for the selected alias still fail closed.
+_r70_loss_reconciliation._quantity_from_tree = (
+    _r70_quantity_precedence.quantity_from_tree
+)
 
 for _name in dir(_legacy):
     if not _name.startswith("__"):
@@ -167,6 +175,7 @@ _legacy.LOGGER.info(
     "LOSS_RECONCILIATION_R70_LOADED: formula_version=12 "
     "production_source=seller_openapi_shop_invoice_full_dto "
     "pagination=probe_until_empty manager_invoice_details=False "
+    "quantity_precedence=documented_then_aliases "
     "authoritative_merge=replace_nonofficial_not_max "
     "resort=forward_only_bounded_by_outstanding_rejects "
     "current_stock_cannot_erase_history=True "
