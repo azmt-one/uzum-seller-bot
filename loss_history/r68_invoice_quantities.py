@@ -4,7 +4,7 @@ from __future__ import annotations
 
 R67 intentionally fails closed when an invoice line cannot be interpreted.
 Real Uzum responses use both the documented names and older/manager-session
-aliases.  This adapter keeps the R67 event model intact while normalising only
+aliases. This adapter keeps the R67 event model intact while normalising only
 quantity field names and harmless over-acceptance.
 """
 
@@ -69,9 +69,9 @@ class QuantityCompatLegacy:
                 planned = exact
 
             accepted = self._legacy._quantity(source, *_ACCEPTED_ALIASES)
-            # Official OpenAPI describes both fields in the same unit.  A line
+            # Official OpenAPI describes both fields in the same unit. A line
             # accepted above the planned/to-stock amount is a surplus, not a
-            # shortage.  Normalising the planned amount up to accepted makes
+            # shortage. Normalising the planned amount up to accepted makes
             # the R67 shortfall exactly zero without inventing a loss.
             if (
                 planned is not None
@@ -127,10 +127,24 @@ async def merge_invoice_shortfall_report(
         unavailable_filters=unavailable_filters,
         cabinet_client=cabinet_client,
     )
-    scan_status.update(compat.diagnostics())
+    diagnostics = compat.diagnostics()
+    scan_status.update(diagnostics)
     if int(scan_status.get("history_formula_version") or 0) == 9:
         scan_status["history_formula_version"] = 10
         scan_status["history_mapping_strategy"] = (
             "r68_invoice_shortfall_quantity_compat"
         )
+    legacy.LOGGER.info(
+        "R68 invoice quantity compatibility shop=%s accepted_alias=%s "
+        "to_stock_alias=%s overaccepted=%s missing_accepted=%s "
+        "missing_to_stock=%s history_error=%s authoritative=%s",
+        int(shop_id),
+        diagnostics["history_invoice_accepted_alias_hits"],
+        diagnostics["history_invoice_to_stock_alias_hits"],
+        diagnostics["history_invoice_overaccepted_normalized"],
+        diagnostics["history_invoice_missing_accepted_quantity"],
+        diagnostics["history_invoice_missing_to_stock_quantity"],
+        str(scan_status.get("history_error") or "none"),
+        bool(scan_status.get("history_authoritative")),
+    )
     return remaining
