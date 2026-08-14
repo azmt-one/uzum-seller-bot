@@ -159,7 +159,7 @@ class R72InvoiceDetailCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.calls, [(41000, 9), (41000, 9)])
         self.assertEqual(r72.detail_cache_size(), 0)
 
-    async def test_r72_route_keeps_r71_logic_and_reports_version_14(self) -> None:
+    async def test_r72_cache_is_kept_under_latest_r73_route(self) -> None:
         client = HeaderClient()
         status: dict[str, object] = {"truncated_filters": []}
         merged: dict[str, dict[str, object]] = {
@@ -186,10 +186,10 @@ class R72InvoiceDetailCacheTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(remaining, [])
         self.assertTrue(status["history_authoritative"])
-        self.assertEqual(status["history_formula_version"], 14)
+        self.assertEqual(status["history_formula_version"], 15)
         self.assertEqual(
             status["history_mapping_strategy"],
-            "r72_incremental_invoice_detail_cache",
+            "r73_parent_child_quantity_recovery_partial_verified",
         )
         self.assertEqual(status["history_invoice_detail_api_calls"], 1)
         self.assertEqual(merged["sku:77"]["missing"], 2)
