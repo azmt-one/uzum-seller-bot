@@ -14,10 +14,27 @@ import seller_reports_legacy as _legacy
 
 # Preserve the complete historical API surface, including private helpers that
 # older parts of the monolith may still reference through ``seller_reports``.
+_EXPLICIT_FORWARDERS = {
+    "build_compensation_workbook",
+    "build_daily_finance_workbook",
+    "build_daily_finance_pdf",
+}
 for _name in dir(_legacy):
-    if _name == "build_compensation_workbook" or _name.startswith("__"):
+    if _name in _EXPLICIT_FORWARDERS or _name.startswith("__"):
         continue
     globals()[_name] = getattr(_legacy, _name)
+
+
+def build_daily_finance_workbook(*args: Any, **kwargs: Any) -> Path:
+    """Compatibility forwarder retained as an explicit report entry point."""
+
+    return _legacy.build_daily_finance_workbook(*args, **kwargs)
+
+
+def build_daily_finance_pdf(*args: Any, **kwargs: Any) -> Path:
+    """Compatibility forwarder retained as an explicit report entry point."""
+
+    return _legacy.build_daily_finance_pdf(*args, **kwargs)
 
 
 def build_compensation_workbook(
