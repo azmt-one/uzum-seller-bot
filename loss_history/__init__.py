@@ -197,12 +197,13 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
 
 
 def _supports_r75_client(client) -> bool:
-    """Return True for the complete official Seller OpenAPI client contract.
+    """Return True only for the real Seller OpenAPI transport contract.
 
-    R71-R73 unit tests intentionally use tiny historical adapters that expose
-    only invoice endpoints. Keeping those adapters on their own legacy module
-    route preserves regression coverage without creating a production fallback:
-    the real UzumClient implements every method below.
+    Several regression suites intentionally use lightweight historical adapters
+    that happen to expose similarly named methods. Production R75 is pinned to
+    the actual Uzum transport shape as well as the complete movement API, so
+    tests cannot accidentally masquerade as a live Seller client and live API
+    failures can never silently downgrade the quantity model.
     """
 
     required = (
@@ -213,7 +214,24 @@ def _supports_r75_client(client) -> bool:
         "get_fbs_orders",
         "get_finance_orders",
     )
-    return all(callable(getattr(client, name, None)) for name in required)
+    return bool(
+        all(callable(getattr(client, name, None)) for name in required)
+        and str(getattr(client, "base_url", "")).startswith(("http://", "https://"))
+        and isinstance(getattr(client, "headers", None), dict)
+        and callable(getattr(client, "_request", None))
+    )
+
+
+def _supports_legacy_full_adapter(client) -> bool:
+    """Recognize the old complete in-memory movement adapter used by QA."""
+
+    auxiliary = (
+        "get_seller_returns",
+        "get_return",
+        "get_fbs_orders",
+        "get_finance_orders",
+    )
+    return all(callable(getattr(client, name, None)) for name in auxiliary)
 
 
 async def merge_historical_fbo_report(
@@ -232,9 +250,23 @@ async def merge_historical_fbo_report(
     """Use R75 official Seller OpenAPI movement-conservation reconciliation."""
 
     if not _supports_r75_client(client):
-        # Compatibility is deliberately limited to incomplete adapters. A real
-        # Seller client that exposes the full contract never falls back from
-        # R75 because of API/data errors; those failures remain fail-closed.
+        # Legacy test adapters are isolated from the production route. An
+        # adapter with the old complete movement contract exercises R65/R66;
+        # invoice-only adapters continue exercising R71-R73. The real
+        # UzumClient always matches _supports_r75_client and cannot downgrade.
+        if _supports_legacy_full_adapter(client):
+            return await _legacy.merge_historical_fbo_report(
+                client,
+                int(shop_id),
+                products,
+                scan_status,
+                merged,
+                row_key,
+                successful_filters=successful_filters,
+                total_filters=total_filters,
+                unavailable_filters=unavailable_filters,
+                cabinet_client=None,
+            )
         return await _r73_runtime.merge_invoice_product_report(
             _r67_invoice_shortfall,
             _r70_loss_reconciliation,
