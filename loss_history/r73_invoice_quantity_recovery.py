@@ -33,12 +33,12 @@ _PRODUCT_KEYS = (
     "products",
     "productList",
 )
-_SKU_KEYS = (
+_EXPLICIT_SKU_KEYS = (
     "skuForInvoiceDtoList",
     "skuList",
     "skus",
-    "items",
 )
+_SKU_KEYS = (*_EXPLICIT_SKU_KEYS, "items")
 _TO_STOCK_KEYS = (
     "quantityToStock",
     "toStock",
@@ -100,6 +100,20 @@ def _direct_quantity(row: Mapping[str, Any], aliases: tuple[str, ...]) -> int | 
     return None
 
 
+def _looks_like_sku(row: Mapping[str, Any], legacy: Any) -> bool:
+    if any(
+        isinstance(legacy._first(row, key), (Mapping, list, tuple))
+        for key in _EXPLICIT_SKU_KEYS
+    ):
+        return False
+    return bool(
+        legacy._first(row, "skuId", "sku_id", "barcode", "barCode", "sellerItemCode")
+        is not None
+        or _direct_quantity(row, _TO_STOCK_KEYS) is not None
+        or _direct_quantity(row, _ACCEPTED_KEYS) is not None
+    )
+
+
 def _collect_products(payload: Any, legacy: Any) -> list[dict[str, Any]]:
     """Collect ProductForInvoiceDto-like objects without flattening SKU lists."""
 
@@ -122,17 +136,29 @@ def _collect_products(payload: Any, legacy: Any) -> list[dict[str, Any]]:
             continue
         seen.add(marker)
 
-        has_sku_list = any(
+        explicit_skus = any(
             isinstance(legacy._first(current, key), (Mapping, list, tuple))
-            for key in _SKU_KEYS
+            for key in _EXPLICIT_SKU_KEYS
         )
-        # Official ProductForInvoiceDto carries a SKU list. Prefer that shape;
-        # it is the only level at which parent quantity totals are meaningful.
-        if has_sku_list:
+        generic_items = _mapping_rows(legacy._first(current, "items"))
+        items_are_skus = bool(generic_items) and all(
+            _looks_like_sku(row, legacy) for row in generic_items
+        )
+        if explicit_skus or items_are_skus:
             products.append(dict(current))
             continue
 
-        for key in ("payload", "data", "content", "result", "invoice", *_PRODUCT_KEYS):
+        # Generic ``items`` is often a response envelope, not a SKU list. Walk
+        # it unless its children were proven SKU-like above.
+        for key in (
+            "payload",
+            "data",
+            "content",
+            "result",
+            "invoice",
+            "items",
+            *_PRODUCT_KEYS,
+        ):
             nested = legacy._first(current, key)
             if isinstance(nested, (Mapping, list, tuple)):
                 queue.append((nested, depth + 1))
@@ -141,9 +167,14 @@ def _collect_products(payload: Any, legacy: Any) -> list[dict[str, Any]]:
 
 def _sku_rows(product: Mapping[str, Any], legacy: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for key in _SKU_KEYS:
+    for key in _EXPLICIT_SKU_KEYS:
         rows.extend(_mapping_rows(legacy._first(product, key)))
-    return rows
+    if rows:
+        return rows
+    generic = _mapping_rows(legacy._first(product, "items"))
+    if generic and all(_looks_like_sku(row, legacy) for row in generic):
+        return generic
+    return []
 
 
 def _inherit_metadata(product: Mapping[str, Any], sku: dict[str, Any], legacy: Any) -> None:
