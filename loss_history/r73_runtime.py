@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from . import r73_invoice_quantity_recovery as _recovery
+
 FORMULA_VERSION = 15
 MAPPING_STRATEGY = "r73_parent_child_quantity_recovery_partial_verified"
 SOURCE_NAME = "seller_openapi_invoice_headers_plus_products_r73"
@@ -19,6 +21,22 @@ class ProductionR70Proxy:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base, name)
+
+    def _extract_invoice_items(
+        self,
+        legacy: Any,
+        record: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Use the same parent-aware recovery for embedded invoice DTOs."""
+
+        rows, _stats = _recovery.normalize_detail_items(
+            record,
+            legacy,
+            fallback_extractor=lambda value: list(
+                self._base._extract_invoice_items(legacy, value)
+            ),
+        )
+        return rows
 
     def reconcile_invoice_shortfalls(
         self,
@@ -60,7 +78,7 @@ class ProductionR70Proxy:
             items = (
                 raw_items
                 if isinstance(raw_items, list)
-                else self._base._extract_invoice_items(legacy, record)
+                else self._extract_invoice_items(legacy, record)
             )
             clean_items: list[dict[str, Any]] = []
             for raw in items:
@@ -95,8 +113,6 @@ class ProductionR70Proxy:
                     if dirty_key:
                         tainted_keys.add(str(dirty_key))
                     else:
-                        # Unknown SKU identity can affect recovery of any full
-                        # reject. Valid partial shortfalls remain independent.
                         global_taint = True
 
                     if len(invalid_samples) < 20:
@@ -172,9 +188,6 @@ class ProductionR70Proxy:
             status_seed=status_seed,
         )
 
-        # Dropping a dirty row can overstate a full reject if that dirty row was
-        # actually its later acceptance. For tainted SKUs keep only valid
-        # partial shortfalls. Untainted SKUs keep their full R70 reconciliation.
         verified_rows: list[dict[str, Any]] = []
         excluded_reject_units = 0
         for source in result.rows:
@@ -227,10 +240,6 @@ class ProductionR70Proxy:
             history_r73_verified_lower_bound_units=verified_units,
         )
         if can_surface_lower_bound:
-            # R71 merges only positive evidence marked authoritative. This flag
-            # means every EMITTED row is verified, not that the history is
-            # complete. ``history_zero_authoritative=False`` explicitly forbids
-            # treating absence of additional rows as proof of zero loss.
             result.status.update(
                 history_authoritative=True,
                 history_available=True,
@@ -329,9 +338,6 @@ async def merge_invoice_product_report(
     scan_status["history_invoice_source"] = SOURCE_NAME
     if partial:
         scan_status.update(
-            # Positive rows are individually verified and may be shown. The
-            # separate zero flag remains false so this partial history can
-            # NEVER certify that no other losses exist.
             history_authoritative=True,
             history_available=True,
             history_zero_authoritative=False,
