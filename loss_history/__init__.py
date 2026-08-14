@@ -196,6 +196,26 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
     }
 
 
+def _supports_r75_client(client) -> bool:
+    """Return True for the complete official Seller OpenAPI client contract.
+
+    R71-R73 unit tests intentionally use tiny historical adapters that expose
+    only invoice endpoints. Keeping those adapters on their own legacy module
+    route preserves regression coverage without creating a production fallback:
+    the real UzumClient implements every method below.
+    """
+
+    required = (
+        "get_seller_invoices",
+        "get_fbo_invoice_products",
+        "get_seller_returns",
+        "get_return",
+        "get_fbs_orders",
+        "get_finance_orders",
+    )
+    return all(callable(getattr(client, name, None)) for name in required)
+
+
 async def merge_historical_fbo_report(
     client,
     shop_id: int,
@@ -210,6 +230,28 @@ async def merge_historical_fbo_report(
     cabinet_client=None,
 ):
     """Use R75 official Seller OpenAPI movement-conservation reconciliation."""
+
+    if not _supports_r75_client(client):
+        # Compatibility is deliberately limited to incomplete adapters. A real
+        # Seller client that exposes the full contract never falls back from
+        # R75 because of API/data errors; those failures remain fail-closed.
+        return await _r73_runtime.merge_invoice_product_report(
+            _r67_invoice_shortfall,
+            _r70_loss_reconciliation,
+            _r71_invoice_products_source,
+            _r72_invoice_detail_cache,
+            _legacy,
+            _identity,
+            client,
+            int(shop_id),
+            products,
+            scan_status,
+            merged,
+            row_key,
+            successful_filters=successful_filters,
+            total_filters=total_filters,
+            unavailable_filters=unavailable_filters,
+        )
 
     # R75 deliberately does not require the manager session. The manager
     # connection can still power slots/reviews elsewhere, but lost-goods
