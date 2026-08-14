@@ -8,6 +8,7 @@ from typing import Any
 FORMULA_VERSION = 15
 MAPPING_STRATEGY = "r73_parent_child_quantity_recovery_partial_verified"
 SOURCE_NAME = "seller_openapi_invoice_headers_plus_products_r73"
+PARTIAL_FILTER = "HISTORICAL_QUANTITY_PARTIAL"
 
 
 class ProductionR70Proxy:
@@ -46,10 +47,6 @@ class ProductionR70Proxy:
         tainted_keys: set[str] = set()
         global_taint = False
 
-        # Resolve invalid rows with exactly the same catalogue/alias machinery
-        # as R70. A dirty row for SKU A must not make a verified event for SKU B
-        # disappear, but a dirty row for A can make A's full-reject recovery
-        # unknowable and therefore taints that SKU's reject component.
         _catalog, alias_index, _duplicate_conflicts = identity["catalog"](
             product_rows, language=language
         )
@@ -60,7 +57,11 @@ class ProductionR70Proxy:
             record = header if isinstance(header, Mapping) else wrapper
             invoice_label = r67._invoice_label(legacy, {"header": record})
             raw_items = wrapper.get("_r70_items")
-            items = raw_items if isinstance(raw_items, list) else self._base._extract_invoice_items(legacy, record)
+            items = (
+                raw_items
+                if isinstance(raw_items, list)
+                else self._base._extract_invoice_items(legacy, record)
+            )
             clean_items: list[dict[str, Any]] = []
             for raw in items:
                 if not isinstance(raw, Mapping):
@@ -75,11 +76,18 @@ class ProductionR70Proxy:
                 accepted, accepted_conflict, _ = self._base._quantity_from_tree(
                     item, self._base._ACCEPTED_KEYS
                 )
-                if to_conflict or accepted_conflict or to_stock is None or accepted is None:
+                if (
+                    to_conflict
+                    or accepted_conflict
+                    or to_stock is None
+                    or accepted is None
+                ):
                     invalid_lines += 1
                     conflicts += int(to_conflict or accepted_conflict)
                     missing_to_stock += int(to_stock is None and not to_conflict)
-                    missing_accepted += int(accepted is None and not accepted_conflict)
+                    missing_accepted += int(
+                        accepted is None and not accepted_conflict
+                    )
 
                     resolved, is_ambiguous = resolve(item, alias_index)
                     stable = self._base._stable_group_key(r67, legacy, item)
@@ -87,22 +95,37 @@ class ProductionR70Proxy:
                     if dirty_key:
                         tainted_keys.add(str(dirty_key))
                     else:
-                        # If we cannot identify the dirty SKU, any full-reject
-                        # recovery could theoretically belong to it. Partial
-                        # shortfalls remain independently verified; full rejects
-                        # become globally unsafe for lower-bound output.
+                        # Unknown SKU identity can affect recovery of any full
+                        # reject. Valid partial shortfalls remain independent.
                         global_taint = True
 
                     if len(invalid_samples) < 20:
                         invalid_samples.append(
-                            "invoice=%s;sku=%s;title=%s;reason=%s;parent_to=%s;parent_accepted=%s;siblings=%s"
+                            "invoice=%s;sku=%s;title=%s;reason=%s;"
+                            "parent_to=%s;parent_accepted=%s;siblings=%s"
                             % (
                                 invoice_label or "unknown",
-                                legacy._first(item, "skuId", "sku_id", "id") or "unknown",
-                                str(legacy._first(item, "skuTitle", "skuFullTitle", "title") or "")[:70],
-                                str(item.get("_r73_invalid_quantity") or (
-                                    "quantity_conflict" if (to_conflict or accepted_conflict) else "quantity_missing"
-                                )),
+                                legacy._first(
+                                    item, "skuId", "sku_id", "id"
+                                )
+                                or "unknown",
+                                str(
+                                    legacy._first(
+                                        item,
+                                        "skuTitle",
+                                        "skuFullTitle",
+                                        "title",
+                                    )
+                                    or ""
+                                )[:70],
+                                str(
+                                    item.get("_r73_invalid_quantity")
+                                    or (
+                                        "quantity_conflict"
+                                        if (to_conflict or accepted_conflict)
+                                        else "quantity_missing"
+                                    )
+                                ),
                                 item.get("_r73_parent_quantityToStock"),
                                 item.get("_r73_parent_quantityAccepted"),
                                 item.get("_r73_sibling_count"),
@@ -114,7 +137,6 @@ class ProductionR70Proxy:
             clean_wrapper["_r70_items"] = clean_items
             clean_wrappers.append(clean_wrapper)
 
-        # No dirty quantities: preserve the exact R70/R71 behavior.
         if invalid_lines == 0:
             result = self._base.reconcile_invoice_shortfalls(
                 r67,
@@ -150,12 +172,9 @@ class ProductionR70Proxy:
             status_seed=status_seed,
         )
 
-        # A dirty quantity row can be a later full acceptance that resolves an
-        # earlier full reject. Therefore simply dropping dirty rows can
-        # OVERSTATE loss. Keep full-reject components only for SKUs that have no
-        # dirty quantity events at all. For tainted/unknown SKUs, preserve only
-        # valid partial shortfalls; by the R70 incident model those shortfalls
-        # are historical events and are not erased by later ordinary supply.
+        # Dropping a dirty row can overstate a full reject if that dirty row was
+        # actually its later acceptance. For tainted SKUs keep only valid
+        # partial shortfalls. Untainted SKUs keep their full R70 reconciliation.
         verified_rows: list[dict[str, Any]] = []
         excluded_reject_units = 0
         for source in result.rows:
@@ -163,7 +182,9 @@ class ProductionR70Proxy:
             key = str(row.get("sku_key") or "")
             tainted = global_taint or key in tainted_keys
             if tainted:
-                partial = max(0, int(row.get("invoice_partial_shortfall") or 0))
+                partial = max(
+                    0, int(row.get("invoice_partial_shortfall") or 0)
+                )
                 original_missing = max(0, int(row.get("missing") or 0))
                 excluded_reject_units += max(0, original_missing - partial)
                 if partial <= 0:
@@ -171,24 +192,25 @@ class ProductionR70Proxy:
                 row["missing"] = partial
                 row["gap"] = partial
                 row["invoice_shortfall_missing"] = partial
-                row["invoice_verified_lower_bound_excluded_reject_units"] = max(
-                    0, original_missing - partial
-                )
+                row[
+                    "invoice_verified_lower_bound_excluded_reject_units"
+                ] = max(0, original_missing - partial)
             verified_rows.append(row)
         result.rows[:] = verified_rows
 
-        # Only quantity dirtiness is eligible for verified-lower-bound mode.
-        # Source scope, duplicate/repeated page, mapping or other integrity
-        # failures remain fail-closed.
         base_error = str(result.status.get("history_error") or "")
-        verified_units = sum(int(row.get("missing") or 0) for row in result.rows)
+        verified_units = sum(
+            int(row.get("missing") or 0) for row in result.rows
+        )
         can_surface_lower_bound = bool(
             movement_complete
             and verified_units > 0
             and base_error in {"", "invalid_invoice_quantity"}
             and not result.status.get("history_invoice_unmapped_lines")
             and not result.status.get("history_invoice_ambiguous_lines")
-            and not result.status.get("history_invoice_conflicting_quantity_lines")
+            and not result.status.get(
+                "history_invoice_conflicting_quantity_lines"
+            )
         )
         result.status.update(
             history_r73_quantity_recovered_to_stock_rows=recovered_to_stock,
@@ -205,20 +227,24 @@ class ProductionR70Proxy:
             history_r73_verified_lower_bound_units=verified_units,
         )
         if can_surface_lower_bound:
-            # R71's merge layer accepts only authoritative results. Temporarily
-            # mark this carefully reduced set mergeable; outer R73 immediately
-            # restores truthful non-authoritative/partial status.
+            # R71 merges only positive evidence marked authoritative. This flag
+            # means every EMITTED row is verified, not that the history is
+            # complete. ``history_zero_authoritative=False`` explicitly forbids
+            # treating absence of additional rows as proof of zero loss.
             result.status.update(
                 history_authoritative=True,
                 history_available=True,
                 history_zero_authoritative=False,
                 history_error="invalid_invoice_quantity_partial_verified",
                 history_r73_partial_merge_pending=True,
+                history_scope_complete=False,
             )
             for row in result.rows:
                 row["claim_eligible"] = False
                 row["reconciliation_complete"] = False
-                row["evidence_level"] = "fbo_invoice_shortfall_verified_lower_bound"
+                row[
+                    "evidence_level"
+                ] = "fbo_invoice_shortfall_verified_lower_bound"
                 filters = list(row.get("source_filters") or [])
                 if "R73_VERIFIED_LOWER_BOUND" not in filters:
                     filters.append("R73_VERIFIED_LOWER_BOUND")
@@ -251,7 +277,9 @@ def install_detail_normalizer(
         rows, _stats = r73_recovery.normalize_detail_items(
             payload,
             legacy_arg,
-            fallback_extractor=lambda value: original(r70, legacy_arg, value),
+            fallback_extractor=lambda value: original(
+                r70, legacy_arg, value
+            ),
         )
         return rows
 
@@ -301,13 +329,17 @@ async def merge_invoice_product_report(
     scan_status["history_invoice_source"] = SOURCE_NAME
     if partial:
         scan_status.update(
-            history_authoritative=False,
+            # Positive rows are individually verified and may be shown. The
+            # separate zero flag remains false so this partial history can
+            # NEVER certify that no other losses exist.
+            history_authoritative=True,
             history_available=True,
             history_zero_authoritative=False,
             history_error="invalid_invoice_quantity_partial_verified",
             history_r73_partial_verified=True,
+            history_scope_complete=False,
             missing_data_available=True,
-            missing_source="historical_fbo_verified_lower_bound",
+            missing_source="historical_fbo_reconciliation",
         )
         for row in merged.values():
             if not isinstance(row, dict):
@@ -317,5 +349,26 @@ async def merge_invoice_product_report(
                 continue
             row["claim_eligible"] = False
             row["reconciliation_complete"] = False
-            row["missing_source"] = "historical_fbo_verified_lower_bound"
+            row["missing_source"] = "historical_fbo_reconciliation"
+        if PARTIAL_FILTER not in remaining:
+            remaining.append(PARTIAL_FILTER)
+
+    invalid = int(scan_status.get("history_r73_invalid_quantity_lines") or 0)
+    samples = list(scan_status.get("history_r73_invalid_quantity_samples") or [])
+    legacy.LOGGER.info(
+        "R73 quantity reconciliation shop=%s recovered_to_stock=%s "
+        "recovered_accepted=%s invalid_lines=%s tainted_skus=%s "
+        "excluded_uncertain_reject_units=%s verified_units=%s partial=%s "
+        "history_error=%s samples=%s",
+        int(shop_id),
+        int(scan_status.get("history_r73_quantity_recovered_to_stock_rows") or 0),
+        int(scan_status.get("history_r73_quantity_recovered_accepted_rows") or 0),
+        invalid,
+        int(scan_status.get("history_r73_tainted_skus") or 0),
+        int(scan_status.get("history_r73_excluded_uncertain_reject_units") or 0),
+        int(scan_status.get("history_r73_verified_lower_bound_units") or 0),
+        partial,
+        str(scan_status.get("history_error") or "none"),
+        " | ".join(str(value) for value in samples[:5]) or "none",
+    )
     return remaining
