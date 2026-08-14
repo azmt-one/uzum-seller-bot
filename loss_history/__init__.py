@@ -34,6 +34,35 @@ _r70_loss_reconciliation._quantity_from_tree = (
     _r70_quantity_precedence.quantity_from_tree
 )
 
+# Preserve the R70 fail-closed contract for direct callers and regression
+# coverage. R71 applies the same rule in its own Seller invoice-products path.
+_r70_original_load_full_invoice_losses = (
+    _r70_loss_reconciliation.load_full_invoice_losses
+)
+
+
+async def _r70_guarded_load_full_invoice_losses(*args, **kwargs):
+    result = await _r70_original_load_full_invoice_losses(*args, **kwargs)
+    undated_reject_units = int(
+        result.status.get("history_invoice_undated_reject_units") or 0
+    )
+    if undated_reject_units > 0:
+        result.rows.clear()
+        result.status.update(
+            history_available=False,
+            history_authoritative=False,
+            history_zero_authoritative=False,
+            history_error="invoice_full_reject_date_missing",
+            history_candidate_rows=0,
+            history_candidate_units=0,
+        )
+    return result
+
+
+_r70_loss_reconciliation.load_full_invoice_losses = (
+    _r70_guarded_load_full_invoice_losses
+)
+
 for _name in dir(_legacy):
     if not _name.startswith("__"):
         globals()[_name] = getattr(_legacy, _name)
