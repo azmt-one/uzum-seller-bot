@@ -3,9 +3,6 @@ from __future__ import annotations
 import unittest
 
 import loss_history
-from loss_history import r67_invoice_shortfall as r67
-from loss_history import r70_loss_reconciliation as r70
-from loss_history import r71_invoice_products_source as r71
 from loss_history import r72_invoice_detail_cache as r72
 from loss_history import r73_invoice_quantity_recovery as recovery
 from loss_history import r73_runtime as r73
@@ -213,6 +210,7 @@ class R73ProductionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(remaining, [])
         self.assertTrue(status["history_authoritative"])
+        self.assertTrue(status["history_zero_authoritative"])
         self.assertEqual(status["history_formula_version"], 15)
         self.assertEqual(status["history_error"], "")
         self.assertEqual(status["missing_source"], "historical_fbo_reconciliation")
@@ -232,22 +230,23 @@ class R73ProductionTests(unittest.IsolatedAsyncioTestCase):
             client, [catalog_product(77), catalog_product(88)]
         )
 
-        self.assertEqual(remaining, [])
-        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(remaining, [r73.PARTIAL_FILTER])
+        self.assertTrue(status["history_authoritative"])
         self.assertTrue(status["history_available"])
+        self.assertFalse(status["history_zero_authoritative"])
+        self.assertFalse(status["history_scope_complete"])
         self.assertEqual(status["history_formula_version"], 15)
         self.assertEqual(
             status["history_error"], "invalid_invoice_quantity_partial_verified"
         )
-        self.assertEqual(
-            status["missing_source"], "historical_fbo_verified_lower_bound"
-        )
+        self.assertEqual(status["missing_source"], "historical_fbo_reconciliation")
         self.assertEqual(status["history_r73_invalid_quantity_lines"], 1)
         self.assertEqual(status["history_r73_verified_lower_bound_units"], 2)
         self.assertTrue(status["history_r73_invalid_quantity_samples"])
         self.assertEqual(len(merged), 1)
         row = next(iter(merged.values()))
         self.assertEqual(row["missing"], 2)
+        self.assertEqual(row["missing_source"], "historical_fbo_reconciliation")
         self.assertFalse(row["claim_eligible"])
         self.assertFalse(row["reconciliation_complete"])
 
@@ -283,17 +282,17 @@ class R73ProductionTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        _remaining, status, merged = await self.merge(client, [catalog_product(77)])
+        remaining, status, merged = await self.merge(client, [catalog_product(77)])
 
-        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(remaining, [r73.PARTIAL_FILTER])
+        self.assertTrue(status["history_authoritative"])
         self.assertTrue(status["history_available"])
+        self.assertFalse(status["history_zero_authoritative"])
         self.assertEqual(status["history_r73_verified_lower_bound_units"], 2)
         row = next(iter(merged.values()))
         self.assertEqual(row["missing"], 2)
         self.assertEqual(row["invoice_partial_shortfall"], 2)
-        self.assertEqual(
-            row["missing_source"], "historical_fbo_verified_lower_bound"
-        )
+        self.assertEqual(row["missing_source"], "historical_fbo_reconciliation")
 
 
 if __name__ == "__main__":
