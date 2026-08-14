@@ -27,8 +27,9 @@ for _name in dir(_legacy):
         globals()[_name] = getattr(_legacy, _name)
 
 # Keep the R66 pure reconciler/loader available for the existing audit suite
-# and for side-by-side diagnostics. Only the user-facing production merge is
-# switched to R67, so rollback and parity comparison remain straightforward.
+# and for side-by-side diagnostics. The production report switches to R67 only
+# when a manager cabinet client is present, because exact invoice history is the
+# evidence source. OpenAPI-only shops keep the previous fail-closed path.
 reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
@@ -53,8 +54,21 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Production R67: historical losses come from FBO invoice events."""
+    """Use R67 invoice events when manager history is available."""
 
+    if cabinet_client is None:
+        return await _legacy.merge_historical_fbo_report(
+            client,
+            int(shop_id),
+            products,
+            scan_status,
+            merged,
+            row_key,
+            successful_filters=successful_filters,
+            total_filters=total_filters,
+            unavailable_filters=unavailable_filters,
+            cabinet_client=None,
+        )
     return await merge_invoice_shortfall_report(
         _legacy,
         _identity,
@@ -73,8 +87,9 @@ async def merge_historical_fbo_report(
 
 _legacy.LOGGER.info(
     "LOSS_RECONCILIATION_R67_LOADED: formula_version=9 "
-    "production_source=fbo_invoice_shortfalls resort_window_days=60 "
-    "current_stock_cannot_erase_history=True r66_audit_preserved=True"
+    "production_source=fbo_invoice_shortfalls manager_required=True "
+    "resort_window_days=60 current_stock_cannot_erase_history=True "
+    "r66_audit_preserved=True"
 )
 
 __all__ = [
