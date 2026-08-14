@@ -46,6 +46,12 @@ def main() -> None:
     expected_source = str(manifest.get("source_revision") or "")
     actual_source = f"tree-sha256:{source_tree_sha256()}"
     if expected_source != actual_source:
+        # Surface the exact value as a GitHub annotation so release-manifest
+        # updates remain auditable even when raw Actions logs are unavailable.
+        print(
+            "::error title=Release source hash mismatch::"
+            f"expected {expected_source}, got {actual_source}"
+        )
         raise SystemExit(
             "Release source hash mismatch: "
             f"expected {expected_source}, got {actual_source}"
