@@ -7,9 +7,9 @@ import math
 import sys
 from pathlib import Path
 
+from . import r67_invoice_shortfall as _r67_invoice_shortfall
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
-from .r67_invoice_shortfall import merge_invoice_shortfall_report
 
 _LEGACY_NAME = "_sellerpro_loss_history_legacy_r66"
 _LEGACY_PATH = Path(__file__).resolve().parents[1] / "loss_history.py"
@@ -37,14 +37,26 @@ FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE
 HISTORY_FINANCE_PAGE_SIZE = _legacy.HISTORY_FINANCE_PAGE_SIZE
 HISTORY_INVOICE_PAGE_SIZE = _legacy.HISTORY_INVOICE_PAGE_SIZE
-clear_history_cache = _legacy.clear_history_cache
 load_historical_fbo_losses = _legacy.load_historical_fbo_losses
 merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
 
 
+def clear_history_cache() -> None:
+    """Clear both legacy R66 and R67 invoice-history caches."""
+
+    _legacy.clear_history_cache()
+    _r67_invoice_shortfall._CACHE.clear()
+    _r67_invoice_shortfall._LOCKS.clear()
+
+
 def _number(value, default: float = 0.0) -> float:
     try:
-        result = float(str(value if value is not None else default).strip().replace(" ", "").replace(",", "."))
+        result = float(
+            str(value if value is not None else default)
+            .strip()
+            .replace(" ", "")
+            .replace(",", ".")
+        )
     except (TypeError, ValueError, OverflowError):
         return float(default)
     return result if math.isfinite(result) else float(default)
@@ -107,7 +119,7 @@ async def merge_historical_fbo_report(
             unavailable_filters=unavailable_filters,
             cabinet_client=None,
         )
-    remaining = await merge_invoice_shortfall_report(
+    remaining = await _r67_invoice_shortfall.merge_invoice_shortfall_report(
         _legacy,
         _identity,
         client,
@@ -132,7 +144,7 @@ _legacy.LOGGER.info(
     "production_source=fbo_invoice_shortfalls manager_required=True "
     "resort_window_days=60 current_stock_cannot_erase_history=True "
     "compensation_pricing=sale_price_minus_commission "
-    "r66_audit_preserved=True"
+    "force_refresh_clears_r67_cache=True r66_audit_preserved=True"
 )
 
 __all__ = [
