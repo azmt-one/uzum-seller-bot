@@ -26,11 +26,41 @@ _spec.loader.exec_module(_legacy)
 _identity = install_identity(_legacy)
 _reconcile_r66 = install_reconciler(_legacy, _identity)
 
-# Keep documented invoice quantity fields ahead of generic aliases.  This is an
+# Keep documented invoice quantity fields ahead of generic aliases. This is an
 # explicit compatibility boundary rather than a permissive parser: conflicts
 # for the selected alias still fail closed.
 _r70_loss_reconciliation._quantity_from_tree = (
     _r70_quantity_precedence.quantity_from_tree
+)
+
+# A fully rejected invoice line needs an event date before it can be reconciled
+# against a later re-sort. Without that date we cannot prove whether the full
+# reject remained unresolved, so do not emit a possibly false loss row.
+_r70_original_load_full_invoice_losses = (
+    _r70_loss_reconciliation.load_full_invoice_losses
+)
+
+
+async def _r70_guarded_load_full_invoice_losses(*args, **kwargs):
+    result = await _r70_original_load_full_invoice_losses(*args, **kwargs)
+    undated_reject_units = int(
+        result.status.get("history_invoice_undated_reject_units") or 0
+    )
+    if undated_reject_units > 0:
+        result.rows.clear()
+        result.status.update(
+            history_available=False,
+            history_authoritative=False,
+            history_zero_authoritative=False,
+            history_error="invoice_full_reject_date_missing",
+            history_candidate_rows=0,
+            history_candidate_units=0,
+        )
+    return result
+
+
+_r70_loss_reconciliation.load_full_invoice_losses = (
+    _r70_guarded_load_full_invoice_losses
 )
 
 for _name in dir(_legacy):
@@ -176,6 +206,7 @@ _legacy.LOGGER.info(
     "production_source=seller_openapi_shop_invoice_full_dto "
     "pagination=probe_until_empty manager_invoice_details=False "
     "quantity_precedence=documented_then_aliases "
+    "undated_full_rejects=fail_closed "
     "authoritative_merge=replace_nonofficial_not_max "
     "resort=forward_only_bounded_by_outstanding_rejects "
     "current_stock_cannot_erase_history=True "
