@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R72 historical FBO loss reconciliation package."""
+"""R73 historical FBO loss reconciliation package."""
 
 import importlib.util
 import math
@@ -13,6 +13,8 @@ from . import r70_loss_reconciliation as _r70_loss_reconciliation
 from . import r70_quantity_precedence as _r70_quantity_precedence
 from . import r71_invoice_products_source as _r71_invoice_products_source
 from . import r72_invoice_detail_cache as _r72_invoice_detail_cache
+from . import r73_invoice_quantity_recovery as _r73_invoice_quantity_recovery
+from . import r73_runtime as _r73_runtime
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -35,8 +37,17 @@ _r70_loss_reconciliation._quantity_from_tree = (
     _r70_quantity_precedence.quantity_from_tree
 )
 
+# R73 preserves the ProductForInvoiceDto -> SkuForInvoiceDto relationship so
+# missing optional historical SKU quantities can be recovered from exact
+# parent totals instead of being dropped by flatten-first parsing.
+_r73_runtime.install_detail_normalizer(
+    _r71_invoice_products_source,
+    _r73_invoice_quantity_recovery,
+    _legacy,
+)
+
 # Preserve the R70 fail-closed contract for direct callers and regression
-# coverage. R71/R72 apply the same rule in the Seller invoice-products path.
+# coverage. Production R73 handles quantity-only dirtiness separately.
 _r70_original_load_full_invoice_losses = (
     _r70_loss_reconciliation.load_full_invoice_losses
 )
@@ -69,9 +80,9 @@ for _name in dir(_legacy):
         globals()[_name] = getattr(_legacy, _name)
 
 # R66 remains available for audit/backward compatibility. Fully connected
-# shops use R72: R71 Seller invoice headers + /invoice/products, with each
-# successful accepted-invoice detail cached immediately before the full
-# historical snapshot is assembled.
+# shops use R73: Seller invoice headers + /invoice/products, R72 incremental
+# detail cache, parent/child quantity recovery, and verified lower bounds when
+# a small number of historical SKU quantity rows remain unreadable.
 reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
@@ -83,13 +94,7 @@ merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
 
 
 def clear_history_cache() -> None:
-    """Clear report/snapshot caches while preserving completed invoice details.
-
-    ``force_refresh`` must refresh catalogue/report state, but accepted invoice
-    details are historical and expensive. R72 deliberately keeps its
-    per-invoice cache so a cancelled long diagnostic can resume instead of
-    replaying all successful Seller API calls.
-    """
+    """Clear report/snapshot caches while preserving completed invoice details."""
 
     _legacy.clear_history_cache()
     _r67_invoice_shortfall._CACHE.clear()
@@ -118,10 +123,14 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
     priced = 0
     missing_commission = 0
     missing_price = 0
+    accepted_sources = {
+        "historical_fbo_reconciliation",
+        "historical_fbo_verified_lower_bound",
+    }
     for row in merged.values():
         if not isinstance(row, dict):
             continue
-        if str(row.get("missing_source") or "") != "historical_fbo_reconciliation":
+        if str(row.get("missing_source") or "") not in accepted_sources:
             continue
         filters = {str(value) for value in (row.get("source_filters") or [])}
         if "INVOICE_SHORTFALL" not in filters:
@@ -164,7 +173,7 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use R72 resumable Seller invoice-product reconciliation."""
+    """Use R73 resilient Seller invoice-product reconciliation."""
 
     if cabinet_client is None:
         return await _legacy.merge_historical_fbo_report(
@@ -181,12 +190,14 @@ async def merge_historical_fbo_report(
         )
 
     # Manager connection remains only the eligibility signal. Production loss
-    # quantities come from Seller OpenAPI; R72 adds incremental caching around
-    # R71's /invoice/products calls.
-    remaining = await _r72_invoice_detail_cache.merge_invoice_product_report(
+    # quantities come from Seller OpenAPI. R73 wraps R72/R71 with parent-child
+    # quantity recovery and a verified-lower-bound fallback for quantity-only
+    # dirty historical records.
+    remaining = await _r73_runtime.merge_invoice_product_report(
         _r67_invoice_shortfall,
         _r70_loss_reconciliation,
         _r71_invoice_products_source,
+        _r72_invoice_detail_cache,
         _legacy,
         _identity,
         client,
@@ -199,7 +210,7 @@ async def merge_historical_fbo_report(
         total_filters=total_filters,
         unavailable_filters=unavailable_filters,
     )
-    if scan_status.get("history_authoritative"):
+    if scan_status.get("history_available"):
         pricing = _apply_compensation_pricing(merged)
         scan_status.update(pricing)
         scan_status["history_compensation_pricing"] = "sale_price_minus_commission"
@@ -211,11 +222,13 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R72_LOADED: formula_version=14 "
+    "LOSS_RECONCILIATION_R73_LOADED: formula_version=15 "
     "production_source=seller_openapi_invoice_headers_plus_products "
     "detail_endpoint=/v1/shop/{shop}/invoice/products "
     "detail_cache=incremental_per_accepted_invoice ttl=24h "
-    "force_refresh_preserves_completed_details=True "
+    "parent_child_quantity_recovery=True exact_residual_only=True "
+    "dirty_quantity_rows=verified_lower_bound_not_global_zero "
+    "invalid_quantity_samples=invoice+sku+reason "
     "manager_invoice_details=False pagination=probe_until_empty "
     "quantity_precedence=documented_then_aliases "
     "undated_full_rejects=fail_closed "
