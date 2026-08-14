@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R70 historical FBO loss reconciliation package."""
+"""R71 historical FBO loss reconciliation package."""
 
 import importlib.util
 import math
@@ -11,6 +11,7 @@ from . import r67_invoice_shortfall as _r67_invoice_shortfall
 from . import r69_full_invoice_source as _r69_full_invoice_source
 from . import r70_loss_reconciliation as _r70_loss_reconciliation
 from . import r70_quantity_precedence as _r70_quantity_precedence
+from . import r71_invoice_products_source as _r71_invoice_products_source
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -33,43 +34,13 @@ _r70_loss_reconciliation._quantity_from_tree = (
     _r70_quantity_precedence.quantity_from_tree
 )
 
-# A fully rejected invoice line needs an event date before it can be reconciled
-# against a later re-sort. Without that date we cannot prove whether the full
-# reject remained unresolved, so do not emit a possibly false loss row.
-_r70_original_load_full_invoice_losses = (
-    _r70_loss_reconciliation.load_full_invoice_losses
-)
-
-
-async def _r70_guarded_load_full_invoice_losses(*args, **kwargs):
-    result = await _r70_original_load_full_invoice_losses(*args, **kwargs)
-    undated_reject_units = int(
-        result.status.get("history_invoice_undated_reject_units") or 0
-    )
-    if undated_reject_units > 0:
-        result.rows.clear()
-        result.status.update(
-            history_available=False,
-            history_authoritative=False,
-            history_zero_authoritative=False,
-            history_error="invoice_full_reject_date_missing",
-            history_candidate_rows=0,
-            history_candidate_units=0,
-        )
-    return result
-
-
-_r70_loss_reconciliation.load_full_invoice_losses = (
-    _r70_guarded_load_full_invoice_losses
-)
-
 for _name in dir(_legacy):
     if not _name.startswith("__"):
         globals()[_name] = getattr(_legacy, _name)
 
 # R66 remains available for audit/backward compatibility. Fully connected
-# shops use R70: complete Seller OpenAPI invoice DTOs, resilient pagination,
-# direct SKU extraction and authoritative replacement of legacy calculated gaps.
+# shops use R71: Seller OpenAPI invoice headers plus Seller OpenAPI
+# /invoice/products detail rows, followed by the hardened R70 event reconciler.
 reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
@@ -88,6 +59,7 @@ def clear_history_cache() -> None:
     _r67_invoice_shortfall._LOCKS.clear()
     _r69_full_invoice_source.clear_cache()
     _r70_loss_reconciliation.clear_cache()
+    _r71_invoice_products_source.clear_cache()
 
 
 def _number(value, default: float = 0.0) -> float:
@@ -104,12 +76,7 @@ def _number(value, default: float = 0.0) -> float:
 
 
 def _apply_compensation_pricing(merged) -> dict[str, int]:
-    """Value R70 loss rows at sale price net of Uzum commission.
-
-    Quantity correctness is independent from pricing completeness. When a
-    current catalogue row does not expose commission, keep the gross price and
-    report the missing commission in diagnostics instead of inventing a rate.
-    """
+    """Value invoice-shortfall loss rows at sale price net of Uzum commission."""
 
     priced = 0
     missing_commission = 0
@@ -160,7 +127,7 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use R70 authoritative Seller invoice reconciliation for connected shops."""
+    """Use R71 authoritative Seller invoice-product reconciliation."""
 
     if cabinet_client is None:
         return await _legacy.merge_historical_fbo_report(
@@ -176,8 +143,13 @@ async def merge_historical_fbo_report(
             cabinet_client=None,
         )
 
-    remaining = await _r70_loss_reconciliation.merge_full_invoice_report(
+    # Manager connection is used only as the eligibility signal for the richer
+    # historical flow. Production quantities are read from the Seller OpenAPI
+    # client passed as ``client``; manager invoice-product details are never
+    # consulted by R71.
+    remaining = await _r71_invoice_products_source.merge_invoice_product_report(
         _r67_invoice_shortfall,
+        _r70_loss_reconciliation,
         _legacy,
         _identity,
         client,
@@ -202,9 +174,10 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R70_LOADED: formula_version=12 "
-    "production_source=seller_openapi_shop_invoice_full_dto "
-    "pagination=probe_until_empty manager_invoice_details=False "
+    "LOSS_RECONCILIATION_R71_LOADED: formula_version=13 "
+    "production_source=seller_openapi_invoice_headers_plus_products "
+    "detail_endpoint=/v1/shop/{shop}/invoice/products "
+    "manager_invoice_details=False pagination=probe_until_empty "
     "quantity_precedence=documented_then_aliases "
     "undated_full_rejects=fail_closed "
     "authoritative_merge=replace_nonofficial_not_max "
