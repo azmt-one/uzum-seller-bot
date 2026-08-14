@@ -7,6 +7,7 @@ in one small seller-facing worksheet. Technical FBO reconciliation stays in
 admin diagnostics and is not duplicated into the client workbook.
 """
 
+from pathlib import Path
 from typing import Any
 
 import seller_reports_legacy as _legacy
@@ -21,11 +22,11 @@ for _name in dir(_legacy):
 
 def build_compensation_workbook(
     rows: list[dict[str, Any]],
-    output: str | _legacy.Path | None = None,
+    output: str | Path | None = None,
     *,
     kind: str,
     lang: str = "ru",
-) -> _legacy.Path:
+) -> Path:
     """Create a minimal one-sheet lost-goods workbook.
 
     Damage reports keep their existing layout. A loss report intentionally
@@ -80,7 +81,12 @@ def build_compensation_workbook(
 
     for column, label in enumerate(headers, start=1):
         cell = ws.cell(1, column, label)
-        cell.font = _legacy.Font(name="Arial", size=10, bold=True, color=_legacy.WHITE)
+        cell.font = _legacy.Font(
+            name="Arial",
+            size=10,
+            bold=True,
+            color=_legacy.WHITE,
+        )
         cell.fill = header_fill
         cell.alignment = _legacy.Alignment(
             horizontal="center",
@@ -108,7 +114,9 @@ def build_compensation_workbook(
         ws.append(
             [
                 item.get("title") or "—",
-                item.get("sku") or _legacy._identifier(item.get("sku_id")) or "—",
+                item.get("sku")
+                or _legacy._identifier(item.get("sku_id"))
+                or "—",
                 _legacy._identifier(item.get("barcode")) or "—",
                 quantity,
                 compensation,
@@ -128,11 +136,23 @@ def build_compensation_workbook(
         ws.row_dimensions[row_number].height = 32
 
     if data_rows == 0:
-        ws.append(["Ma’lumot yo‘q" if uz else "Нет данных", None, None, 0, None, None])
+        ws.append(
+            [
+                "Ma’lumot yo‘q" if uz else "Нет данных",
+                None,
+                None,
+                0,
+                None,
+                None,
+            ]
+        )
         for cell in ws[2]:
             cell.font = _legacy.Font(name="Arial", size=9)
             cell.border = border
-            cell.alignment = _legacy.Alignment(vertical="center", wrap_text=True)
+            cell.alignment = _legacy.Alignment(
+                vertical="center",
+                wrap_text=True,
+            )
 
     total_row = ws.max_row + 1
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
@@ -147,7 +167,7 @@ def build_compensation_workbook(
     # IDs must stay text so Excel never turns long barcodes into scientific
     # notation or strips leading zeroes.
     for column in (2, 3):
-        for cell in ws[_legacy.get_column_letter(column)][1:total_row - 1]:
+        for cell in ws[_legacy.get_column_letter(column)][1 : total_row - 1]:
             cell.number_format = "@"
 
     for column in (5, 6):
