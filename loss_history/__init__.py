@@ -8,12 +8,7 @@ from pathlib import Path
 
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
-from .r67_invoice_shortfall import (
-    load_invoice_shortfall_losses,
-    merge_invoice_shortfall_fallback,
-    merge_invoice_shortfall_report,
-    reconcile_invoice_shortfalls,
-)
+from .r67_invoice_shortfall import merge_invoice_shortfall_report
 
 _LEGACY_NAME = "_sellerpro_loss_history_legacy_r66"
 _LEGACY_PATH = Path(__file__).resolve().parents[1] / "loss_history.py"
@@ -25,96 +20,24 @@ sys.modules[_LEGACY_NAME] = _legacy
 _spec.loader.exec_module(_legacy)
 
 _identity = install_identity(_legacy)
-# Keep the R66 pure reconciler import-compatible for old diagnostics/tests, but
-# the production report below no longer uses its lifetime aggregate-gap model.
 _reconcile_r66 = install_reconciler(_legacy, _identity)
 
 for _name in dir(_legacy):
     if not _name.startswith("__"):
         globals()[_name] = getattr(_legacy, _name)
 
+# Keep the R66 pure reconciler/loader available for the existing audit suite
+# and for side-by-side diagnostics. Only the user-facing production merge is
+# switched to R67, so rollback and parity comparison remain straightforward.
+reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
 HISTORY_FBS_PAGE_SIZE = _legacy.HISTORY_FBS_PAGE_SIZE
 HISTORY_FINANCE_PAGE_SIZE = _legacy.HISTORY_FINANCE_PAGE_SIZE
 HISTORY_INVOICE_PAGE_SIZE = _legacy.HISTORY_INVOICE_PAGE_SIZE
 clear_history_cache = _legacy.clear_history_cache
-
-
-def reconcile_historical_fbo(
-    products,
-    invoices,
-    returns=(),
-    *,
-    shop_id: int,
-    language: str = "ru",
-    fbs_orders=(),
-    finance_orders=(),
-    movement_complete: bool = True,
-    catalog_complete: bool = True,
-    status_seed=None,
-    now=None,
-):
-    """R67 compatibility entry point; returns invoice-event shortages."""
-
-    del returns, fbs_orders, finance_orders, now
-    return reconcile_invoice_shortfalls(
-        _legacy,
-        _identity,
-        products,
-        invoices,
-        shop_id=int(shop_id),
-        language=language,
-        movement_complete=movement_complete,
-        catalog_complete=catalog_complete,
-        status_seed=status_seed,
-    )
-
-
-async def load_historical_fbo_losses(
-    client,
-    shop_id: int,
-    products,
-    *,
-    max_pages: int = _legacy.HISTORY_MAX_PAGES,
-    catalog_complete: bool = True,
-    cabinet_client=None,
-):
-    return await load_invoice_shortfall_losses(
-        _legacy,
-        _identity,
-        client,
-        int(shop_id),
-        products,
-        max_pages=max_pages,
-        catalog_complete=catalog_complete,
-        cabinet_client=cabinet_client,
-    )
-
-
-async def merge_historical_fbo_fallback(
-    client,
-    shop_id: int,
-    products,
-    scan_status,
-    merged,
-    row_key,
-    *,
-    catalog_complete: bool = True,
-    cabinet_client=None,
-):
-    return await merge_invoice_shortfall_fallback(
-        _legacy,
-        _identity,
-        client,
-        int(shop_id),
-        products,
-        scan_status,
-        merged,
-        row_key,
-        catalog_complete=catalog_complete,
-        cabinet_client=cabinet_client,
-    )
+load_historical_fbo_losses = _legacy.load_historical_fbo_losses
+merge_historical_fbo_fallback = _legacy.merge_historical_fbo_fallback
 
 
 async def merge_historical_fbo_report(
@@ -130,6 +53,8 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
+    """Production R67: historical losses come from FBO invoice events."""
+
     return await merge_invoice_shortfall_report(
         _legacy,
         _identity,
@@ -148,8 +73,8 @@ async def merge_historical_fbo_report(
 
 _legacy.LOGGER.info(
     "LOSS_RECONCILIATION_R67_LOADED: formula_version=9 "
-    "source=fbo_invoice_shortfalls resort_window_days=60 "
-    "current_stock_cannot_erase_history=True"
+    "production_source=fbo_invoice_shortfalls resort_window_days=60 "
+    "current_stock_cannot_erase_history=True r66_audit_preserved=True"
 )
 
 __all__ = [
