@@ -9,12 +9,12 @@ from html import escape
 from io import BytesIO
 from typing import Any
 
-import aiogram.types as aiogram_types
 from aiogram import Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BufferedInputFile,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -229,9 +229,7 @@ def build_admin_loss_diagnostic_text(
         f"• Строк клиентского результата: <b>{_integer(merged_rows)}</b>",
         "",
         "<b>R75 — баланс движения FBO:</b>",
-        (
-            "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>."
-        ),
+        "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
         (
             "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
             "− возвраты продавцу − текущие отмены/возвраты покупателей "
@@ -415,7 +413,9 @@ def build_admin_loss_diagnostic_workbook(
         ledger_rows = []
     for source in ledger_rows:
         if isinstance(source, Mapping):
-            ledger.append([_excel_cell(source.get(field)) for field, _label in ledger_headers])
+            ledger.append(
+                [_excel_cell(source.get(field)) for field, _label in ledger_headers]
+            )
 
     worksheet = workbook.create_sheet("SKU audit")
     headers = [
@@ -477,23 +477,59 @@ def build_admin_loss_diagnostic_workbook(
         sheet.row_dimensions[1].height = 30
 
     for column, width in {
-        "A": 14, "B": 14, "C": 20, "D": 20, "E": 42, "F": 28,
-        "G": 18, "H": 18, "I": 18, "J": 20, "K": 20, "L": 24,
-        "M": 14, "N": 20, "O": 20,
+        "A": 14,
+        "B": 14,
+        "C": 20,
+        "D": 20,
+        "E": 42,
+        "F": 28,
+        "G": 18,
+        "H": 18,
+        "I": 18,
+        "J": 20,
+        "K": 20,
+        "L": 24,
+        "M": 14,
+        "N": 20,
+        "O": 20,
     }.items():
         losses.column_dimensions[column].width = width
 
     for column, width in {
-        "A": 24, "B": 14, "C": 14, "D": 20, "E": 20, "F": 42,
-        "G": 28, "H": 18, "I": 18, "J": 18, "K": 20, "L": 18,
-        "M": 20, "N": 20, "O": 24, "P": 18, "Q": 16, "R": 18,
-        "S": 14, "T": 20, "U": 34,
+        "A": 24,
+        "B": 14,
+        "C": 14,
+        "D": 20,
+        "E": 20,
+        "F": 42,
+        "G": 28,
+        "H": 18,
+        "I": 18,
+        "J": 18,
+        "K": 20,
+        "L": 18,
+        "M": 20,
+        "N": 20,
+        "O": 24,
+        "P": 18,
+        "Q": 16,
+        "R": 18,
+        "S": 14,
+        "T": 20,
+        "U": 34,
     }.items():
         ledger.column_dimensions[column].width = width
 
     for column, width in {
-        "A": 24, "B": 14, "C": 14, "D": 20, "E": 20, "F": 42,
-        "G": 28, "X": 34, "Z": 22,
+        "A": 24,
+        "B": 14,
+        "C": 14,
+        "D": 20,
+        "E": 20,
+        "F": 42,
+        "G": 28,
+        "X": 34,
+        "Z": 22,
     }.items():
         worksheet.column_dimensions[column].width = width
     for column in range(8, 26):
@@ -518,7 +554,10 @@ def build_admin_loss_diagnostic_workbook(
         ("quantityMissing пригоден", bool(status.get("missing_data_available"))),
         ("Историческая модель допущена", bool(status.get("history_model_supported"))),
         ("История авторитетна", bool(status.get("history_authoritative"))),
-        ("Частичный подтверждённый минимум", bool(status.get("history_partial_verified"))),
+        (
+            "Частичный подтверждённый минимум",
+            bool(status.get("history_partial_verified")),
+        ),
         ("Версия исторической формулы", status.get("history_formula_version") or 0),
         ("Формула движения", formula),
         ("Код истории", status.get("history_error") or ""),
@@ -624,14 +663,12 @@ async def _send_snapshot(
     shop_id: int,
     content: bytes,
 ) -> bool:
-    buffered_input_file = getattr(aiogram_types, "BufferedInputFile", None)
-    if not callable(buffered_input_file):
-        return False
+    document = BufferedInputFile(
+        content,
+        filename=f"loss_diagnostic_{int(shop_id)}.xlsx",
+    )
     await message.answer_document(
-        buffered_input_file(
-            content,
-            filename=f"loss_diagnostic_{int(shop_id)}.xlsx",
-        ),
+        document,
         caption=(
             "📎 Администраторский Excel: реестр потерь R75 и исходное "
             "движение по каждому SKU."
