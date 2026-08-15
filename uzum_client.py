@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable
 import logging
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, ClassVar
 
 import httpx
 
 from app.security import redact_sensitive
-
 
 LOGGER = logging.getLogger(__name__)
 _NETWORK_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
