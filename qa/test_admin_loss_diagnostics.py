@@ -66,7 +66,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn(
-            "Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.",
+            "Подтверждено строгой проверкой: <b>94</b> SKU · <b>213</b> ед.",
             text,
         )
         self.assertIn("max(quantityToStock, quantityAccepted)", text)
@@ -243,8 +243,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             )
             for row in range(1, status_sheet.max_row + 1)
         }
-        self.assertIn("R75", important["Важно"])
-        self.assertIn("FBO-продажи", important["Важно"])
+        self.assertIn("R78", important["Важно"])
+        self.assertIn("кандидат", important["Важно"])
         self.assertEqual(important["Версия исторической формулы"], "16")
 
     def test_non_finite_excel_number_is_not_written_as_numeric_nan(self) -> None:
