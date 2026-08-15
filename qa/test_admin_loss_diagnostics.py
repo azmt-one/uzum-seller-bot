@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from openpyxl import load_workbook
 
+import admin_loss_diagnostics as diagnostics
 from admin_loss_diagnostics import (
     build_admin_loss_diagnostic_text,
     build_admin_loss_diagnostic_workbook,
@@ -16,38 +19,38 @@ from admin_loss_diagnostics import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class AdminLossDiagnosticTextTests(unittest.TestCase):
-    def test_found_losses_are_reported_with_control_totals(self) -> None:
-        status = {
-            "missing_data_available": True,
-            "missing_field_present": True,
-            "missing_source": "manager_cabinet",
-            "history_model_supported": False,
-            "history_sources_loaded": False,
-            "history_formula_version": 0,
-            "history_mapping_strategy": "diagnostic_only_no_loss_inference",
-            "history_error": "historical_counter_semantics_unsupported",
-            "history_current_skus": 409,
-            "history_accepted_skus": 317,
-            "history_complete_skus": 316,
-            "history_skipped_skus": 1,
-            "history_finance_fbo_rows": 23_000,
-            "history_finance_fbs_excluded_rows": 791,
-            "stock_balance_model_supported": False,
-            "stock_balance_rows_scanned": 409,
-            "stock_balance_complete_rows": 409,
-            "stock_balance_inconsistent_rows": 317,
-            "stock_balance_untrusted_gap_rows": 296,
-            "stock_balance_untrusted_gap_units": 27780,
-            "stock_balance_reason_counts": {
-                "accounted_gt_created": 312,
-                "balanced": 92,
-                "returned_gt_sold": 5,
-            },
-            "stock_counter_diagnostics": [{} for _ in range(409)],
-            "manager_connection_enabled": True,
-        }
+def r75_status(**overrides):
+    value = {
+        "missing_data_available": True,
+        "missing_field_present": False,
+        "missing_source": "historical_fbo_reconciliation",
+        "history_model_supported": True,
+        "history_sources_loaded": True,
+        "history_available": True,
+        "history_authoritative": True,
+        "history_zero_authoritative": True,
+        "history_partial_verified": False,
+        "history_formula_version": 16,
+        "history_mapping_strategy": "r75_fbo_movement_conservation",
+        "history_flow_formula": (
+            "max(quantityToStock,quantityAccepted)-fboSold-currentFboStock-"
+            "sellerReturns-currentBuyerReverse-compensated"
+        ),
+        "history_flow_shipped_units": 2396,
+        "history_flow_seller_return_units": 40,
+        "history_flow_finance_reverse_units": 10,
+        "history_flow_fbs_dbs_sold_units": 0,
+        "history_error": "",
+        "truncated_filters": [],
+        "stock_counter_diagnostics": [],
+        "history_sku_diagnostics": [],
+    }
+    value.update(overrides)
+    return value
 
+
+class AdminLossDiagnosticTextTests(unittest.TestCase):
+    def test_found_losses_are_reported_with_r75_formula(self) -> None:
         text = build_admin_loss_diagnostic_text(
             shop_id=41000,
             shop_title="Test shop",
@@ -56,139 +59,86 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             lost_skus=94,
             lost_units=213,
             merged_rows=94,
-            status=status,
+            status=r75_status(),
             unavailable_filters=[],
             elapsed_seconds=12.4,
         )
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
-        self.assertIn("Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.", text)
-        self.assertIn("quantityToStock", text)
-        self.assertIn("quantityAccepted", text)
-        self.assertIn("Текущие остатки", text)
-        self.assertIn("переприёмкой", text)
-        self.assertIn("Расчётные разрывы исключены из потерь", text)
-        self.assertIn("<b>296</b> SKU · <b>27780</b> ед.", text)
-        self.assertIn("accounted_gt_created=312", text)
-        self.assertIn("SKU в приложенном Excel-аудите: <b>409</b>", text)
-        self.assertNotIn("created − (sold − returned + stock)", text)
+        self.assertIn(
+            "Найдено в итоговом реестре: <b>94</b> SKU · <b>213</b> ед.",
+            text,
+        )
+        self.assertIn("max(quantityToStock, quantityAccepted)", text)
+        self.assertIn("продажи FBO", text)
+        self.assertIn("физический остаток Uzum", text)
+        self.assertIn("возвраты продавцу", text)
+        self.assertIn("отмены/возвраты покупателей", text)
+        self.assertIn("Формула истории: <b>v16</b>", text)
+        self.assertNotIn("переприёмкой", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
-    def test_finance_ledger_zero_is_not_trusted(self) -> None:
+    def test_partial_r75_positive_is_visible_as_warning(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=3,
+            status=r75_status(
+                history_authoritative=False,
+                history_zero_authoritative=False,
+                history_partial_verified=True,
+                history_error="flow_partial_quantity_baseline",
+            ),
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "warning")
+        self.assertIn("Потери найдены", verdict[1])
+        self.assertIn("частично", verdict[1])
+
+    def test_partial_r75_zero_is_never_all_clear(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=0,
-            status={
-                "missing_data_available": True,
-                "missing_source": "historical_fbo_reconciliation",
-                "history_zero_authoritative": True,
-                "truncated_filters": [],
-            },
+            status=r75_status(
+                history_authoritative=False,
+                history_zero_authoritative=False,
+                history_partial_verified=True,
+            ),
             unavailable_filters=[],
         )
 
         self.assertEqual(verdict[0], "failure")
         self.assertIn("нулевой результат не сформирован", verdict[1])
-
-    def test_legacy_authoritative_zero_is_not_trusted(self) -> None:
-        verdict = loss_diagnostic_verdict(
-            lost_skus=0,
-            status={
-                "history_authoritative": True,
-                "history_error": None,
-                "history_current_skus": 409,
-                "history_accepted_skus": 166,
-                "history_complete_skus": 166,
-                "history_scope_complete": True,
-                "truncated_filters": [],
-            },
-            unavailable_filters=[],
-        )
-
-        self.assertEqual(verdict[0], "failure")
-        self.assertIn("нулевой результат не сформирован", verdict[1])
-
-    def test_raw_gaps_are_visible_even_when_mapping_is_incomplete(self) -> None:
-        verdict = loss_diagnostic_verdict(
-            lost_skus=0,
-            status={
-                "history_authoritative": False,
-                "history_error": "outbound_sku_mapping_incomplete",
-                "history_diagnostic_rows": 94,
-                "history_diagnostic_units": 213,
-            },
-            unavailable_filters=[],
-        )
-
-        self.assertEqual(verdict[0], "failure")
-        self.assertIn("Точный реестр потерь недоступен", verdict[1])
 
     def test_incomplete_zero_is_never_presented_as_success(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=0,
-            status={
-                "history_authoritative": False,
-                "history_error": "invoices:UzumApiError:400",
-            },
-            unavailable_filters=[],
+            status=r75_status(
+                history_authoritative=False,
+                history_zero_authoritative=False,
+                history_sources_loaded=False,
+                history_available=False,
+                history_error="r75_source:UzumNetworkUnavailableError",
+            ),
+            unavailable_filters=["ALL"],
         )
 
         self.assertEqual(verdict[0], "failure")
         self.assertIn("нулевой результат не сформирован", verdict[1])
 
-    def test_partial_history_and_inconsistent_balance_cannot_claim_full_zero(
-        self,
-    ) -> None:
+    def test_direct_official_zero_remains_trusted(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=0,
             status={
-                "history_authoritative": True,
-                "history_error": None,
-                "history_current_skus": 409,
-                "history_complete_skus": 8,
-                "stock_balance_rows_scanned": 409,
-                "stock_balance_complete_rows": 409,
-                "stock_balance_inconsistent_rows": 318,
-                "stock_balance_duplicate_conflicts": 0,
+                "missing_data_available": True,
+                "missing_source": "seller_openapi",
+                "truncated_filters": [],
             },
             unavailable_filters=[],
         )
 
-        self.assertEqual(verdict[0], "failure")
-        self.assertIn("нулевой результат не сформирован", verdict[1])
-
-    def test_main_registers_admin_command_button_state_and_retry(self) -> None:
-        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
-        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
-            encoding="utf-8"
+        self.assertEqual(
+            verdict,
+            ("success", "Полная проверка завершена: потери не обнаружены"),
         )
-
-        self.assertIn("register_admin_loss_diagnostics(globals())", main_source)
-        self.assertIn("🧪 Диагностика потерь", main_source)
-        self.assertIn('Command("loss_diag")', module_source)
-        self.assertIn(
-            "AdminLossDiagnosticStates.waiting_for_shop_id",
-            module_source,
-        )
-        self.assertIn(
-            'F.data.startswith("admin_loss_diag:")',
-            module_source,
-        )
-
-    def test_scan_runs_in_background_without_12_minute_cancellation(
-        self,
-    ) -> None:
-        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
-        self.assertIn("asyncio.create_task", module_source)
-        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60", module_source)
-        self.assertNotIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
-        self.assertNotIn("не завершилась за 12 минут", module_source)
-        self.assertNotIn("_PROGRESS_INTERVAL_SECONDS", module_source)
-        self.assertNotIn("Admin loss diagnostic in progress", module_source)
-        self.assertNotIn("продолжается уже", module_source)
 
     def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
         verdict = loss_diagnostic_verdict(
@@ -204,53 +154,34 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertEqual(verdict[0], "failure")
         self.assertIn("Расчётные строки отклонены", verdict[1])
 
-    def test_complete_r65_historical_positive_is_trusted(self) -> None:
-        verdict = loss_diagnostic_verdict(
-            lost_skus=94,
-            status={
-                "missing_data_available": True,
-                "missing_source": "historical_fbo_reconciliation",
-                "history_model_supported": True,
-                "history_sources_loaded": True,
-                "history_authoritative": True,
-                "history_formula_version": 7,
-            },
-            unavailable_filters=[],
-        )
-
-        self.assertEqual(verdict, ("success", "Потери найдены"))
-
-    def test_admin_workbook_contains_raw_sku_audit_without_formulas(self) -> None:
+    def test_admin_workbook_uses_real_r75_ledger_fields(self) -> None:
         content = build_admin_loss_diagnostic_workbook(
             shop_id=41000,
             shop_title="=unsafe title",
             owner_id=123,
-            status={
-                "missing_data_available": False,
-                "stock_balance_model_supported": False,
-                "history_model_supported": False,
-                "history_scan_skipped_reason": "unsupported_counter_semantics",
-                "history_error": "historical_counter_semantics_unsupported",
-                "history_sku_diagnostics": [
+            status=r75_status(
+                history_sku_diagnostics=[
                     {
                         "sku_key": "sku:77",
                         "sku_id": 77,
                         "barcode": "1000000000077",
-                        "accepted": 10,
+                        "shipped_to_stock": 10,
+                        "invoice_accepted": 8,
                         "total_sold": 2,
-                        "terminal_fbs_dbs": 0,
+                        "fbs_dbs_sold": 0,
                         "fbo_sold": 2,
                         "current_stock": 5,
                         "seller_returns": 0,
-                        "buyer_returns_in_transit": 0,
+                        "buyer_reverse_in_transit": 0,
                         "compensated": 0,
                         "accounted": 7,
                         "calculated_missing": 3,
+                        "surplus": 0,
                         "complete": True,
-                        "reason": "complete",
+                        "reason": "gap",
                     }
                 ],
-                "stock_counter_diagnostics": [
+                stock_counter_diagnostics=[
                     {
                         "sku_key": "sku:77",
                         "sku_id": 77,
@@ -263,17 +194,19 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
                         "source_filters": ["ALL"],
                     }
                 ],
-            },
+            ),
             loss_rows=[
                 {
                     "product_id": 7,
                     "sku_id": 77,
                     "barcode": "1000000000077",
                     "product_title": "=SUM(1,1)",
-                    "accepted": 10,
-                    "fbo_net_sold": 2,
+                    "shipped_to_stock": 10,
+                    "invoice_accepted": 8,
+                    "fbo_sold": 2,
                     "current_stock": 5,
-                    "accounted": 7,
+                    "seller_returns": 0,
+                    "buyer_reverse_in_transit": 0,
                     "missing": 3,
                     "price": 100_000,
                 }
@@ -287,21 +220,21 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         )
         loss_sheet = workbook["Потерянные SKU"]
         self.assertEqual(loss_sheet.max_row, 2)
+        self.assertEqual(loss_sheet["G2"].value, 10)
+        self.assertEqual(loss_sheet["H2"].value, 8)
+        self.assertEqual(loss_sheet["I2"].value, 2)
         self.assertEqual(loss_sheet["M2"].value, 3)
         self.assertEqual(loss_sheet["O2"].value, 300_000)
         self.assertEqual(loss_sheet["E2"].data_type, "s")
         self.assertTrue(str(loss_sheet["E2"].value).startswith("'="))
-        worksheet = workbook["SKU audit"]
-        self.assertEqual(worksheet.max_row, 2)
-        self.assertEqual(worksheet["C2"].value, 77)
-        self.assertEqual(worksheet["D2"].value, "1000000000077")
-        self.assertEqual(worksheet["F2"].data_type, "s")
-        self.assertTrue(str(worksheet["F2"].value).startswith("'="))
+
         ledger = workbook["FBO ledger"]
         self.assertEqual(ledger.max_row, 2)
-        self.assertEqual(ledger["C2"].value, 77)
+        self.assertEqual(ledger["H2"].value, 10)
+        self.assertEqual(ledger["I2"].value, 8)
+        self.assertEqual(ledger["K2"].value, 0)
+        self.assertEqual(ledger["O2"].value, 0)
         self.assertEqual(ledger["R2"].value, 3)
-        self.assertEqual(ledger["R2"].data_type, "n")
 
         status_sheet = workbook["Статус"]
         important = {
@@ -310,8 +243,112 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             )
             for row in range(1, status_sheet.max_row + 1)
         }
-        self.assertIn("исторические недоприёмки", important["Важно"])
-        self.assertNotIn("версии 7", important["Важно"])
+        self.assertIn("R75", important["Важно"])
+        self.assertIn("FBO-продажи", important["Важно"])
+        self.assertEqual(important["Версия исторической формулы"], "16")
+
+    def test_non_finite_excel_number_is_not_written_as_numeric_nan(self) -> None:
+        content = build_admin_loss_diagnostic_workbook(
+            shop_id=41000,
+            shop_title="safe",
+            owner_id=1,
+            status=r75_status(),
+            loss_rows=[
+                {
+                    "sku_id": 77,
+                    "missing": 1,
+                    "price": float("inf"),
+                }
+            ],
+        )
+        workbook = load_workbook(BytesIO(content), data_only=False)
+        self.assertEqual(workbook["Потерянные SKU"]["N2"].value, None)
+
+    def test_main_registers_admin_command_button_state_and_retry(self) -> None:
+        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
+        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("register_admin_loss_diagnostics(globals())", main_source)
+        self.assertIn('Command("loss_diag")', module_source)
+        self.assertIn(
+            "AdminLossDiagnosticStates.waiting_for_shop_id",
+            module_source,
+        )
+        self.assertIn(
+            'F.data.startswith("admin_loss_diag:")',
+            module_source,
+        )
+
+    def test_deep_scan_is_low_priority_and_blocking_work_is_off_loop(self) -> None:
+        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
+        self.assertIn("asyncio.create_task", module_source)
+        self.assertIn('name=f"deep-loss-diagnostic:', module_source)
+        self.assertIn("asyncio.to_thread", module_source)
+        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60", module_source)
+        self.assertNotIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
+
+
+class PromptStateSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_prompt_clears_fsm_state_when_send_fails(self) -> None:
+        class State:
+            def __init__(self) -> None:
+                self.set_calls = 0
+                self.clear_calls = 0
+
+            async def set_state(self, value) -> None:
+                self.set_calls += 1
+
+            async def clear(self) -> None:
+                self.clear_calls += 1
+
+        async def failing_answer(*args, **kwargs):
+            raise RuntimeError("telegram unavailable")
+
+        state = State()
+        runtime = {
+            "answer_message": failing_answer,
+            "cancel_input_menu_for_user": lambda actor_id: None,
+        }
+
+        with self.assertRaises(RuntimeError):
+            await diagnostics._prompt(runtime, object(), state, 1)
+
+        self.assertEqual(state.set_calls, 1)
+        self.assertEqual(state.clear_calls, 1)
+
+    async def test_schedule_uses_deep_task_name(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_run(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        with patch("admin_loss_diagnostics._run", new=fake_run):
+            diagnostics._schedule(
+                {},
+                object(),
+                actor_id=1,
+                shop_id=41000,
+                requested_owner_id=2,
+            )
+            await started.wait()
+            tasks = [
+                task
+                for task in diagnostics._ADMIN_LOSS_DIAG_TASKS
+                if not task.done()
+            ]
+            self.assertEqual(len(tasks), 1)
+            self.assertTrue(tasks[0].get_name().startswith("deep-loss-diagnostic:"))
+            release.set()
+            await tasks[0]
+            await asyncio.sleep(0)
 
 
 if __name__ == "__main__":

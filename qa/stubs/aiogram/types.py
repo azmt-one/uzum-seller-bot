@@ -14,6 +14,14 @@ class CallbackQuery(_Simple):
         return None
 
 
+class BufferedInputFile(_Simple):
+    def __init__(self, file: bytes, filename: str, chunk_size: int = 65536) -> None:
+        super().__init__(file=file, filename=filename, chunk_size=chunk_size)
+        self.data = file
+        self.filename = filename
+        self.chunk_size = chunk_size
+
+
 class FSInputFile(_Simple):
     pass
 
