@@ -6,11 +6,19 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from uzum_client import UzumApiError, UzumClient, _NETWORK_RETRY_DELAYS_SECONDS
+from uzum_client import (
+    UzumApiError,
+    UzumClient,
+    UzumNetworkUnavailableError,
+    _NETWORK_RETRY_DELAYS_SECONDS,
+)
 
 
 def request() -> httpx.Request:
-    return httpx.Request("GET", "https://api-seller.uzum.uz/api/seller-openapi/v1/shops")
+    return httpx.Request(
+        "GET",
+        "https://api-seller.uzum.uz/api/seller-openapi/v1/shops",
+    )
 
 
 class UzumNetworkRetryTests(unittest.IsolatedAsyncioTestCase):
@@ -61,7 +69,7 @@ class UzumNetworkRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 2)
         sleep.assert_awaited_once_with(_NETWORK_RETRY_DELAYS_SECONDS[0])
 
-    async def test_persistent_connect_error_is_finite_and_reraised(self) -> None:
+    async def test_persistent_connect_error_is_finite_and_opens_circuit(self) -> None:
         calls = 0
 
         async def policy(client, method, path, **kwargs):
@@ -71,11 +79,35 @@ class UzumNetworkRetryTests(unittest.IsolatedAsyncioTestCase):
 
         UzumClient.configure_request_policy(policy)
         with patch("uzum_client.asyncio.sleep", new=AsyncMock()) as sleep:
-            with self.assertRaises(httpx.ConnectError):
+            with self.assertRaises(UzumNetworkUnavailableError) as raised:
                 await self.client.get_shops()
 
+        self.assertIn("ConnectError", str(raised.exception))
         self.assertEqual(calls, len(_NETWORK_RETRY_DELAYS_SECONDS) + 1)
         self.assertEqual(sleep.await_count, len(_NETWORK_RETRY_DELAYS_SECONDS))
+
+        # A sibling product filter must fail fast instead of repeating the
+        # whole 1/2/5/10/20 retry sequence.
+        with self.assertRaises(UzumNetworkUnavailableError):
+            await self.client.get_products(41000, product_filter="ARCHIVE")
+        self.assertEqual(calls, len(_NETWORK_RETRY_DELAYS_SECONDS) + 1)
+
+    async def test_success_clears_expired_circuit(self) -> None:
+        calls = 0
+
+        async def policy(client, method, path, **kwargs):
+            nonlocal calls
+            calls += 1
+            return {"ok": True}
+
+        self.client._network_circuit_until = 1.0
+        UzumClient.configure_request_policy(policy)
+        with patch("uzum_client.time.monotonic", return_value=2.0):
+            result = await self.client.get_shops()
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(calls, 1)
+        self.assertEqual(self.client._network_circuit_until, 0.0)
 
     async def test_post_mutation_is_never_replayed(self) -> None:
         calls = 0
@@ -140,7 +172,10 @@ class UzumNetworkRetryTests(unittest.IsolatedAsyncioTestCase):
             result = await self.client._request("GET", "/v1/shops")
 
         self.assertEqual(result, "ok")
-        self.assertEqual(seen, [("GET", "/v1/shops"), ("GET", "/v1/shops")])
+        self.assertEqual(
+            seen,
+            [("GET", "/v1/shops"), ("GET", "/v1/shops")],
+        )
 
 
 if __name__ == "__main__":
