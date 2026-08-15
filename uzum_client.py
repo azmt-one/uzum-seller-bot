@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Awaitable, Callable, Iterable
+import logging
 from typing import Any, ClassVar
 
 import httpx
@@ -10,6 +10,7 @@ import httpx
 from app.security import redact_sensitive
 
 
+LOGGER = logging.getLogger(__name__)
 _NETWORK_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
 _RETRYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _RETRYABLE_TRANSPORT_ERRORS = (
@@ -104,7 +105,7 @@ class UzumClient:
                 raise
             except _RETRYABLE_TRANSPORT_ERRORS as error:
                 if attempt >= len(_NETWORK_RETRY_DELAYS_SECONDS):
-                    logging.warning(
+                    LOGGER.warning(
                         "Uzum API transient network failure: retries exhausted "
                         "method=%s path=%s error=%s",
                         normalized_method,
@@ -113,7 +114,7 @@ class UzumClient:
                     )
                     raise
                 delay = _NETWORK_RETRY_DELAYS_SECONDS[attempt]
-                logging.warning(
+                LOGGER.warning(
                     "Uzum API transient network failure: retry %s/%s in %.1fs "
                     "method=%s path=%s error=%s",
                     attempt + 1,
