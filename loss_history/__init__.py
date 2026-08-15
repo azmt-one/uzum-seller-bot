@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R75 FBO movement-conservation loss reconciliation package."""
+"""R79 FBO movement-conservation loss reconciliation package."""
 
 import importlib.util
 import math
@@ -18,6 +18,7 @@ from . import r73_invoice_quantity_recovery as _r73_invoice_quantity_recovery
 from . import r73_runtime as _r73_runtime
 from . import r75_finance_reverse as _r75_finance_reverse
 from . import r75_flow_reconciliation as _r75_flow_reconciliation
+from . import r79_hybrid_invoice_source as _r79_hybrid_invoice_source
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -33,31 +34,20 @@ _spec.loader.exec_module(_legacy)
 _identity = install_identity(_legacy)
 _reconcile_r66 = install_reconciler(_legacy, _identity)
 
-# Documented quantity fields take precedence over generic aliases.
 _r70_loss_reconciliation._quantity_from_tree = (
     _r70_quantity_precedence.quantity_from_tree
 )
 
-# Keep the parent/child DTO normalizer because R75 reuses R71 only as a source
-# loader. R73's incident-summing reconciler is no longer the production loss
-# quantity model.
 _r73_runtime.install_detail_normalizer(
     _r71_invoice_products_source,
     _r73_invoice_quantity_recovery,
     _legacy,
 )
 
-# Finance exposes cancellation and return counts separately. R75 sums the two
-# reverse paths, capped by the order-line amount, instead of silently dropping
-# cancellations or taking only the larger counter.
 _r75_flow_reconciliation._finance_reverse_units = (
     _r75_finance_reverse.finance_reverse_units
 )
 
-# R71 already filters the invoice snapshot to ACCEPTED headers. The first R75
-# draft defensively revalidated that header through r70._status, whose helper
-# expects the old r67 module. Isolate R75's pure conservation core from that
-# obsolete revalidation without changing r70/r71 behaviour for legacy tests.
 _r75_original_reconcile_flow = _r75_flow_reconciliation.reconcile_flow
 
 
@@ -92,7 +82,6 @@ def _r75_reconcile_accepted_snapshot(
 
 _r75_flow_reconciliation.reconcile_flow = _r75_reconcile_accepted_snapshot
 
-# Preserve the R70 fail-closed contract for direct callers/regression tests.
 _r70_original_load_full_invoice_losses = (
     _r70_loss_reconciliation.load_full_invoice_losses
 )
@@ -124,8 +113,6 @@ for _name in dir(_legacy):
     if not _name.startswith("__"):
         globals()[_name] = getattr(_legacy, _name)
 
-# R66 remains available only for audit/backward compatibility. Production
-# connected shops use R75 and the official Seller OpenAPI movement sources.
 reconcile_historical_fbo = _reconcile_r66
 HistoricalLossResult = _legacy.HistoricalLossResult
 FBS_STATUSES = _legacy.FBS_STATUSES
@@ -162,7 +149,7 @@ def _number(value, default: float = 0.0) -> float:
 
 
 def _apply_compensation_pricing(merged) -> dict[str, int]:
-    """Value R75 loss rows at current sale price net of Uzum commission."""
+    """Value R79 loss rows at current sale price net of Uzum commission."""
 
     priced = 0
     missing_commission = 0
@@ -205,15 +192,6 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
 
 
 def _supports_r75_client(client) -> bool:
-    """Return True only for the real Seller OpenAPI transport contract.
-
-    Several regression suites intentionally use lightweight historical adapters
-    that happen to expose similarly named methods. Production R75 is pinned to
-    the actual Uzum transport shape as well as the complete movement API, so
-    tests cannot accidentally masquerade as a live Seller client and live API
-    failures can never silently downgrade the quantity model.
-    """
-
     required = (
         "get_seller_invoices",
         "get_fbo_invoice_products",
@@ -231,8 +209,6 @@ def _supports_r75_client(client) -> bool:
 
 
 def _supports_legacy_full_adapter(client) -> bool:
-    """Recognize the old complete in-memory movement adapter used by QA."""
-
     auxiliary = (
         "get_seller_returns",
         "get_return",
@@ -255,13 +231,9 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use R75 official Seller OpenAPI movement-conservation reconciliation."""
+    """Use R79 movement conservation with cabinet invoice-source recovery."""
 
     if not _supports_r75_client(client):
-        # Legacy test adapters are isolated from the production route. An
-        # adapter with the old complete movement contract exercises R65/R66;
-        # invoice-only adapters continue exercising R71-R73. The real
-        # UzumClient always matches _supports_r75_client and cannot downgrade.
         if _supports_legacy_full_adapter(client):
             return await _legacy.merge_historical_fbo_report(
                 client,
@@ -293,17 +265,16 @@ async def merge_historical_fbo_report(
             unavailable_filters=unavailable_filters,
         )
 
-    # R75 deliberately does not require the manager session. The manager
-    # connection can still power slots/reviews elsewhere, but lost-goods
-    # quantities must be reproducible from the official Seller API alone.
-    remaining = await _r75_flow_reconciliation.merge_flow_report(
+    remaining = await _r79_hybrid_invoice_source.merge_flow_report(
         _r67_invoice_shortfall,
         _r70_loss_reconciliation,
         _r71_invoice_products_source,
         _r72_invoice_detail_cache,
+        _r75_flow_reconciliation,
         _legacy,
         _identity,
         client,
+        cabinet_client,
         int(shop_id),
         products,
         scan_status,
@@ -325,17 +296,13 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R75_LOADED: formula_version=16 "
-    "production_source=fbo_movement_conservation "
+    "LOSS_RECONCILIATION_R79_LOADED: formula_version=17 "
+    "primary_invoice_source=seller_openapi "
+    "invoice_recovery=manager_cabinet_when_seller_lines_unusable "
+    "auxiliary_movements=seller_openapi fail_closed_zero=True "
     "shipment_baseline=max(quantityToStock,quantityAccepted) "
-    "sales=quantitySold-minus-completed-FBS-DBS "
-    "physical_stock=active+additional+photo+archive+defected+pending "
-    "buyer_reverse=current-finance-cancelled-plus-returns-capped-by-order-amount "
-    "seller_returns=packed-or-completed-return-invoices "
-    "same_sku_resort_matching=False manager_required=False "
-    "current_replenishment_cannot_erase_loss=True "
-    "compensation_pricing=sale_price_minus_commission "
-    "detail_cache=incremental_per_invoice r66_audit_preserved=True"
+    "manager_required=False manager_used_only_for_invoice_recovery=True "
+    "detail_cache=incremental_per_invoice"
 )
 
 __all__ = [
