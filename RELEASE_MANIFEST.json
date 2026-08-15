@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release_version": "2026.08.14-r65-documented-fbo-loss-ledger",
-  "source_revision": "tree-sha256:03600948e6ffbe031c2708123d1e35554e97fc3871b445e78d2ecf2babcc202a",
+  "source_revision": "tree-sha256:783e7fe555d71a18d942e5c986c8e1377efbfe32e38a4463f234ee54c7b17f5c",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }
