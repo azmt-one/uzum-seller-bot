@@ -1,12 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, ClassVar
 
 import httpx
 
 from app.security import redact_sensitive
+
+
+_NETWORK_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
+_RETRYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_RETRYABLE_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+    httpx.PoolTimeout,
+)
 
 
 class UzumApiError(Exception):
@@ -62,11 +75,56 @@ class UzumClient:
         )
         return self
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+    async def _dispatch_request(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Run one request attempt through the configured global scheduler."""
+
         policy = type(self)._request_policy
         if policy is not None:
             return await policy(self, method, path, **kwargs)
         return await self._request_transport(method, path, **kwargs)
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Retry transient transport failures only for idempotent read methods.
+
+        The retry sits above the process-wide request policy intentionally: every
+        attempt goes back through the scheduler/rate limiter instead of creating
+        a burst after DNS/network recovery. HTTP/API errors (including 429) stay
+        owned by the existing policy and mutations are never replayed here.
+        """
+
+        normalized_method = str(method or "GET").upper()
+        if normalized_method not in _RETRYABLE_METHODS:
+            return await self._dispatch_request(normalized_method, path, **kwargs)
+
+        safe_path = str(path).split("?", 1)[0][:160]
+        for attempt in range(len(_NETWORK_RETRY_DELAYS_SECONDS) + 1):
+            try:
+                return await self._dispatch_request(normalized_method, path, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except _RETRYABLE_TRANSPORT_ERRORS as error:
+                if attempt >= len(_NETWORK_RETRY_DELAYS_SECONDS):
+                    logging.warning(
+                        "Uzum API transient network failure: retries exhausted "
+                        "method=%s path=%s error=%s",
+                        normalized_method,
+                        safe_path,
+                        type(error).__name__,
+                    )
+                    raise
+                delay = _NETWORK_RETRY_DELAYS_SECONDS[attempt]
+                logging.warning(
+                    "Uzum API transient network failure: retry %s/%s in %.1fs "
+                    "method=%s path=%s error=%s",
+                    attempt + 1,
+                    len(_NETWORK_RETRY_DELAYS_SECONDS),
+                    delay,
+                    normalized_method,
+                    safe_path,
+                    type(error).__name__,
+                )
+                await asyncio.sleep(delay)
+        raise RuntimeError("Unreachable Uzum API network retry state")
 
     async def _request_transport(
         self,
