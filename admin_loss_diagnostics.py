@@ -206,6 +206,8 @@ def build_admin_loss_diagnostic_text(
     snapshot_rows = len(diagnostic_rows) if isinstance(diagnostic_rows, list) else 0
     ledger_rows = status.get("history_sku_diagnostics")
     ledger_count = len(ledger_rows) if isinstance(ledger_rows, list) else 0
+    candidate_loss_rows = _integer(status.get("admin_candidate_loss_rows"))
+    rejected_loss_rows = _integer(status.get("admin_rejected_untrusted_loss_rows"))
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -222,9 +224,15 @@ def build_admin_loss_diagnostic_text(
         "",
         f"{verdict_icon} <b>{escape(verdict)}</b>",
         (
-            "• Найдено в итоговом реестре: "
+            "• Подтверждено строгой проверкой: "
             f"<b>{_integer(lost_skus)}</b> SKU · "
             f"<b>{_integer(lost_units)}</b> ед."
+        ),
+        (
+            "• Кандидатов с положительным количеством до строгого фильтра: "
+            f"<b>{candidate_loss_rows}</b> SKU · "
+            f"отложено из-за неполного/недоверенного источника: "
+            f"<b>{rejected_loss_rows}</b>."
         ),
         f"• Строк клиентского результата: <b>{_integer(merged_rows)}</b>",
         "",
@@ -291,6 +299,8 @@ def build_admin_loss_diagnostic_text(
             "В нём видны отгрузка, приёмка, FBO/FBS продажи, остаток, "
             "возвраты и рассчитанная потеря."
         ),
+        "• Excel больше не скрывает положительные кандидаты строгим фильтром; "
+        "для каждой строки указан источник и статус подтверждения.",
         "",
         f"Стратегия истории: <code>{history_strategy}</code>",
         f"Код состояния истории: <code>{history_error}</code>",
@@ -364,6 +374,8 @@ def build_admin_loss_diagnostic_workbook(
         ("missing", "Потеряно"),
         ("price", "Возмещение за 1 шт."),
         ("estimated_amount", "Оценка суммы"),
+        ("missing_source", "Источник"),
+        ("diagnostic_status", "Подтверждение"),
     ]
     losses.append([label for _field, label in loss_headers])
     normalized_losses = [row for row in (loss_rows or []) if isinstance(row, Mapping)]
@@ -378,6 +390,8 @@ def build_admin_loss_diagnostic_workbook(
                 value = _row_value(source, field, "buyer_returns_in_transit")
             elif field == "estimated_amount":
                 value = _integer(source.get("missing")) * _number(source.get("price"))
+            elif field == "missing_source":
+                value = _row_value(source, "missing_source", "data_source")
             else:
                 value = source.get(field)
             values.append(_excel_cell(value))
@@ -492,6 +506,8 @@ def build_admin_loss_diagnostic_workbook(
         "M": 14,
         "N": 20,
         "O": 20,
+        "P": 28,
+        "Q": 34,
     }.items():
         losses.column_dimensions[column].width = width
 
@@ -543,11 +559,15 @@ def build_admin_loss_diagnostic_workbook(
         "max(quantityToStock,quantityAccepted)-fboSold-currentFboStock-"
         "sellerReturns-currentBuyerReverse-compensated"
     )
+    rejected_count = _integer(status.get("admin_rejected_untrusted_loss_rows"))
+    confirmed_count = max(0, len(normalized_losses) - rejected_count)
     metadata_rows = [
         ("Shop ID", int(shop_id)),
         ("Магазин", shop_title or "—"),
         ("Владелец подключения", int(owner_id)),
-        ("Потерянных SKU", len(normalized_losses)),
+        ("Кандидатов потерь", len(normalized_losses)),
+        ("Подтвержденных SKU", confirmed_count),
+        ("Отложено строгим фильтром", rejected_count),
         ("SKU в снимке", len(rows)),
         ("SKU в FBO ledger", len(ledger_rows)),
         ("Источник потерь", status.get("missing_source") or "unavailable"),
@@ -564,10 +584,10 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "R75 считает сохранность движения SKU: отгрузка FBO минус "
-                "FBO-продажи, физический остаток, возвраты продавцу, текущий "
-                "обратный путь покупателя и компенсация. Нулевой результат "
-                "допускается только при полном авторитетном источнике."
+                "R78: администраторский Excel не скрывает положительные кандидаты "
+                "строгим trust-фильтром. Строки с неполным источником остаются "
+                "видимыми и помечаются как кандидаты; клиентский результат и "
+                "нулевой all-clear по-прежнему требуют доверенного источника."
             ),
         ),
     ]
@@ -670,8 +690,8 @@ async def _send_snapshot(
     await message.answer_document(
         document,
         caption=(
-            "📎 Администраторский Excel: реестр потерь R75 и исходное "
-            "движение по каждому SKU."
+            "📎 Администраторский Excel: положительные кандидаты потерь, "
+            "статус их подтверждения и исходное движение по каждому SKU."
         ),
     )
     return True
@@ -845,21 +865,31 @@ async def _run(
                 reported_loss_rows = [
                     row for row in rows if _integer(quantity(row, "missing")) > 0
                 ]
-                lost_rows = [
-                    row
-                    for row in reported_loss_rows
-                    if _trusted_positive_missing_source(
+                diagnostic_loss_rows: list[dict[str, Any]] = []
+                lost_rows: list[Mapping[str, Any]] = []
+                for row in reported_loss_rows:
+                    source = (
                         row.get("missing_source")
                         or row.get("data_source")
-                        or "",
-                        status,
+                        or ""
                     )
-                ]
+                    trusted = _trusted_positive_missing_source(source, status)
+                    annotated = dict(row)
+                    annotated["diagnostic_status"] = (
+                        "подтверждено"
+                        if trusted
+                        else "кандидат — источник неполный/недоверенный"
+                    )
+                    diagnostic_loss_rows.append(annotated)
+                    if trusted:
+                        lost_rows.append(row)
+
                 rejected_loss_rows = len(reported_loss_rows) - len(lost_rows)
+                status["admin_candidate_loss_rows"] = len(reported_loss_rows)
+                status["admin_rejected_untrusted_loss_rows"] = rejected_loss_rows
                 if rejected_loss_rows:
-                    status["admin_rejected_untrusted_loss_rows"] = rejected_loss_rows
                     LOGGER.warning(
-                        "Admin loss diagnostic rejected untrusted rows "
+                        "Admin loss diagnostic kept untrusted candidates visible "
                         "actor=%s owner=%s shop=%s rows=%s source=%s",
                         actor_id,
                         owner_id,
@@ -894,7 +924,7 @@ async def _run(
                     shop_title=str(target.get("shop_title") or "—"),
                     owner_id=owner_id,
                     status=status,
-                    loss_rows=lost_rows,
+                    loss_rows=diagnostic_loss_rows,
                 )
                 snapshot_rows_value = status.get("stock_counter_diagnostics")
                 snapshot_rows = (
@@ -912,8 +942,10 @@ async def _run(
                     target_id=str(int(shop_id)),
                     details={
                         "owner_id": owner_id,
+                        "candidate_loss_rows": len(reported_loss_rows),
                         "lost_skus": len(lost_rows),
                         "lost_units": lost_units,
+                        "rejected_untrusted_loss_rows": rejected_loss_rows,
                         "history_authoritative": bool(status.get("history_authoritative")),
                         "history_partial_verified": bool(status.get("history_partial_verified")),
                         "history_error": str(status.get("history_error") or ""),
@@ -924,11 +956,12 @@ async def _run(
 
                 LOGGER.info(
                     "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
-                    "lost_skus=%s lost_units=%s snapshot_rows=%s "
+                    "candidate_skus=%s trusted_skus=%s lost_units=%s snapshot_rows=%s "
                     "history_formula=%s authoritative=%s partial=%s error=%s",
                     actor_id,
                     owner_id,
                     shop_id,
+                    len(reported_loss_rows),
                     len(lost_rows),
                     lost_units,
                     snapshot_rows,
@@ -1121,8 +1154,9 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R77_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R78_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
-        "r75_ledger_fields=True partial_positive_safe=True"
+        "r75_ledger_fields=True partial_positive_safe=True "
+        "admin_candidates_visible=True"
     )
