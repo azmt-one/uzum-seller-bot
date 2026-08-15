@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from typing import Any, ClassVar
 
@@ -11,6 +12,7 @@ from app.security import redact_sensitive
 
 LOGGER = logging.getLogger(__name__)
 _NETWORK_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0, 20.0)
+_NETWORK_CIRCUIT_SECONDS = 20.0
 _RETRYABLE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _RETRYABLE_TRANSPORT_ERRORS = (
     httpx.ConnectError,
@@ -38,8 +40,22 @@ class UzumApiError(Exception):
         super().__init__(f"Uzum API error {self.status}: {safe}")
 
 
+class UzumNetworkUnavailableError(Exception):
+    """Transient Seller API transport outage after bounded read retries."""
+
+    def __init__(self, message: str, *, error_type: str = "") -> None:
+        self.error_type = str(error_type or "NetworkError")
+        super().__init__(_sanitize_error_body(message))
+
+
 def _sanitize_error_body(value: Any) -> str:
     return redact_sensitive(value, limit=700)
+
+
+def is_transient_transport_error(error: BaseException) -> bool:
+    """Return whether an exception is one of the explicitly retryable reads."""
+
+    return isinstance(error, _RETRYABLE_TRANSPORT_ERRORS)
 
 
 class UzumClient:
@@ -66,6 +82,13 @@ class UzumClient:
             # API request; translating only report headers is not sufficient.
             "Accept-Language": "uz-UZ" if self.language == "uz" else "ru-RU",
         }
+        # One failed product filter used to trigger the full network retry
+        # sequence again for ARCHIVE and DEFECTED. Keep a short per-client
+        # circuit after retries are exhausted so sibling reads fail fast while
+        # the host/DNS is still unavailable.
+        self._network_circuit_until = 0.0
+        self._network_circuit_error_type = "NetworkError"
+        self._network_circuit_message = "Seller API transport is temporarily unavailable"
 
     def set_language(self, language: str) -> UzumClient:
         """Switch response localization without changing the API token."""
@@ -83,6 +106,12 @@ class UzumClient:
             return await policy(self, method, path, **kwargs)
         return await self._request_transport(method, path, **kwargs)
 
+    def _network_circuit_error(self) -> UzumNetworkUnavailableError:
+        return UzumNetworkUnavailableError(
+            self._network_circuit_message,
+            error_type=self._network_circuit_error_type,
+        )
+
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         """Retry transient transport failures only for idempotent read methods.
 
@@ -90,28 +119,49 @@ class UzumClient:
         attempt goes back through the scheduler/rate limiter instead of creating
         a burst after DNS/network recovery. HTTP/API errors (including 429) stay
         owned by the existing policy and mutations are never replayed here.
+
+        When retries are exhausted a short per-client circuit prevents a caller
+        that probes several equivalent filters from repeating the entire retry
+        sequence immediately. The circuit is deliberately short and clears on
+        the next successful request.
         """
 
         normalized_method = str(method or "GET").upper()
         if normalized_method not in _RETRYABLE_METHODS:
             return await self._dispatch_request(normalized_method, path, **kwargs)
 
+        now = time.monotonic()
+        if now < self._network_circuit_until:
+            raise self._network_circuit_error()
+
         safe_path = str(path).split("?", 1)[0][:160]
         for attempt in range(len(_NETWORK_RETRY_DELAYS_SECONDS) + 1):
             try:
-                return await self._dispatch_request(normalized_method, path, **kwargs)
+                result = await self._dispatch_request(normalized_method, path, **kwargs)
+                self._network_circuit_until = 0.0
+                return result
             except asyncio.CancelledError:
                 raise
             except _RETRYABLE_TRANSPORT_ERRORS as error:
                 if attempt >= len(_NETWORK_RETRY_DELAYS_SECONDS):
+                    safe_error = _sanitize_error_body(error)
+                    self._network_circuit_error_type = type(error).__name__
+                    self._network_circuit_message = (
+                        f"Seller API transport unavailable after retries "
+                        f"({type(error).__name__}): {safe_error}"
+                    )
+                    self._network_circuit_until = (
+                        time.monotonic() + _NETWORK_CIRCUIT_SECONDS
+                    )
                     LOGGER.warning(
                         "Uzum API transient network failure: retries exhausted "
-                        "method=%s path=%s error=%s",
+                        "method=%s path=%s error=%s circuit=%.0fs",
                         normalized_method,
                         safe_path,
                         type(error).__name__,
+                        _NETWORK_CIRCUIT_SECONDS,
                     )
-                    raise
+                    raise self._network_circuit_error() from error
                 delay = _NETWORK_RETRY_DELAYS_SECONDS[attempt]
                 LOGGER.warning(
                     "Uzum API transient network failure: retry %s/%s in %.1fs "
