@@ -372,9 +372,7 @@ def build_admin_loss_diagnostic_workbook(
     for source in normalized_losses:
         values: list[Any] = []
         for field, _label in loss_headers:
-            if field == "shipped_to_stock":
-                value = _row_value(source, field, "accepted")
-            elif field == "invoice_accepted":
+            if field in {"shipped_to_stock", "invoice_accepted"}:
                 value = _row_value(source, field, "accepted")
             elif field == "fbo_sold":
                 value = _row_value(source, field, "fbo_net_sold")
