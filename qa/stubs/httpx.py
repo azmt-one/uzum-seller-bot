@@ -3,12 +3,57 @@ from __future__ import annotations
 from typing import Any
 
 
-class TimeoutException(Exception):
+class HTTPError(Exception):
     pass
 
 
-class NetworkError(Exception):
+class RequestError(HTTPError):
+    def __init__(self, message: str = "", *, request: Any = None) -> None:
+        super().__init__(message)
+        self.request = request
+
+
+class TransportError(RequestError):
     pass
+
+
+class TimeoutException(TransportError):
+    pass
+
+
+class NetworkError(TransportError):
+    pass
+
+
+class ConnectError(NetworkError):
+    pass
+
+
+class ReadError(NetworkError):
+    pass
+
+
+class RemoteProtocolError(TransportError):
+    pass
+
+
+class ConnectTimeout(TimeoutException):
+    pass
+
+
+class ReadTimeout(TimeoutException):
+    pass
+
+
+class PoolTimeout(TimeoutException):
+    pass
+
+
+class Request:
+    def __init__(self, method: str, url: str, **kwargs: Any) -> None:
+        self.method = method
+        self.url = url
+        self.kwargs = kwargs
 
 
 class Timeout:
