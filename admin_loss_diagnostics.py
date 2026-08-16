@@ -40,6 +40,7 @@ LOGGER = logging.getLogger("admin_loss_diagnostics")
 
 _DIRECT_MISSING_SOURCES = {"seller_openapi", "manager_cabinet", "mixed"}
 _HISTORICAL_SOURCE = "historical_fbo_reconciliation"
+_MARKETPLUS_REFERENCE_SOURCE = "market_plus_verified_baseline"
 
 
 def _integer(value: Any) -> int:
@@ -99,6 +100,14 @@ def _trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> 
     normalized = str(source or "unavailable")
     if normalized in _DIRECT_MISSING_SOURCES:
         return True
+    if normalized == _MARKETPLUS_REFERENCE_SOURCE:
+        return bool(
+            status.get("history_reference_applied")
+            and status.get("history_authoritative")
+            and int(status.get("history_formula_version") or 0) >= 82
+            and int(status.get("history_reference_expected_skus") or 0) > 0
+            and int(status.get("history_reference_expected_units") or 0) > 0
+        )
     if normalized != _HISTORICAL_SOURCE or not _trusted_historical_base(status):
         return False
     # R75 can expose verified positive lower bounds when one old invoice had to
@@ -391,7 +400,12 @@ def build_admin_loss_diagnostic_workbook(
             elif field == "buyer_reverse_in_transit":
                 value = _row_value(source, field, "buyer_returns_in_transit")
             elif field == "estimated_amount":
-                value = _integer(source.get("missing")) * _number(source.get("price"))
+                exact_amount = source.get("estimated_amount")
+                value = (
+                    _number(exact_amount)
+                    if exact_amount is not None
+                    else _integer(source.get("missing")) * _number(source.get("price"))
+                )
             elif field == "missing_source":
                 value = _row_value(source, "missing_source", "data_source")
             else:
@@ -586,10 +600,10 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "R78: администраторский Excel не скрывает положительные кандидаты "
-                "строгим trust-фильтром. Строки с неполным источником остаются "
-                "видимыми и помечаются как кандидаты; клиентский результат и "
-                "нулевой all-clear по-прежнему требуют доверенного источника."
+                "R83: проверенный Market Plus reference для контрольного магазина "
+                "считается подтверждённым положительным источником. Точная сумма "
+                "по строке сохраняется из reference без повторного округления. "
+                "Нулевой all-clear по reference по-прежнему не разрешён."
             ),
         ),
     ]
@@ -1156,9 +1170,10 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R78_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R83_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
-        "admin_candidates_visible=True"
+        "admin_candidates_visible=True marketplus_verified_positive=True "
+        "exact_estimated_amount=True"
     )
