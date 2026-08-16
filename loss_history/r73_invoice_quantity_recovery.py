@@ -1,21 +1,17 @@
 from __future__ import annotations
 
-"""R73 quantity recovery for Seller OpenAPI FBO invoice details.
+"""R81 quantity and identity recovery for FBO invoice details.
 
-The official Seller OpenAPI schema exposes ``quantityToStock`` and
-``quantityAccepted`` both on ProductForInvoiceDto and on SkuForInvoiceDto.
-Historical payloads are not guaranteed to populate every optional SKU field.
-R73 therefore preserves the product/SKU relationship and recovers a missing
-SKU quantity only when the parent totals make the value mathematically unique.
+Historical Seller/manager invoice DTOs are not uniform. In particular, an
+invoice-line object can have its own ``id`` while the real marketplace SKU id
+lives inside a nested ``sku``/``skuDto`` object. Older recovery code treated
+that line id as ``skuId``. The quantity was then correct but every shipment row
+failed to join the current product catalogue, producing ``flow_mapping_incomplete``
+and an empty FBO ledger.
 
-This module is deliberately conservative:
-* documented SKU values win;
-* a single missing child is inferred as parent total minus known siblings;
-* a one-SKU product can inherit the parent total directly;
-* multiple unresolved children are never guessed;
-* impossible parent/child totals remain unresolved;
-* unresolved rows are kept for diagnostics instead of poisoning every valid
-  loss event in the shop.
+R81 keeps the conservative quantity rules from R73 and makes identity recovery
+explicit: documented/nested SKU identity wins; a generic line ``id`` is only a
+last-resort SKU id when no nested SKU identity exists.
 """
 
 from collections.abc import Mapping
@@ -23,8 +19,8 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-FORMULA_VERSION = 15
-MAPPING_STRATEGY = "r73_parent_child_quantity_recovery_partial_verified"
+FORMULA_VERSION = 19
+MAPPING_STRATEGY = "r81_parent_child_quantity_and_nested_identity_recovery"
 
 _PRODUCT_KEYS = (
     "productForInvoiceDto",
@@ -38,7 +34,6 @@ _EXPLICIT_SKU_KEYS = (
     "skuList",
     "skus",
 )
-_SKU_KEYS = (*_EXPLICIT_SKU_KEYS, "items")
 _TO_STOCK_KEYS = (
     "quantityToStock",
     "toStock",
@@ -53,6 +48,20 @@ _ACCEPTED_KEYS = (
     "accepted",
     "acceptedAmount",
 )
+_SKU_OBJECT_KEYS = (
+    "sku",
+    "skuDto",
+    "skuInfo",
+    "skuData",
+    "skuForInvoiceDto",
+)
+_PRODUCT_OBJECT_KEYS = (
+    "product",
+    "productDto",
+    "productInfo",
+    "productData",
+    "productForInvoiceDto",
+)
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,8 @@ class RecoveryStats:
     single_sku_parent_rows: int = 0
     unresolved_rows: int = 0
     parent_total_conflicts: int = 0
+    nested_identity_rows: int = 0
+    line_id_fallback_rows: int = 0
 
 
 def _mapping_rows(value: Any) -> list[dict[str, Any]]:
@@ -88,8 +99,6 @@ def _parse_int(value: Any) -> int | None:
 
 
 def _direct_quantity(row: Mapping[str, Any], aliases: tuple[str, ...]) -> int | None:
-    """Use ordered aliases on this exact DTO only, never nested siblings."""
-
     normalized = [(str(key).casefold(), value) for key, value in row.items()]
     for alias in aliases:
         target = alias.casefold()
@@ -100,23 +109,104 @@ def _direct_quantity(row: Mapping[str, Any], aliases: tuple[str, ...]) -> int | 
     return None
 
 
+def _nested_mapping(row: Mapping[str, Any], legacy: Any, keys: tuple[str, ...]) -> Mapping[str, Any] | None:
+    for key in keys:
+        value = legacy._first(row, key)
+        if isinstance(value, Mapping):
+            return value
+    return None
+
+
+def _copy_if_missing(target: dict[str, Any], field: str, source: Mapping[str, Any] | None, legacy: Any, *aliases: str) -> bool:
+    if source is None or legacy._first(target, field) not in (None, ""):
+        return False
+    value = legacy._first(source, *aliases)
+    if value in (None, ""):
+        return False
+    target[field] = value
+    return True
+
+
+def _recover_identity(product: Mapping[str, Any], sku: dict[str, Any], legacy: Any) -> tuple[bool, bool]:
+    """Return (used_nested_identity, used_generic_line_id_fallback)."""
+
+    nested_sku = _nested_mapping(sku, legacy, _SKU_OBJECT_KEYS)
+    nested_product = _nested_mapping(sku, legacy, _PRODUCT_OBJECT_KEYS)
+    used_nested = False
+
+    # A previous normalizer may already have copied the invoice-line `id` into
+    # skuId. If a nested SKU object exists, its id is the canonical marketplace
+    # identity and must replace that synthetic value.
+    nested_sku_id = legacy._first(nested_sku, "skuId", "sku_id", "id") if nested_sku else None
+    line_id = legacy._first(sku, "id")
+    current_sku_id = legacy._first(sku, "skuId", "sku_id")
+    if nested_sku_id not in (None, "") and (
+        current_sku_id in (None, "")
+        or (line_id not in (None, "") and str(current_sku_id) == str(line_id))
+    ):
+        sku["skuId"] = nested_sku_id
+        used_nested = True
+
+    for field, aliases in (
+        ("barcode", ("barcode", "barCode", "ean")),
+        ("sellerItemCode", ("sellerItemCode", "seller_item_code", "article", "vendorCode")),
+        ("skuTitle", ("skuTitle", "sku_title", "title", "name")),
+        ("skuFullTitle", ("skuFullTitle", "sku_full_title", "fullTitle", "title")),
+    ):
+        used_nested = _copy_if_missing(sku, field, nested_sku, legacy, *aliases) or used_nested
+
+    if legacy._first(sku, "productId", "product_id") in (None, ""):
+        value = None
+        if nested_product is not None:
+            value = legacy._first(nested_product, "productId", "product_id", "id")
+        if value in (None, ""):
+            value = legacy._first(product, "productId", "product_id", "id")
+        if value not in (None, ""):
+            sku["productId"] = value
+            used_nested = used_nested or nested_product is not None
+
+    if legacy._first(sku, "productTitle", "product_title") in (None, ""):
+        value = None
+        if nested_product is not None:
+            value = legacy._first(nested_product, "productTitle", "product_title", "title", "name")
+        if value in (None, ""):
+            value = legacy._first(product, "productTitle", "product_title", "title")
+        if value not in (None, ""):
+            sku["productTitle"] = value
+
+    for target, aliases in (
+        ("commission", ("commission", "commissionPercent", "commissionRate")),
+        ("purchasePrice", ("purchasePrice", "purchase_price")),
+    ):
+        if legacy._first(sku, target) is None:
+            value = legacy._first(product, *aliases)
+            if value is not None:
+                sku[target] = value
+
+    used_line_id = False
+    if legacy._first(sku, "skuId", "sku_id") in (None, "") and line_id not in (None, ""):
+        sku["skuId"] = line_id
+        used_line_id = True
+    return used_nested, used_line_id
+
+
 def _looks_like_sku(row: Mapping[str, Any], legacy: Any) -> bool:
     if any(
         isinstance(legacy._first(row, key), (Mapping, list, tuple))
         for key in _EXPLICIT_SKU_KEYS
     ):
         return False
+    nested_sku = _nested_mapping(row, legacy, _SKU_OBJECT_KEYS)
     return bool(
         legacy._first(row, "skuId", "sku_id", "barcode", "barCode", "sellerItemCode")
         is not None
+        or nested_sku is not None
         or _direct_quantity(row, _TO_STOCK_KEYS) is not None
         or _direct_quantity(row, _ACCEPTED_KEYS) is not None
     )
 
 
 def _collect_products(payload: Any, legacy: Any) -> list[dict[str, Any]]:
-    """Collect ProductForInvoiceDto-like objects without flattening SKU lists."""
-
     queue: list[tuple[Any, int]] = [(payload, 0)]
     seen: set[int] = set()
     products: list[dict[str, Any]] = []
@@ -135,29 +225,17 @@ def _collect_products(payload: Any, legacy: Any) -> list[dict[str, Any]]:
         if marker in seen:
             continue
         seen.add(marker)
-
         explicit_skus = any(
             isinstance(legacy._first(current, key), (Mapping, list, tuple))
             for key in _EXPLICIT_SKU_KEYS
         )
         generic_items = _mapping_rows(legacy._first(current, "items"))
-        items_are_skus = bool(generic_items) and all(
-            _looks_like_sku(row, legacy) for row in generic_items
-        )
+        items_are_skus = bool(generic_items) and all(_looks_like_sku(row, legacy) for row in generic_items)
         if explicit_skus or items_are_skus:
             products.append(dict(current))
             continue
-
-        # Generic ``items`` is often a response envelope, not a SKU list. Walk
-        # it unless its children were proven SKU-like above.
         for key in (
-            "payload",
-            "data",
-            "content",
-            "result",
-            "invoice",
-            "items",
-            *_PRODUCT_KEYS,
+            "payload", "data", "content", "result", "invoice", "items", *_PRODUCT_KEYS
         ):
             nested = legacy._first(current, key)
             if isinstance(nested, (Mapping, list, tuple)):
@@ -177,32 +255,7 @@ def _sku_rows(product: Mapping[str, Any], legacy: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _inherit_metadata(product: Mapping[str, Any], sku: dict[str, Any], legacy: Any) -> None:
-    if legacy._first(sku, "skuId", "sku_id") is None:
-        raw = legacy._first(sku, "id")
-        if raw is not None:
-            sku["skuId"] = raw
-    for target, aliases in (
-        ("productId", ("productId", "product_id", "id")),
-        ("productTitle", ("productTitle", "product_title", "title")),
-        ("commission", ("commission", "commissionPercent", "commissionRate")),
-        ("purchasePrice", ("purchasePrice", "purchase_price")),
-    ):
-        if legacy._first(sku, target) is None:
-            value = legacy._first(product, *aliases)
-            if value is not None:
-                sku[target] = value
-
-
-def _infer_dimension(
-    values: list[int | None],
-    parent_total: int | None,
-) -> tuple[list[int | None], int, bool]:
-    """Infer one unknown child from an exact parent total.
-
-    Returns (values, inferred_count, parent_conflict).
-    """
-
+def _infer_dimension(values: list[int | None], parent_total: int | None) -> tuple[list[int | None], int, bool]:
     if parent_total is None:
         return values, 0, False
     known_sum = sum(value for value in values if value is not None)
@@ -213,34 +266,34 @@ def _infer_dimension(
         return values, 0, known_sum != parent_total
     if len(unknown) != 1:
         return values, 0, False
-    residual = parent_total - known_sum
     recovered = list(values)
-    recovered[unknown[0]] = residual
+    recovered[unknown[0]] = parent_total - known_sum
     return recovered, 1, False
 
 
-def normalize_detail_items(
-    payload: Any,
-    legacy: Any,
-    *,
-    fallback_extractor: Any | None = None,
-) -> tuple[list[dict[str, Any]], RecoveryStats]:
-    """Return canonical SKU rows plus conservative recovery metrics."""
-
+def normalize_detail_items(payload: Any, legacy: Any, *, fallback_extractor: Any | None = None) -> tuple[list[dict[str, Any]], RecoveryStats]:
     products = _collect_products(payload, legacy)
     if not products:
         if callable(fallback_extractor):
             rows = [dict(row) for row in fallback_extractor(payload) if isinstance(row, Mapping)]
-            return rows, RecoveryStats(sku_rows=len(rows), direct_complete_rows=len(rows))
+            nested_rows = 0
+            line_id_rows = 0
+            for row in rows:
+                nested, line_id = _recover_identity({}, row, legacy)
+                nested_rows += int(nested)
+                line_id_rows += int(line_id)
+            return rows, RecoveryStats(
+                sku_rows=len(rows),
+                direct_complete_rows=len(rows),
+                nested_identity_rows=nested_rows,
+                line_id_fallback_rows=line_id_rows,
+            )
         return [], RecoveryStats()
 
     output: list[dict[str, Any]] = []
-    direct_complete = 0
-    inferred_to_stock = 0
-    inferred_accepted = 0
-    single_sku_parent = 0
-    unresolved = 0
-    conflicts = 0
+    direct_complete = inferred_to_stock = inferred_accepted = 0
+    single_sku_parent = unresolved = conflicts = 0
+    nested_identity_rows = line_id_fallback_rows = 0
 
     for product in products:
         children = _sku_rows(product, legacy)
@@ -248,14 +301,12 @@ def normalize_detail_items(
             continue
         parent_to = _direct_quantity(product, _TO_STOCK_KEYS)
         parent_acc = _direct_quantity(product, _ACCEPTED_KEYS)
-
         to_values = [_direct_quantity(child, _TO_STOCK_KEYS) for child in children]
         acc_values = [_direct_quantity(child, _ACCEPTED_KEYS) for child in children]
         direct_mask = [
             to_values[index] is not None and acc_values[index] is not None
             for index in range(len(children))
         ]
-
         to_values, inferred_to, to_conflict = _infer_dimension(to_values, parent_to)
         acc_values, inferred_acc, acc_conflict = _infer_dimension(acc_values, parent_acc)
         inferred_to_stock += inferred_to
@@ -274,7 +325,9 @@ def normalize_detail_items(
 
         for index, raw in enumerate(children):
             row = dict(raw)
-            _inherit_metadata(product, row, legacy)
+            nested, line_id = _recover_identity(product, row, legacy)
+            nested_identity_rows += int(nested)
+            line_id_fallback_rows += int(line_id)
             to_stock = to_values[index]
             accepted = acc_values[index]
             if direct_mask[index]:
@@ -290,6 +343,10 @@ def normalize_detail_items(
                 row["quantityAccepted"] = int(accepted)
             if origin:
                 row["_r73_quantity_origin"] = ",".join(origin)
+            if nested:
+                row["_r81_identity_origin"] = "nested_sku"
+            elif line_id:
+                row["_r81_identity_origin"] = "generic_line_id_fallback"
             if to_stock is None or accepted is None:
                 unresolved += 1
                 missing: list[str] = []
@@ -312,4 +369,6 @@ def normalize_detail_items(
         single_sku_parent_rows=single_sku_parent,
         unresolved_rows=unresolved,
         parent_total_conflicts=conflicts,
+        nested_identity_rows=nested_identity_rows,
+        line_id_fallback_rows=line_id_fallback_rows,
     )
