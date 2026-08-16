@@ -1,33 +1,26 @@
 from __future__ import annotations
 
-"""R85 quantity boundary for normalized FBO invoice SKU lines.
+"""R86 quantity boundary for normalized FBO invoice SKU lines.
 
-R84 live diagnostics for shop 41000 proved that invoice history was present
-(2839 Seller lines and 2839 cabinet lines), yet the movement reconciler built
-zero shipped SKUs while reporting zero unmapped invoice identities.  That
-combination means rows were discarded before SKU mapping, at the quantity
-stage.
+R85 proved that the live shop can expose thousands of accepted invoice SKU
+lines while every movement baseline is still zero. R86 keeps the R85 direct
+child precedence and adds two source-level recovery rules via
+``r86_quantity_recovery``:
 
-R73/R81 already normalizes a SKU line by writing canonical top-level
-``quantityToStock`` and ``quantityAccepted`` values.  The old R75 adapter then
-fed that normalized line back into a recursive quantity scanner.  A nested
-product/SKU DTO carrying the same field name with a parent/aggregate value could
-therefore conflict with the canonical child value and invalidate the whole
-line.  Generic nested quantity-like fields must not override a normalized SKU
-line either.
+* mathematically recover one zero child from an exact positive parent residual;
+* merge complementary Seller OpenAPI and manager-cabinet quantities SKU-by-SKU
+  for the same accepted invoice instead of discarding one equal-size wrapper.
 
-This module makes the semantic boundary explicit: a usable top-level alias is
-authoritative.  Recursive recovery is used only when the normalized line has no
-usable direct alias at all.  The conservative fallback is preserved for older
-embedded DTOs that were never normalized.
+Conflicting positive quantities are marked by R86 and rejected here fail-closed.
+No Market Plus quantity is used by this boundary.
 """
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-FORMULA_VERSION = 20
-MAPPING_STRATEGY = "r85_normalized_invoice_line_quantity_precedence"
+FORMULA_VERSION = 21
+MAPPING_STRATEGY = "r86_dual_source_quantity_recovery"
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:
@@ -69,6 +62,15 @@ def _direct_alias_value(
     return None, False, hits
 
 
+def _semantic_name(aliases: tuple[str, ...]) -> str:
+    lowered = {str(value).casefold() for value in aliases}
+    if "quantitytostock" in lowered or "tostock" in lowered:
+        return "quantityToStock"
+    if "quantityaccepted" in lowered or "acceptedquantity" in lowered:
+        return "quantityAccepted"
+    return ""
+
+
 def quantity_from_normalized_line(
     source: Mapping[str, Any],
     aliases: tuple[str, ...],
@@ -77,10 +79,25 @@ def quantity_from_normalized_line(
 ) -> tuple[int | None, bool, int]:
     """Prefer canonical direct SKU quantities; recurse only for legacy shapes."""
 
+    semantic = _semantic_name(aliases)
+    conflicts = source.get("_r86_quantity_conflicts")
+    if semantic and isinstance(conflicts, (list, tuple, set)) and semantic in {
+        str(value) for value in conflicts
+    }:
+        return None, True, 0
+
     value, conflict, hits = _direct_alias_value(source, aliases)
     if value is not None or conflict:
         return value, conflict, hits
     return fallback(source, aliases)
+
+
+# Imported last on purpose: loss_history.__init__ imports R79/R73 before this
+# module, so installation patches only already-loaded reconciliation helpers and
+# cannot create a recursive import path.
+from . import r86_quantity_recovery as _r86_quantity_recovery  # noqa: E402
+
+_r86_quantity_recovery.install()
 
 
 __all__ = [
