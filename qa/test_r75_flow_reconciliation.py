@@ -171,17 +171,20 @@ def reconcile(
 
 
 class R75FlowReconciliationTests(unittest.TestCase):
-    def test_acceptance_shortage_uses_declared_shipment_not_accepted_only(self) -> None:
+    def test_reception_shortage_is_not_counted_as_warehouse_loss(self) -> None:
         result = reconcile(
             products=[product(active=8)],
             invoices=[invoice(to_stock=10, accepted=8)],
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.rows[0]["missing"], 2)
-        self.assertEqual(result.rows[0]["shipped_to_stock"], 10)
-        self.assertEqual(result.rows[0]["invoice_accepted"], 8)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_flow_shipped_units"], 8)
+        self.assertEqual(result.status["history_flow_custody_basis"], "quantityAccepted")
+        self.assertTrue(
+            result.status["history_flow_declared_reception_shortfall_excluded"]
+        )
 
-    def test_unrelated_later_replenishment_cannot_erase_old_loss(self) -> None:
+    def test_later_replenishment_balances_only_units_that_entered_custody(self) -> None:
         result = reconcile(
             products=[product(active=13)],
             invoices=[
@@ -189,8 +192,8 @@ class R75FlowReconciliationTests(unittest.TestCase):
                 invoice(to_stock=5, accepted=5, invoice_id=2),
             ],
         )
-        self.assertEqual(result.rows[0]["missing"], 2)
-        self.assertEqual(result.rows[0]["shipped_to_stock"], 15)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_flow_shipped_units"], 13)
 
     def test_sales_are_neutral_movement_not_loss(self) -> None:
         result = reconcile(
@@ -274,23 +277,32 @@ class R75FlowReconciliationTests(unittest.TestCase):
         self.assertEqual(result.status["history_flow_finance_reverse_units"], 0)
         self.assertEqual(result.status["history_flow_finance_fbs_excluded_rows"], 1)
 
-    def test_overaccepted_invoice_uses_physical_accepted_floor(self) -> None:
+    def test_accepted_quantity_is_the_custody_baseline_even_when_declared_is_lower(self) -> None:
         result = reconcile(
             products=[product(active=12)],
             invoices=[invoice(to_stock=10, accepted=12)],
         )
         self.assertEqual(result.rows, [])
         self.assertEqual(result.status["history_flow_shipped_units"], 12)
-        self.assertEqual(result.status["history_flow_invoice_overaccepted_units"], 2)
+        self.assertEqual(result.status["history_flow_invoice_overaccepted_units"], 0)
 
-    def test_missing_declared_quantity_is_partial_not_false_authoritative_zero(self) -> None:
+    def test_missing_declared_quantity_is_authoritative_when_accepted_is_present(self) -> None:
         result = reconcile(
             products=[product(active=8)],
             invoices=[invoice(to_stock=None, accepted=8)],
         )
-        self.assertTrue(result.status["history_partial_verified"])
+        self.assertFalse(result.status["history_partial_verified"])
+        self.assertTrue(result.status["history_zero_authoritative"])
+        self.assertEqual(result.status["history_error"], "")
+
+    def test_missing_accepted_quantity_fails_closed(self) -> None:
+        result = reconcile(
+            products=[product(active=8)],
+            invoices=[invoice(to_stock=10, accepted=None)],
+        )
+        self.assertFalse(result.status["history_authoritative"])
         self.assertFalse(result.status["history_zero_authoritative"])
-        self.assertEqual(result.status["history_error"], "flow_partial_quantity_baseline")
+        self.assertGreater(result.status["history_flow_invoice_invalid_lines"], 0)
 
     def test_finance_product_id_and_sku_title_maps_to_current_sku(self) -> None:
         row = finance_reverse(cancelled=1)
@@ -343,10 +355,15 @@ class R75FlowReconciliationTests(unittest.TestCase):
             products=[product(active=8)],
             invoices=[invoice(to_stock=10, accepted=8)],
         )
-        self.assertEqual(result.status["history_formula_version"], 16)
+        self.assertEqual(result.status["history_formula_version"], 24)
         self.assertEqual(
             result.status["history_mapping_strategy"],
-            "r75_fbo_movement_conservation",
+            "r89_accepted_fbo_custody_baseline",
+        )
+        self.assertEqual(
+            result.status["history_flow_formula"],
+            "quantityAccepted-fboSold-currentFboStock-sellerReturns-"
+            "currentBuyerReverse-compensated",
         )
         self.assertEqual(result.status["history_resort_matching"], "disabled_not_sku_attributable")
 
