@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """R79 hybrid FBO invoice source recovery.
 
-Seller OpenAPI remains the primary source.  Some live shops return invoice
+Seller OpenAPI remains the primary source. Some live shops return invoice
 headers but no usable SKU detail rows from the Seller invoice-products route.
 When that exact failure happens and a manager session is already connected,
 R79 reads only the immutable FBO supply headers/details from the authenticated
@@ -20,8 +20,11 @@ MAPPING_STRATEGY = "r79_hybrid_fbo_invoice_source"
 
 
 def _usable(snapshot: Any) -> bool:
+    """Trust an invoice source only when its pagination/detail scan is complete."""
+
     return bool(
         snapshot is not None
+        and bool(getattr(snapshot, "complete", False))
         and int(getattr(snapshot, "accepted_records", 0) or 0) > 0
         and int(getattr(snapshot, "accepted_lines", 0) or 0) > 0
     )
@@ -65,9 +68,13 @@ async def _invoice_snapshot(
         "history_r79_seller_invoice_lines": int(
             getattr(seller_snapshot, "accepted_lines", 0) or 0
         ),
+        "history_r79_seller_invoice_complete": bool(
+            getattr(seller_snapshot, "complete", False)
+        ),
         "history_r79_cabinet_attempted": False,
         "history_r79_cabinet_invoice_records": 0,
         "history_r79_cabinet_invoice_lines": 0,
+        "history_r79_cabinet_invoice_complete": False,
         "history_r79_cabinet_error": "",
     }
     if _usable(seller_snapshot):
@@ -115,6 +122,9 @@ async def _invoice_snapshot(
     )
     diagnostics["history_r79_cabinet_invoice_lines"] = int(
         getattr(cabinet_snapshot, "accepted_lines", 0) or 0
+    )
+    diagnostics["history_r79_cabinet_invoice_complete"] = bool(
+        getattr(cabinet_snapshot, "complete", False)
     )
     if _usable(cabinet_snapshot):
         return (
@@ -248,7 +258,7 @@ async def merge_flow_report(
     scan_status.update(result.status)
 
     # Keep the full per-SKU ledger in diagnostics even when some unrelated
-    # outbound rows fail identity mapping.  Only the client-facing merge remains
+    # outbound rows fail identity mapping. Only the client-facing merge remains
     # fail-closed. This prevents another misleading empty admin workbook.
     can_merge = bool(
         result.status.get("history_authoritative")
