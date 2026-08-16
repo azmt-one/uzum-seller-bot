@@ -75,19 +75,21 @@ def _reconcile(
 
 
 class R75MarketPlusMovementPatternTests(unittest.TestCase):
-    def test_intake_shortage_survives_later_fully_balanced_accepted_stock(self) -> None:
-        # Control pattern seen in the 41000 parity workbook: using only
-        # quantityAccepted makes 34 sold + 16 stock look perfectly balanced at
-        # 50, while the declared FBO shipment was 60. The unresolved shortage
-        # must therefore remain 10.
+    def test_reception_shortage_is_not_warehouse_custody_loss(self) -> None:
+        # R88 live evidence for shop 41000 proved that quantityToStock can be
+        # materially larger than quantityAccepted. Units that never entered
+        # Uzum custody cannot later be classified as a warehouse disappearance.
         result = _reconcile(
             product=_product(sold=34, active=16),
             invoice=_invoice(to_stock=60, accepted=50),
         )
         self.assertTrue(result.status["history_authoritative"])
-        self.assertEqual(result.rows[0]["missing"], 10)
-        self.assertEqual(result.rows[0]["invoice_accepted"], 50)
-        self.assertEqual(result.rows[0]["shipped_to_stock"], 60)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(result.status["history_flow_shipped_units"], 50)
+        self.assertEqual(result.status["history_flow_custody_basis"], "quantityAccepted")
+        self.assertTrue(
+            result.status["history_flow_declared_reception_shortfall_excluded"]
+        )
 
     def test_current_cancellation_transit_reduces_false_residual_gap(self) -> None:
         # Second control pattern from 41000: without current cancellations the
