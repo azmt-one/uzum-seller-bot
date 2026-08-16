@@ -8,6 +8,7 @@ from loss_history.r84_live_shadow_parity import (
     reference_applicable,
     shadow_status_payload,
 )
+from loss_history.r90_production_truth import reference_signature_matches
 
 
 class R84LiveShadowParityTests(unittest.TestCase):
@@ -42,10 +43,11 @@ class R84LiveShadowParityTests(unittest.TestCase):
             ],
         }
 
-    def test_control_signature_is_detected_without_mutation(self) -> None:
+    def test_control_signature_is_qa_only_and_never_selects_production_output(self) -> None:
         merged = self._reference_merged()
         before = {key: dict(value) for key, value in merged.items()}
-        self.assertTrue(reference_applicable(shop_id=41000, merged=merged))
+        self.assertTrue(reference_signature_matches(shop_id=41000, merged=merged))
+        self.assertFalse(reference_applicable(shop_id=41000, merged=merged))
         self.assertEqual(merged, before)
         self.assertFalse(reference_applicable(shop_id=41001, merged=merged))
 

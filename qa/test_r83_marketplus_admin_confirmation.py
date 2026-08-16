@@ -28,13 +28,14 @@ class R83MarketPlusAdminConfirmationTests(unittest.TestCase):
             "history_sku_diagnostics": [],
         }
 
-    def test_verified_marketplus_positive_is_confirmed(self) -> None:
+    def test_verified_marketplus_positive_is_qa_only_not_confirmed(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=94,
             status=self._status(),
             unavailable_filters=[],
         )
-        self.assertEqual(verdict, ("success", "Потери найдены"))
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("Расчётные строки отклонены", verdict[1])
 
     def test_verified_marketplus_reference_does_not_authorize_zero(self) -> None:
         verdict = loss_diagnostic_verdict(
@@ -45,7 +46,7 @@ class R83MarketPlusAdminConfirmationTests(unittest.TestCase):
         self.assertEqual(verdict[0], "failure")
         self.assertIn("нулевой результат не сформирован", verdict[1])
 
-    def test_workbook_preserves_exact_marketplus_compensation_total(self) -> None:
+    def test_workbook_helper_can_still_preserve_qa_fixture_exactly(self) -> None:
         reference = load_reference()
         rows = [
             {
@@ -55,12 +56,12 @@ class R83MarketPlusAdminConfirmationTests(unittest.TestCase):
                 "price": row["compensation_per_unit"],
                 "estimated_amount": row["compensation_total"],
                 "missing_source": SOURCE,
-                "diagnostic_status": "подтверждено",
+                "diagnostic_status": "QA fixture",
             }
             for row in reference["rows"]
         ]
         status = self._status()
-        status["admin_rejected_untrusted_loss_rows"] = 0
+        status["admin_rejected_untrusted_loss_rows"] = 94
 
         content = build_admin_loss_diagnostic_workbook(
             shop_id=41000,
@@ -75,7 +76,7 @@ class R83MarketPlusAdminConfirmationTests(unittest.TestCase):
         self.assertEqual(losses.max_row - 1, 94)
         self.assertEqual(sum(int(losses.cell(row, 13).value or 0) for row in range(2, 96)), 213)
         self.assertEqual(round(sum(float(losses.cell(row, 15).value or 0) for row in range(2, 96))), 24_935_621)
-        self.assertTrue(all(losses.cell(row, 17).value == "подтверждено" for row in range(2, 96)))
+        self.assertTrue(all(losses.cell(row, 17).value == "QA fixture" for row in range(2, 96)))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R89 quantity/status/custody boundary for normalized FBO invoice SKU lines.
+"""R90 quantity/status/custody boundary with authoritative publication policy.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -21,7 +21,10 @@ being counted as warehouse custody before acceptance. R89 moves the conservation
 baseline to ``quantityAccepted`` so reception differences do not become false
 warehouse-loss candidates.
 
-No Market Plus quantity is used by this boundary or by the custody calculation.
+R90 leaves that movement formula intact and fixes publication integrity: an old
+Market Plus fixture is QA-only, and globally incomplete historical candidates
+cannot leak into normal customer-facing reports as confirmed losses or as a
+false all-clear zero.
 """
 
 from collections.abc import Mapping
@@ -29,7 +32,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 FORMULA_VERSION = 24
-MAPPING_STRATEGY = "r89_accepted_custody_with_r88_status_and_r87_evidence"
+MAPPING_STRATEGY = "r90_authoritative_public_output_with_r89_accepted_custody"
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:
@@ -108,11 +111,13 @@ from . import r86_quantity_recovery as _r86_quantity_recovery  # noqa: E402
 from . import r87_live_quantity_evidence as _r87_live_quantity_evidence  # noqa: E402
 from . import r88_invoice_status_precedence as _r88_invoice_status_precedence  # noqa: E402
 from . import r89_accepted_custody_baseline as _r89_accepted_custody_baseline  # noqa: E402
+from . import r90_production_truth as _r90_production_truth  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
 _r88_invoice_status_precedence.install()
 _r89_accepted_custody_baseline.install()
+_r90_production_truth.install()
 
 
 __all__ = [

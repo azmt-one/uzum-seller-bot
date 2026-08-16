@@ -78,7 +78,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertNotIn("переприёмкой", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
-    def test_partial_r75_positive_is_visible_as_warning(self) -> None:
+    def test_partial_r75_positive_is_rejected_as_unconfirmed(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=3,
             status=r75_status(
@@ -90,9 +90,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             unavailable_filters=[],
         )
 
-        self.assertEqual(verdict[0], "warning")
-        self.assertIn("Потери найдены", verdict[1])
-        self.assertIn("частично", verdict[1])
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("Расчётные строки отклонены", verdict[1])
 
     def test_partial_r75_zero_is_never_all_clear(self) -> None:
         verdict = loss_diagnostic_verdict(

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import loss_history
 from loss_history import r71_invoice_products_source as r71_model
 from loss_history import r79_hybrid_invoice_source as r79
+from loss_history import r90_production_truth as r90
 
 
 def _snapshot(
@@ -254,14 +255,15 @@ class R80HybridInvoiceSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("_r79_hybrid_invoice_source.merge_flow_report", source)
         self.assertIn("cabinet_client", source)
 
-    def test_auxiliary_movements_stay_on_seller_api(self) -> None:
-        source = inspect.getsource(r79.merge_flow_report)
+    def test_auxiliary_movements_stay_on_seller_api_under_r90_guard(self) -> None:
+        source = inspect.getsource(r90._ORIGINAL_MERGE_FLOW)
         self.assertIn("load_auxiliary_snapshot", source)
         self.assertIn("seller_client", source)
         self.assertIn("seller_plus_manager_cabinet_invoice_union", inspect.getsource(r79))
+        self.assertIs(r79.merge_flow_report, r90.merge_flow_report)
 
     def test_both_sources_without_lines_fail_closed(self) -> None:
-        source = inspect.getsource(r79.merge_flow_report)
+        source = inspect.getsource(r90._ORIGINAL_MERGE_FLOW)
         self.assertIn('history_error="r80_invoice_lines_unavailable"', source)
         self.assertIn("history_zero_authoritative=False", source)
 
