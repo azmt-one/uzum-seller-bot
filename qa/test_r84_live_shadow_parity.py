@@ -91,7 +91,7 @@ class R84LiveShadowParityTests(unittest.TestCase):
             for row in parity["history_live_shadow_parity_rows"]
             if row["kind"] == "missing_from_live"
         ]
-        self.assertEqual(missing_rows[0]["sku_id"], int(removed["sku_id"]))
+        self.assertEqual(missing_rows[0]["sku_id"], str(removed["sku_id"]))
 
     def test_stale_non_fbo_missing_rows_cannot_fake_parity(self) -> None:
         reference = load_reference()
