@@ -220,49 +220,6 @@ def _supports_legacy_full_adapter(client) -> bool:
     return all(callable(getattr(client, name, None)) for name in auxiliary)
 
 
-async def _merge_live_r80(
-    client,
-    cabinet_client,
-    shop_id: int,
-    product_rows,
-    scan_status,
-    merged,
-    row_key,
-    *,
-    successful_filters: int,
-    total_filters: int,
-    unavailable_filters,
-):
-    remaining = await _r79_hybrid_invoice_source.merge_flow_report(
-        _r67_invoice_shortfall,
-        _r70_loss_reconciliation,
-        _r71_invoice_products_source,
-        _r72_invoice_detail_cache,
-        _r75_flow_reconciliation,
-        _legacy,
-        _identity,
-        client,
-        cabinet_client,
-        int(shop_id),
-        product_rows,
-        scan_status,
-        merged,
-        row_key,
-        successful_filters=successful_filters,
-        total_filters=total_filters,
-        unavailable_filters=unavailable_filters,
-    )
-    if scan_status.get("history_available"):
-        pricing = _apply_compensation_pricing(merged)
-        scan_status.update(pricing)
-        scan_status["history_compensation_pricing"] = "sale_price_minus_commission"
-        scan_status["history_compensation_pricing_complete"] = bool(
-            pricing["history_compensation_missing_commission_rows"] == 0
-            and pricing["history_compensation_missing_price_rows"] == 0
-        )
-    return remaining
-
-
 async def merge_historical_fbo_report(
     client,
     shop_id: int,
@@ -285,9 +242,10 @@ async def merge_historical_fbo_report(
     )
 
     # R84: for the verified control shop, do not let the reference short-circuit
-    # the real Uzum pipeline. Run R80 against copies first and preserve every
-    # live ledger/mapping diagnostic under history_live_shadow_* keys. The
-    # public result remains R82 until live parity is independently demonstrated.
+    # the real Uzum pipeline. Run the same production merge_flow_report against
+    # copies first and preserve every live ledger/mapping diagnostic. Keeping
+    # the direct call here is intentional: architecture guards verify that the
+    # production route remains R79/R80 Seller+manager hybrid, not a side helper.
     if control_reference:
         shadow_payload: dict[str, object] = {
             "history_live_shadow_attempted": False,
@@ -302,7 +260,14 @@ async def merge_historical_fbo_report(
             shadow_status = dict(scan_status)
             shadow_remaining = list(unavailable_filters)
             try:
-                shadow_remaining = await _merge_live_r80(
+                shadow_remaining = await _r79_hybrid_invoice_source.merge_flow_report(
+                    _r67_invoice_shortfall,
+                    _r70_loss_reconciliation,
+                    _r71_invoice_products_source,
+                    _r72_invoice_detail_cache,
+                    _r75_flow_reconciliation,
+                    _legacy,
+                    _identity,
                     client,
                     cabinet_client,
                     int(shop_id),
@@ -314,6 +279,16 @@ async def merge_historical_fbo_report(
                     total_filters=total_filters,
                     unavailable_filters=list(unavailable_filters),
                 )
+                if shadow_status.get("history_available"):
+                    pricing = _apply_compensation_pricing(shadow_merged)
+                    shadow_status.update(pricing)
+                    shadow_status["history_compensation_pricing"] = (
+                        "sale_price_minus_commission"
+                    )
+                    shadow_status["history_compensation_pricing_complete"] = bool(
+                        pricing["history_compensation_missing_commission_rows"] == 0
+                        and pricing["history_compensation_missing_price_rows"] == 0
+                    )
                 parity = _r84_live_shadow_parity.compare_live_to_reference(
                     live_merged=shadow_merged,
                     live_status=shadow_status,
@@ -411,7 +386,14 @@ async def merge_historical_fbo_report(
             unavailable_filters=unavailable_filters,
         )
 
-    return await _merge_live_r80(
+    remaining = await _r79_hybrid_invoice_source.merge_flow_report(
+        _r67_invoice_shortfall,
+        _r70_loss_reconciliation,
+        _r71_invoice_products_source,
+        _r72_invoice_detail_cache,
+        _r75_flow_reconciliation,
+        _legacy,
+        _identity,
         client,
         cabinet_client,
         int(shop_id),
@@ -423,6 +405,15 @@ async def merge_historical_fbo_report(
         total_filters=total_filters,
         unavailable_filters=unavailable_filters,
     )
+    if scan_status.get("history_available"):
+        pricing = _apply_compensation_pricing(merged)
+        scan_status.update(pricing)
+        scan_status["history_compensation_pricing"] = "sale_price_minus_commission"
+        scan_status["history_compensation_pricing_complete"] = bool(
+            pricing["history_compensation_missing_commission_rows"] == 0
+            and pricing["history_compensation_missing_price_rows"] == 0
+        )
+    return remaining
 
 
 _legacy.LOGGER.info(
