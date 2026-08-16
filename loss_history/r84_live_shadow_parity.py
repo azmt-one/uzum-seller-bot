@@ -221,6 +221,9 @@ def shadow_status_payload(
         "history_invoice_lines",
         "history_flow_shipped_skus",
         "history_flow_shipped_units",
+        "history_flow_invoice_invalid_lines",
+        "history_flow_invoice_quantity_fallback_lines",
+        "history_flow_invoice_overaccepted_units",
         "history_flow_invoice_unmapped_lines",
         "history_flow_invoice_ambiguous_lines",
         "history_flow_unmapped_outbound",
@@ -272,6 +275,9 @@ def shadow_status_payload(
     for key in (
         "history_flow_shipped_skus",
         "history_flow_shipped_units",
+        "history_flow_invoice_invalid_lines",
+        "history_flow_invoice_quantity_fallback_lines",
+        "history_flow_invoice_overaccepted_units",
         "history_flow_invoice_unmapped_lines",
         "history_flow_invoice_ambiguous_lines",
         "history_flow_unmapped_outbound",
@@ -281,9 +287,9 @@ def shadow_status_payload(
         if key in live_status:
             payload[key] = live_status[key]
 
-    payload["history_mapping_strategy"] = "r84_reference_public_live_shadow_ledger"
+    payload["history_mapping_strategy"] = "r85_reference_public_live_shadow_quantity_semantics"
     payload["history_error"] = (
-        "r84_shadow:"
+        "r85_shadow:"
         f"live_skus={_positive_int(parity.get('history_live_shadow_skus'))};"
         f"live_units={_positive_int(parity.get('history_live_shadow_units'))};"
         f"exact_matches={_positive_int(parity.get('history_live_shadow_exact_qty_matches'))};"
@@ -291,8 +297,17 @@ def shadow_status_payload(
         f"extra={_positive_int(parity.get('history_live_shadow_extra_skus'))};"
         f"qty_mismatch={_positive_int(parity.get('history_live_shadow_qty_mismatches'))};"
         f"seller_lines={_positive_int(live_status.get('history_r80_seller_invoice_lines'))};"
+        f"seller_complete={int(bool(live_status.get('history_r80_seller_invoice_complete')))};"
+        f"seller_flattened={_positive_int(live_status.get('history_r80_seller_identity_flattened'))};"
         f"cabinet_lines={_positive_int(live_status.get('history_r80_cabinet_invoice_lines'))};"
+        f"cabinet_complete={int(bool(live_status.get('history_r80_cabinet_invoice_complete')))};"
+        f"cabinet_flattened={_positive_int(live_status.get('history_r80_cabinet_identity_flattened'))};"
+        f"union_lines={_positive_int(live_status.get('history_r80_union_invoice_lines'))};"
+        f"union_complete={int(bool(live_status.get('history_r80_union_complete')))};"
         f"shipped_skus={_positive_int(live_status.get('history_flow_shipped_skus'))};"
+        f"shipped_units={_positive_int(live_status.get('history_flow_shipped_units'))};"
+        f"invoice_invalid={_positive_int(live_status.get('history_flow_invoice_invalid_lines'))};"
+        f"invoice_fallback={_positive_int(live_status.get('history_flow_invoice_quantity_fallback_lines'))};"
         f"invoice_unmapped={_positive_int(live_status.get('history_flow_invoice_unmapped_lines'))};"
         f"outbound_unmapped={_positive_int(live_status.get('history_flow_unmapped_outbound'))};"
         f"live_error={str(live_status.get('history_error') or 'none')}"
