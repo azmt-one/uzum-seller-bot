@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from loss_history.r70_quantity_precedence import quantity_from_tree
+from loss_history.r85_invoice_line_quantities import quantity_from_normalized_line
 
 
 TO_STOCK = (
@@ -21,6 +22,10 @@ ACCEPTED = (
 )
 
 
+def normalized_quantity(row, aliases):
+    return quantity_from_normalized_line(row, aliases, fallback=quantity_from_tree)
+
+
 class R85InvoiceLineQuantityTests(unittest.TestCase):
     def test_normalized_child_to_stock_wins_over_nested_parent_total(self) -> None:
         row = {
@@ -31,7 +36,7 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
                 "quantityToStock": 40,
             },
         }
-        value, conflict, hits = quantity_from_tree(row, TO_STOCK)
+        value, conflict, hits = normalized_quantity(row, TO_STOCK)
         self.assertEqual(value, 4)
         self.assertFalse(conflict)
         self.assertEqual(hits, 1)
@@ -44,7 +49,7 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
                 "quantityAccepted": 30,
             },
         }
-        value, conflict, hits = quantity_from_tree(row, ACCEPTED)
+        value, conflict, hits = normalized_quantity(row, ACCEPTED)
         self.assertEqual(value, 3)
         self.assertFalse(conflict)
         self.assertEqual(hits, 1)
@@ -55,7 +60,7 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
             "quantityToStock": 0,
             "sku": {"quantityToStock": 99, "quantity": 77},
         }
-        value, conflict, hits = quantity_from_tree(row, TO_STOCK)
+        value, conflict, hits = normalized_quantity(row, TO_STOCK)
         self.assertEqual(value, 0)
         self.assertFalse(conflict)
         self.assertEqual(hits, 1)
@@ -66,7 +71,7 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
             "quantity": 7,
             "sku": {"quantity": 70},
         }
-        value, conflict, hits = quantity_from_tree(row, TO_STOCK)
+        value, conflict, hits = normalized_quantity(row, TO_STOCK)
         self.assertEqual(value, 7)
         self.assertFalse(conflict)
         self.assertEqual(hits, 1)
@@ -76,7 +81,7 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
             "skuId": 1,
             "legacy": {"quantityToStock": 8},
         }
-        value, conflict, hits = quantity_from_tree(row, TO_STOCK)
+        value, conflict, hits = normalized_quantity(row, TO_STOCK)
         self.assertEqual(value, 8)
         self.assertFalse(conflict)
         self.assertEqual(hits, 1)
@@ -86,6 +91,16 @@ class R85InvoiceLineQuantityTests(unittest.TestCase):
             "skuId": 1,
             "left": {"quantityToStock": 8},
             "right": {"quantityToStock": 9},
+        }
+        value, conflict, hits = normalized_quantity(row, TO_STOCK)
+        self.assertIsNone(value)
+        self.assertTrue(conflict)
+        self.assertEqual(hits, 2)
+
+    def test_global_r70_still_fails_closed_on_direct_nested_conflict(self) -> None:
+        row = {
+            "quantityToStock": 4,
+            "product": {"quantityToStock": 40},
         }
         value, conflict, hits = quantity_from_tree(row, TO_STOCK)
         self.assertIsNone(value)
