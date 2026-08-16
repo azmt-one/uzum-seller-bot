@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "shop_id": 41000,
+  "shop_title": "ZAKAZ.UZ",
+  "source": "Market Plus",
+  "snapshot_at": "2026-08-12T19:14:38+05:00",
+  "expected_skus": 94,
+  "expected_units": 213,
+  "expected_compensation_total": 24935621,
+  "rows": [
+    {"barcode":"1000029528805","product_title":"Детские качели, шезлонг для новорожденных","sku_id":2952880,"missing":1,"compensation_per_unit":118080.0,"compensation_total":118080.0},
+    {"barcode":"1000029528812","product_title":"Детские качели, шезлонг для новорожденных","sku_id":2952881,"missing":1,"compensation_per_unit":533000.0,"compensation_total":533000.0},
+    {"barcode":"1000029986704","product_title":"Игровая приставка Game Stick Lite, 64 ГБ","sku_id":2998670,"missing":6,"compensation_per_unit":471750.0,"compensation_total":2830500.0},
+    {"barcode":"1000030389327","product_title":"Детские качели, шезлонг для новорожденных","sku_id":3038932,"missing":1,"compensation_per_unit":533000.0,"compensation_total":533000.0},
+    {"barcode":"1000031311532","product_title":"Электронные кухонные весы мини, до 10 кг, батарейки в комплекте","sku_id":3131153,"missing":3,"compensation_per_unit":36000.0,"compensation_total":108000.0},
+    {"barcode":"1000032064369","product_title":"Надувной бассейн, размеры 950 л - 3853 л","sku_id":3206436,"missing":1,"compensation_per_unit":160650.0,"compensation_total":160650.0},
+    {"barcode":"1000032341538","product_title":"Беспроводные наушники Pro 2, M10, Air31, M90 Pro, Angel's wings","sku_id":3234153,"missing":3,"compensation_per_unit":400000.0,"compensation_total":1200000.0},
+    {"barcode":"1000032341569","product_title":"Беспроводные наушники Pro 2, M10, Air31, M90 Pro, Angel's wings","sku_id":3234156,"missing":6,"compensation_per_unit":79200.0,"compensation_total":475200.0},
+    {"barcode":"1000032544755","product_title":"Прокладки-вкладыши для подмышек, 20 шт, защита от пота и пятен на одежде","sku_id":3254475,"missing":1,"compensation_per_unit":53300.0,"compensation_total":53300.0},
+    {"barcode":"1000032544762","product_title":"Прокладки-вкладыши для подмышек, 20 шт, защита от пота и пятен на одежде","sku_id":3254476,"missing":5,"compensation_per_unit":8843.0,"compensation_total":44214.0},
+    {"barcode":"1000032544779","product_title":"Прокладки-вкладыши для подмышек, 20 шт, защита от пота и пятен на одежде","sku_id":3254477,"missing":1,"compensation_per_unit":13628.0,"compensation_total":13628.0},
+    {"barcode":"1000033116982","product_title":"Набор ключей головок-бит, с трещоткой, инструментов, для авто и дома, 46 предметов","sku_id":3311698,"missing":1,"compensation_per_unit":170000.0,"compensation_total":170000.0},
+    {"barcode":"1000033117347","product_title":"Набор головок с трещоткой, 12 предметов","sku_id":3311734,"missing":1,"compensation_per_unit":37500.0,"compensation_total":37500.0},
+    {"barcode":"1000033422113","product_title":"Надувной бассейн, размеры 950 л - 3853 л","sku_id":3342211,"missing":2,"compensation_per_unit":296650.0,"compensation_total":593300.0},
+    {"barcode":"1000033579763","product_title":"Автоматическая закаточная машинка, 7-кратная и автоматическая","sku_id":3357976,"missing":1,"compensation_per_unit":225000.0,"compensation_total":225000.0},
+    {"barcode":"1000033863244","product_title":"Надувной бассейн 940-5377 л, для детей и взрослых","sku_id":3386324,"missing":3,"compensation_per_unit":849150.0,"compensation_total":2547450.0},
+    {"barcode":"1000033865873","product_title":"Визитница, металлический картхолдер для кредитных карт, подарок к 14 января","sku_id":3386587,"missing":3,"compensation_per_unit":15890.0,"compensation_total":47670.0},
+    {"barcode":"1000033865880","product_title":"Визитница, металлический картхолдер для кредитных карт, подарок к 14 января","sku_id":3386588,"missing":1,"compensation_per_unit":16717.0,"compensation_total":16717.0}
+  ]
+}
