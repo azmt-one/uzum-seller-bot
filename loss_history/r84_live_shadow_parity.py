@@ -3,11 +3,11 @@ from __future__ import annotations
 """Shadow validation of live FBO reconciliation against the verified control.
 
 R82 keeps the seller-provided Market Plus snapshot as the public safety net for
-shop 41000.  R84 runs the real Uzum movement pipeline on a separate copy and
-compares its SKU quantities with that reference.  The reference therefore
-stops hiding the live failure: every diagnostic run records exactly where the
-live ledger differs, while the client-facing result remains deterministic until
-live reconciliation proves exact parity.
+shop 41000. R84 runs the real Uzum movement pipeline on a separate copy and
+compares its SKU quantities with that reference. The reference therefore stops
+hiding the live failure: every diagnostic run records exactly where the live
+ledger differs, while the client-facing result remains deterministic until live
+reconciliation proves exact parity.
 """
 
 from collections.abc import Mapping
@@ -31,6 +31,13 @@ def _positive_int(value: Any) -> int:
         return max(0, int(value or 0))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _sort_identifier(value: str) -> tuple[int, int | str]:
+    try:
+        return (0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return (1, str(value))
 
 
 def _index_current(
@@ -101,7 +108,7 @@ def _live_quantities(
     if quantities:
         return quantities
 
-    # A source failure can leave no ledger diagnostics.  Only movement-derived
+    # A source failure can leave no ledger diagnostics. Only movement-derived
     # rows are an acceptable fallback; stale aggregate quantityMissing rows are
     # deliberately ignored so parity cannot pass accidentally.
     for raw in live_merged.values():
@@ -129,15 +136,15 @@ def compare_live_to_reference(
     actual = _live_quantities(live_merged, live_status)
     expected_keys = set(expected)
     actual_keys = set(actual)
-    missing_keys = sorted(expected_keys - actual_keys, key=int)
-    extra_keys = sorted(actual_keys - expected_keys, key=int)
+    missing_keys = sorted(expected_keys - actual_keys, key=_sort_identifier)
+    extra_keys = sorted(actual_keys - expected_keys, key=_sort_identifier)
     mismatch_keys = sorted(
         (
             sku
             for sku in expected_keys & actual_keys
             if int(expected[sku]) != int(actual[sku])
         ),
-        key=int,
+        key=_sort_identifier,
     )
     exact_matches = sum(
         1
@@ -149,7 +156,7 @@ def compare_live_to_reference(
         parity_rows.append(
             {
                 "kind": "missing_from_live",
-                "sku_id": int(sku),
+                "sku_id": sku,
                 "reference_missing": int(expected[sku]),
                 "live_missing": 0,
                 "delta": -int(expected[sku]),
@@ -159,7 +166,7 @@ def compare_live_to_reference(
         parity_rows.append(
             {
                 "kind": "quantity_mismatch",
-                "sku_id": int(sku),
+                "sku_id": sku,
                 "reference_missing": int(expected[sku]),
                 "live_missing": int(actual[sku]),
                 "delta": int(actual[sku]) - int(expected[sku]),
@@ -169,7 +176,7 @@ def compare_live_to_reference(
         parity_rows.append(
             {
                 "kind": "extra_in_live",
-                "sku_id": int(sku),
+                "sku_id": sku,
                 "reference_missing": 0,
                 "live_missing": int(actual[sku]),
                 "delta": int(actual[sku]),
@@ -178,11 +185,7 @@ def compare_live_to_reference(
 
     expected_units = sum(expected.values())
     actual_units = sum(actual.values())
-    exact = bool(
-        actual == expected
-        and len(expected) == 94
-        and expected_units == 213
-    )
+    exact = bool(actual == expected and len(expected) == 94 and expected_units == 213)
     return {
         "history_live_shadow_source": SOURCE,
         "history_live_shadow_expected_skus": len(expected),
@@ -251,9 +254,11 @@ def shadow_status_payload(
             suffix = key.removeprefix("history_")
             payload[f"history_live_shadow_{suffix}"] = live_status[key]
     diagnostics = live_status.get("history_sku_diagnostics")
-    payload["history_live_shadow_sku_diagnostics"] = [
-        dict(row) for row in diagnostics if isinstance(row, Mapping)
-    ] if isinstance(diagnostics, list) else []
+    payload["history_live_shadow_sku_diagnostics"] = (
+        [dict(row) for row in diagnostics if isinstance(row, Mapping)]
+        if isinstance(diagnostics, list)
+        else []
+    )
     return payload
 
 
