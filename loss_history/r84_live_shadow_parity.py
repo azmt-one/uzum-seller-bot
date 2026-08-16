@@ -205,7 +205,7 @@ def shadow_status_payload(
     live_status: Mapping[str, Any],
     parity: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Prefix live status so applying R82 cannot overwrite the evidence."""
+    """Preserve live evidence after R82 replaces the public loss rows."""
 
     keys = (
         "history_attempted",
@@ -253,11 +253,49 @@ def shadow_status_payload(
         if key in live_status:
             suffix = key.removeprefix("history_")
             payload[f"history_live_shadow_{suffix}"] = live_status[key]
+
     diagnostics = live_status.get("history_sku_diagnostics")
-    payload["history_live_shadow_sku_diagnostics"] = (
+    live_diagnostics = (
         [dict(row) for row in diagnostics if isinstance(row, Mapping)]
         if isinstance(diagnostics, list)
         else []
+    )
+    payload["history_live_shadow_sku_diagnostics"] = live_diagnostics
+
+    # The existing admin workbook already renders history_sku_diagnostics as
+    # the FBO ledger. Expose the shadow ledger there too, while the public loss
+    # list itself remains the exact R82 reference. This makes the very next XLSX
+    # show real shipped/sold/stock/return columns instead of another fake-zero
+    # reference ledger.
+    payload["history_sku_diagnostics"] = live_diagnostics
+    payload["history_diagnostic_rows"] = len(live_diagnostics)
+    for key in (
+        "history_flow_shipped_skus",
+        "history_flow_shipped_units",
+        "history_flow_invoice_unmapped_lines",
+        "history_flow_invoice_ambiguous_lines",
+        "history_flow_unmapped_outbound",
+        "history_flow_ambiguous_outbound",
+        "history_flow_incomplete_skus",
+    ):
+        if key in live_status:
+            payload[key] = live_status[key]
+
+    payload["history_mapping_strategy"] = "r84_reference_public_live_shadow_ledger"
+    payload["history_error"] = (
+        "r84_shadow:"
+        f"live_skus={_positive_int(parity.get('history_live_shadow_skus'))};"
+        f"live_units={_positive_int(parity.get('history_live_shadow_units'))};"
+        f"exact_matches={_positive_int(parity.get('history_live_shadow_exact_qty_matches'))};"
+        f"missing={_positive_int(parity.get('history_live_shadow_missing_reference_skus'))};"
+        f"extra={_positive_int(parity.get('history_live_shadow_extra_skus'))};"
+        f"qty_mismatch={_positive_int(parity.get('history_live_shadow_qty_mismatches'))};"
+        f"seller_lines={_positive_int(live_status.get('history_r80_seller_invoice_lines'))};"
+        f"cabinet_lines={_positive_int(live_status.get('history_r80_cabinet_invoice_lines'))};"
+        f"shipped_skus={_positive_int(live_status.get('history_flow_shipped_skus'))};"
+        f"invoice_unmapped={_positive_int(live_status.get('history_flow_invoice_unmapped_lines'))};"
+        f"outbound_unmapped={_positive_int(live_status.get('history_flow_unmapped_outbound'))};"
+        f"live_error={str(live_status.get('history_error') or 'none')}"
     )
     return payload
 
