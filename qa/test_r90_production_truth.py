@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+import admin_loss_diagnostics as admin_diagnostics
 from loss_history import r90_production_truth as r90
 from loss_history.r82_marketplus_parity import load_reference
 
@@ -52,6 +53,41 @@ class R90ProductionTruthTests(unittest.TestCase):
         self.assertEqual(candidates[0]["missing"], 2)
         self.assertEqual(merged["sku:77"]["missing"], 0)
         self.assertEqual(merged["sku:77"]["missing_source"], "seller_openapi")
+
+    def test_admin_never_confirms_reference_or_partial_historical_rows(self) -> None:
+        r90._install_admin_truth_guard()
+        base = {
+            "history_model_supported": True,
+            "history_sources_loaded": True,
+            "history_formula_version": 24,
+            "history_available": True,
+        }
+        self.assertFalse(
+            admin_diagnostics._trusted_positive_missing_source(
+                "market_plus_verified_baseline",
+                {**base, "history_authoritative": True, "history_reference_applied": True},
+            )
+        )
+        self.assertFalse(
+            admin_diagnostics._trusted_positive_missing_source(
+                "historical_fbo_reconciliation",
+                {
+                    **base,
+                    "history_authoritative": False,
+                    "history_partial_verified": True,
+                },
+            )
+        )
+        self.assertTrue(
+            admin_diagnostics._trusted_positive_missing_source(
+                "historical_fbo_reconciliation",
+                {
+                    **base,
+                    "history_authoritative": True,
+                    "history_partial_verified": False,
+                },
+            )
+        )
 
 
 class R90MergeFlowTests(unittest.IsolatedAsyncioTestCase):
