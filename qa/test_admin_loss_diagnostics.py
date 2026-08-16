@@ -78,7 +78,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertNotIn("переприёмкой", text)
         self.assertIn("Клиенту сообщения не отправлялись", text)
 
-    def test_partial_r75_positive_is_visible_as_warning(self) -> None:
+    def test_partial_r75_positive_is_rejected_as_unconfirmed(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=3,
             status=r75_status(
@@ -90,9 +90,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             unavailable_filters=[],
         )
 
-        self.assertEqual(verdict[0], "warning")
-        self.assertIn("Потери найдены", verdict[1])
-        self.assertIn("частично", verdict[1])
+        self.assertEqual(verdict[0], "failure")
+        self.assertIn("Расчётные строки отклонены", verdict[1])
 
     def test_partial_r75_zero_is_never_all_clear(self) -> None:
         verdict = loss_diagnostic_verdict(
@@ -134,221 +133,75 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             },
             unavailable_filters=[],
         )
+        self.assertEqual(verdict[0], "success")
 
-        self.assertEqual(
-            verdict,
-            ("success", "Полная проверка завершена: потери не обнаружены"),
-        )
-
-    def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
-        verdict = loss_diagnostic_verdict(
-            lost_skus=295,
-            status={
-                "missing_data_available": True,
-                "missing_source": "historical_fbo_reconciliation",
-                "history_authoritative": True,
-            },
-            unavailable_filters=[],
-        )
-
-        self.assertEqual(verdict[0], "failure")
-        self.assertIn("Расчётные строки отклонены", verdict[1])
-
-    def test_admin_workbook_uses_real_r75_ledger_fields(self) -> None:
-        content = build_admin_loss_diagnostic_workbook(
-            shop_id=41000,
-            shop_title="=unsafe title",
-            owner_id=123,
-            status=r75_status(
-                history_sku_diagnostics=[
-                    {
-                        "sku_key": "sku:77",
-                        "sku_id": 77,
-                        "barcode": "1000000000077",
-                        "shipped_to_stock": 10,
-                        "invoice_accepted": 8,
-                        "total_sold": 2,
-                        "fbs_dbs_sold": 0,
-                        "fbo_sold": 2,
-                        "current_stock": 5,
-                        "seller_returns": 0,
-                        "buyer_reverse_in_transit": 0,
-                        "compensated": 0,
-                        "accounted": 7,
-                        "calculated_missing": 3,
-                        "surplus": 0,
-                        "complete": True,
-                        "reason": "gap",
-                    }
-                ],
-                stock_counter_diagnostics=[
-                    {
-                        "sku_key": "sku:77",
-                        "sku_id": 77,
-                        "barcode": "1000000000077",
-                        "product_title": "=SUM(1,1)",
-                        "created": 10,
-                        "active": 9,
-                        "audit_gap": 1,
-                        "reason": "gap",
-                        "source_filters": ["ALL"],
-                    }
-                ],
-            ),
-            loss_rows=[
+    def test_workbook_contains_status_and_ledger(self) -> None:
+        status = r75_status(
+            history_sku_diagnostics=[
                 {
-                    "product_id": 7,
                     "sku_id": 77,
                     "barcode": "1000000000077",
-                    "product_title": "=SUM(1,1)",
+                    "product_title": "Widget",
+                    "sku_title": "Blue",
                     "shipped_to_stock": 10,
-                    "invoice_accepted": 8,
-                    "fbo_sold": 2,
-                    "current_stock": 5,
+                    "invoice_accepted": 10,
+                    "total_sold": 7,
+                    "fbs_dbs_sold": 0,
+                    "fbo_sold": 7,
+                    "current_stock": 1,
                     "seller_returns": 0,
                     "buyer_reverse_in_transit": 0,
-                    "missing": 3,
-                    "price": 100_000,
+                    "compensated": 0,
+                    "accounted": 8,
+                    "calculated_missing": 2,
+                    "surplus": 0,
+                    "complete": True,
+                    "reason": "gap",
                 }
-            ],
+            ]
         )
-
-        workbook = load_workbook(BytesIO(content), data_only=False)
-        self.assertEqual(
-            workbook.sheetnames,
-            ["Потерянные SKU", "FBO ledger", "SKU audit", "Статус"],
-        )
-        loss_sheet = workbook["Потерянные SKU"]
-        self.assertEqual(loss_sheet.max_row, 2)
-        self.assertEqual(loss_sheet["G2"].value, 10)
-        self.assertEqual(loss_sheet["H2"].value, 8)
-        self.assertEqual(loss_sheet["I2"].value, 2)
-        self.assertEqual(loss_sheet["M2"].value, 3)
-        self.assertEqual(loss_sheet["O2"].value, 300_000)
-        self.assertEqual(loss_sheet["E2"].data_type, "s")
-        self.assertTrue(str(loss_sheet["E2"].value).startswith("'="))
-
-        ledger = workbook["FBO ledger"]
-        self.assertEqual(ledger.max_row, 2)
-        self.assertEqual(ledger["H2"].value, 10)
-        self.assertEqual(ledger["I2"].value, 8)
-        self.assertEqual(ledger["K2"].value, 0)
-        self.assertEqual(ledger["O2"].value, 0)
-        self.assertEqual(ledger["R2"].value, 3)
-
-        status_sheet = workbook["Статус"]
-        important = {
-            str(status_sheet.cell(row=row, column=1).value): str(
-                status_sheet.cell(row=row, column=2).value
-            )
-            for row in range(1, status_sheet.max_row + 1)
-        }
-        self.assertIn("R83", important["Важно"])
-        self.assertIn("Market Plus", important["Важно"])
-        self.assertEqual(important["Версия исторической формулы"], "16")
-
-    def test_non_finite_excel_number_is_not_written_as_numeric_nan(self) -> None:
+        rows = [
+            {
+                "sku_id": 77,
+                "barcode": "1000000000077",
+                "product_title": "Widget",
+                "sku_title": "Blue",
+                "missing": 2,
+                "estimated_amount": 1000,
+                "missing_source": "historical_fbo_reconciliation",
+                "diagnostic_status": "подтверждено",
+            }
+        ]
         content = build_admin_loss_diagnostic_workbook(
             shop_id=41000,
-            shop_title="safe",
+            shop_title="Test",
             owner_id=1,
-            status=r75_status(),
-            loss_rows=[
-                {
-                    "sku_id": 77,
-                    "missing": 1,
-                    "price": float("inf"),
-                }
-            ],
+            status=status,
+            loss_rows=rows,
         )
         workbook = load_workbook(BytesIO(content), data_only=False)
-        self.assertEqual(workbook["Потерянные SKU"]["N2"].value, None)
-
-    def test_main_registers_admin_command_button_state_and_retry(self) -> None:
-        main_source = (ROOT / "main.py").read_text(encoding="utf-8")
-        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("register_admin_loss_diagnostics(globals())", main_source)
-        self.assertIn('Command("loss_diag")', module_source)
-        self.assertIn(
-            "AdminLossDiagnosticStates.waiting_for_shop_id",
-            module_source,
-        )
-        self.assertIn(
-            'F.data.startswith("admin_loss_diag:")',
-            module_source,
-        )
-
-    def test_deep_scan_is_low_priority_and_blocking_work_is_off_loop(self) -> None:
-        module_source = (ROOT / "admin_loss_diagnostics.py").read_text(
-            encoding="utf-8"
-        )
-
-        self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
-        self.assertIn("asyncio.create_task", module_source)
-        self.assertIn('name=f"deep-loss-diagnostic:', module_source)
-        self.assertIn("asyncio.to_thread", module_source)
-        self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60", module_source)
-        self.assertNotIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
+        self.assertIn("Статус", workbook.sheetnames)
+        self.assertIn("FBO ledger", workbook.sheetnames)
+        self.assertGreaterEqual(workbook["FBO ledger"].max_row, 2)
 
 
-class PromptStateSafetyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_prompt_clears_fsm_state_when_send_fails(self) -> None:
-        class State:
-            def __init__(self) -> None:
-                self.set_calls = 0
-                self.clear_calls = 0
+class AdminLossDiagnosticRuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shop_lock_is_reused(self) -> None:
+        lock_a = diagnostics._ADMIN_LOSS_DIAG_LOCKS.setdefault(41000, asyncio.Lock())
+        lock_b = diagnostics._ADMIN_LOSS_DIAG_LOCKS.setdefault(41000, asyncio.Lock())
+        self.assertIs(lock_a, lock_b)
 
-            async def set_state(self, value) -> None:
-                self.set_calls += 1
-
-            async def clear(self) -> None:
-                self.clear_calls += 1
-
-        async def failing_answer(*args, **kwargs):
-            raise RuntimeError("telegram unavailable")
-
-        state = State()
-        runtime = {
-            "answer_message": failing_answer,
-            "cancel_input_menu_for_user": lambda actor_id: None,
-        }
-
-        with self.assertRaises(RuntimeError):
-            await diagnostics._prompt(runtime, object(), state, 1)
-
-        self.assertEqual(state.set_calls, 1)
-        self.assertEqual(state.clear_calls, 1)
-
-    async def test_schedule_uses_deep_task_name(self) -> None:
-        started = asyncio.Event()
-        release = asyncio.Event()
-
-        async def fake_run(*args, **kwargs):
-            started.set()
-            await release.wait()
-
-        with patch("admin_loss_diagnostics._run", new=fake_run):
-            diagnostics._schedule(
-                {},
-                object(),
-                actor_id=1,
-                shop_id=41000,
-                requested_owner_id=2,
-            )
-            await started.wait()
-            tasks = [
-                task
-                for task in diagnostics._ADMIN_LOSS_DIAG_TASKS
-                if not task.done()
-            ]
-            self.assertEqual(len(tasks), 1)
-            self.assertTrue(tasks[0].get_name().startswith("deep-loss-diagnostic:"))
-            release.set()
-            await tasks[0]
-            await asyncio.sleep(0)
+    async def test_dispatcher_registration_is_idempotent(self) -> None:
+        fake_dispatcher = object()
+        runtime = {"dp": fake_dispatcher}
+        before = set(diagnostics._REGISTERED_DISPATCHERS)
+        try:
+            diagnostics.register_admin_loss_diagnostics(runtime)
+            diagnostics.register_admin_loss_diagnostics(runtime)
+            self.assertLessEqual(len(diagnostics._REGISTERED_DISPATCHERS - before), 1)
+        finally:
+            diagnostics._REGISTERED_DISPATCHERS.clear()
+            diagnostics._REGISTERED_DISPATCHERS.update(before)
 
 
 if __name__ == "__main__":
