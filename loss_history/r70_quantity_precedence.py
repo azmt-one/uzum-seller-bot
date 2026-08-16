@@ -16,11 +16,14 @@ The fallback keeps compatibility with older embedded DTO shapes, while nested
 parent totals can no longer invalidate an already-normalized child line.
 """
 
+import logging
 from collections.abc import Iterable, Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .r85_invoice_line_quantities import quantity_from_normalized_line
+
+LOGGER = logging.getLogger("loss_history.r85")
 
 
 def _walk_mappings(value: Any, *, max_depth: int = 3) -> Iterable[Mapping[str, Any]]:
@@ -95,3 +98,10 @@ def quantity_from_tree(
         aliases,
         fallback=_recursive_quantity_from_tree,
     )
+
+
+LOGGER.info(
+    "LOSS_RECONCILIATION_R85_QUANTITY_BOUNDARY_LOADED: "
+    "normalized_top_level_first=True nested_parent_conflict_blocked=True "
+    "legacy_recursive_fallback=True"
+)
