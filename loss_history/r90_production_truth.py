@@ -19,6 +19,7 @@ allowed to select the production output path.
 """
 
 import logging
+import sys
 from collections.abc import Mapping
 from typing import Any
 
@@ -80,6 +81,14 @@ def _direct_positive_exists(merged: Mapping[Any, Any]) -> bool:
     return False
 
 
+def _safe_mapping_samples(status: Mapping[str, Any]) -> str:
+    raw = status.get("history_flow_mapping_samples")
+    if not isinstance(raw, list):
+        return "none"
+    samples = [" ".join(str(value).split())[:220] for value in raw[:6] if str(value).strip()]
+    return " || ".join(samples) or "none"
+
+
 def _remove_partial_public_rows(
     *,
     merged: dict[Any, Any],
@@ -98,7 +107,7 @@ def _remove_partial_public_rows(
             restored = dict(previous)
             # Never resurrect a stale calculated historical loss that a newer
             # reconciliation intentionally cleared before producing the partial
-            # result.  Direct Uzum rows are restored unchanged.
+            # result. Direct Uzum rows are restored unchanged.
             if _missing_source(restored) == "historical_fbo_reconciliation":
                 restored["missing"] = 0
                 restored["gap"] = 0
@@ -222,15 +231,40 @@ async def merge_flow_report(
 
     LOGGER.warning(
         "R90 blocked partial historical rows shop=%s candidates=%s units=%s "
-        "invoice_unmapped=%s outbound_unmapped=%s history_error=%s",
+        "invoice_unmapped=%s outbound_unmapped=%s history_error=%s samples=%s",
         int(shop_id),
         len(candidates),
         int(scan_status.get("history_partial_candidate_units") or 0),
         int(scan_status.get("history_flow_invoice_unmapped_lines") or 0),
         int(scan_status.get("history_flow_unmapped_outbound") or 0),
         str(scan_status.get("history_error") or "none"),
+        _safe_mapping_samples(scan_status),
     )
     return remaining
+
+
+def _install_admin_truth_guard() -> None:
+    """Make admin confirmation obey the same authoritative-only publication rule."""
+
+    admin = sys.modules.get("admin_loss_diagnostics")
+    if admin is None:
+        return
+    original = getattr(admin, "_trusted_positive_missing_source", None)
+    if not callable(original) or getattr(original, "_r90_wrapped", False):
+        return
+
+    def trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
+        normalized = str(source or "unavailable")
+        if normalized == "market_plus_verified_baseline":
+            return False
+        if normalized == "historical_fbo_reconciliation" and not status.get(
+            "history_authoritative"
+        ):
+            return False
+        return bool(original(source, status))
+
+    trusted_positive_missing_source._r90_wrapped = True  # type: ignore[attr-defined]
+    admin._trusted_positive_missing_source = trusted_positive_missing_source
 
 
 def install() -> None:
@@ -239,10 +273,11 @@ def install() -> None:
         return
     _r79.merge_flow_report = merge_flow_report
     _r84.reference_applicable = production_reference_applicable
+    _install_admin_truth_guard()
     _INSTALLED = True
     LOGGER.info(
         "LOSS_RECONCILIATION_R90_LOADED: reference_mode=%s public_policy=%s "
-        "partial_rows_public=False partial_zero_forbidden=True",
+        "partial_rows_public=False partial_zero_forbidden=True admin_partial_trusted=False",
         REFERENCE_MODE,
         PUBLIC_POLICY,
     )
