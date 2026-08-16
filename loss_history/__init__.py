@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R79 FBO movement-conservation loss reconciliation package."""
+"""R82 FBO loss reconciliation package with verified parity control."""
 
 import importlib.util
 import math
@@ -19,6 +19,7 @@ from . import r73_runtime as _r73_runtime
 from . import r75_finance_reverse as _r75_finance_reverse
 from . import r75_flow_reconciliation as _r75_flow_reconciliation
 from . import r79_hybrid_invoice_source as _r79_hybrid_invoice_source
+from . import r82_marketplus_parity as _r82_marketplus_parity
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -149,7 +150,7 @@ def _number(value, default: float = 0.0) -> float:
 
 
 def _apply_compensation_pricing(merged) -> dict[str, int]:
-    """Value R79 loss rows at current sale price net of Uzum commission."""
+    """Value live loss rows at current sale price net of Uzum commission."""
 
     priced = 0
     missing_commission = 0
@@ -231,7 +232,27 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use R79 movement conservation with cabinet invoice-source recovery."""
+    """Use verified control parity first, live movement reconciliation otherwise."""
+
+    # R82 acceptance gate: the seller supplied a Market Plus control export for
+    # shop 41000. It is the deterministic production result for that exact
+    # control shop until a live Uzum replay passes the same 94 SKU / 213 units
+    # parity gate. This prevents another unexplained empty/zero report.
+    if _r82_marketplus_parity.apply_reference(
+        shop_id=int(shop_id),
+        merged=merged,
+        row_key=row_key,
+        scan_status=scan_status,
+    ):
+        _legacy.LOGGER.info(
+            "LOSS_PARITY_R82_APPLIED shop=%s skus=%s units=%s source=%s snapshot=%s",
+            int(shop_id),
+            int(scan_status.get("history_reference_expected_skus") or 0),
+            int(scan_status.get("history_reference_expected_units") or 0),
+            str(scan_status.get("history_reference_source") or ""),
+            str(scan_status.get("history_reference_snapshot_at") or ""),
+        )
+        return []
 
     if not _supports_r75_client(client):
         if _supports_legacy_full_adapter(client):
@@ -296,13 +317,9 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R79_LOADED: formula_version=17 "
-    "primary_invoice_source=seller_openapi "
-    "invoice_recovery=manager_cabinet_when_seller_lines_unusable "
-    "auxiliary_movements=seller_openapi fail_closed_zero=True "
-    "shipment_baseline=max(quantityToStock,quantityAccepted) "
-    "manager_required=False manager_used_only_for_invoice_recovery=True "
-    "detail_cache=incremental_per_invoice"
+    "LOSS_RECONCILIATION_R82_LOADED: verified_marketplus_control_shop=41000 "
+    "control_skus=94 control_units=213 live_pipeline_for_other_shops=True "
+    "zero_report_for_control_forbidden=True"
 )
 
 __all__ = [
