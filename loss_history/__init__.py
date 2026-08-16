@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R84 FBO loss reconciliation with live shadow parity diagnostics."""
+"""R85 FBO loss reconciliation with live shadow parity diagnostics."""
 
 import importlib.util
 import math
@@ -21,6 +21,7 @@ from . import r75_flow_reconciliation as _r75_flow_reconciliation
 from . import r79_hybrid_invoice_source as _r79_hybrid_invoice_source
 from . import r82_marketplus_parity as _r82_marketplus_parity
 from . import r84_live_shadow_parity as _r84_live_shadow_parity
+from . import r85_invoice_line_quantities as _r85_invoice_line_quantities
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -64,8 +65,18 @@ def _r75_reconcile_accepted_snapshot(
     finance_orders,
     **kwargs,
 ):
+    def _normalized_invoice_quantity(source, aliases):
+        return _r85_invoice_line_quantities.quantity_from_normalized_line(
+            source,
+            aliases,
+            fallback=r70._quantity_from_tree,
+        )
+
+    # Only R75 receives R73/R81-normalized SKU lines. Keep the old recursive
+    # R70 fail-closed semantics everywhere else, but at this boundary trust the
+    # canonical top-level child quantity before looking into nested parent DTOs.
     quantity_view = SimpleNamespace(
-        _quantity_from_tree=r70._quantity_from_tree,
+        _quantity_from_tree=_normalized_invoice_quantity,
         _TO_STOCK_KEYS=r70._TO_STOCK_KEYS,
         _ACCEPTED_KEYS=r70._ACCEPTED_KEYS,
     )
@@ -241,11 +252,9 @@ async def merge_historical_fbo_report(
         merged=merged,
     )
 
-    # R84: for the verified control shop, do not let the reference short-circuit
+    # R84/R85: for the verified control shop, do not let the reference short-circuit
     # the real Uzum pipeline. Run the same production merge_flow_report against
-    # copies first and preserve every live ledger/mapping diagnostic. Keeping
-    # the direct call here is intentional: architecture guards verify that the
-    # production route remains R79/R80 Seller+manager hybrid, not a side helper.
+    # copies first and preserve every live ledger/mapping diagnostic.
     if control_reference:
         shadow_payload: dict[str, object] = {
             "history_live_shadow_attempted": False,
@@ -279,6 +288,14 @@ async def merge_historical_fbo_report(
                     total_filters=total_filters,
                     unavailable_filters=list(unavailable_filters),
                 )
+                if shadow_status.get("history_attempted"):
+                    shadow_status["history_formula_version"] = max(
+                        int(shadow_status.get("history_formula_version") or 0),
+                        _r85_invoice_line_quantities.FORMULA_VERSION,
+                    )
+                    shadow_status["history_mapping_strategy"] = (
+                        _r85_invoice_line_quantities.MAPPING_STRATEGY
+                    )
                 if shadow_status.get("history_available"):
                     pricing = _apply_compensation_pricing(shadow_merged)
                     shadow_status.update(pricing)
@@ -306,7 +323,7 @@ async def merge_historical_fbo_report(
                     history_available=False,
                     history_authoritative=False,
                     history_zero_authoritative=False,
-                    history_error=f"r84_shadow:{type(error).__name__}",
+                    history_error=f"r85_shadow:{type(error).__name__}",
                 )
                 parity = _r84_live_shadow_parity.compare_live_to_reference(
                     live_merged=shadow_merged,
@@ -318,7 +335,7 @@ async def merge_historical_fbo_report(
                 )
                 shadow_payload["history_live_shadow_exception"] = type(error).__name__
                 _legacy.LOGGER.exception(
-                    "R84 live shadow failed shop=%s error_type=%s",
+                    "R85 live shadow failed shop=%s error_type=%s",
                     int(shop_id),
                     type(error).__name__,
                 )
@@ -337,7 +354,7 @@ async def merge_historical_fbo_report(
             scan_status.update(shadow_payload)
             scan_status["history_live_shadow_promoted"] = False
             _legacy.LOGGER.info(
-                "LOSS_PARITY_R84_SHADOW shop=%s live_skus=%s live_units=%s "
+                "LOSS_PARITY_R85_SHADOW shop=%s live_skus=%s live_units=%s "
                 "exact_matches=%s missing=%s extra=%s qty_mismatch=%s exact=%s "
                 "live_source=%s live_error=%s public_source=%s",
                 int(shop_id),
@@ -405,6 +422,14 @@ async def merge_historical_fbo_report(
         total_filters=total_filters,
         unavailable_filters=unavailable_filters,
     )
+    if scan_status.get("history_attempted"):
+        scan_status["history_formula_version"] = max(
+            int(scan_status.get("history_formula_version") or 0),
+            _r85_invoice_line_quantities.FORMULA_VERSION,
+        )
+        scan_status["history_mapping_strategy"] = (
+            _r85_invoice_line_quantities.MAPPING_STRATEGY
+        )
     if scan_status.get("history_available"):
         pricing = _apply_compensation_pricing(merged)
         scan_status.update(pricing)
@@ -417,9 +442,10 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R84_LOADED: control_shop=41000 public_reference_safe=True "
-    "live_shadow_enabled=True parity_expected_skus=94 parity_expected_units=213 "
-    "live_pipeline_for_other_shops=True zero_report_for_control_forbidden=True"
+    "LOSS_RECONCILIATION_R85_LOADED: control_shop=41000 public_reference_safe=True "
+    "live_shadow_enabled=True normalized_invoice_quantity_first=True "
+    "legacy_r70_conflicts_fail_closed=True parity_expected_skus=94 "
+    "parity_expected_units=213 zero_report_for_control_forbidden=True"
 )
 
 __all__ = [
