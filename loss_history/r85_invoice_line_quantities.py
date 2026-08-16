@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R87 quantity boundary for normalized FBO invoice SKU lines.
+"""R88 quantity/status boundary for normalized FBO invoice SKU lines.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -11,19 +11,20 @@ child precedence and adds two source-level recovery rules via
 * merge complementary Seller OpenAPI and manager-cabinet quantities SKU-by-SKU
   for the same accepted invoice instead of discarding one equal-size wrapper.
 
-The post-R86 live diagnostic still had a zero movement ledger. R87 therefore
-keeps those conservative recovery semantics unchanged and adds source evidence
-capture so the next diagnostic shows whether the zeros originate at the child,
-parent, invoice header, or union boundary. No Market Plus quantity is used by
-this boundary or by the evidence capture.
+R87 then captured the live quantity boundary and proved that all 2,840 union
+lines already have positive raw and normalized shipment quantities. R88 fixes
+the next gate: R75 must honor ``invoiceStatus`` before a secondary generic
+``status`` field, exactly like the R71 accepted-invoice source does.
+
+No Market Plus quantity is used by this boundary or by the evidence capture.
 """
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-FORMULA_VERSION = 22
-MAPPING_STRATEGY = "r87_dual_source_quantity_recovery_with_live_evidence"
+FORMULA_VERSION = 23
+MAPPING_STRATEGY = "r88_invoice_status_precedence_with_r87_quantity_evidence"
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:
@@ -100,9 +101,11 @@ def quantity_from_normalized_line(
 # cannot create a recursive import path.
 from . import r86_quantity_recovery as _r86_quantity_recovery  # noqa: E402
 from . import r87_live_quantity_evidence as _r87_live_quantity_evidence  # noqa: E402
+from . import r88_invoice_status_precedence as _r88_invoice_status_precedence  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
+_r88_invoice_status_precedence.install()
 
 
 __all__ = [
