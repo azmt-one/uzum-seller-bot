@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R86 quantity boundary for normalized FBO invoice SKU lines.
+"""R87 quantity boundary for normalized FBO invoice SKU lines.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -11,16 +11,19 @@ child precedence and adds two source-level recovery rules via
 * merge complementary Seller OpenAPI and manager-cabinet quantities SKU-by-SKU
   for the same accepted invoice instead of discarding one equal-size wrapper.
 
-Conflicting positive quantities are marked by R86 and rejected here fail-closed.
-No Market Plus quantity is used by this boundary.
+The post-R86 live diagnostic still had a zero movement ledger. R87 therefore
+keeps those conservative recovery semantics unchanged and adds source evidence
+capture so the next diagnostic shows whether the zeros originate at the child,
+parent, invoice header, or union boundary. No Market Plus quantity is used by
+this boundary or by the evidence capture.
 """
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-FORMULA_VERSION = 21
-MAPPING_STRATEGY = "r86_dual_source_quantity_recovery"
+FORMULA_VERSION = 22
+MAPPING_STRATEGY = "r87_dual_source_quantity_recovery_with_live_evidence"
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:
@@ -92,12 +95,14 @@ def quantity_from_normalized_line(
     return fallback(source, aliases)
 
 
-# Imported last on purpose: loss_history.__init__ imports R79/R73 before this
+# Imported last on purpose: loss_history.__init__ imports R79/R73/R84 before this
 # module, so installation patches only already-loaded reconciliation helpers and
 # cannot create a recursive import path.
 from . import r86_quantity_recovery as _r86_quantity_recovery  # noqa: E402
+from . import r87_live_quantity_evidence as _r87_live_quantity_evidence  # noqa: E402
 
 _r86_quantity_recovery.install()
+_r87_live_quantity_evidence.install()
 
 
 __all__ = [
