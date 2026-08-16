@@ -114,9 +114,18 @@ class R84LiveShadowParityTests(unittest.TestCase):
         live.update(
             history_r80_seller_invoice_records=1144,
             history_r80_seller_invoice_lines=2033,
+            history_r80_seller_invoice_complete=True,
+            history_r80_seller_identity_flattened=55,
             history_r80_cabinet_attempted=True,
             history_r80_cabinet_invoice_records=1144,
             history_r80_cabinet_invoice_lines=2040,
+            history_r80_cabinet_invoice_complete=True,
+            history_r80_cabinet_identity_flattened=61,
+            history_r80_union_invoice_lines=2040,
+            history_r80_union_complete=True,
+            history_flow_invoice_invalid_lines=9,
+            history_flow_invoice_quantity_fallback_lines=3,
+            history_flow_invoice_overaccepted_units=2,
             history_flow_invoice_unmapped_lines=7,
         )
         parity = compare_live_to_reference(live_merged={}, live_status=live)
@@ -124,7 +133,13 @@ class R84LiveShadowParityTests(unittest.TestCase):
         self.assertTrue(payload["history_live_shadow_attempted"])
         self.assertEqual(payload["history_live_shadow_r80_seller_invoice_records"], 1144)
         self.assertEqual(payload["history_live_shadow_r80_cabinet_invoice_lines"], 2040)
+        self.assertEqual(payload["history_live_shadow_flow_invoice_invalid_lines"], 9)
+        self.assertEqual(payload["history_live_shadow_flow_invoice_quantity_fallback_lines"], 3)
         self.assertEqual(payload["history_live_shadow_flow_invoice_unmapped_lines"], 7)
+        self.assertEqual(payload["history_flow_invoice_invalid_lines"], 9)
+        self.assertIn("invoice_invalid=9", str(payload["history_error"]))
+        self.assertIn("seller_complete=1", str(payload["history_error"]))
+        self.assertIn("union_lines=2040", str(payload["history_error"]))
         self.assertEqual(len(payload["history_live_shadow_sku_diagnostics"]), 94)
         self.assertTrue(payload["history_live_shadow_parity_exact"])
 
