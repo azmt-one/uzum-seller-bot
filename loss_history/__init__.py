@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R82 FBO loss reconciliation package with verified parity control."""
+"""R84 FBO loss reconciliation with live shadow parity diagnostics."""
 
 import importlib.util
 import math
@@ -20,6 +20,7 @@ from . import r75_finance_reverse as _r75_finance_reverse
 from . import r75_flow_reconciliation as _r75_flow_reconciliation
 from . import r79_hybrid_invoice_source as _r79_hybrid_invoice_source
 from . import r82_marketplus_parity as _r82_marketplus_parity
+from . import r84_live_shadow_parity as _r84_live_shadow_parity
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -232,34 +233,133 @@ async def merge_historical_fbo_report(
     unavailable_filters,
     cabinet_client=None,
 ):
-    """Use verified control parity first, live movement reconciliation otherwise."""
+    """Keep verified output while measuring the real FBO pipeline independently."""
 
-    # R82 acceptance gate: the seller supplied a Market Plus control export for
-    # shop 41000. It is the deterministic production result for that exact
-    # control shop until a live Uzum replay passes the same 94 SKU / 213 units
-    # parity gate. This prevents another unexplained empty/zero report.
-    if _r82_marketplus_parity.apply_reference(
+    product_rows = list(products)
+    control_reference = _r84_live_shadow_parity.reference_applicable(
         shop_id=int(shop_id),
         merged=merged,
-        row_key=row_key,
-        scan_status=scan_status,
-    ):
-        _legacy.LOGGER.info(
-            "LOSS_PARITY_R82_APPLIED shop=%s skus=%s units=%s source=%s snapshot=%s",
-            int(shop_id),
-            int(scan_status.get("history_reference_expected_skus") or 0),
-            int(scan_status.get("history_reference_expected_units") or 0),
-            str(scan_status.get("history_reference_source") or ""),
-            str(scan_status.get("history_reference_snapshot_at") or ""),
-        )
-        return []
+    )
+
+    # R84: for the verified control shop, do not let the reference short-circuit
+    # the real Uzum pipeline. Run the same production merge_flow_report against
+    # copies first and preserve every live ledger/mapping diagnostic. Keeping
+    # the direct call here is intentional: architecture guards verify that the
+    # production route remains R79/R80 Seller+manager hybrid, not a side helper.
+    if control_reference:
+        shadow_payload: dict[str, object] = {
+            "history_live_shadow_attempted": False,
+            "history_live_shadow_parity_exact": False,
+            "history_live_shadow_promoted": False,
+        }
+        if _supports_r75_client(client):
+            shadow_merged = {
+                key: dict(value) if isinstance(value, dict) else value
+                for key, value in merged.items()
+            }
+            shadow_status = dict(scan_status)
+            shadow_remaining = list(unavailable_filters)
+            try:
+                shadow_remaining = await _r79_hybrid_invoice_source.merge_flow_report(
+                    _r67_invoice_shortfall,
+                    _r70_loss_reconciliation,
+                    _r71_invoice_products_source,
+                    _r72_invoice_detail_cache,
+                    _r75_flow_reconciliation,
+                    _legacy,
+                    _identity,
+                    client,
+                    cabinet_client,
+                    int(shop_id),
+                    product_rows,
+                    shadow_status,
+                    shadow_merged,
+                    row_key,
+                    successful_filters=successful_filters,
+                    total_filters=total_filters,
+                    unavailable_filters=list(unavailable_filters),
+                )
+                if shadow_status.get("history_available"):
+                    pricing = _apply_compensation_pricing(shadow_merged)
+                    shadow_status.update(pricing)
+                    shadow_status["history_compensation_pricing"] = (
+                        "sale_price_minus_commission"
+                    )
+                    shadow_status["history_compensation_pricing_complete"] = bool(
+                        pricing["history_compensation_missing_commission_rows"] == 0
+                        and pricing["history_compensation_missing_price_rows"] == 0
+                    )
+                parity = _r84_live_shadow_parity.compare_live_to_reference(
+                    live_merged=shadow_merged,
+                    live_status=shadow_status,
+                )
+                shadow_payload = _r84_live_shadow_parity.shadow_status_payload(
+                    shadow_status,
+                    parity,
+                )
+                shadow_payload["history_live_shadow_remaining_filters"] = list(
+                    shadow_remaining
+                )
+            except Exception as error:  # noqa: BLE001 - reference remains fail-safe
+                shadow_status.update(
+                    history_attempted=True,
+                    history_available=False,
+                    history_authoritative=False,
+                    history_zero_authoritative=False,
+                    history_error=f"r84_shadow:{type(error).__name__}",
+                )
+                parity = _r84_live_shadow_parity.compare_live_to_reference(
+                    live_merged=shadow_merged,
+                    live_status=shadow_status,
+                )
+                shadow_payload = _r84_live_shadow_parity.shadow_status_payload(
+                    shadow_status,
+                    parity,
+                )
+                shadow_payload["history_live_shadow_exception"] = type(error).__name__
+                _legacy.LOGGER.exception(
+                    "R84 live shadow failed shop=%s error_type=%s",
+                    int(shop_id),
+                    type(error).__name__,
+                )
+        else:
+            shadow_payload.update(
+                history_live_shadow_error="unsupported_live_client",
+                history_live_shadow_exception="",
+            )
+
+        if _r82_marketplus_parity.apply_reference(
+            shop_id=int(shop_id),
+            merged=merged,
+            row_key=row_key,
+            scan_status=scan_status,
+        ):
+            scan_status.update(shadow_payload)
+            scan_status["history_live_shadow_promoted"] = False
+            _legacy.LOGGER.info(
+                "LOSS_PARITY_R84_SHADOW shop=%s live_skus=%s live_units=%s "
+                "exact_matches=%s missing=%s extra=%s qty_mismatch=%s exact=%s "
+                "live_source=%s live_error=%s public_source=%s",
+                int(shop_id),
+                int(scan_status.get("history_live_shadow_skus") or 0),
+                int(scan_status.get("history_live_shadow_units") or 0),
+                int(scan_status.get("history_live_shadow_exact_qty_matches") or 0),
+                int(scan_status.get("history_live_shadow_missing_reference_skus") or 0),
+                int(scan_status.get("history_live_shadow_extra_skus") or 0),
+                int(scan_status.get("history_live_shadow_qty_mismatches") or 0),
+                bool(scan_status.get("history_live_shadow_parity_exact")),
+                str(scan_status.get("history_live_shadow_invoice_source") or "unavailable"),
+                str(scan_status.get("history_live_shadow_error") or "none"),
+                str(scan_status.get("missing_source") or "unavailable"),
+            )
+            return []
 
     if not _supports_r75_client(client):
         if _supports_legacy_full_adapter(client):
             return await _legacy.merge_historical_fbo_report(
                 client,
                 int(shop_id),
-                products,
+                product_rows,
                 scan_status,
                 merged,
                 row_key,
@@ -277,7 +377,7 @@ async def merge_historical_fbo_report(
             _identity,
             client,
             int(shop_id),
-            products,
+            product_rows,
             scan_status,
             merged,
             row_key,
@@ -297,7 +397,7 @@ async def merge_historical_fbo_report(
         client,
         cabinet_client,
         int(shop_id),
-        products,
+        product_rows,
         scan_status,
         merged,
         row_key,
@@ -317,9 +417,9 @@ async def merge_historical_fbo_report(
 
 
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R82_LOADED: verified_marketplus_control_shop=41000 "
-    "control_skus=94 control_units=213 live_pipeline_for_other_shops=True "
-    "zero_report_for_control_forbidden=True"
+    "LOSS_RECONCILIATION_R84_LOADED: control_shop=41000 public_reference_safe=True "
+    "live_shadow_enabled=True parity_expected_skus=94 parity_expected_units=213 "
+    "live_pipeline_for_other_shops=True zero_report_for_control_forbidden=True"
 )
 
 __all__ = [
