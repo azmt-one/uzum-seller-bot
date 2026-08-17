@@ -53,10 +53,30 @@ class R92SafetyRuleTests(unittest.TestCase):
             )
         )
 
-    def test_invalid_invoice_quantity_blocks_publication(self) -> None:
+    def test_invalid_invoice_quantity_is_still_additive_only(self) -> None:
+        self.assertTrue(
+            r92.invoice_only_lower_bound_safe(
+                self._status(
+                    history_flow_invoice_unmapped_lines=0,
+                    history_flow_invoice_invalid_lines=1,
+                )
+            )
+        )
+
+    def test_invoice_quantity_fallback_is_still_additive_only(self) -> None:
+        self.assertTrue(
+            r92.invoice_only_lower_bound_safe(
+                self._status(
+                    history_flow_invoice_unmapped_lines=0,
+                    history_flow_invoice_quantity_fallback_lines=1,
+                )
+            )
+        )
+
+    def test_incomplete_sku_balance_blocks_publication(self) -> None:
         self.assertFalse(
             r92.invoice_only_lower_bound_safe(
-                self._status(history_flow_invoice_invalid_lines=1)
+                self._status(history_flow_incomplete_skus=1)
             )
         )
 
