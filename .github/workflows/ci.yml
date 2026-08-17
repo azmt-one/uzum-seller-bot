@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, sellerpro-ci]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
@@ -58,7 +58,7 @@ jobs:
             app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
 
   image:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, sellerpro-ci]
     needs: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
