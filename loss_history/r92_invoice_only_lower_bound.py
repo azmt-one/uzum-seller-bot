@@ -1,23 +1,24 @@
 from __future__ import annotations
 
-"""R92 monotone lower-bound publication for invoice-only mapping gaps.
+"""R92 monotone lower-bound publication for invoice-only uncertainty.
 
 R90 correctly stopped globally incomplete historical reconciliations from being
 published as exact losses. Live diagnostics then showed a narrower case on
-shops such as 58524 and 82983: the only mapping gaps are *accepted FBO invoice
-rows*, while every subtractive outbound movement (seller returns, FBS/DBS and
-buyer reverse movements) is fully mapped.
+shops such as 58524 and 82983: the only unresolved movements are accepted FBO
+invoice rows, while every subtractive outbound movement (seller returns,
+FBS/DBS and buyer reverse movements) is fully mapped.
 
-With the R89 custody formula, an unmapped accepted invoice row can only add a
-non-negative ``quantityAccepted`` amount to one SKU's custody baseline. It can
-therefore increase an existing positive gap, or create a new one, but it cannot
-make an already calculated positive gap disappear. In that specific shape the
-mapped positive rows are mathematically verified *lower bounds*.
+With the R89 custody formula, every unresolved invoice-side quantity is an
+additive, non-negative ``quantityAccepted`` term. Omitting such a term can only
+leave an existing positive gap unchanged or make the true gap larger; it cannot
+make an already calculated positive gap disappear. Therefore mapped positive
+rows are mathematically verified *lower bounds* whenever all uncertainty is on
+the invoice/additive side.
 
-The same argument is NOT valid when an outbound movement is unmapped: returns,
-FBS/DBS and buyer reverse movements are subtractive terms and could reduce or
-eliminate a candidate. Those scopes remain blocked exactly as in R90. Zero is
-never authoritative in lower-bound mode.
+The same argument is NOT valid when an outbound movement is unmapped or
+ambiguous: returns, FBS/DBS and buyer reverse movements are subtractive terms
+and could reduce or eliminate a candidate. Those scopes remain blocked exactly
+as in R90. Zero is never authoritative in lower-bound mode.
 
 R92 changes publication policy only. It does not change quantities, mapping,
 R89 custody semantics, R91 evidence, or the authoritative-zero contract.
@@ -63,25 +64,29 @@ def _candidate_rows(status: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def invoice_only_lower_bound_safe(status: Mapping[str, Any]) -> bool:
-    """Return True only when omitted movements can only increase loss gaps."""
+    """True when every unresolved term is additive to the R89 custody baseline."""
 
     invoice_unmapped = _positive_int(status.get("history_flow_invoice_unmapped_lines"))
     invoice_ambiguous = _positive_int(status.get("history_flow_invoice_ambiguous_lines"))
+    invoice_invalid = _positive_int(status.get("history_flow_invoice_invalid_lines"))
+    invoice_fallback = _positive_int(
+        status.get("history_flow_invoice_quantity_fallback_lines")
+    )
     outbound_unmapped = _positive_int(status.get("history_flow_unmapped_outbound"))
     outbound_ambiguous = _positive_int(status.get("history_flow_ambiguous_outbound"))
+    invoice_uncertainty = (
+        invoice_unmapped + invoice_ambiguous + invoice_invalid + invoice_fallback
+    )
 
     return bool(
         status.get("history_partial_verified")
         and not status.get("history_authoritative")
         and status.get("history_sources_loaded")
         and status.get("history_catalog_complete")
-        and (invoice_unmapped + invoice_ambiguous) > 0
+        and invoice_uncertainty > 0
         and outbound_unmapped == 0
         and outbound_ambiguous == 0
-        and _positive_int(status.get("history_flow_invoice_invalid_lines")) == 0
-        and _positive_int(status.get("history_flow_invoice_quantity_fallback_lines")) == 0
         and _positive_int(status.get("history_flow_incomplete_skus")) == 0
-        and "flow_mapping_incomplete" in str(status.get("history_error") or "")
         and bool(_candidate_rows(status))
     )
 
@@ -98,9 +103,9 @@ def _publish_row(
     candidate["claim_eligible"] = False
     candidate["reconciliation_complete"] = False
     candidate["confirmed_loss"] = False
-    candidate["evidence_level"] = "fbo_movement_verified_lower_bound_invoice_only_mapping"
+    candidate["evidence_level"] = "fbo_movement_verified_lower_bound_invoice_only"
     candidate["verified_lower_bound"] = True
-    candidate["lower_bound_reason"] = "invoice_only_mapping_incomplete"
+    candidate["lower_bound_reason"] = "invoice_only_additive_uncertainty"
     filters = [str(value) for value in (candidate.get("source_filters") or [])]
     if "R92_LOWER_BOUND" not in filters:
         filters.append("R92_LOWER_BOUND")
@@ -258,14 +263,14 @@ async def merge_flow_report(
     scan_status["history_available"] = True
     scan_status["history_zero_authoritative"] = False
     scan_status["history_verified_lower_bound_public"] = True
-    scan_status["history_verified_lower_bound_reason"] = "invoice_only_mapping_incomplete"
+    scan_status["history_verified_lower_bound_reason"] = "invoice_only_additive_uncertainty"
     scan_status["history_verified_lower_bound_rows"] = len(candidates)
     scan_status["history_verified_lower_bound_units"] = sum(
         _positive_int(row.get("missing")) for row in candidates
     )
     scan_status["history_verified_lower_bound_rows_inserted"] = int(published)
     scan_status["history_verified_lower_bound_units_inserted"] = int(published_units)
-    scan_status["history_authoritative_merge"] = "verified_lower_bound_invoice_only_mapping"
+    scan_status["history_authoritative_merge"] = "verified_lower_bound_invoice_only"
     scan_status["history_public_partial_rows_blocked"] = 0
     scan_status["missing_data_available"] = True
     scan_status["missing_source"] = (
@@ -274,13 +279,16 @@ async def merge_flow_report(
 
     LOGGER.warning(
         "R92 published safe invoice-only lower bound shop=%s rows=%s units=%s "
-        "invoice_unmapped=%s invoice_ambiguous=%s outbound_unmapped=0 "
-        "outbound_ambiguous=0 zero_authoritative=False",
+        "invoice_unmapped=%s invoice_ambiguous=%s invoice_invalid=%s "
+        "invoice_fallback=%s outbound_unmapped=0 outbound_ambiguous=0 "
+        "zero_authoritative=False",
         int(shop_id),
         len(candidates),
         int(scan_status.get("history_verified_lower_bound_units") or 0),
         int(scan_status.get("history_flow_invoice_unmapped_lines") or 0),
         int(scan_status.get("history_flow_invoice_ambiguous_lines") or 0),
+        int(scan_status.get("history_flow_invoice_invalid_lines") or 0),
+        int(scan_status.get("history_flow_invoice_quantity_fallback_lines") or 0),
     )
     return remaining
 
