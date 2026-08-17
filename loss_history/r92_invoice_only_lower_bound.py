@@ -145,6 +145,52 @@ def _direct_positive_exists(merged: Mapping[Any, Any]) -> bool:
     return False
 
 
+def _install_admin_lower_bound_guard() -> None:
+    """Let admin diagnostics trust the positive minimum, never its zero."""
+
+    admin = sys.modules.get("admin_loss_diagnostics")
+    if admin is None:
+        return
+
+    original_trust = getattr(admin, "_trusted_positive_missing_source", None)
+    if callable(original_trust) and not getattr(original_trust, "_r92_wrapped", False):
+        def trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
+            if str(source or "") == LOWER_BOUND_SOURCE:
+                return bool(
+                    status.get("history_verified_lower_bound_public")
+                    and status.get("history_partial_verified")
+                    and not status.get("history_authoritative")
+                    and not status.get("history_zero_authoritative")
+                    and invoice_only_lower_bound_safe(status)
+                )
+            return bool(original_trust(source, status))
+
+        trusted_positive_missing_source._r92_wrapped = True  # type: ignore[attr-defined]
+        admin._trusted_positive_missing_source = trusted_positive_missing_source
+
+    original_verdict = getattr(admin, "loss_diagnostic_verdict", None)
+    if callable(original_verdict) and not getattr(original_verdict, "_r92_wrapped", False):
+        def loss_diagnostic_verdict(
+            *,
+            lost_skus: int,
+            status: Mapping[str, Any],
+            unavailable_filters: Any,
+        ):
+            if int(lost_skus) > 0 and status.get("history_verified_lower_bound_public"):
+                return (
+                    "warning",
+                    "Найден подтверждённый минимум потерь; точное количество может быть выше",
+                )
+            return original_verdict(
+                lost_skus=lost_skus,
+                status=status,
+                unavailable_filters=unavailable_filters,
+            )
+
+        loss_diagnostic_verdict._r92_wrapped = True  # type: ignore[attr-defined]
+        admin.loss_diagnostic_verdict = loss_diagnostic_verdict
+
+
 async def merge_flow_report(
     r67: Any,
     r70: Any,
@@ -169,6 +215,10 @@ async def merge_flow_report(
 
     if not callable(_ORIGINAL_MERGE_FLOW):  # pragma: no cover - install contract
         raise RuntimeError("R92 is not installed")
+
+    # Admin diagnostics may be imported after loss_history during startup. Patch
+    # its trust/verdict boundary lazily as well as during install.
+    _install_admin_lower_bound_guard()
 
     remaining = await _ORIGINAL_MERGE_FLOW(
         r67,
@@ -233,51 +283,6 @@ async def merge_flow_report(
         int(scan_status.get("history_flow_invoice_ambiguous_lines") or 0),
     )
     return remaining
-
-
-def _install_admin_lower_bound_guard() -> None:
-    """Let admin diagnostics trust the positive minimum, never its zero."""
-
-    admin = sys.modules.get("admin_loss_diagnostics")
-    if admin is None:
-        return
-
-    original_trust = getattr(admin, "_trusted_positive_missing_source", None)
-    if callable(original_trust) and not getattr(original_trust, "_r92_wrapped", False):
-        def trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
-            if str(source or "") == LOWER_BOUND_SOURCE:
-                return bool(
-                    status.get("history_verified_lower_bound_public")
-                    and status.get("history_partial_verified")
-                    and not status.get("history_authoritative")
-                    and not status.get("history_zero_authoritative")
-                    and invoice_only_lower_bound_safe(status)
-                )
-            return bool(original_trust(source, status))
-
-        trusted_positive_missing_source._r92_wrapped = True  # type: ignore[attr-defined]
-        admin._trusted_positive_missing_source = trusted_positive_missing_source
-
-    original_verdict = getattr(admin, "loss_diagnostic_verdict", None)
-    if callable(original_verdict) and not getattr(original_verdict, "_r92_wrapped", False):
-        def loss_diagnostic_verdict(*, lost_skus: int, status: Mapping[str, Any], unavailable_filters: Any):
-            if (
-                int(lost_skus) > 0
-                and str(status.get("missing_source") or "") == LOWER_BOUND_SOURCE
-                and status.get("history_verified_lower_bound_public")
-            ):
-                return (
-                    "warning",
-                    "Найден подтверждённый минимум потерь; точное количество может быть выше",
-                )
-            return original_verdict(
-                lost_skus=lost_skus,
-                status=status,
-                unavailable_filters=unavailable_filters,
-            )
-
-        loss_diagnostic_verdict._r92_wrapped = True  # type: ignore[attr-defined]
-        admin.loss_diagnostic_verdict = loss_diagnostic_verdict
 
 
 def install() -> None:
