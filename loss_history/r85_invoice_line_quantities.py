@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R90 quantity/status/custody boundary with authoritative publication policy.
+"""R91 quantity/status/custody boundary with safe unmapped identity evidence.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -25,6 +25,13 @@ R90 leaves that movement formula intact and fixes publication integrity: an old
 Market Plus fixture is QA-only, and globally incomplete historical candidates
 cannot leak into normal customer-facing reports as confirmed losses or as a
 false all-clear zero.
+
+R91 is diagnostic-only. It keeps the R89 formula and R90 publication policy
+unchanged, but replaces bare ``samples=invoice`` mapping telemetry with a
+bounded, secret-free view of top-level/nested DTO keys and allow-listed identity
+values. This lets production prove whether the remaining unmapped rows have no
+SKU identity, use a new nested DTO shape, or carry identity that no longer joins
+the current catalogue.
 """
 
 from collections.abc import Mapping
@@ -32,7 +39,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 FORMULA_VERSION = 24
-MAPPING_STRATEGY = "r90_authoritative_public_output_with_r89_accepted_custody"
+MAPPING_STRATEGY = "r91_mapping_evidence_with_r90_authoritative_r89_custody"
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:
@@ -112,12 +119,14 @@ from . import r87_live_quantity_evidence as _r87_live_quantity_evidence  # noqa:
 from . import r88_invoice_status_precedence as _r88_invoice_status_precedence  # noqa: E402
 from . import r89_accepted_custody_baseline as _r89_accepted_custody_baseline  # noqa: E402
 from . import r90_production_truth as _r90_production_truth  # noqa: E402
+from . import r91_unmapped_identity_evidence as _r91_unmapped_identity_evidence  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
 _r88_invoice_status_precedence.install()
 _r89_accepted_custody_baseline.install()
 _r90_production_truth.install()
+_r91_unmapped_identity_evidence.install()
 
 
 __all__ = [
