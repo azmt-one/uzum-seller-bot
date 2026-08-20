@@ -7,8 +7,8 @@ boundaries around it and around ordinary seller reports:
 
 * shop identity is no longer guessed from seller/organisation/arbitrary nested
   ids;
-* management report grouping uses stable product/SKU identity instead of title
-  alone, and rows without a stable identity are never merged by title;
+* management and stock report grouping uses stable product/SKU identity instead
+  of title alone; rows without a stable identity are never merged by title;
 * cost records use only stable SKU/barcode/article aliases; localized SKU titles
   are presentation data and can never select a purchase price;
 * cost records without a stable SKU alias are isolated and excluded from cost
@@ -52,6 +52,7 @@ _INSTALLED = False
 _ORIGINAL_SAVE_CONNECTION = _db.Database.save_connection
 _ORIGINAL_GROUP_PRODUCTS = _seller_pdf_report._group_products
 _ORIGINAL_GROUP_STOCK = _seller_pdf_report._group_stock
+_ORIGINAL_PREPARE_STOCK_PRODUCTS = _seller_reports.prepare_stock_product_rows
 _ORIGINAL_STOCK_SOURCE_NOTE = _loss_monitoring.stock_balance_source_note
 _ORIGINAL_REPORT_GROSS_PRICE_VIEW = getattr(_seller_reports, "_gross_price_view", None)
 _ORIGINAL_FINANCE_STOCK_RECORD = _uzum_finance.stock_record
@@ -292,6 +293,30 @@ def group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def prepare_stock_product_rows(stock_rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group seller-facing stock only after proving a stable entity boundary."""
+
+    source_rows = [row for row in stock_rows if isinstance(row, dict)]
+    result: list[dict[str, Any]] = []
+    for key, source, rows in _stable_buckets(source_rows):
+        prepared = _ORIGINAL_PREPARE_STOCK_PRODUCTS(rows)
+        identities = _identity_fields(rows)
+        for item in prepared:
+            item.update(identities)
+            item["group_identity"] = key
+            item["group_identity_source"] = source
+            result.append(item)
+    result.sort(
+        key=lambda item: (
+            0 if float(item.get("unavailable_total") or 0.0) > 0 else 1,
+            -float(item.get("unavailable_total") or 0.0),
+            -float(item.get("sellable_total") or 0.0),
+            str(item.get("title") or "").casefold(),
+        )
+    )
+    return result
+
+
 def _stable_cost_aliases(row: Mapping[str, Any]) -> list[str]:
     """Return only identifiers that are safe to use for cost attribution."""
 
@@ -414,20 +439,23 @@ def install() -> None:
     _uzum_cabinet.UzumCabinetClient._shop_scope = staticmethod(cabinet_shop_scope)
     _seller_pdf_report._group_products = group_products
     _seller_pdf_report._group_stock = group_stock
+    _seller_reports.prepare_stock_product_rows = prepare_stock_product_rows
+    _seller_reports._legacy.prepare_stock_product_rows = prepare_stock_product_rows
     _seller_reports._gross_price_view = report_gross_price_view
     _uzum_finance.stock_record = finance_stock_record
     _loss_monitoring.stock_balance_source_note = stock_balance_source_note
 
-    # main.py historically imports several helpers directly. Update those
-    # already-bound compatibility names without touching unrelated globals.
+    # main.py imports these helpers before loss_history. Update already-bound
+    # compatibility names without touching unrelated globals.
     for module_name in ("__main__", "main"):
         _patch_module_binding(module_name, "extract_shop_id", strict_extract_shop_id)
         _patch_module_binding(module_name, "format_shop_line", format_shop_line)
+        _patch_module_binding(module_name, "prepare_stock_product_rows", prepare_stock_product_rows)
 
     _INSTALLED = True
     LOGGER.info(
         "DATA_TRUTH_R93_LOADED: strict_shop_id=True seller_org_id_as_shop=False "
-        "stable_report_grouping=True title_fallback_merge=False "
+        "stable_report_grouping=True stock_title_fallback_merge=False "
         "cost_title_matching=False unidentified_cost_attribution=False "
         "fractional_commission_normalized=True lower_bound_label=True"
     )
@@ -442,6 +470,7 @@ __all__ = [
     "group_products",
     "group_stock",
     "install",
+    "prepare_stock_product_rows",
     "report_gross_price_view",
     "save_connection",
     "stable_report_identity",
