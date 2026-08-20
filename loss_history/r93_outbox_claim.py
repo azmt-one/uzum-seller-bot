@@ -10,8 +10,9 @@ the same durable row concurrently.
 R93 keeps the existing writer/delivery logic and replaces only the read boundary:
 a process atomically moves selected rows to ``processing`` inside
 ``BEGIN IMMEDIATE`` before they are returned to the sender. A crashed claim is
-recovered after a short lease. This prevents ordinary multi-process duplicate
-notifications without changing event keys or payload formats.
+recovered after a short lease. The Telegram-blocked cleanup is extended to the
+new ``processing`` state so a forbidden chat cannot be retried forever after the
+lease expires.
 """
 
 import logging
@@ -44,7 +45,7 @@ def claim_pending_notifications(module: Any, limit: int) -> list[dict[str, Any]]
     ``BEGIN IMMEDIATE`` serializes claimers at the SQLite writer boundary. Rows
     are marked ``processing`` before the transaction commits, so another bot
     process cannot return the same rows from its own claim. Existing success and
-    failure handlers already transition a claimed row to ``sent`` or back to
+    failure handlers transition a claimed row to ``sent`` or back to
     ``pending``/``dead``.
     """
 
@@ -99,15 +100,31 @@ def claim_pending_notifications(module: Any, limit: int) -> list[dict[str, Any]]
     return [dict(row) for row in rows]
 
 
-def _patch_runtime_module(module: Any) -> bool:
-    module_id = id(module)
-    if module_id in _RUNTIME_PATCHED:
-        return True
+def finalize_blocked_processing(module: Any, telegram_id: int) -> int:
+    """Move claimed rows to dead when Telegram reports that the user blocked us."""
+
+    now_text = module._dt_to_db(module._utc_now()) or ""
+    with module.db.connect() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE notification_outbox
+            SET status = 'dead', next_attempt_at = NULL,
+                last_error = 'telegram_delivery_blocked_processing',
+                updated_at = ?
+            WHERE telegram_id = ?
+              AND status = 'processing'
+            """,
+            (now_text, int(telegram_id)),
+        )
+        conn.commit()
+        return max(0, int(cursor.rowcount or 0))
+
+
+def _patch_pending_binding(module: Any) -> bool:
     original = getattr(module, "_pending_notifications", None)
     if not callable(original):
         return False
     if getattr(original, "_r93_atomic_claim", False):
-        _RUNTIME_PATCHED.add(module_id)
         return True
 
     def pending_notifications(limit: int) -> list[dict[str, Any]]:
@@ -116,12 +133,47 @@ def _patch_runtime_module(module: Any) -> bool:
     pending_notifications._r93_atomic_claim = True  # type: ignore[attr-defined]
     pending_notifications._r93_original = original  # type: ignore[attr-defined]
     module._pending_notifications = pending_notifications
-    _RUNTIME_PATCHED.add(module_id)
-    LOGGER.info(
-        "OUTBOX_CLAIM_R93_LOADED: atomic_sqlite_claim=True lease_seconds=%s",
-        PROCESSING_LEASE_SECONDS,
-    )
     return True
+
+
+def _patch_blocked_binding(module: Any) -> bool:
+    original = getattr(module, "mark_telegram_delivery_blocked", None)
+    if not callable(original):
+        return False
+    if getattr(original, "_r93_processing_cleanup", False):
+        return True
+
+    def mark_telegram_delivery_blocked(telegram_id: int, error: Any) -> Any:
+        result = original(int(telegram_id), error)
+        finalized = finalize_blocked_processing(module, int(telegram_id))
+        if finalized:
+            LOGGER.info(
+                "OUTBOX_BLOCKED_PROCESSING_FINALIZED user=%s rows=%s",
+                int(telegram_id),
+                finalized,
+            )
+        return result
+
+    mark_telegram_delivery_blocked._r93_processing_cleanup = True  # type: ignore[attr-defined]
+    mark_telegram_delivery_blocked._r93_original = original  # type: ignore[attr-defined]
+    module.mark_telegram_delivery_blocked = mark_telegram_delivery_blocked
+    return True
+
+
+def _patch_runtime_module(module: Any) -> bool:
+    module_id = id(module)
+    pending_ready = _patch_pending_binding(module)
+    blocked_ready = _patch_blocked_binding(module)
+    if pending_ready and blocked_ready:
+        if module_id not in _RUNTIME_PATCHED:
+            LOGGER.info(
+                "OUTBOX_CLAIM_R93_LOADED: atomic_sqlite_claim=True "
+                "blocked_processing_cleanup=True lease_seconds=%s",
+                PROCESSING_LEASE_SECONDS,
+            )
+        _RUNTIME_PATCHED.add(module_id)
+        return True
+    return pending_ready or blocked_ready
 
 
 def install_runtime_binding() -> bool:
@@ -136,7 +188,7 @@ def install_runtime_binding() -> bool:
 def supervisor_start(self: Any, name: str, factory: Any):
     # main.py defines its outbox helpers after importing loss_history. Worker
     # startup happens only after module initialization, so this is the earliest
-    # deterministic late hook that sees the final binding.
+    # deterministic late hook that sees the final bindings.
     install_runtime_binding()
     return _ORIGINAL_SUPERVISOR_START(self, name, factory)
 
@@ -155,6 +207,7 @@ def install() -> None:
 __all__ = [
     "PROCESSING_LEASE_SECONDS",
     "claim_pending_notifications",
+    "finalize_blocked_processing",
     "install",
     "install_runtime_binding",
 ]
