@@ -139,6 +139,32 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             ("success", "Полная проверка завершена: потери не обнаружены"),
         )
 
+    def test_manager_only_text_does_not_claim_historical_formula(self) -> None:
+        text = build_admin_loss_diagnostic_text(
+            shop_id=41000,
+            shop_title="Test shop",
+            owner_id=123456,
+            owner_label="@seller",
+            lost_skus=1,
+            lost_units=3,
+            merged_rows=1,
+            status={
+                "manager_only_diagnostic": True,
+                "diagnostic_source_mode": "manager_cabinet_only",
+                "missing_data_available": True,
+                "missing_field_present": True,
+                "missing_source": "manager_cabinet",
+                "admin_candidate_loss_rows": 1,
+            },
+            unavailable_filters=[],
+            elapsed_seconds=1.2,
+        )
+
+        self.assertIn("Только менеджерский кабинет", text)
+        self.assertIn("Seller API и историческая FBO-формула не запускались", text)
+        self.assertIn("Историческая модель: <b>не запускалась", text)
+        self.assertNotIn("R75 — баланс движения FBO", text)
+
     def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=295,
@@ -271,6 +297,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("register_admin_loss_diagnostics(globals())", main_source)
         self.assertIn('Command("loss_diag")', module_source)
+        self.assertIn('Command("loss_diag_manager")', module_source)
+        self.assertIn("_load_manager_only_loss_rows", module_source)
         self.assertIn(
             "AdminLossDiagnosticStates.waiting_for_shop_id",
             module_source,
@@ -278,6 +306,21 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn(
             'F.data.startswith("admin_loss_diag:")',
             module_source,
+        )
+        self.assertIn(
+            'F.data.startswith("admin_loss_diag_manager:")',
+            module_source,
+        )
+
+    def test_manager_retry_keeps_manager_source_mode(self) -> None:
+        markup = diagnostics._retry_markup(
+            41000,
+            123456,
+            source_mode="manager",
+        )
+        self.assertEqual(
+            markup.inline_keyboard[0][0].callback_data,
+            "admin_loss_diag_manager:41000:123456",
         )
 
     def test_deep_scan_is_low_priority_and_blocking_work_is_off_loop(self) -> None:
@@ -287,7 +330,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("_ADMIN_LOSS_DIAG_TASKS", module_source)
         self.assertIn("asyncio.create_task", module_source)
-        self.assertIn('name=f"deep-loss-diagnostic:', module_source)
+        self.assertIn('f"deep-loss-diagnostic:{normalized_mode}:', module_source)
         self.assertIn("asyncio.to_thread", module_source)
         self.assertIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 45 * 60", module_source)
         self.assertNotIn("_DIAGNOSTIC_TIMEOUT_SECONDS = 12 * 60", module_source)
@@ -348,6 +391,85 @@ class PromptStateSafetyTests(unittest.IsolatedAsyncioTestCase):
             release.set()
             await tasks[0]
             await asyncio.sleep(0)
+
+    async def test_manager_run_never_opens_personal_seller_client(self) -> None:
+        seller_client_calls = 0
+        audits: list[dict[str, object]] = []
+
+        def unexpected_seller_client(owner_id):
+            nonlocal seller_client_calls
+            seller_client_calls += 1
+            raise AssertionError("manager-only mode opened Seller API")
+
+        class AccessControl:
+            def audit(self, **kwargs) -> None:
+                audits.append(dict(kwargs["details"]))
+
+        async def answer_message(*args, **kwargs) -> None:
+            return None
+
+        status = {
+            "manager_only_diagnostic": True,
+            "diagnostic_source_mode": "manager_cabinet_only",
+            "missing_data_available": True,
+            "missing_field_present": True,
+            "missing_source": "manager_cabinet",
+            "stock_counter_diagnostics": [],
+            "history_sku_diagnostics": [],
+            "truncated_filters": [],
+        }
+        runtime = {
+            "answer_message": answer_message,
+            "admin_menu_for_user": lambda actor_id: None,
+            "get_uzum_for_user": unexpected_seller_client,
+            "_loss_qty": lambda row, key: max(0, int(row.get(key) or 0)),
+            "access_control": AccessControl(),
+            "redact_sensitive": lambda error, limit=220: str(error)[:limit],
+        }
+        manager_rows = [
+            {
+                "sku_id": 572,
+                "product_title": "QA",
+                "missing": 3,
+                "missing_source": "manager_cabinet",
+            }
+        ]
+
+        with (
+            patch(
+                "admin_loss_diagnostics._targets",
+                return_value=[
+                    {
+                        "telegram_id": 123456,
+                        "username": "seller",
+                        "first_name": "QA",
+                        "shop_title": "Test shop",
+                    }
+                ],
+            ),
+            patch(
+                "admin_loss_diagnostics._load_manager_only_loss_rows",
+                new=AsyncMock(return_value=(manager_rows, [], status)),
+            ),
+            patch(
+                "admin_loss_diagnostics.build_admin_loss_diagnostic_workbook",
+                return_value=b"xlsx",
+            ),
+            patch(
+                "admin_loss_diagnostics._send_snapshot",
+                new=AsyncMock(return_value=True),
+            ),
+        ):
+            await diagnostics._run(
+                runtime,
+                object(),
+                actor_id=1,
+                shop_id=41000,
+                source_mode="manager",
+            )
+
+        self.assertEqual(seller_client_calls, 0)
+        self.assertEqual(audits[0]["source_mode"], "manager")
 
 
 if __name__ == "__main__":

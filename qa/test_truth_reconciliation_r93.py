@@ -29,6 +29,7 @@ os.environ.setdefault("DB_PATH", str(Path(_temporary_db.name) / "truth-r93.db"))
 os.environ.setdefault("NEW_ORDER_NOTIFICATIONS", "0")
 os.environ.setdefault("SALE_NOTIFICATIONS", "0")
 
+import admin_loss_diagnostics as diagnostics  # noqa: E402
 import main  # noqa: E402
 from app.data_integrity import DataStatus, TruthSnapshot  # noqa: E402
 from seller_reports import (  # noqa: E402
@@ -1115,6 +1116,147 @@ class TruthReconciliationR93Tests(unittest.TestCase):
         self.assertFalse(summary["accepted_known"])
         self.assertFalse(summary["product_details_complete"])
         self.assertIsNone(summary["acceptance_rate"])
+
+
+class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manager_only_scan_uses_direct_cabinet_missing(self) -> None:
+        calls: list[str] = []
+
+        async def fake_load(
+            cabinet,
+            shop_id,
+            *,
+            max_pages,
+            page_size,
+            product_filter,
+        ):
+            calls.append(product_filter)
+            missing = 3 if product_filter == "ARCHIVED" else 0
+            return [
+                {
+                    "productId": 571,
+                    "title": "QA cabinet loss product",
+                    "skuList": [
+                        {
+                            "skuId": 572,
+                            "quantityMissing": missing,
+                            "quantityDefected": 0,
+                        }
+                    ],
+                }
+            ]
+
+        original_access = main.cabinet_loss_access_enabled_for_shop
+        original_client = main.get_fbo_cabinet_client
+        original_load = main.load_cabinet_loss_products
+        original_cache = dict(main._LOSS_REPORT_CACHE)
+        original_status = dict(main._LOSS_REPORT_STATUS)
+        main._LOSS_REPORT_CACHE.clear()
+        main._LOSS_REPORT_STATUS.clear()
+        main.cabinet_loss_access_enabled_for_shop = lambda owner, shop: True
+        main.get_fbo_cabinet_client = lambda: object()
+        main.load_cabinet_loss_products = fake_load
+        try:
+            rows, unavailable, status = await diagnostics._load_manager_only_loss_rows(
+                vars(main),
+                41000,
+                telegram_id=123456,
+                force_refresh=True,
+            )
+            cache_after = dict(main._LOSS_REPORT_CACHE)
+            stored_status_after = dict(main._LOSS_REPORT_STATUS)
+        finally:
+            main.cabinet_loss_access_enabled_for_shop = original_access
+            main.get_fbo_cabinet_client = original_client
+            main.load_cabinet_loss_products = original_load
+            main._LOSS_REPORT_CACHE.clear()
+            main._LOSS_REPORT_CACHE.update(original_cache)
+            main._LOSS_REPORT_STATUS.clear()
+            main._LOSS_REPORT_STATUS.update(original_status)
+
+        self.assertEqual(calls, ["ALL", "ARCHIVED"])
+        self.assertEqual(unavailable, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["missing"], 3)
+        self.assertEqual(rows[0]["missing_source"], "manager_cabinet")
+        self.assertTrue(status["manager_only_diagnostic"])
+        self.assertEqual(status["diagnostic_source_mode"], "manager_cabinet_only")
+        self.assertFalse(status["seller_api_attempted"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(status["history_scan_skipped_reason"], "manager_only_diagnostic")
+        self.assertTrue(status["manager_missing_scope_complete"])
+        self.assertEqual(status["loss_truth_snapshot"].status, DataStatus.SUCCESS_WITH_DATA)
+        self.assertEqual(status["loss_truth_snapshot"].total("quantity"), 3)
+        self.assertEqual(cache_after, {})
+        self.assertEqual(stored_status_after, {})
+
+    async def test_manager_only_scan_requires_verified_manager_mode(self) -> None:
+        client_opened = False
+
+        def unexpected_client():
+            nonlocal client_opened
+            client_opened = True
+            return object()
+
+        original_access = main.cabinet_loss_access_enabled_for_shop
+        original_client = main.get_fbo_cabinet_client
+        main.cabinet_loss_access_enabled_for_shop = lambda owner, shop: False
+        main.get_fbo_cabinet_client = unexpected_client
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "manager_connection_required_for_shop",
+            ):
+                await diagnostics._load_manager_only_loss_rows(
+                    vars(main),
+                    41000,
+                    telegram_id=123456,
+                )
+        finally:
+            main.cabinet_loss_access_enabled_for_shop = original_access
+            main.get_fbo_cabinet_client = original_client
+
+        self.assertFalse(client_opened)
+
+    async def test_manager_only_missing_field_never_becomes_zero(self) -> None:
+        async def fake_load(
+            cabinet,
+            shop_id,
+            *,
+            max_pages,
+            page_size,
+            product_filter,
+        ):
+            return [
+                {
+                    "productId": 571,
+                    "title": "QA product without missing counter",
+                    "skuList": [{"skuId": 572, "quantityDefected": 0}],
+                }
+            ]
+
+        original_access = main.cabinet_loss_access_enabled_for_shop
+        original_client = main.get_fbo_cabinet_client
+        original_load = main.load_cabinet_loss_products
+        main.cabinet_loss_access_enabled_for_shop = lambda owner, shop: True
+        main.get_fbo_cabinet_client = lambda: object()
+        main.load_cabinet_loss_products = fake_load
+        try:
+            rows, unavailable, status = await diagnostics._load_manager_only_loss_rows(
+                vars(main),
+                41000,
+                telegram_id=123456,
+            )
+        finally:
+            main.cabinet_loss_access_enabled_for_shop = original_access
+            main.get_fbo_cabinet_client = original_client
+            main.load_cabinet_loss_products = original_load
+
+        self.assertEqual(rows, [])
+        self.assertIn("CABINET_QUANTITY_MISSING_INCOMPLETE", unavailable)
+        self.assertFalse(status["missing_data_available"])
+        self.assertFalse(status["manager_missing_scope_complete"])
+        self.assertEqual(status["loss_truth_snapshot"].status, DataStatus.INCOMPLETE)
 
 
 if __name__ == "__main__":

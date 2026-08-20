@@ -1,4 +1,4 @@
-# Seller.pro.uz R93.1
+# Seller.pro.uz R93.2
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -6,7 +6,11 @@ control for multiple shops.
 
 ## R93 confirmed-data contract
 
-R93.1 includes the startup font-helper hotfix and keeps the R93
+R93.2 keeps the startup font-helper hotfix and adds an administrator-only
+`/loss_diag_manager SHOP_ID [TELEGRAM_ID]` path. It reads direct
+`quantityMissing` counters through the verified manager session without first
+opening the seller's personal API token, without running the historical loss
+formula and without updating client snapshots or notifications. It also keeps the R93
 client-visible data boundary from “best effort” to
 “fail closed”:
 

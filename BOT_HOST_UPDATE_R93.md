@@ -1,6 +1,6 @@
-# BotHost update R93.1 — confirmed data truth startup hotfix
+# BotHost update R93.2 — manager-only loss diagnostic
 
-**Release:** `2026.08.20-r93.1-startup-font-hotfix`  
+**Release:** `2026.08.20-r93.2-manager-loss-diagnostic`  
 **Status:** code-ready and locally verified; not deployed by this audit.
 
 R93 must be deployed as one complete release. Do not copy only `main.py` or
@@ -45,7 +45,7 @@ Expected startup markers include:
 
 ```text
 LOSS_RECONCILIATION_R93_LOADED: public_policy=confirmed_exact_rows_only lower_bounds_diagnostic_only=True
-PREMIUM_RELEASE_LOADED version=2026.08.20-r93.1-startup-font-hotfix base=2026.08.20-r93.1-startup-font-hotfix
+PREMIUM_RELEASE_LOADED version=2026.08.20-r93.2-manager-loss-diagnostic base=2026.08.20-r93.2-manager-loss-diagnostic
 ```
 
 Then verify `/health` reports a ready database, no failed/stale worker and no
@@ -58,30 +58,42 @@ Do not compare an API-only user with a manager-enabled user.
 
 ### Losses and defects
 
-1. As owner, run:
+1. If the saved Seller API token is expired but this shop has a verified full
+   manager connection, first run the manager-only read:
+
+```text
+/loss_diag_manager 41000 TELEGRAM_ID
+```
+
+   This command must not call Seller OpenAPI, run the historical formula,
+   update a client snapshot or send a client notification. A missing or
+   incomplete `quantityMissing` field must produce unavailable/partial status,
+   never a zero all-clear.
+
+2. After the personal Seller API token is valid, run the full reconciliation:
 
 ```text
 /loss_diag 41000 TELEGRAM_ID
 ```
 
-2. Save the diagnostic workbook and the logged loss/damage snapshot IDs.
-3. From `TELEGRAM_ID`, generate the ordinary loss report and claim Excel/PDF.
-4. Compare exact sets, not just totals:
+3. Save the diagnostic workbook and the logged loss/damage snapshot IDs.
+4. From `TELEGRAM_ID`, generate the ordinary loss report and claim Excel/PDF.
+5. Compare exact sets, not just totals:
 
 ```text
 (shop_id, sku_id/barcode, quantity, source, source_status)
 ```
 
-5. If a new confirmed loss appears, wait for the worker alert and verify:
+6. If a new confirmed loss appears, wait for the worker alert and verify:
 
 ```text
 source rows = alert rows = Telegram report rows = Excel rows = PDF rows
 sum(source quantity) = every displayed total
 ```
 
-6. A lower-bound diagnostic row with `confirmed_loss=False` or
+7. A lower-bound diagnostic row with `confirmed_loss=False` or
    `claim_eligible=False` must never appear in the client alert/report/files.
-7. If the source is incomplete, every client surface must say that data is
+8. If the source is incomplete, every client surface must say that data is
    temporarily unavailable; `0` or “потерь нет” is a deployment failure.
 
 ### Sales and finance

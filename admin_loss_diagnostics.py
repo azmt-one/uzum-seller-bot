@@ -41,6 +41,16 @@ LOGGER = logging.getLogger("admin_loss_diagnostics")
 _DIRECT_MISSING_SOURCES = {"seller_openapi", "manager_cabinet", "mixed"}
 _HISTORICAL_SOURCE = "historical_fbo_reconciliation"
 _MARKETPLUS_REFERENCE_SOURCE = "market_plus_verified_baseline"
+_SOURCE_MODE_HYBRID = "hybrid"
+_SOURCE_MODE_MANAGER = "manager"
+
+
+def _source_mode(value: Any) -> str:
+    return (
+        _SOURCE_MODE_MANAGER
+        if str(value or "").strip().lower() == _SOURCE_MODE_MANAGER
+        else _SOURCE_MODE_HYBRID
+    )
 
 
 def _integer(value: Any) -> int:
@@ -217,6 +227,64 @@ def build_admin_loss_diagnostic_text(
     ledger_count = len(ledger_rows) if isinstance(ledger_rows, list) else 0
     candidate_loss_rows = _integer(status.get("admin_candidate_loss_rows"))
     rejected_loss_rows = _integer(status.get("admin_rejected_untrusted_loss_rows"))
+    manager_only = bool(status.get("manager_only_diagnostic"))
+    method_lines = (
+        [
+            "<b>Режим проверки:</b>",
+            (
+                "• Только менеджерский кабинет: прямое поле Uzum "
+                "<code>quantityMissing</code> по активным и архивным товарам."
+            ),
+            (
+                "• Персональный Seller API и историческая FBO-формула не "
+                "запускались; результат этой команды не обновляет клиентские "
+                "snapshots и уведомления."
+            ),
+        ]
+        if manager_only
+        else [
+            "<b>R75 — баланс движения FBO:</b>",
+            "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
+            (
+                "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
+                "− возвраты продавцу − текущие отмены/возвраты покупателей "
+                "− подтверждённая компенсация."
+            ),
+            (
+                "• Новая поставка того же SKU сама по себе не стирает старый "
+                "разрыв: она одновременно попадает в отгрузку и дальнейший учёт."
+            ),
+        ]
+    )
+    history_lines = (
+        [
+            "• Историческая модель: <b>не запускалась в manager-only режиме</b>.",
+        ]
+        if manager_only
+        else [
+            (
+                f"• Формула истории: <b>v{formula_version}</b> · "
+                f"источники загружены: {_yes_no(status.get('history_sources_loaded'))} · "
+                f"авторитетна: {_yes_no(status.get('history_authoritative'))}."
+            ),
+            (
+                "• Частичный подтверждённый минимум: "
+                f"{_yes_no(status.get('history_partial_verified'))}."
+            ),
+            (
+                "• Отгружено FBO: "
+                f"<b>{_integer(status.get('history_flow_shipped_units'))}</b> ед. · "
+                "возвраты продавцу: "
+                f"<b>{_integer(status.get('history_flow_seller_return_units'))}</b> · "
+                "обратный путь покупателя: "
+                f"<b>{_integer(status.get('history_flow_finance_reverse_units'))}</b>."
+            ),
+            (
+                "• FBS/DBS исключено из FBO-продаж: "
+                f"<b>{_integer(status.get('history_flow_fbs_dbs_sold_units'))}</b> ед."
+            ),
+        ]
+    )
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -245,17 +313,7 @@ def build_admin_loss_diagnostic_text(
         ),
         f"• Строк клиентского результата: <b>{_integer(merged_rows)}</b>",
         "",
-        "<b>R75 — баланс движения FBO:</b>",
-        "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
-        (
-            "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
-            "− возвраты продавцу − текущие отмены/возвраты покупателей "
-            "− подтверждённая компенсация."
-        ),
-        (
-            "• Новая поставка того же SKU сама по себе не стирает старый "
-            "разрыв: она одновременно попадает в отгрузку и дальнейший учёт."
-        ),
+        *method_lines,
         "",
         "<b>Источники и полнота:</b>",
         (
@@ -267,27 +325,7 @@ def build_admin_loss_diagnostic_text(
             f"пригодные значения: {_yes_no(status.get('missing_data_available'))} · "
             f"источник: <code>{missing_source}</code>"
         ),
-        (
-            f"• Формула истории: <b>v{formula_version}</b> · "
-            f"источники загружены: {_yes_no(status.get('history_sources_loaded'))} · "
-            f"авторитетна: {_yes_no(status.get('history_authoritative'))}."
-        ),
-        (
-            "• Частичный подтверждённый минимум: "
-            f"{_yes_no(status.get('history_partial_verified'))}."
-        ),
-        (
-            "• Отгружено FBO: "
-            f"<b>{_integer(status.get('history_flow_shipped_units'))}</b> ед. · "
-            "возвраты продавцу: "
-            f"<b>{_integer(status.get('history_flow_seller_return_units'))}</b> · "
-            "обратный путь покупателя: "
-            f"<b>{_integer(status.get('history_flow_finance_reverse_units'))}</b>."
-        ),
-        (
-            "• FBS/DBS исключено из FBO-продаж: "
-            f"<b>{_integer(status.get('history_flow_fbs_dbs_sold_units'))}</b> ед."
-        ),
+        *history_lines,
         "",
         "<b>Диагностика текущих счётчиков:</b>",
         (
@@ -362,7 +400,7 @@ def build_admin_loss_diagnostic_workbook(
     status: Mapping[str, Any],
     loss_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> bytes:
-    """Build an admin-only R75 loss list and formula-free source snapshot."""
+    """Build an admin-only loss list and formula-free source snapshot."""
 
     workbook = Workbook()
     losses = workbook.active
@@ -581,6 +619,10 @@ def build_admin_loss_diagnostic_workbook(
         ("Shop ID", int(shop_id)),
         ("Магазин", shop_title or "—"),
         ("Владелец подключения", int(owner_id)),
+        (
+            "Режим диагностики",
+            status.get("diagnostic_source_mode") or "seller_api_with_verified_fallback",
+        ),
         ("Кандидатов потерь", len(normalized_losses)),
         ("Подтвержденных SKU", confirmed_count),
         ("Отложено строгим фильтром", rejected_count),
@@ -640,9 +682,36 @@ def _targets(
     shop_id: int,
     *,
     owner_id: int | None = None,
+    manager_only: bool = False,
 ) -> list[dict[str, Any]]:
     connection = runtime["db"].connect()
     try:
+        if manager_only:
+            rows = connection.execute(
+                """
+                SELECT u.telegram_id, u.username, u.first_name,
+                       COALESCE(s.title, '—') AS shop_title
+                FROM shop_connection_modes AS mode
+                JOIN users AS u
+                  ON u.telegram_id = mode.telegram_id
+                LEFT JOIN shops AS s
+                  ON s.telegram_id = mode.telegram_id
+                 AND s.shop_id = mode.shop_id
+                WHERE mode.shop_id = ?
+                  AND mode.mode = 'manager'
+                  AND (? IS NULL OR u.telegram_id = ?)
+                ORDER BY
+                  CASE WHEN u.default_shop_id = mode.shop_id THEN 0 ELSE 1 END,
+                  mode.updated_at DESC,
+                  u.telegram_id
+                """,
+                (
+                    int(shop_id),
+                    int(owner_id) if owner_id is not None else None,
+                    int(owner_id) if owner_id is not None else None,
+                ),
+            ).fetchall()
+            return [dict(row) for row in rows]
         rows = connection.execute(
             """
             SELECT u.telegram_id, u.username, u.first_name,
@@ -680,13 +749,23 @@ def _owner_label(target: Mapping[str, Any]) -> str:
     return " · ".join(parts) or "без имени"
 
 
-def _retry_markup(shop_id: int, owner_id: int) -> InlineKeyboardMarkup:
+def _retry_markup(
+    shop_id: int,
+    owner_id: int,
+    *,
+    source_mode: str = _SOURCE_MODE_HYBRID,
+) -> InlineKeyboardMarkup:
+    prefix = (
+        "admin_loss_diag_manager"
+        if _source_mode(source_mode) == _SOURCE_MODE_MANAGER
+        else "admin_loss_diag"
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="🔄 Повторить диагностику",
-                    callback_data=f"admin_loss_diag:{int(shop_id)}:{int(owner_id)}",
+                    callback_data=f"{prefix}:{int(shop_id)}:{int(owner_id)}",
                 )
             ]
         ]
@@ -754,7 +833,9 @@ def _schedule(
     actor_id: int,
     shop_id: int,
     requested_owner_id: int | None = None,
+    source_mode: str = _SOURCE_MODE_HYBRID,
 ) -> None:
+    normalized_mode = _source_mode(source_mode)
     task = asyncio.create_task(
         _run(
             runtime,
@@ -762,10 +843,14 @@ def _schedule(
             actor_id=actor_id,
             shop_id=shop_id,
             requested_owner_id=requested_owner_id,
+            source_mode=normalized_mode,
         ),
         # request_priority() recognizes deep/report/reconciliation task names
         # and assigns priority 30 instead of competing with foreground actions.
-        name=f"deep-loss-diagnostic:{int(shop_id)}:{int(requested_owner_id or 0)}",
+        name=(
+            f"deep-loss-diagnostic:{normalized_mode}:{int(shop_id)}:"
+            f"{int(requested_owner_id or 0)}"
+        ),
     )
     _ADMIN_LOSS_DIAG_TASKS.add(task)
     task.add_done_callback(_finish_scheduled)
@@ -785,6 +870,148 @@ def _network_failure_hint(error: BaseException) -> str:
     return ""
 
 
+async def _load_manager_only_loss_rows(
+    runtime: Mapping[str, Any],
+    shop_id: int,
+    *,
+    telegram_id: int,
+    force_refresh: bool = True,
+) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Read direct cabinet counters without Seller API or client cache writes."""
+
+    if not runtime["cabinet_loss_access_enabled_for_shop"](
+        int(telegram_id),
+        int(shop_id),
+    ):
+        raise RuntimeError("manager_connection_required_for_shop")
+    cabinet = runtime["get_fbo_cabinet_client"]()
+    if cabinet is None:
+        raise RuntimeError("manager_session_missing")
+
+    filters = ("ALL", "ARCHIVED")
+    pages_per_filter = min(
+        int(runtime["LOSS_REPORT_MAX_PAGES"]),
+        max(1, int(runtime["LOSS_REPORT_MAX_REQUESTS"]) // len(filters)),
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    unavailable_filters: list[str] = []
+    first_error: Exception | None = None
+    successful_filters = 0
+    scan_status = runtime["new_loss_scan_status"]()
+    scan_status.update(
+        {
+            "manager_connection_enabled": True,
+            "cabinet_fallback_attempted": True,
+            "manager_only_diagnostic": True,
+            "diagnostic_source_mode": "manager_cabinet_only",
+            "seller_api_attempted": False,
+            "seller_api_unavailable": True,
+            "history_attempted": False,
+            "history_scan_skipped_reason": "manager_only_diagnostic",
+            "history_mapping_strategy": "not_used_manager_only",
+            "history_error": "seller_api_not_used_manager_only",
+        }
+    )
+    cabinet_error_type = runtime["CabinetApiError"]
+
+    for cabinet_filter in filters:
+        try:
+            products = await runtime["load_cabinet_loss_products"](
+                cabinet,
+                int(shop_id),
+                max_pages=pages_per_filter,
+                page_size=100,
+                product_filter=cabinet_filter,
+            )
+            successful_filters += 1
+            LOGGER.info(
+                "Manager-only loss diagnostic shop=%s filter=%s products=%s "
+                "max_pages=%s",
+                shop_id,
+                cabinet_filter,
+                len(products),
+                pages_per_filter,
+            )
+            runtime["merge_loss_products"](
+                products,
+                cabinet_filter,
+                source="manager_cabinet",
+                language="ru",
+                merged=merged,
+                scan_status=scan_status,
+                row_key=runtime["_loss_row_key"],
+                quantity=runtime["_loss_qty"],
+            )
+        except Exception as error:
+            first_error = first_error or error
+            unavailable_filter = f"CABINET_{cabinet_filter}"
+            if unavailable_filter not in unavailable_filters:
+                unavailable_filters.append(unavailable_filter)
+            if isinstance(error, cabinet_error_type):
+                status_code = int(getattr(error, "status", 0) or 0)
+                error_code = str(getattr(error, "code", "") or "error")
+                scan_status["cabinet_fallback_error"] = (
+                    f"cabinet_{status_code}_{error_code}"
+                )
+                LOGGER.warning(
+                    "Manager-only loss diagnostic unavailable shop=%s "
+                    "filter=%s status=%s code=%s",
+                    shop_id,
+                    cabinet_filter,
+                    status_code,
+                    error_code,
+                )
+                if status_code in {401, 403, 404}:
+                    break
+                continue
+            scan_status["cabinet_fallback_error"] = type(error).__name__
+            LOGGER.warning(
+                "Manager-only loss diagnostic failed shop=%s filter=%s "
+                "error_type=%s",
+                shop_id,
+                cabinet_filter,
+                type(error).__name__,
+            )
+            break
+
+    if successful_filters == 0 and first_error is not None:
+        raise first_error
+
+    cabinet_rows = int(scan_status.get("cabinet_sku_rows_scanned") or 0)
+    cabinet_field_rows = int(scan_status.get("cabinet_missing_field_rows") or 0)
+    complete_missing_scope = bool(
+        cabinet_rows > 0 and cabinet_field_rows == cabinet_rows
+    )
+    scan_status["manager_missing_scope_complete"] = complete_missing_scope
+    if not complete_missing_scope:
+        marker = "CABINET_QUANTITY_MISSING_INCOMPLETE"
+        if marker not in unavailable_filters:
+            unavailable_filters.append(marker)
+
+    rows = list(merged.values())
+    scan_status["successful_filters"] = int(successful_filters)
+    scan_status["total_filters"] = len(filters)
+    scan_status["unavailable_filters"] = list(unavailable_filters)
+    runtime["finalize_loss_scan"](
+        rows,
+        scan_status=scan_status,
+        shop_id=int(shop_id),
+        filters=filters,
+        unavailable_filters=unavailable_filters,
+        force_refresh=force_refresh,
+        quantity=runtime["_loss_qty"],
+    )
+    scan_status["loss_truth_snapshot"] = runtime["_build_loss_truth_snapshot"](
+        rows,
+        scan_status=scan_status,
+        shop_id=int(shop_id),
+        telegram_id=int(telegram_id),
+        unavailable_filters=unavailable_filters,
+        kind="loss",
+    )
+    return rows, unavailable_filters, scan_status
+
+
 async def _run(
     runtime: Mapping[str, Any],
     message: Message,
@@ -792,7 +1019,10 @@ async def _run(
     actor_id: int,
     shop_id: int,
     requested_owner_id: int | None = None,
+    source_mode: str = _SOURCE_MODE_HYBRID,
 ) -> None:
+    normalized_mode = _source_mode(source_mode)
+    manager_only = normalized_mode == _SOURCE_MODE_MANAGER
     answer_message = runtime["answer_message"]
     admin_menu = runtime["admin_menu_for_user"]
     targets = await asyncio.to_thread(
@@ -800,6 +1030,7 @@ async def _run(
         runtime,
         int(shop_id),
         owner_id=requested_owner_id,
+        manager_only=manager_only,
     )
 
     if not targets:
@@ -811,18 +1042,23 @@ async def _run(
         await answer_message(
             message,
             f"❌ Магазин <code>{int(shop_id)}</code>{suffix} не найден "
-            "среди сохранённых API-подключений.",
+            + (
+                "среди подтверждённых менеджерских подключений."
+                if manager_only
+                else "среди сохранённых API-подключений."
+            ),
             reply_markup=admin_menu(actor_id),
         )
         return
 
     if len(targets) > 1 and requested_owner_id is None:
+        command_name = "loss_diag_manager" if manager_only else "loss_diag"
         choices: list[str] = []
         for target in targets[:20]:
             target_owner_id = int(target["telegram_id"])
             choices.append(
                 f"• <code>{target_owner_id}</code> · {escape(_owner_label(target))}\n"
-                f"  <code>/loss_diag {int(shop_id)} {target_owner_id}</code>"
+                f"  <code>/{command_name} {int(shop_id)} {target_owner_id}</code>"
             )
         await answer_message(
             message,
@@ -850,33 +1086,50 @@ async def _run(
                 message,
                 f"⏳ Проверка магазина <code>{int(shop_id)}</code> запущена "
                 "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
-                "Итог и Excel-список появятся здесь автоматически. Повторных "
+                + (
+                    "Источник: только подтверждённая менеджерская сессия; "
+                    "Seller API и историческая формула не используются.\n\n"
+                    if manager_only
+                    else ""
+                )
+                + "Итог и Excel-список появятся здесь автоматически. Повторных "
                 "уведомлений во время проверки не будет.",
                 reply_markup=admin_menu(actor_id),
             )
             started = time.monotonic()
             try:
-                client = await asyncio.to_thread(
-                    runtime["get_uzum_for_user"],
-                    owner_id,
-                )
-                if client is None:
-                    raise RuntimeError("saved_api_token_missing")
+                if manager_only:
+                    rows, unavailable_filters, status = await asyncio.wait_for(
+                        _load_manager_only_loss_rows(
+                            runtime,
+                            int(shop_id),
+                            telegram_id=owner_id,
+                            force_refresh=True,
+                        ),
+                        timeout=_DIAGNOSTIC_TIMEOUT_SECONDS,
+                    )
+                else:
+                    client = await asyncio.to_thread(
+                        runtime["get_uzum_for_user"],
+                        owner_id,
+                    )
+                    if client is None:
+                        raise RuntimeError("saved_api_token_missing")
 
-                rows, unavailable_filters = await asyncio.wait_for(
-                    runtime["_load_all_time_loss_rows"](
+                    rows, unavailable_filters = await asyncio.wait_for(
+                        runtime["_load_all_time_loss_rows"](
+                            client,
+                            int(shop_id),
+                            telegram_id=owner_id,
+                            force_refresh=True,
+                        ),
+                        timeout=_DIAGNOSTIC_TIMEOUT_SECONDS,
+                    )
+                    status = runtime["_loss_report_scan_status"](
                         client,
                         int(shop_id),
                         telegram_id=owner_id,
-                        force_refresh=True,
-                    ),
-                    timeout=_DIAGNOSTIC_TIMEOUT_SECONDS,
-                )
-                status = runtime["_loss_report_scan_status"](
-                    client,
-                    int(shop_id),
-                    telegram_id=owner_id,
-                )
+                    )
                 quantity = runtime["_loss_qty"]
                 reported_loss_rows = [
                     row for row in rows if _integer(quantity(row, "missing")) > 0
@@ -958,6 +1211,7 @@ async def _run(
                     target_id=str(int(shop_id)),
                     details={
                         "owner_id": owner_id,
+                        "source_mode": normalized_mode,
                         "candidate_loss_rows": len(reported_loss_rows),
                         "lost_skus": len(lost_rows),
                         "lost_units": lost_units,
@@ -971,12 +1225,13 @@ async def _run(
                 )
 
                 LOGGER.info(
-                    "Admin loss diagnostic completed actor=%s owner=%s shop=%s "
+                    "Admin loss diagnostic completed actor=%s owner=%s shop=%s mode=%s "
                     "candidate_skus=%s trusted_skus=%s lost_units=%s snapshot_rows=%s "
                     "history_formula=%s authoritative=%s partial=%s error=%s",
                     actor_id,
                     owner_id,
                     shop_id,
+                    normalized_mode,
                     len(reported_loss_rows),
                     len(lost_rows),
                     lost_units,
@@ -989,7 +1244,11 @@ async def _run(
                 await answer_message(
                     message,
                     text,
-                    reply_markup=_retry_markup(int(shop_id), owner_id),
+                    reply_markup=_retry_markup(
+                        int(shop_id),
+                        owner_id,
+                        source_mode=normalized_mode,
+                    ),
                 )
                 try:
                     await _send_snapshot(
@@ -1019,7 +1278,11 @@ async def _run(
                     "Это аварийный предел; уже сохранённые immutable detail-данные "
                     "не будут загружаться заново при повторе. Клиенту сообщения "
                     "не отправлялись.",
-                    reply_markup=_retry_markup(int(shop_id), owner_id),
+                    reply_markup=_retry_markup(
+                        int(shop_id),
+                        owner_id,
+                        source_mode=normalized_mode,
+                    ),
                 )
             except asyncio.CancelledError:
                 LOGGER.info(
@@ -1051,7 +1314,11 @@ async def _run(
                     f"Детали: <code>{safe_error}</code>"
                     f"{_network_failure_hint(error)}\n\n"
                     "Клиенту сообщения не отправлялись.",
-                    reply_markup=_retry_markup(int(shop_id), owner_id),
+                    reply_markup=_retry_markup(
+                        int(shop_id),
+                        owner_id,
+                        source_mode=normalized_mode,
+                    ),
                 )
     finally:
         current = _ADMIN_LOSS_DIAG_LOCKS.get(lock_key)
@@ -1105,6 +1372,43 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
             requested_owner_id=int(args[1]) if len(args) == 2 else None,
         )
 
+    @dispatcher.message(Command("loss_diag_manager"))
+    async def manager_command(message: Message, state: FSMContext) -> None:
+        actor_id = int(
+            await asyncio.to_thread(runtime["upsert_from_message"], message)
+        )
+        if not await _allowed(runtime, actor_id):
+            await runtime["answer_message"](message, "⛔ Недостаточно прав.")
+            return
+
+        args = runtime["parse_args"](message.text or "").split()
+        if (
+            not args
+            or len(args) > 2
+            or not args[0].isdigit()
+            or int(args[0]) <= 0
+            or (len(args) == 2 and (not args[1].isdigit() or int(args[1]) <= 0))
+        ):
+            await runtime["answer_message"](
+                message,
+                "Формат: <code>/loss_diag_manager SHOP_ID</code> или "
+                "<code>/loss_diag_manager SHOP_ID TELEGRAM_ID</code>.\n\n"
+                "Команда использует только подтверждённую менеджерскую сессию; "
+                "Seller API не вызывается.",
+                reply_markup=runtime["admin_menu_for_user"](actor_id),
+            )
+            return
+
+        await state.clear()
+        _schedule(
+            runtime,
+            message,
+            actor_id=actor_id,
+            shop_id=int(args[0]),
+            requested_owner_id=int(args[1]) if len(args) == 2 else None,
+            source_mode=_SOURCE_MODE_MANAGER,
+        )
+
     @dispatcher.message(
         F.text.in_({"🧪 Диагностика потерь", "🧪 Yo‘qotish diagnostikasi"})
     )
@@ -1139,6 +1443,7 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
         _schedule(runtime, message, actor_id=actor_id, shop_id=int(value))
 
     @dispatcher.callback_query(F.data.startswith("admin_loss_diag:"))
+    @dispatcher.callback_query(F.data.startswith("admin_loss_diag_manager:"))
     async def retry(callback: CallbackQuery) -> None:
         actor_id = int(callback.from_user.id) if callback.from_user else 0
         if not await _allowed(runtime, actor_id):
@@ -1158,22 +1463,29 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
             await callback.answer("Исходное сообщение уже недоступно", show_alert=True)
             return
         await callback.answer("Запускаю диагностику")
+        retry_mode = (
+            _SOURCE_MODE_MANAGER
+            if parts[0] == "admin_loss_diag_manager"
+            else _SOURCE_MODE_HYBRID
+        )
         _schedule(
             runtime,
             callback.message,
             actor_id=actor_id,
             shop_id=int(parts[1]),
             requested_owner_id=int(parts[2]),
+            source_mode=retry_mode,
         )
 
     # Mark registration only after every decorator above succeeded. A partial
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R83_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R93_2_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
         "admin_candidates_visible=True marketplus_verified_positive=True "
-        "exact_estimated_amount=True"
+        "exact_estimated_amount=True manager_only_command=True "
+        "manager_only_cache_writes=False"
     )

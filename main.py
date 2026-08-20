@@ -241,7 +241,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.20-r93.1-startup-font-hotfix"
+APP_BUILD = "2026.08.20-r93.2-manager-loss-diagnostic"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -21307,7 +21307,9 @@ async def admin_panel(message: Message) -> None:
         "• <code>/paid1 ID</code> — 1 месяц / 300 000 сум\n"
         "• <code>/paid3 ID</code> — 3 месяца / 800 000 сум\n"
         "• <code>/paid6 ID</code> — 6 месяцев / 1 500 000 сум\n"
-        "• <code>/expiring</code> — кто скоро заканчивается\n• <code>/loss_diag SHOP_ID</code> — диагностика потерь"
+        "• <code>/expiring</code> — кто скоро заканчивается\n"
+        "• <code>/loss_diag SHOP_ID</code> — полная диагностика потерь\n"
+        "• <code>/loss_diag_manager SHOP_ID</code> — только менеджерский кабинет"
         + backup_hint,
         reply_markup=admin_menu_for_message(message),
     )
@@ -35552,7 +35554,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.20-r93.1-startup-font-hotfix"
+RELEASE_VERSION = "2026.08.20-r93.2-manager-loss-diagnostic"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38690,6 +38692,7 @@ async def _load_all_time_loss_rows(
         _LOSS_REPORT_CACHE.pop(cache_key, None)
     return rows, unavailable_filters
 
+
 def _attach_current_stock_to_losses(
     loss_rows: list[dict[str, Any]],
     current_stock_rows: list[dict[str, Any]],
@@ -38784,7 +38787,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.20-r93.1-startup-font-hotfix"
+PREMIUM_RELEASE_VERSION = "2026.08.20-r93.2-manager-loss-diagnostic"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
