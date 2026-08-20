@@ -38,6 +38,23 @@ def _usable(snapshot: Any) -> bool:
     return bool(_has_lines(snapshot) and getattr(snapshot, "complete", False))
 
 
+def _source_failure_code(error: BaseException) -> str:
+    """Keep the exact failed history source without leaking response content."""
+
+    source = str(getattr(error, "source", "") or "").strip()
+    error_type = str(getattr(error, "error_type", "") or "").strip()
+    if not error_type:
+        error_type = type(error).__name__
+    try:
+        status = int(getattr(error, "status", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        status = 0
+    parts = [value for value in (source, error_type) if value]
+    if status:
+        parts.append(str(status))
+    return ":".join(parts) or type(error).__name__
+
+
 def _first_mapping(source: Mapping[str, Any], *names: str) -> Mapping[str, Any] | None:
     folded = {str(key).casefold(): value for key, value in source.items()}
     for name in names:
@@ -252,7 +269,7 @@ async def _load_one_snapshot(
             language=language,
         )
     except Exception as error:  # noqa: BLE001 - source selection is fail-closed
-        return None, proxy, False, type(error).__name__, 0
+        return None, proxy, False, _source_failure_code(error), 0
     normalized, flattened = _normalize_snapshot_identity(snapshot)
     return normalized, proxy, bool(cache_hit), "", int(flattened)
 
@@ -520,14 +537,26 @@ async def merge_flow_report(
             legacy, seller_client, int(shop_id)
         )
     except Exception as error:  # noqa: BLE001 - all source failures fail closed
+        source_failure = _source_failure_code(error)
         scan_status.update(
             history_attempted=True,
             history_available=False,
             history_authoritative=False,
             history_zero_authoritative=False,
-            history_error=f"r80_source:{type(error).__name__}",
+            history_error=f"r80_source:{source_failure}",
+            history_source_error=source_failure,
+            history_source_error_source=str(getattr(error, "source", "") or ""),
+            history_source_error_type=str(
+                getattr(error, "error_type", "") or type(error).__name__
+            ),
+            history_source_error_status=int(getattr(error, "status", 0) or 0),
             history_formula_version=FORMULA_VERSION,
             history_mapping_strategy=MAPPING_STRATEGY,
+        )
+        legacy.LOGGER.warning(
+            "R94.1 history source failed shop=%s source_error=%s",
+            int(shop_id),
+            source_failure,
         )
         return [str(value) for value in unavailable_filters]
     finally:
