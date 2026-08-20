@@ -129,7 +129,7 @@ def _safe_structural_template(
     *,
     shop_id: int,
 ) -> dict[str, Any]:
-    """Reuse only non-period structural params from a prior exact report."""
+    """Reuse only request-valid, non-period params from a prior exact report."""
 
     for row in rows:
         job_type = str(row.get("jobType") or "").strip().upper()
@@ -153,11 +153,6 @@ def _safe_structural_template(
             values = [str(value).strip() for value in sources if str(value).strip()]
             if values:
                 template["sources"] = values[:20]
-        language = str(params.get("language") or "").strip().lower()
-        if language.startswith("uz"):
-            template["language"] = "uz"
-        elif language.startswith("ru"):
-            template["language"] = "ru"
         return template
     return {}
 
@@ -263,11 +258,9 @@ async def fetch_left_out_report(
     if not callable(request):
         raise TypeError("manager_cabinet_request_unavailable")
 
-    # Read the cabinet's own document history first. Besides confirming that the
-    # documents endpoint is available for this manager, a previous exact report
-    # gives us safe structural params (sellerId/group/etc.) from this account.
-    # Date bounds are intentionally never cloned: an old period must not become
-    # the period of the new exact report.
+    # Read document history first so account-specific structural params such as
+    # sellerId/group can be reused. Response-only language and old date bounds
+    # are deliberately not copied into the new request.
     template: dict[str, Any] = {}
     try:
         template = _safe_structural_template(
@@ -277,15 +270,13 @@ async def fetch_left_out_report(
     except asyncio.CancelledError:
         raise
     except Exception:
-        # Preflight is advisory. Creation remains the source of truth.
         template = {}
 
     params: dict[str, Any] = {"shopIds": [resolved_shop_id]}
     params.update(template)
 
-    # Uzum Dashboard expects the idempotency key in UUID form. The R95
-    # prefixed free-form string was accepted by our synthetic test but rejected
-    # by the live cabinet with HTTP 400.
+    # Use the Dashboard contract: a canonical UUID idempotency key and the
+    # language as an HTTP header rather than as a response-only params field.
     idempotency_key = str(uuid.uuid4())
     created = await request(
         "POST",
