@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
+from urllib.parse import urlencode
 
 FORMULA_VERSION = 18
 MAPPING_STRATEGY = "r80_union_invoice_history_partial_ledger"
@@ -39,6 +40,13 @@ def _usable(snapshot: Any) -> bool:
     return bool(_has_lines(snapshot) and getattr(snapshot, "complete", False))
 
 
+def _error_status(error: BaseException) -> int:
+    try:
+        return int(getattr(error, "status", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _source_failure_code(error: BaseException) -> str:
     """Keep the exact failed history source without leaking response content."""
 
@@ -46,10 +54,7 @@ def _source_failure_code(error: BaseException) -> str:
     error_type = str(getattr(error, "error_type", "") or "").strip()
     if not error_type:
         error_type = type(error).__name__
-    try:
-        status = int(getattr(error, "status", 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        status = 0
+    status = _error_status(error)
     parts = [value for value in (source, error_type) if value]
     if status:
         parts.append(str(status))
@@ -62,6 +67,40 @@ def _is_manager_history_client(client: Any) -> bool:
     )
 
 
+def _manager_fbs_query(
+    contract: str,
+    shop_id: int,
+    *,
+    page: int,
+    size: int,
+) -> str:
+    """Build only broad, read-only FBS list queries for manager diagnostics."""
+
+    params: list[tuple[str, str | int]] = [
+        ("page", max(0, int(page))),
+        ("size", max(1, min(50, int(size)))),
+    ]
+    if contract.endswith("shop_id"):
+        params.append(("shopId", int(shop_id)))
+    else:
+        params.append(("shopIds", int(shop_id)))
+    if contract.startswith("places_multi"):
+        params.extend((("places", "STOCK"), ("places", "DROP_OFF")))
+    if "sorted" in contract:
+        params.extend((("sortBy", "CREATED_DATE"), ("sortOrder", "DESC")))
+    return f"/seller/fbs/v2/orders?{urlencode(params)}"
+
+
+_MANAGER_FBS_BROAD_CONTRACTS = (
+    "minimal_shop_ids",
+    "minimal_shop_id",
+    "sorted_shop_ids",
+    "sorted_shop_id",
+    "places_multi_shop_ids",
+    "places_multi_sorted_shop_ids",
+)
+
+
 async def _load_manager_auxiliary_snapshot(
     r75: Any,
     legacy: Any,
@@ -70,10 +109,12 @@ async def _load_manager_auxiliary_snapshot(
 ) -> tuple[Any, bool]:
     """Load manager auxiliary history without unsupported FBS filter guesses.
 
-    The live seller cabinet rejected `scheme=FBS&statuses=CREATED` with HTTP
-    400.  Manager history therefore reads the cabinet's complete FBS/DBS order
-    list once and classifies status/scheme from the returned rows.  Seller
-    OpenAPI and every non-manager caller keep the original R75 matrix loader.
+    R94.2 proved that the shared ``get_fbs_orders`` helper still injected
+    ``places`` and sorting even when status/scheme were omitted, and the live
+    cabinet rejected that request with HTTP 400.  This manager-only diagnostic
+    path therefore probes a tiny allowlisted set of broad GET list contracts
+    directly.  It never sends status/scheme filters and never changes the
+    shared cabinet client used by order watching or any other bot function.
     """
 
     key = r75._cache_key(legacy, client, int(shop_id))
@@ -104,16 +145,55 @@ async def _load_manager_auxiliary_snapshot(
                 max_pages=int(legacy.HISTORY_FINANCE_MAX_PAGES),
             )
 
-        async def load_fbs_pages() -> tuple[list[dict[str, Any]], bool, int]:
-            rows, truncated, pages = await legacy._load_pages(
-                lambda *, page, size: client.get_fbs_orders(
+        selected_contract = ""
+
+        async def request_fbs_page(*, page: int, size: int) -> Any:
+            nonlocal selected_contract
+            contracts = (
+                (selected_contract,)
+                if selected_contract
+                else _MANAGER_FBS_BROAD_CONTRACTS
+            )
+            last_bad_request: BaseException | None = None
+            for contract in contracts:
+                path = _manager_fbs_query(
+                    contract,
                     int(shop_id),
                     page=page,
                     size=size,
-                    status="",
-                    statuses=None,
-                    scheme=None,
-                ),
+                )
+                try:
+                    payload = await client.request(
+                        "GET",
+                        path,
+                        audit_shop_id=int(shop_id),
+                    )
+                except Exception as error:  # noqa: BLE001 - external contract probe
+                    if not selected_contract and _error_status(error) == 400:
+                        last_bad_request = error
+                        legacy.LOGGER.warning(
+                            "R94.3 manager FBS contract rejected shop=%s "
+                            "contract=%s status=400",
+                            int(shop_id),
+                            contract,
+                        )
+                        continue
+                    raise
+                if not selected_contract:
+                    selected_contract = contract
+                    legacy.LOGGER.info(
+                        "R94.3 manager FBS contract selected shop=%s contract=%s",
+                        int(shop_id),
+                        selected_contract,
+                    )
+                return payload
+            if last_bad_request is not None:
+                raise last_bad_request
+            raise RuntimeError("manager_fbs_contract_unavailable")
+
+        async def load_fbs_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            rows, truncated, pages = await legacy._load_pages(
+                request_fbs_page,
                 page_size=int(legacy.HISTORY_FBS_PAGE_SIZE),
                 max_pages=int(legacy.HISTORY_FBS_MAX_PAGES),
             )
@@ -181,7 +261,11 @@ async def _load_manager_auxiliary_snapshot(
                 "history_fbs_pages": int(fbs_pages),
                 "history_fbs_orders": len(fbs_orders),
                 "history_fbs_status_scope": ["ALL"],
-                "history_fbs_source_mode": "manager_unfiltered",
+                "history_fbs_source_mode": (
+                    f"manager_{selected_contract}"
+                    if selected_contract
+                    else "manager_contract_unavailable"
+                ),
                 "history_finance_pages": int(finance_pages),
                 "history_finance_orders": len(finance),
                 "history_aux_truncated": not complete,
@@ -683,6 +767,7 @@ async def merge_flow_report(
             )
     except Exception as error:  # noqa: BLE001 - all source failures fail closed
         source_failure = _source_failure_code(error)
+        source_status = _error_status(error)
         scan_status.update(
             history_attempted=True,
             history_available=False,
@@ -694,12 +779,12 @@ async def merge_flow_report(
             history_source_error_type=str(
                 getattr(error, "error_type", "") or type(error).__name__
             ),
-            history_source_error_status=int(getattr(error, "status", 0) or 0),
+            history_source_error_status=int(source_status),
             history_formula_version=FORMULA_VERSION,
             history_mapping_strategy=MAPPING_STRATEGY,
         )
         legacy.LOGGER.warning(
-            "R94.1 history source failed shop=%s source_error=%s",
+            "R94.3 history source failed shop=%s source_error=%s",
             int(shop_id),
             source_failure,
         )
