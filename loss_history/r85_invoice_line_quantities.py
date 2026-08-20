@@ -137,6 +137,7 @@ from . import r91_unmapped_identity_evidence as _r91_unmapped_identity_evidence 
 from . import r92_invoice_only_lower_bound as _r92_invoice_only_lower_bound  # noqa: E402
 from . import r93_cabinet_json_truth as _r93_cabinet_json_truth  # noqa: E402
 from . import r93_cost_cache_truth as _r93_cost_cache_truth  # noqa: E402
+from . import r93_cost_identity_strict as _r93_cost_identity_strict  # noqa: E402
 from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
 from . import r93_debug_data as _r93_debug_data  # noqa: E402
 from . import r93_finance_identity_probe as _r93_finance_identity_probe  # noqa: E402
@@ -155,6 +156,7 @@ _r92_invoice_only_lower_bound.install()
 _r93_cabinet_json_truth.install()
 _r93_seller_json_truth.install()
 _r93_data_truth_boundaries.install()
+_r93_cost_identity_strict.install()
 _r93_cost_cache_truth.install()
 _r93_debug_data.install()
 _r93_finance_identity_probe.install()
