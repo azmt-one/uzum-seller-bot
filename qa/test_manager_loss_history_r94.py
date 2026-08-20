@@ -13,6 +13,9 @@ class ManagerHistoryClient:
     history_fbs_statuses = ("COMPLETED",)
     access_token = "qa-manager-token"
 
+    def __init__(self) -> None:
+        self.fbs_calls: list[dict[str, object]] = []
+
     async def request(self, *args, **kwargs):
         raise AssertionError("high-level history methods must be used")
 
@@ -70,7 +73,7 @@ class ManagerHistoryClient:
         return {"payload": {"returnItems": []}}
 
     async def get_fbs_orders(self, shop_id, **kwargs):
-        del shop_id, kwargs
+        self.fbs_calls.append({"shop_id": int(shop_id), **kwargs})
         return {
             "payload": {
                 "orders": [],
@@ -92,6 +95,18 @@ class FailingFinanceManagerHistoryClient(ManagerHistoryClient):
     async def get_finance_orders(self, **kwargs):
         del kwargs
         raise RuntimeError("simulated finance failure")
+
+
+class MissingStatusManagerHistoryClient(ManagerHistoryClient):
+    async def get_fbs_orders(self, shop_id, **kwargs):
+        self.fbs_calls.append({"shop_id": int(shop_id), **kwargs})
+        return {
+            "payload": {
+                "orders": [{"id": 321}],
+                "totalPages": 1,
+                "totalElements": 1,
+            }
+        }
 
 
 class ManagerLossHistoryR94Tests(unittest.TestCase):
@@ -146,7 +161,12 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
             status["history_invoice_source"],
             "manager_cabinet_invoice_products",
         )
-        self.assertEqual(status["history_fbs_status_scope"], ["COMPLETED"])
+        self.assertEqual(status["history_fbs_status_scope"], ["ALL"])
+        self.assertEqual(status["history_fbs_source_mode"], "manager_unfiltered")
+        self.assertEqual(len(client.fbs_calls), 1)
+        self.assertEqual(client.fbs_calls[0]["status"], "")
+        self.assertIsNone(client.fbs_calls[0]["statuses"])
+        self.assertIsNone(client.fbs_calls[0]["scheme"])
         self.assertEqual(len(merged), 1)
         row = next(iter(merged.values()))
         self.assertEqual(row["missing"], 5)
@@ -186,6 +206,44 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
         self.assertEqual(status["history_source_error_type"], "RuntimeError")
         self.assertEqual(status["history_source_error_status"], 0)
         self.assertEqual(status["history_error"], "r80_source:finance:RuntimeError")
+        self.assertEqual(merged, {})
+
+    def test_manager_unfiltered_fbs_rows_without_status_fail_closed(self) -> None:
+        client = MissingStatusManagerHistoryClient()
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+
+        remaining = asyncio.run(
+            loss_history.merge_historical_fbo_report(
+                client,
+                99999,
+                self._products(),
+                status,
+                merged,
+                lambda row: f"sku:{row.get('sku_id')}",
+                successful_filters=1,
+                total_filters=1,
+                unavailable_filters=[],
+                cabinet_client=None,
+            )
+        )
+
+        self.assertEqual(remaining, [])
+        self.assertFalse(status["history_available"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(
+            status["history_source_error"],
+            "fbs:manager_all:ValueError",
+        )
+        self.assertEqual(
+            status["history_source_error_source"],
+            "fbs:manager_all",
+        )
+        self.assertEqual(status["history_source_error_type"], "ValueError")
+        self.assertEqual(
+            status["history_error"],
+            "r80_source:fbs:manager_all:ValueError",
+        )
         self.assertEqual(merged, {})
 
 
