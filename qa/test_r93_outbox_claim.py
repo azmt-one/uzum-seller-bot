@@ -48,6 +48,7 @@ class R93OutboxClaimTests(unittest.TestCase):
                     status TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt_at TEXT,
+                    last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -58,7 +59,14 @@ class R93OutboxClaimTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
-    def _insert(self, event_key: str, *, status: str = "pending", updated_at: datetime | None = None) -> int:
+    def _insert(
+        self,
+        event_key: str,
+        *,
+        status: str = "pending",
+        updated_at: datetime | None = None,
+        telegram_id: int = 1001,
+    ) -> int:
         timestamp = _dt_to_db(updated_at or self.now) or ""
         with self.db.connect() as connection:
             cursor = connection.execute(
@@ -66,20 +74,24 @@ class R93OutboxClaimTests(unittest.TestCase):
                 INSERT INTO notification_outbox (
                     event_type, telegram_id, shop_id, event_key, payload_json,
                     status, attempts, created_at, updated_at
-                ) VALUES ('sale', 1001, 41000, ?, '{}', ?, 0, ?, ?)
+                ) VALUES ('sale', ?, 41000, ?, '{}', ?, 0, ?, ?)
                 """,
-                (event_key, status, timestamp, timestamp),
+                (int(telegram_id), event_key, status, timestamp, timestamp),
             )
             connection.commit()
             return int(cursor.lastrowid)
 
-    def _status(self, notification_id: int) -> str:
+    def _row(self, notification_id: int) -> sqlite3.Row:
         with self.db.connect() as connection:
             row = connection.execute(
-                "SELECT status FROM notification_outbox WHERE id = ?",
+                "SELECT * FROM notification_outbox WHERE id = ?",
                 (notification_id,),
             ).fetchone()
-        return str(row["status"])
+        assert row is not None
+        return row
+
+    def _status(self, notification_id: int) -> str:
+        return str(self._row(notification_id)["status"])
 
     def test_second_process_cannot_claim_row_already_processing(self) -> None:
         first_id = self._insert("order:1")
@@ -114,6 +126,38 @@ class R93OutboxClaimTests(unittest.TestCase):
 
         self.assertEqual([row["id"] for row in claimed], [pending_id])
         self.assertEqual(self._status(processing_id), "processing")
+
+    def test_blocked_user_processing_rows_are_finalized_dead(self) -> None:
+        blocked_processing = self._insert(
+            "blocked:processing",
+            status="processing",
+            telegram_id=2002,
+        )
+        other_processing = self._insert(
+            "other:processing",
+            status="processing",
+            telegram_id=3003,
+        )
+        pending_same_user = self._insert(
+            "blocked:pending",
+            status="pending",
+            telegram_id=2002,
+        )
+
+        changed = outbox.finalize_blocked_processing(self.module, 2002)
+
+        self.assertEqual(changed, 1)
+        blocked_row = self._row(blocked_processing)
+        self.assertEqual(blocked_row["status"], "dead")
+        self.assertIsNone(blocked_row["next_attempt_at"])
+        self.assertEqual(
+            blocked_row["last_error"],
+            "telegram_delivery_blocked_processing",
+        )
+        self.assertEqual(self._status(other_processing), "processing")
+        # The original main.py blocker owns pending-row cleanup; this helper is
+        # deliberately scoped only to the new processing state.
+        self.assertEqual(self._status(pending_same_user), "pending")
 
 
 if __name__ == "__main__":
