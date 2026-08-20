@@ -49,13 +49,30 @@ jobs:
       - name: Dependency vulnerability audit
         run: pip-audit -r requirements.lock
       - name: Security lint for extracted modules
-        run: bandit -q -lll -r app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+        run: |
+          bandit -q -lll -r app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py \
+            loss_history/r93_cabinet_json_truth.py \
+            loss_history/r93_data_truth_boundaries.py \
+            loss_history/r93_debug_data.py \
+            loss_history/r93_finance_identity_probe.py \
+            loss_history/r93_outbox_claim.py
       - name: Lint extracted modules
-        run: ruff check app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+        run: |
+          ruff check app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py \
+            loss_history/r93_cabinet_json_truth.py \
+            loss_history/r93_data_truth_boundaries.py \
+            loss_history/r93_debug_data.py \
+            loss_history/r93_finance_identity_probe.py \
+            loss_history/r93_outbox_claim.py
       - name: Type-check extracted modules
         run: |
           PYTHONPATH=qa/stubs:. npx --yes pyright@1.1.411 --level error \
-            app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+            app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py \
+            loss_history/r93_cabinet_json_truth.py \
+            loss_history/r93_data_truth_boundaries.py \
+            loss_history/r93_debug_data.py \
+            loss_history/r93_finance_identity_probe.py \
+            loss_history/r93_outbox_claim.py
 
   image:
     runs-on: ubuntu-latest
@@ -79,10 +96,18 @@ jobs:
           import loss_history
           import seller_reports
           import seller_reports_legacy
-          from loss_history import r93_data_truth_boundaries as r93
+          from loss_history import r93_cabinet_json_truth as cabinet_truth
+          from loss_history import r93_data_truth_boundaries as data_truth
+          from loss_history import r93_debug_data as debug_data
+          from loss_history import r93_finance_identity_probe as finance_probe
+          from loss_history import r93_outbox_claim as outbox_claim
           module_path = Path(loss_history.__file__).as_posix()
           assert module_path.endswith("/loss_history/__init__.py"), module_path
-          assert r93.POLICY_VERSION == 93, r93.POLICY_VERSION
+          assert data_truth.POLICY_VERSION == 93, data_truth.POLICY_VERSION
+          assert cabinet_truth.POLICY_VERSION == 93, cabinet_truth.POLICY_VERSION
+          assert debug_data.POLICY_VERSION == 93, debug_data.POLICY_VERSION
+          assert finance_probe.POLICY_VERSION == 93, finance_probe.POLICY_VERSION
+          assert outbox_claim.PROCESSING_LEASE_SECONDS > 0
           print("production runtime imports R93 package:", module_path)
           '
       - name: Generate image SBOM
