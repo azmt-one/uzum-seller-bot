@@ -40,8 +40,8 @@ return/FBS/reverse movement still blocks publication.
 
 R93 does not change the loss formula. It hardens data-truth boundaries around
 Shop ID routing, stable-ID report/cost grouping, explicit lower-bound labelling,
-manager-cabinet response integrity, cross-process notification delivery, and an
-administrator raw-vs-calculated diagnostic path.
+manager-cabinet response integrity, cross-process notification delivery, and
+administrator raw-vs-calculated stock and Finance identity diagnostics.
 """
 
 from collections.abc import Mapping
@@ -137,6 +137,7 @@ from . import r92_invoice_only_lower_bound as _r92_invoice_only_lower_bound  # n
 from . import r93_cabinet_json_truth as _r93_cabinet_json_truth  # noqa: E402
 from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
 from . import r93_debug_data as _r93_debug_data  # noqa: E402
+from . import r93_finance_identity_probe as _r93_finance_identity_probe  # noqa: E402
 from . import r93_outbox_claim as _r93_outbox_claim  # noqa: E402
 
 _r86_quantity_recovery.install()
@@ -149,6 +150,7 @@ _r92_invoice_only_lower_bound.install()
 _r93_cabinet_json_truth.install()
 _r93_data_truth_boundaries.install()
 _r93_debug_data.install()
+_r93_finance_identity_probe.install()
 _r93_outbox_claim.install()
 
 
