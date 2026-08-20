@@ -1,18 +1,23 @@
-# Seller.pro.uz R93.2
+# Seller.pro.uz R94
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
 control for multiple shops.
 
-## R93 confirmed-data contract
+## R94 manager-history loss reconciliation
 
-R93.2 keeps the startup font-helper hotfix and adds an administrator-only
-`/loss_diag_manager SHOP_ID [TELEGRAM_ID]` path. It reads direct
-`quantityMissing` counters through the verified manager session without first
-opening the seller's personal API token, without running the historical loss
-formula and without updating client snapshots or notifications. It also keeps the R93
-client-visible data boundary from “best effort” to
-“fail closed”:
+R94 keeps the R93 confirmed-data boundary and upgrades the administrator-only
+`/loss_diag_manager SHOP_ID [TELEGRAM_ID]` path from a direct
+`quantityMissing` read to a complete manager-session movement reconciliation.
+It scans all visible active and archived SKU cards, accepted FBO supplies,
+seller returns, FBS/DBS orders and Finance sale/return rows. For each SKU it
+calculates the unresolved balance after excluding sales, physical warehouse
+stock, photo-studio/archive/defect stock, seller withdrawals, buyer returns in
+transit and trustworthy compensation. The personal Seller API token is not
+opened and the command still does not update client snapshots or send client
+notifications.
+
+R94 remains fail closed:
 
 - every marketplace result is classified as confirmed data, confirmed empty,
   incomplete, unavailable or stale; an API failure is never converted to a
@@ -34,10 +39,8 @@ client-visible data boundary from “best effort” to
   alert, report, Excel and PDF, and `100000 + 200000 + 300000 = 600000` sales
   across the hourly/Telegram/Excel/PDF surfaces.
 
-The implementation and local QA are complete, but this source snapshot has
-not been deployed or reconciled against the current live data of shop 41000.
-Production trust therefore still requires the post-deploy verification in
-`BOT_HOST_UPDATE_R93.md`.
+The implementation and local QA are complete. Production trust still requires
+the post-deploy live verification for shop 41000 in `BOT_HOST_UPDATE_R94.md`.
 
 ## Client experience
 
@@ -196,7 +199,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R93.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R94.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

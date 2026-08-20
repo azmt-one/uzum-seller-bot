@@ -175,7 +175,9 @@ def _top_rows(payload: Any) -> list[dict[str, Any]]:
             "content",
             "items",
             "invoices",
+            "invoiceList",
             "returns",
+            "returnList",
             "orders",
             "orderItems",
             "productList",
@@ -211,6 +213,9 @@ def _pagination_has_more(
             "totalItems",
             "totalCount",
             "totalAmount",
+            "totalProductsAmount",
+            "totalInvoicesAmount",
+            "totalReturnsAmount",
             "totalOrdersAmount",
         )
         if total_rows is not None:

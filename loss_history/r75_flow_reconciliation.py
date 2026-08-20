@@ -213,10 +213,18 @@ async def _load_auxiliary_snapshot(
             max_pages=int(legacy.HISTORY_FBS_MAX_PAGES),
         )
 
+    configured_fbs_statuses = tuple(
+        str(value).strip().upper()
+        for value in (
+            getattr(client, "history_fbs_statuses", None)
+            or legacy.FBS_STATUSES
+        )
+        if str(value).strip()
+    )
     fbs_sources = [
         (scheme, status)
         for scheme in legacy.FBS_SCHEMES
-        for status in legacy.FBS_STATUSES
+        for status in configured_fbs_statuses
     ]
     loaded = await asyncio.gather(
         legacy._load_source("returns", load_return_pages),
@@ -274,6 +282,7 @@ async def _load_auxiliary_snapshot(
             "history_returns": len(return_headers),
             "history_fbs_pages": int(fbs_pages),
             "history_fbs_orders": len(fbs_orders),
+            "history_fbs_status_scope": list(configured_fbs_statuses),
             "history_finance_pages": int(finance_pages),
             "history_finance_orders": len(finance),
             "history_aux_truncated": not complete,

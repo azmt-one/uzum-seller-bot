@@ -1146,9 +1146,33 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                 }
             ]
 
+        async def fake_history(
+            client,
+            shop_id,
+            products,
+            scan_status,
+            merged,
+            row_key,
+            **kwargs,
+        ):
+            del client, shop_id, products, merged, row_key, kwargs
+            scan_status.update(
+                history_attempted=True,
+                history_sources_loaded=True,
+                history_model_supported=True,
+                history_available=True,
+                history_authoritative=True,
+                history_zero_authoritative=True,
+                history_formula_version=18,
+                history_mapping_strategy="qa_manager_full_history",
+                history_error="",
+            )
+            return []
+
         original_access = main.cabinet_loss_access_enabled_for_shop
         original_client = main.get_fbo_cabinet_client
         original_load = main.load_cabinet_loss_products
+        original_history = main.merge_historical_fbo_report
         original_cache = dict(main._LOSS_REPORT_CACHE)
         original_status = dict(main._LOSS_REPORT_STATUS)
         main._LOSS_REPORT_CACHE.clear()
@@ -1156,6 +1180,7 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         main.cabinet_loss_access_enabled_for_shop = lambda owner, shop: True
         main.get_fbo_cabinet_client = lambda: object()
         main.load_cabinet_loss_products = fake_load
+        main.merge_historical_fbo_report = fake_history
         try:
             rows, unavailable, status = await diagnostics._load_manager_only_loss_rows(
                 vars(main),
@@ -1169,6 +1194,7 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
             main.cabinet_loss_access_enabled_for_shop = original_access
             main.get_fbo_cabinet_client = original_client
             main.load_cabinet_loss_products = original_load
+            main.merge_historical_fbo_report = original_history
             main._LOSS_REPORT_CACHE.clear()
             main._LOSS_REPORT_CACHE.update(original_cache)
             main._LOSS_REPORT_STATUS.clear()
@@ -1180,10 +1206,14 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["missing"], 3)
         self.assertEqual(rows[0]["missing_source"], "manager_cabinet")
         self.assertTrue(status["manager_only_diagnostic"])
-        self.assertEqual(status["diagnostic_source_mode"], "manager_cabinet_only")
+        self.assertEqual(
+            status["diagnostic_source_mode"],
+            "manager_cabinet_historical",
+        )
         self.assertFalse(status["seller_api_attempted"])
-        self.assertFalse(status["history_authoritative"])
-        self.assertEqual(status["history_scan_skipped_reason"], "manager_only_diagnostic")
+        self.assertTrue(status["history_authoritative"])
+        self.assertEqual(status["history_scan_skipped_reason"], "")
+        self.assertTrue(status["manager_history_evidence_available"])
         self.assertTrue(status["manager_missing_scope_complete"])
         self.assertEqual(status["loss_truth_snapshot"].status, DataStatus.SUCCESS_WITH_DATA)
         self.assertEqual(status["loss_truth_snapshot"].total("quantity"), 3)
@@ -1218,6 +1248,109 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(client_opened)
 
+    async def test_manager_history_produces_losses_without_quantity_missing(self) -> None:
+        seen_products: list[dict[str, object]] = []
+
+        async def fake_load(
+            cabinet,
+            shop_id,
+            *,
+            max_pages,
+            page_size,
+            product_filter,
+        ):
+            del cabinet, shop_id, max_pages, page_size, product_filter
+            return [
+                {
+                    "productId": 571,
+                    "title": "Historical QA product",
+                    "skuList": [
+                        {
+                            "skuId": 572,
+                            "barcode": "4780000000572",
+                            "quantitySold": 4,
+                            "quantityActive": 1,
+                            "quantityOnPhotoStudio": 0,
+                            "quantityArchived": 0,
+                            "quantityReturned": 0,
+                            "quantityDefected": 0,
+                        }
+                    ],
+                }
+            ]
+
+        async def fake_history(
+            client,
+            shop_id,
+            products,
+            scan_status,
+            merged,
+            row_key,
+            **kwargs,
+        ):
+            del client, shop_id, kwargs
+            seen_products.extend(products)
+            row = {
+                "product_id": 571,
+                "product_title": "Historical QA product",
+                "sku_id": 572,
+                "barcode": "4780000000572",
+                "missing": 5,
+                "defected": 0,
+                "missing_source": "historical_fbo_reconciliation",
+                "data_source": "historical_fbo_reconciliation",
+                "source_filters": ["HISTORICAL_FBO", "FBO_FLOW"],
+                "confirmed_loss": True,
+                "claim_eligible": True,
+                "reconciliation_complete": True,
+                "evidence_level": "fbo_movement_conservation",
+            }
+            merged[row_key(row)] = row
+            scan_status.update(
+                history_attempted=True,
+                history_sources_loaded=True,
+                history_model_supported=True,
+                history_available=True,
+                history_authoritative=True,
+                history_zero_authoritative=False,
+                history_candidate_rows=1,
+                history_candidate_units=5,
+                history_formula_version=18,
+                history_mapping_strategy="qa_manager_full_history",
+                history_error="",
+                missing_data_available=True,
+                missing_source="historical_fbo_reconciliation",
+            )
+            return []
+
+        runtime = dict(vars(main))
+        runtime.update(
+            cabinet_loss_access_enabled_for_shop=lambda owner, shop: True,
+            get_fbo_cabinet_client=lambda: object(),
+            load_cabinet_loss_products=fake_load,
+            merge_historical_fbo_report=fake_history,
+        )
+        rows, unavailable, status = await diagnostics._load_manager_only_loss_rows(
+            runtime,
+            41000,
+            telegram_id=123456,
+        )
+
+        self.assertEqual(len(seen_products), 2)
+        self.assertEqual(unavailable, [])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["missing"], 5)
+        self.assertEqual(
+            rows[0]["missing_source"],
+            "historical_fbo_reconciliation",
+        )
+        self.assertFalse(status["manager_missing_scope_complete"])
+        self.assertTrue(status["manager_history_evidence_available"])
+        self.assertEqual(
+            status["loss_truth_snapshot"].status,
+            DataStatus.SUCCESS_WITH_DATA,
+        )
+
     async def test_manager_only_missing_field_never_becomes_zero(self) -> None:
         async def fake_load(
             cabinet,
@@ -1235,12 +1368,37 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
                 }
             ]
 
+        async def failed_history(
+            client,
+            shop_id,
+            products,
+            scan_status,
+            merged,
+            row_key,
+            **kwargs,
+        ):
+            del client, shop_id, products, merged, row_key
+            scan_status.update(
+                history_attempted=True,
+                history_sources_loaded=False,
+                history_model_supported=True,
+                history_available=False,
+                history_authoritative=False,
+                history_zero_authoritative=False,
+                history_formula_version=18,
+                history_mapping_strategy="qa_manager_full_history",
+                history_error="qa_history_unavailable",
+            )
+            return list(kwargs.get("unavailable_filters") or [])
+
         original_access = main.cabinet_loss_access_enabled_for_shop
         original_client = main.get_fbo_cabinet_client
         original_load = main.load_cabinet_loss_products
+        original_history = main.merge_historical_fbo_report
         main.cabinet_loss_access_enabled_for_shop = lambda owner, shop: True
         main.get_fbo_cabinet_client = lambda: object()
         main.load_cabinet_loss_products = fake_load
+        main.merge_historical_fbo_report = failed_history
         try:
             rows, unavailable, status = await diagnostics._load_manager_only_loss_rows(
                 vars(main),
@@ -1251,8 +1409,10 @@ class ManagerOnlyLossDiagnosticTests(unittest.IsolatedAsyncioTestCase):
             main.cabinet_loss_access_enabled_for_shop = original_access
             main.get_fbo_cabinet_client = original_client
             main.load_cabinet_loss_products = original_load
+            main.merge_historical_fbo_report = original_history
 
         self.assertEqual(rows, [])
+        self.assertIn("MANAGER_HISTORY_INCOMPLETE", unavailable)
         self.assertIn("CABINET_QUANTITY_MISSING_INCOMPLETE", unavailable)
         self.assertFalse(status["missing_data_available"])
         self.assertFalse(status["manager_missing_scope_complete"])

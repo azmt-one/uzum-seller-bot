@@ -12,7 +12,7 @@ import urllib.request
 from collections.abc import Callable
 from datetime import date, datetime, time, timezone
 from typing import Any, ClassVar
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -20,6 +20,8 @@ from app.security import redact_sensitive
 
 LOGGER = logging.getLogger(__name__)
 _CABINET_READ_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0)
+_FINANCE_API_BASE_URL = "https://api.uzum.uz/api/seller"
+_ALLOWED_ABSOLUTE_API_HOSTS = {"api.uzum.uz"}
 
 
 class CabinetApiError(RuntimeError):
@@ -151,6 +153,18 @@ class UzumCabinetClient:
     """
 
     _shared_clients: ClassVar[dict[int, httpx.AsyncClient]] = {}
+    # The authenticated seller UI uses the same manager Bearer session for
+    # cabinet stock/invoice endpoints and for the finance host.  This marker is
+    # consumed by the loss reconciler so a manager-only scan is never labelled
+    # as a personal Seller OpenAPI scan.
+    history_source_kind = "manager_cabinet"
+    history_fbs_statuses = (
+        "CREATED",
+        "PACKING",
+        "DELIVERING",
+        "DELIVERED",
+        "COMPLETED",
+    )
 
     def __init__(
         self,
@@ -175,6 +189,39 @@ class UzumCabinetClient:
         self._async_refresh_lock: asyncio.Lock | None = None
         self._async_read_semaphore: asyncio.Semaphore | None = None
         self._async_write_semaphore: asyncio.Semaphore | None = None
+
+    def _request_url(self, path: str) -> str:
+        """Resolve a relative cabinet path or one narrowly allowlisted host.
+
+        Finance data is served from ``api.uzum.uz`` while the rest of the
+        manager cabinet is served from ``api-seller.uzum.uz``.  Never accept an
+        arbitrary absolute URL here: the Authorization header must not be sent
+        to a caller-controlled origin.
+        """
+
+        raw = str(path or "").strip()
+        parsed = urlsplit(raw)
+        if not parsed.scheme and not parsed.netloc:
+            return f"{self.base_url}{raw}"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = -1
+        allowed = bool(
+            parsed.scheme.lower() == "https"
+            and (parsed.hostname or "").lower() in _ALLOWED_ABSOLUTE_API_HOSTS
+            and port in {None, 443}
+            and not parsed.username
+            and not parsed.password
+            and parsed.path.startswith("/api/seller/")
+        )
+        if not allowed:
+            raise CabinetApiError(
+                0,
+                "absolute cabinet endpoint is not allowlisted",
+                code="endpoint_not_allowed",
+            )
+        return raw
 
     @staticmethod
     def _accept_language(value: str | None) -> str:
@@ -221,7 +268,7 @@ class UzumCabinetClient:
         if authenticated and self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         request = urllib.request.Request(
-            f"{self.base_url}{path}",
+            self._request_url(path),
             data=body,
             headers=headers,
             method=method.upper(),
@@ -423,7 +470,13 @@ class UzumCabinetClient:
 
     @staticmethod
     def _audit_endpoint(path: str) -> str:
-        clean = str(path or "").split("?", 1)[0][:240]
+        raw = str(path or "")
+        parsed = urlsplit(raw)
+        clean = (
+            parsed.path
+            if parsed.scheme and parsed.netloc
+            else raw.split("?", 1)[0]
+        )[:240]
         return re.sub(r"/\d{3,}(?=/|$)", "/:id", clean)
 
     @classmethod
@@ -468,7 +521,7 @@ class UzumCabinetClient:
         try:
             response = await self._shared_client().request(
                 method.upper(),
-                f"{self.base_url}{path}",
+                self._request_url(path),
                 headers=headers,
                 json=payload if form is None else None,
                 data=form,
@@ -850,6 +903,97 @@ class UzumCabinetClient:
             f"/seller/shop/{int(shop_id)}/return/{int(return_id)}",
             audit_shop_id=int(shop_id),
             accept_language=language,
+        )
+
+    async def get_fbs_orders(
+        self,
+        shop_id: int,
+        *,
+        status: str = "CREATED",
+        statuses: str | list[str] | tuple[str, ...] | None = None,
+        page: int = 0,
+        size: int = 20,
+        scheme: str | None = None,
+        places: str | list[str] | tuple[str, ...] | None = None,
+        sort_by: str | None = None,
+        sort_order: str | None = None,
+        date_from: int | None = None,
+        date_to: int | None = None,
+    ) -> Any:
+        """Read manager-visible FBS/DBS orders used to isolate FBO sales."""
+
+        status_scope: str | list[str] | tuple[str, ...] | None = statuses
+        if not status_scope and status:
+            status_scope = str(status)
+        place_scope: str | list[str] | tuple[str, ...] = (
+            places if places else ("STOCK", "DROP_OFF")
+        )
+
+        def csv(value: str | list[str] | tuple[str, ...]) -> str:
+            if isinstance(value, str):
+                return value
+            return ",".join(
+                str(item).strip() for item in value if str(item).strip()
+            )
+
+        params: dict[str, Any] = {
+            "page": max(0, int(page)),
+            "size": max(1, min(50, int(size))),
+            "shopIds": int(shop_id),
+            "places": csv(place_scope),
+            "sortBy": str(sort_by or "CREATED_DATE"),
+            "sortOrder": str(sort_order or "DESC"),
+        }
+        if status_scope:
+            params["statuses"] = csv(status_scope)
+        if scheme:
+            params["scheme"] = str(scheme).upper()
+        if date_from is not None:
+            params["dateFrom"] = int(date_from)
+        if date_to is not None:
+            params["dateTo"] = int(date_to)
+        return await self.request(
+            "GET",
+            f"/seller/fbs/v2/orders?{urlencode(params)}",
+            audit_shop_id=int(shop_id),
+        )
+
+    async def get_finance_orders(
+        self,
+        *,
+        shop_id: int | None = None,
+        shop_ids: list[int] | tuple[int, ...] | None = None,
+        date_from: int | None = None,
+        date_to: int | None = None,
+        page: int = 0,
+        size: int = 1000,
+        group: bool | None = False,
+    ) -> Any:
+        """Read sale/return movements from the manager finance host."""
+
+        del group  # the cabinet endpoint returns line items without this flag
+        resolved_shop_ids = [int(value) for value in (shop_ids or [])]
+        if shop_id is not None and int(shop_id) not in resolved_shop_ids:
+            resolved_shop_ids.append(int(shop_id))
+        if not resolved_shop_ids:
+            raise ValueError("shop_id is required for manager finance history")
+        params: dict[str, Any] = {
+            "page": max(0, int(page)),
+            "size": max(1, min(1000, int(size))),
+            "shopIds": (
+                resolved_shop_ids[0]
+                if len(resolved_shop_ids) == 1
+                else ",".join(str(value) for value in resolved_shop_ids)
+            ),
+        }
+        if date_from is not None:
+            params["dateFrom"] = int(date_from)
+        if date_to is not None:
+            params["dateTo"] = int(date_to)
+        return await self.request(
+            "GET",
+            f"{_FINANCE_API_BASE_URL}/finance/orders?{urlencode(params)}",
+            audit_shop_id=int(resolved_shop_ids[0]),
         )
 
     async def get_time_slots(

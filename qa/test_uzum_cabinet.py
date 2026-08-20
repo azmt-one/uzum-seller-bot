@@ -28,7 +28,14 @@ class CaptureClient(UzumCabinetClient):
         self.response = response
         self.calls: list[tuple[str, str, Any]] = []
 
-    async def request(self, method: str, path: str, payload: Any | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        payload: Any | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        del kwargs
         self.calls.append((method, path, payload))
         return self.response
 
@@ -219,6 +226,77 @@ class CabinetClientTests(unittest.TestCase):
         self.assertNotIn("filter=ARCHIVED", path)
         self.assertIn("sortBy=id", path)
         self.assertIn("order=descending", path)
+
+    def test_manager_fbs_history_uses_cabinet_order_contract(self) -> None:
+        response = {"payload": {"orders": [], "totalElements": 0}}
+        client = CaptureClient(response)
+        result = asyncio.run(
+            client.get_fbs_orders(
+                41000,
+                page=2,
+                size=50,
+                status="COMPLETED",
+                scheme="FBS",
+            )
+        )
+
+        self.assertEqual(result, response)
+        method, path, payload = client.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIsNone(payload)
+        self.assertTrue(path.startswith("/seller/fbs/v2/orders?"))
+        self.assertIn("page=2", path)
+        self.assertIn("size=50", path)
+        self.assertIn("shopIds=41000", path)
+        self.assertIn("statuses=COMPLETED", path)
+        self.assertIn("scheme=FBS", path)
+        self.assertIn("places=STOCK%2CDROP_OFF", path)
+        self.assertIn("sortBy=CREATED_DATE", path)
+        self.assertIn("sortOrder=DESC", path)
+
+    def test_manager_finance_history_uses_narrow_cross_host_endpoint(self) -> None:
+        response = {"orderItems": [], "totalElements": 0}
+        client = CaptureClient(response)
+        result = asyncio.run(
+            client.get_finance_orders(
+                shop_id=41000,
+                page=3,
+                size=100,
+                group=False,
+            )
+        )
+
+        self.assertEqual(result, response)
+        method, path, payload = client.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIsNone(payload)
+        self.assertTrue(
+            path.startswith(
+                "https://api.uzum.uz/api/seller/finance/orders?"
+            )
+        )
+        self.assertIn("page=3", path)
+        self.assertIn("size=100", path)
+        self.assertIn("shopIds=41000", path)
+        self.assertEqual(
+            UzumCabinetClient._audit_endpoint(path),
+            "/api/seller/finance/orders",
+        )
+
+    def test_manager_bearer_cannot_be_routed_to_arbitrary_absolute_host(self) -> None:
+        client = UzumCabinetClient("access", "refresh")
+        with self.assertRaises(CabinetApiError) as caught:
+            client._request_url(
+                "https://attacker.example/api/seller/finance/orders"
+            )
+        self.assertEqual(caught.exception.code, "endpoint_not_allowed")
+
+        self.assertEqual(
+            client._request_url(
+                "https://api.uzum.uz/api/seller/finance/orders?page=0"
+            ),
+            "https://api.uzum.uz/api/seller/finance/orders?page=0",
+        )
 
     def test_get_slots_uses_current_batch_endpoint_and_exact_values(self) -> None:
         response = {

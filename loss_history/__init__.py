@@ -213,11 +213,22 @@ def _supports_r75_client(client) -> bool:
         "get_fbs_orders",
         "get_finance_orders",
     )
-    return bool(
-        all(callable(getattr(client, name, None)) for name in required)
-        and str(getattr(client, "base_url", "")).startswith(("http://", "https://"))
-        and isinstance(getattr(client, "headers", None), dict)
+    methods_available = all(callable(getattr(client, name, None)) for name in required)
+    base_available = str(getattr(client, "base_url", "")).startswith(
+        ("http://", "https://")
+    )
+    seller_transport = bool(
+        isinstance(getattr(client, "headers", None), dict)
         and callable(getattr(client, "_request", None))
+    )
+    manager_transport = bool(
+        str(getattr(client, "history_source_kind", "")) == "manager_cabinet"
+        and callable(getattr(client, "request", None))
+    )
+    return bool(
+        methods_available
+        and base_available
+        and (seller_transport or manager_transport)
     )
 
 

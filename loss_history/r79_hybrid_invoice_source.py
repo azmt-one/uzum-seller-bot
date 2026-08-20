@@ -270,6 +270,10 @@ async def _invoice_snapshot(
 ) -> tuple[Any, list[Any], str, bool, dict[str, Any]]:
     """Read Seller and, when connected, cabinet invoice history and union it."""
 
+    primary_is_manager = bool(
+        str(getattr(seller_client, "history_source_kind", ""))
+        == "manager_cabinet"
+    )
     seller, seller_proxy, seller_hit, seller_error, seller_flattened = (
         await _load_one_snapshot(
             r67,
@@ -308,6 +312,9 @@ async def _invoice_snapshot(
         proxies.append(cabinet_proxy)
 
     diagnostics = {
+        "history_r80_primary_source_kind": (
+            "manager_cabinet" if primary_is_manager else "seller_openapi"
+        ),
         "history_r80_seller_invoice_error": seller_error,
         "history_r80_seller_invoice_records": int(
             getattr(seller, "accepted_records", 0) or 0
@@ -355,7 +362,11 @@ async def _invoice_snapshot(
         return (
             seller,
             proxies,
-            "seller_openapi_invoice_products",
+            (
+                "manager_cabinet_invoice_products"
+                if primary_is_manager
+                else "seller_openapi_invoice_products"
+            ),
             bool(seller_hit),
             diagnostics,
         )

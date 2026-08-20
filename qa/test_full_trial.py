@@ -365,7 +365,7 @@ class FullTrialSourceTests(unittest.TestCase):
         self.assertNotIn("Открыты 3 базовые функции", MAIN_SOURCE)
         self.assertNotIn("Остальные возможности открываются", MAIN_SOURCE)
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.20-r93.2-manager-loss-diagnostic"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.20-r94-manager-history-losses"',
             MAIN_SOURCE,
         )
 

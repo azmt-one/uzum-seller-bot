@@ -120,16 +120,9 @@ def _trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> 
         )
     if normalized != _HISTORICAL_SOURCE or not _trusted_historical_base(status):
         return False
-    # R75 can expose verified positive lower bounds when one old invoice had to
-    # fall back from quantityToStock to quantityAccepted. Such rows are useful
-    # evidence, but they must never authorize an all-clear zero.
-    return bool(
-        status.get("history_authoritative")
-        or (
-            status.get("history_available")
-            and status.get("history_partial_verified")
-        )
-    )
+    # Partial lower bounds remain visible in the diagnostic workbook, but they
+    # are not promoted to the exact client-facing loss count.
+    return bool(status.get("history_authoritative"))
 
 
 def _trusted_zero_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
@@ -161,10 +154,7 @@ def loss_diagnostic_verdict(
 
     truncated = bool(_items(status.get("truncated_filters")))
     missing_source = str(status.get("missing_source") or "unavailable")
-    historical_partial = bool(
-        missing_source == _HISTORICAL_SOURCE
-        and status.get("history_partial_verified")
-    )
+    historical_partial = bool(status.get("history_partial_verified"))
     source_incomplete = bool(unavailable_filters) or truncated or historical_partial
 
     if int(lost_skus) > 0:
@@ -176,6 +166,12 @@ def loss_diagnostic_verdict(
         if source_incomplete:
             return "warning", "Потери найдены, но проверка завершена частично"
         return "success", "Потери найдены"
+
+    if _integer(status.get("admin_candidate_loss_rows")) > 0:
+        return (
+            "warning",
+            "Расчётные кандидаты найдены; точный реестр не подтверждён",
+        )
 
     if (
         bool(status.get("missing_data_available"))
@@ -226,19 +222,35 @@ def build_admin_loss_diagnostic_text(
     ledger_rows = status.get("history_sku_diagnostics")
     ledger_count = len(ledger_rows) if isinstance(ledger_rows, list) else 0
     candidate_loss_rows = _integer(status.get("admin_candidate_loss_rows"))
+    candidate_loss_units = _integer(status.get("admin_candidate_loss_units"))
     rejected_loss_rows = _integer(status.get("admin_rejected_untrusted_loss_rows"))
     manager_only = bool(status.get("manager_only_diagnostic"))
     method_lines = (
         [
             "<b>Режим проверки:</b>",
             (
-                "• Только менеджерский кабинет: прямое поле Uzum "
-                "<code>quantityMissing</code> по активным и архивным товарам."
+                "• Полная историческая сверка через подтверждённую "
+                "менеджерскую сессию Uzum."
             ),
             (
-                "• Персональный Seller API и историческая FBO-формула не "
-                "запускались; результат этой команды не обновляет клиентские "
-                "snapshots и уведомления."
+                "• Персональный Seller API не используется; команда читает "
+                "поставки, продажи, остатки, возвраты и компенсации из "
+                "менеджерского кабинета."
+            ),
+            (
+                "• Результат этой команды не обновляет клиентские snapshots "
+                "и не отправляет клиентские уведомления."
+            ),
+            "<b>R75 — баланс движения FBO:</b>",
+            "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
+            (
+                "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
+                "− возвраты продавцу − текущие отмены/возвраты покупателей "
+                "− подтверждённая компенсация."
+            ),
+            (
+                "• Новая поставка того же SKU сама по себе не стирает старый "
+                "разрыв: она одновременно попадает в отгрузку и дальнейший учёт."
             ),
         ]
         if manager_only
@@ -256,12 +268,7 @@ def build_admin_loss_diagnostic_text(
             ),
         ]
     )
-    history_lines = (
-        [
-            "• Историческая модель: <b>не запускалась в manager-only режиме</b>.",
-        ]
-        if manager_only
-        else [
+    history_lines = [
             (
                 f"• Формула истории: <b>v{formula_version}</b> · "
                 f"источники загружены: {_yes_no(status.get('history_sources_loaded'))} · "
@@ -284,7 +291,6 @@ def build_admin_loss_diagnostic_text(
                 f"<b>{_integer(status.get('history_flow_fbs_dbs_sold_units'))}</b> ед."
             ),
         ]
-    )
 
     lines = [
         "🧪 <b>Администраторская диагностика потерь</b>",
@@ -301,13 +307,14 @@ def build_admin_loss_diagnostic_text(
         "",
         f"{verdict_icon} <b>{escape(verdict)}</b>",
         (
-            "• Подтверждено строгой проверкой: "
+            "• Подтверждено для точного контура: "
             f"<b>{_integer(lost_skus)}</b> SKU · "
             f"<b>{_integer(lost_units)}</b> ед."
         ),
         (
             "• Кандидатов с положительным количеством до строгого фильтра: "
             f"<b>{candidate_loss_rows}</b> SKU · "
+            f"<b>{candidate_loss_units}</b> ед. · "
             f"отложено из-за неполного/недоверенного источника: "
             f"<b>{rejected_loss_rows}</b>."
         ),
@@ -877,7 +884,7 @@ async def _load_manager_only_loss_rows(
     telegram_id: int,
     force_refresh: bool = True,
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
-    """Read direct cabinet counters without Seller API or client cache writes."""
+    """Reconcile full manager-cabinet history without Seller API/cache writes."""
 
     if not runtime["cabinet_loss_access_enabled_for_shop"](
         int(telegram_id),
@@ -894,6 +901,7 @@ async def _load_manager_only_loss_rows(
         max(1, int(runtime["LOSS_REPORT_MAX_REQUESTS"]) // len(filters)),
     )
     merged: dict[str, dict[str, Any]] = {}
+    history_products: list[Any] = []
     unavailable_filters: list[str] = []
     first_error: Exception | None = None
     successful_filters = 0
@@ -903,13 +911,13 @@ async def _load_manager_only_loss_rows(
             "manager_connection_enabled": True,
             "cabinet_fallback_attempted": True,
             "manager_only_diagnostic": True,
-            "diagnostic_source_mode": "manager_cabinet_only",
+            "diagnostic_source_mode": "manager_cabinet_historical",
             "seller_api_attempted": False,
             "seller_api_unavailable": True,
             "history_attempted": False,
-            "history_scan_skipped_reason": "manager_only_diagnostic",
-            "history_mapping_strategy": "not_used_manager_only",
-            "history_error": "seller_api_not_used_manager_only",
+            "history_scan_skipped_reason": "",
+            "history_mapping_strategy": "manager_cabinet_full_history_pending",
+            "history_error": "",
         }
     )
     cabinet_error_type = runtime["CabinetApiError"]
@@ -924,6 +932,7 @@ async def _load_manager_only_loss_rows(
                 product_filter=cabinet_filter,
             )
             successful_filters += 1
+            history_products.extend(products)
             LOGGER.info(
                 "Manager-only loss diagnostic shop=%s filter=%s products=%s "
                 "max_pages=%s",
@@ -983,7 +992,35 @@ async def _load_manager_only_loss_rows(
         cabinet_rows > 0 and cabinet_field_rows == cabinet_rows
     )
     scan_status["manager_missing_scope_complete"] = complete_missing_scope
-    if not complete_missing_scope:
+
+    unavailable_filters = await runtime["merge_historical_fbo_report"](
+        cabinet,
+        int(shop_id),
+        history_products,
+        scan_status,
+        merged,
+        runtime["_loss_row_key"],
+        successful_filters=int(successful_filters),
+        total_filters=len(filters),
+        unavailable_filters=list(unavailable_filters),
+        cabinet_client=None,
+    )
+    historical_evidence_available = bool(
+        scan_status.get("history_authoritative")
+        or (
+            scan_status.get("history_available")
+            and scan_status.get("history_partial_verified")
+            and int(scan_status.get("history_candidate_rows") or 0) > 0
+        )
+    )
+    scan_status["manager_history_evidence_available"] = (
+        historical_evidence_available
+    )
+    if not historical_evidence_available:
+        marker = "MANAGER_HISTORY_INCOMPLETE"
+        if marker not in unavailable_filters:
+            unavailable_filters.append(marker)
+    if not complete_missing_scope and not historical_evidence_available:
         marker = "CABINET_QUANTITY_MISSING_INCOMPLETE"
         if marker not in unavailable_filters:
             unavailable_filters.append(marker)
@@ -1088,7 +1125,8 @@ async def _run(
                 "в фоновом режиме. Можно продолжать пользоваться ботом.\n\n"
                 + (
                     "Источник: только подтверждённая менеджерская сессия; "
-                    "Seller API и историческая формула не используются.\n\n"
+                    "Seller API не используется, полная история движения "
+                    "сверяется через кабинет.\n\n"
                     if manager_only
                     else ""
                 )
@@ -1143,11 +1181,22 @@ async def _run(
                         or ""
                     )
                     trusted = _trusted_positive_missing_source(source, status)
+                    if str(source) == _HISTORICAL_SOURCE:
+                        trusted = bool(
+                            trusted
+                            and row.get("reconciliation_complete")
+                            and row.get("claim_eligible")
+                            and row.get("confirmed_loss") is not False
+                        )
                     annotated = dict(row)
                     annotated["diagnostic_status"] = (
                         "подтверждено"
                         if trusted
-                        else "кандидат — источник неполный/недоверенный"
+                        else (
+                            "расчётный кандидат — не точная потеря"
+                            if str(source) == _HISTORICAL_SOURCE
+                            else "кандидат — источник неполный/недоверенный"
+                        )
                     )
                     diagnostic_loss_rows.append(annotated)
                     if trusted:
@@ -1155,6 +1204,10 @@ async def _run(
 
                 rejected_loss_rows = len(reported_loss_rows) - len(lost_rows)
                 status["admin_candidate_loss_rows"] = len(reported_loss_rows)
+                status["admin_candidate_loss_units"] = sum(
+                    _integer(quantity(row, "missing"))
+                    for row in reported_loss_rows
+                )
                 status["admin_rejected_untrusted_loss_rows"] = rejected_loss_rows
                 if rejected_loss_rows:
                     LOGGER.warning(
@@ -1394,7 +1447,8 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
                 "Формат: <code>/loss_diag_manager SHOP_ID</code> или "
                 "<code>/loss_diag_manager SHOP_ID TELEGRAM_ID</code>.\n\n"
                 "Команда использует только подтверждённую менеджерскую сессию; "
-                "Seller API не вызывается.",
+                "Seller API не вызывается, полная история движения сверяется "
+                "через кабинет.",
                 reply_markup=runtime["admin_menu_for_user"](actor_id),
             )
             return
@@ -1481,11 +1535,12 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R93_2_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R94_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
         "admin_candidates_visible=True marketplus_verified_positive=True "
         "exact_estimated_amount=True manager_only_command=True "
+        "manager_full_history=True manager_direct_missing_only=False "
         "manager_only_cache_writes=False"
     )

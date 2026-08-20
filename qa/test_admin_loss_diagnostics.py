@@ -66,7 +66,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
         self.assertIn("✅ <b>Потери найдены</b>", text)
         self.assertIn(
-            "Подтверждено строгой проверкой: <b>94</b> SKU · <b>213</b> ед.",
+            "Подтверждено для точного контура: <b>94</b> SKU · <b>213</b> ед.",
             text,
         )
         self.assertIn("max(quantityToStock, quantityAccepted)", text)
@@ -107,6 +107,22 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertEqual(verdict[0], "failure")
         self.assertIn("нулевой результат не сформирован", verdict[1])
 
+    def test_calculated_candidates_are_warning_not_exact_zero(self) -> None:
+        verdict = loss_diagnostic_verdict(
+            lost_skus=0,
+            status=r75_status(
+                missing_data_available=False,
+                missing_source="unavailable",
+                history_authoritative=True,
+                admin_candidate_loss_rows=2,
+                admin_candidate_loss_units=5,
+            ),
+            unavailable_filters=[],
+        )
+
+        self.assertEqual(verdict[0], "warning")
+        self.assertIn("Расчётные кандидаты найдены", verdict[1])
+
     def test_incomplete_zero_is_never_presented_as_success(self) -> None:
         verdict = loss_diagnostic_verdict(
             lost_skus=0,
@@ -139,7 +155,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             ("success", "Полная проверка завершена: потери не обнаружены"),
         )
 
-    def test_manager_only_text_does_not_claim_historical_formula(self) -> None:
+    def test_manager_only_text_explains_full_historical_formula(self) -> None:
         text = build_admin_loss_diagnostic_text(
             shop_id=41000,
             shop_title="Test shop",
@@ -148,22 +164,20 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             lost_skus=1,
             lost_units=3,
             merged_rows=1,
-            status={
-                "manager_only_diagnostic": True,
-                "diagnostic_source_mode": "manager_cabinet_only",
-                "missing_data_available": True,
-                "missing_field_present": True,
-                "missing_source": "manager_cabinet",
-                "admin_candidate_loss_rows": 1,
-            },
+            status=r75_status(
+                manager_only_diagnostic=True,
+                diagnostic_source_mode="manager_cabinet_historical",
+                admin_candidate_loss_rows=1,
+            ),
             unavailable_filters=[],
             elapsed_seconds=1.2,
         )
 
-        self.assertIn("Только менеджерский кабинет", text)
-        self.assertIn("Seller API и историческая FBO-формула не запускались", text)
-        self.assertIn("Историческая модель: <b>не запускалась", text)
-        self.assertNotIn("R75 — баланс движения FBO", text)
+        self.assertIn("Полная историческая сверка", text)
+        self.assertIn("Персональный Seller API не используется", text)
+        self.assertIn("поставки, продажи, остатки, возвраты и компенсации", text)
+        self.assertIn("R75 — баланс движения FBO", text)
+        self.assertIn("Формула истории: <b>v16</b>", text)
 
     def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
         verdict = loss_diagnostic_verdict(
