@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 
 import db
 import seller_pdf_report
+import uzum_finance
 from app.shop_identity import extract_shop_id, resolve_shop_identity
 from loss_history import r93_data_truth_boundaries as r93
 from seller_reports import build_compensation_workbook
@@ -127,6 +128,58 @@ class R93ReportIdentityTests(unittest.TestCase):
             {row["group_identity_source"] for row in grouped},
             {"row_fallback_unmerged"},
         )
+
+
+class R93CostIdentityTests(unittest.TestCase):
+    def test_stable_sku_alias_keeps_documented_purchase_price(self) -> None:
+        record = uzum_finance.stock_record(
+            {
+                "sku_id": 77001,
+                "product_id": 10,
+                "product_title": "Product",
+                "purchase_price": 50_000,
+            }
+        )
+        self.assertEqual(record["sku_key"], "77001")
+        self.assertEqual(record["purchase_price"], 50_000)
+        self.assertTrue(record["identity_complete"])
+        self.assertEqual(record["identity_reason"], "stable_sku_alias")
+
+    def test_unidentified_same_title_rows_never_share_attributed_cost(self) -> None:
+        records = uzum_finance.build_stock_records(
+            [
+                {
+                    "product_title": "Same title",
+                    "sku_title": "",
+                    "purchase_price": 40_000,
+                    "raw": {"sourceRow": "A"},
+                },
+                {
+                    "product_title": "Same title",
+                    "sku_title": "",
+                    "purchase_price": 70_000,
+                    "raw": {"sourceRow": "B"},
+                },
+            ]
+        )
+        self.assertEqual(len(records), 2)
+        self.assertEqual(len({row["sku_key"] for row in records}), 2)
+        self.assertTrue(all(row["purchase_price"] is None for row in records))
+        self.assertTrue(all(row["identity_complete"] is False for row in records))
+        self.assertTrue(
+            all(row["identity_reason"] == "stable_sku_alias_missing" for row in records)
+        )
+
+    def test_duplicate_unidentified_rows_still_cannot_restore_cost(self) -> None:
+        source = {
+            "product_title": "Same title",
+            "purchase_price": 55_000,
+            "raw": {"sourceRow": "same"},
+        }
+        records = uzum_finance.build_stock_records([source, dict(source)])
+        self.assertEqual(len(records), 1)
+        self.assertIsNone(records[0]["purchase_price"])
+        self.assertFalse(records[0]["identity_complete"])
 
 
 class R93LowerBoundPresentationTests(unittest.TestCase):
