@@ -56,6 +56,20 @@ def _strong_identity(value: Any) -> bool:
     return "sku" in labels and bool(labels & {"order", "sale"})
 
 
+def _error_status(error: BaseException) -> int | None:
+    for candidate in (
+        getattr(error, "status", None),
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        try:
+            if candidate is not None:
+                return int(candidate)
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return None
+
+
 def analyze_finance_rows(
     rows: list[dict[str, Any]],
     identity_func: Callable[[dict[str, Any]], str],
@@ -141,7 +155,7 @@ async def _load_raw_finance_today(
     outside_window = runtime["_finance_rows_outside_requested_window"]
 
     accepted_empty: dict[str, Any] | None = None
-    errors: list[str] = []
+    compatibility_errors: list[str] = []
     for mode in ("compatibility", "milliseconds"):
         rows: list[dict[str, Any]] = []
         complete = False
@@ -176,7 +190,13 @@ async def _load_raw_finance_today(
                     break
                 await asyncio.sleep(0.03)
         except Exception as error:  # diagnostic path must report, never zero
-            errors.append(f"{mode}:{type(error).__name__}")
+            status = _error_status(error)
+            # The two date modes exist only because some Uzum deployments reject
+            # one request shape with HTTP 400. Any other transport/access/server
+            # failure is not evidence of an empty sales period and must surface.
+            if status != 400:
+                raise
+            compatibility_errors.append(f"{mode}:{type(error).__name__}:400")
             continue
 
         result = {
@@ -186,7 +206,7 @@ async def _load_raw_finance_today(
             "complete": complete,
             "rejected": rejected,
             "safety_limit_hit": bool(pages >= _MAX_PAGES and not complete),
-            "errors": list(errors),
+            "errors": list(compatibility_errors),
         }
         if rejected:
             continue
@@ -198,7 +218,11 @@ async def _load_raw_finance_today(
         return accepted_empty
     raise RuntimeError(
         "finance_debug_no_accepted_timestamp_mode"
-        + (":" + ",".join(errors) if errors else "")
+        + (
+            ":" + ",".join(compatibility_errors)
+            if compatibility_errors
+            else ""
+        )
     )
 
 
