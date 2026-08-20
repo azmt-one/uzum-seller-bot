@@ -134,9 +134,9 @@ class LeftOutReportSourceTests(unittest.IsolatedAsyncioTestCase):
                 "shopIds": [41000],
                 "group": False,
                 "sellerId": 55,
-                "language": "ru",
             },
         )
+        self.assertNotIn("language", payload["params"])
         self.assertNotIn("dateFrom", payload["params"])
         self.assertNotIn("dateTo", payload["params"])
         self.assertNotIn("scheme", payload["params"])
