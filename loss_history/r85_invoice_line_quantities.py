@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R92 quantity/status/custody boundary with safe partial publication.
+"""R93 quantity/status/custody boundary with data-truth guards.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -37,6 +37,12 @@ the already mapped positive gaps are monotone lower bounds: omitted accepted
 units can only increase those gaps. R92 publishes those rows explicitly as a
 verified minimum, while keeping exact/zero authority disabled. Any unmapped
 return/FBS/reverse movement still blocks publication.
+
+R93 does not change the loss formula. It hardens data-truth boundaries around
+Shop ID routing, stable-ID report/cost grouping, explicit lower-bound labelling,
+manager-cabinet response integrity, Seller OpenAPI response integrity,
+cross-process notification delivery, and administrator raw-vs-calculated stock
+and Finance identity diagnostics.
 """
 
 from collections.abc import Mapping
@@ -129,6 +135,16 @@ from . import r89_accepted_custody_baseline as _r89_accepted_custody_baseline  #
 from . import r90_production_truth as _r90_production_truth  # noqa: E402
 from . import r91_unmapped_identity_evidence as _r91_unmapped_identity_evidence  # noqa: E402
 from . import r92_invoice_only_lower_bound as _r92_invoice_only_lower_bound  # noqa: E402
+from . import r93_cabinet_json_truth as _r93_cabinet_json_truth  # noqa: E402
+from . import r93_cost_cache_truth as _r93_cost_cache_truth  # noqa: E402
+from . import r93_cost_identity_strict as _r93_cost_identity_strict  # noqa: E402
+from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
+from . import r93_debug_data as _r93_debug_data  # noqa: E402
+from . import r93_finance_identity_probe as _r93_finance_identity_probe  # noqa: E402
+from . import r93_finance_identity_truth as _r93_finance_identity_truth  # noqa: E402
+from . import r93_outbox_claim as _r93_outbox_claim  # noqa: E402
+from . import r93_seller_json_truth as _r93_seller_json_truth  # noqa: E402
+from . import r93_worker_leases as _r93_worker_leases  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
@@ -137,6 +153,18 @@ _r89_accepted_custody_baseline.install()
 _r90_production_truth.install()
 _r91_unmapped_identity_evidence.install()
 _r92_invoice_only_lower_bound.install()
+_r93_cabinet_json_truth.install()
+_r93_seller_json_truth.install()
+_r93_data_truth_boundaries.install()
+_r93_cost_identity_strict.install()
+_r93_cost_cache_truth.install()
+_r93_debug_data.install()
+_r93_finance_identity_probe.install()
+_r93_finance_identity_truth.install()
+_r93_outbox_claim.install()
+# Install after outbox so this wrapper composes around the existing late runtime
+# binding hook instead of replacing it.
+_r93_worker_leases.install()
 
 
 __all__ = [
