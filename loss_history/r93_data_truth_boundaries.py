@@ -8,7 +8,7 @@ integrity boundaries around it and around ordinary seller reports:
 * shop identity is no longer guessed from seller/organisation/arbitrary nested
   ids;
 * management report grouping uses stable product/SKU identity instead of title
-  alone;
+  alone, and rows without a stable identity are never merged by title;
 * R92 verified lower bounds are explicitly labelled as minimums in normal
   client-facing source notes.
 
@@ -177,7 +177,12 @@ def strict_extract_scalar_id(value: Any) -> int | None:
 
 
 def stable_report_identity(item: Mapping[str, Any], index: int = 0) -> tuple[str, str]:
-    """Return a deterministic entity key and the identity field that proved it."""
+    """Return an entity key proved by a stable identifier, never by title alone.
+
+    Titles are mutable, localized and non-unique. If no durable identifier is
+    available, the row stays isolated instead of being silently merged with a
+    same-named product.
+    """
 
     candidates = (
         ("product_id", item.get("product_id") or item.get("productId")),
@@ -187,15 +192,13 @@ def stable_report_identity(item: Mapping[str, Any], index: int = 0) -> tuple[str
             "seller_item_code",
             item.get("seller_item_code") or item.get("sellerItemCode") or item.get("article"),
         ),
+        ("sku_key", item.get("sku_key")),
     )
     for source, raw in candidates:
         value = str(raw or "").strip()
         if value and value not in {"-", "—"}:
             return f"{source}:{value}", source
-    title = " ".join(str(item.get("title") or item.get("product_title") or "").split())
-    if title and title not in {"-", "—"}:
-        return f"title:{title.casefold()}", "title_fallback"
-    return f"row:{int(index)}", "row_fallback"
+    return f"row:{int(index)}", "row_fallback_unmerged"
 
 
 def _stable_buckets(items: Iterable[dict[str, Any]]) -> list[tuple[str, str, list[dict[str, Any]]]]:
@@ -280,13 +283,15 @@ def stock_balance_source_note(lang: str, missing_source: Any) -> str:
     if str(missing_source or "") == LOWER_BOUND_SOURCE:
         uz = str(lang or "").strip().lower().startswith("uz")
         return (
-            "\n⚠️ Bu ro‘yxat — tasdiqlangan minimal yo‘qotish. Ayrim eski FBO "
-            "qabul satrlari SKU bilan bog‘lanmagan, shuning uchun haqiqiy miqdor "
-            "bundan yuqori bo‘lishi mumkin. Nol tasdiqlanmagan."
+            "\n⚠️ Bu mavjud ma’lumotlar bo‘yicha matematik tekshirilgan minimal "
+            "yo‘qotishdir. Bu aniq yakuniy miqdor ham, Uzum qarori ham emas. "
+            "Ayrim eski FBO qabul satrlari SKU bilan bog‘lanmagan, shuning uchun "
+            "haqiqiy miqdor bundan yuqori bo‘lishi mumkin. Nol tasdiqlanmagan."
             if uz
-            else "\n⚠️ Это подтверждённый минимум потерь. Часть старых строк "
-            "FBO-приёмки не сопоставлена с SKU, поэтому фактическое количество "
-            "может быть выше. Нулевой результат в этом режиме не подтверждается."
+            else "\n⚠️ Это математически проверенный минимум потерь по доступным "
+            "данным. Это не точное итоговое количество и не решение Uzum. Часть "
+            "старых строк FBO-приёмки не сопоставлена с SKU, поэтому фактическое "
+            "количество может быть выше. Нулевой результат не подтверждается."
         )
     return _ORIGINAL_STOCK_SOURCE_NOTE(lang, missing_source)
 
@@ -319,7 +324,7 @@ def install() -> None:
     _INSTALLED = True
     LOGGER.info(
         "DATA_TRUTH_R93_LOADED: strict_shop_id=True seller_org_id_as_shop=False "
-        "stable_report_grouping=True lower_bound_label=True"
+        "stable_report_grouping=True title_fallback_merge=False lower_bound_label=True"
     )
 
 
