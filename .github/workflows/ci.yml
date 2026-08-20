@@ -71,6 +71,20 @@ jobs:
           GITLEAKS_ENABLE_COMMENTS: "false"
       - name: Build non-root image
         run: docker build --tag sellerpro:${{ github.sha }} .
+      - name: Runtime import smoke for built image
+        run: |
+          docker run --rm --entrypoint python sellerpro:${{ github.sha }} -c '
+          from pathlib import Path
+          import admin_loss_diagnostics
+          import loss_history
+          import seller_reports
+          import seller_reports_legacy
+          from loss_history import r93_data_truth_boundaries as r93
+          module_path = Path(loss_history.__file__).as_posix()
+          assert module_path.endswith("/loss_history/__init__.py"), module_path
+          assert r93.POLICY_VERSION == 93, r93.POLICY_VERSION
+          print("production runtime imports R93 package:", module_path)
+          '
       - name: Generate image SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
