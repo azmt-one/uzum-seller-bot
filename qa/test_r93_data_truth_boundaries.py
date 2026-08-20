@@ -8,6 +8,7 @@ from openpyxl import load_workbook
 
 import db
 import seller_pdf_report
+import seller_reports
 import uzum_finance
 from app.shop_identity import extract_shop_id, resolve_shop_identity
 from loss_history import r93_data_truth_boundaries as r93
@@ -124,6 +125,30 @@ class R93ReportIdentityTests(unittest.TestCase):
         grouped = seller_pdf_report._group_products(rows)
         self.assertEqual(len(grouped), 2)
         self.assertEqual(sum(float(row["revenue"]) for row in grouped), 300)
+        self.assertEqual(
+            {row["group_identity_source"] for row in grouped},
+            {"row_fallback_unmerged"},
+        )
+
+    def test_stock_product_rows_same_product_id_aggregate_variants(self) -> None:
+        rows = [
+            {"product_id": 20, "sku_id": 201, "product_title": "Dress", "fbo": 2, "fbs": 0, "total": 2, "price": 100},
+            {"product_id": 20, "sku_id": 202, "product_title": "Dress", "fbo": 3, "fbs": 0, "total": 3, "price": 120},
+        ]
+        grouped = seller_reports.prepare_stock_product_rows(rows)
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["product_id"], 20)
+        self.assertEqual(float(grouped[0]["total"]), 5)
+        self.assertEqual(grouped[0]["variant_count"], 2)
+
+    def test_stock_product_rows_without_stable_identity_do_not_merge_by_title(self) -> None:
+        rows = [
+            {"product_title": "Same", "fbo": 2, "fbs": 0, "total": 2, "price": 100},
+            {"product_title": "Same", "fbo": 3, "fbs": 0, "total": 3, "price": 120},
+        ]
+        grouped = seller_reports.prepare_stock_product_rows(rows)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual(sum(float(row["total"]) for row in grouped), 5)
         self.assertEqual(
             {row["group_identity_source"] for row in grouped},
             {"row_fallback_unmerged"},
