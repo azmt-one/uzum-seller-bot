@@ -139,6 +139,7 @@ from . import r93_cost_cache_truth as _r93_cost_cache_truth  # noqa: E402
 from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
 from . import r93_debug_data as _r93_debug_data  # noqa: E402
 from . import r93_finance_identity_probe as _r93_finance_identity_probe  # noqa: E402
+from . import r93_finance_identity_truth as _r93_finance_identity_truth  # noqa: E402
 from . import r93_outbox_claim as _r93_outbox_claim  # noqa: E402
 
 _r86_quantity_recovery.install()
@@ -153,6 +154,7 @@ _r93_data_truth_boundaries.install()
 _r93_cost_cache_truth.install()
 _r93_debug_data.install()
 _r93_finance_identity_probe.install()
+_r93_finance_identity_truth.install()
 _r93_outbox_claim.install()
 
 
