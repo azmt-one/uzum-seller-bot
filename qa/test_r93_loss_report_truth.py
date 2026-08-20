@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 
+from loss_history import r93_data_truth_boundaries as r93  # noqa: F401 - installs R93 runtime guards
 from seller_reports import LOWER_BOUND_SOURCE, prepare_compensation_rows
 
 
@@ -31,6 +32,23 @@ class R93LossReportTruthTests(unittest.TestCase):
 
     def test_historical_compensation_deducts_commission_once(self) -> None:
         source = self._ledger_row(
+            evidence_level="historical_fbo_reconciliation",
+            data_source="historical_fbo_reconciliation",
+            missing_source="historical_fbo_reconciliation",
+            claim_eligible=True,
+            reconciliation_complete=True,
+            confirmed_loss=True,
+        )
+        rows, summary = prepare_compensation_rows([source], kind="loss")
+        self.assertEqual(summary["rows"], 1)
+        self.assertEqual(rows[0]["compensation"], 90_000)
+        self.assertEqual(rows[0]["total"], 90_000)
+
+    def test_fractional_commission_matches_loss_ledger_semantics(self) -> None:
+        source = self._ledger_row(
+            price=90_000,
+            sale_price=100_000,
+            commission=0.10,
             evidence_level="historical_fbo_reconciliation",
             data_source="historical_fbo_reconciliation",
             missing_source="historical_fbo_reconciliation",
