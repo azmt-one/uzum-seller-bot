@@ -25,6 +25,7 @@ CONTENT_TYPE = "MS_EXCEL"
 DEFAULT_TIMEOUT_SECONDS = 180.0
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
 MAX_DOCUMENT_ROWS = 50
+_DASHBOARD_LANGUAGE = "ru-RU"
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,23 @@ def _request_rows(value: Any) -> list[Mapping[str, Any]]:
     raise ValueError("left_out_requests_invalid_payload")
 
 
+def _row_shop_matches(row: Mapping[str, Any], shop_id: int) -> bool:
+    params = row.get("params")
+    if not isinstance(params, Mapping):
+        return True
+    raw_shop_ids = params.get("shopIds")
+    if not isinstance(raw_shop_ids, Sequence) or isinstance(
+        raw_shop_ids, (str, bytes, bytearray)
+    ):
+        return True
+    normalized = {
+        int(value)
+        for value in raw_shop_ids
+        if str(value).strip().isdigit()
+    }
+    return not normalized or int(shop_id) in normalized
+
+
 def _matching_request(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -95,19 +113,8 @@ def _matching_request(
         job_type = str(row.get("jobType") or "").strip().upper()
         if job_type and job_type not in {JOB_TYPE, "LEFT_OUT_REPORT_2024"}:
             continue
-        params = row.get("params")
-        if isinstance(params, Mapping):
-            raw_shop_ids = params.get("shopIds")
-            if isinstance(raw_shop_ids, Sequence) and not isinstance(
-                raw_shop_ids, (str, bytes, bytearray)
-            ):
-                normalized = {
-                    int(value)
-                    for value in raw_shop_ids
-                    if str(value).strip().isdigit()
-                }
-                if normalized and int(shop_id) not in normalized:
-                    continue
+        if not _row_shop_matches(row, shop_id):
+            continue
         return row
     return None
 
@@ -115,6 +122,68 @@ def _matching_request(
 def _report_result(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
     result = row.get("result")
     return result if isinstance(result, Mapping) else None
+
+
+def _safe_structural_template(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    shop_id: int,
+) -> dict[str, Any]:
+    """Reuse only non-period structural params from a prior exact report."""
+
+    for row in rows:
+        job_type = str(row.get("jobType") or "").strip().upper()
+        if job_type != JOB_TYPE or not _row_shop_matches(row, shop_id):
+            continue
+        params = row.get("params")
+        if not isinstance(params, Mapping):
+            continue
+        template: dict[str, Any] = {}
+        if isinstance(params.get("group"), bool):
+            template["group"] = bool(params["group"])
+        if isinstance(params.get("returns"), bool):
+            template["returns"] = bool(params["returns"])
+        seller_id = params.get("sellerId")
+        if str(seller_id or "").strip().isdigit() and int(seller_id) > 0:
+            template["sellerId"] = int(seller_id)
+        sources = params.get("sources")
+        if isinstance(sources, Sequence) and not isinstance(
+            sources, (str, bytes, bytearray)
+        ):
+            values = [str(value).strip() for value in sources if str(value).strip()]
+            if values:
+                template["sources"] = values[:20]
+        language = str(params.get("language") or "").strip().lower()
+        if language.startswith("uz"):
+            template["language"] = "uz"
+        elif language.startswith("ru"):
+            template["language"] = "ru"
+        return template
+    return {}
+
+
+def _documents_query(shop_id: int) -> str:
+    return urlencode(
+        {
+            "jobFilter": JOB_TYPE,
+            "shopIds": str(int(shop_id)),
+            "page": 0,
+            "size": MAX_DOCUMENT_ROWS,
+        }
+    )
+
+
+async def _document_rows(cabinet: Any, shop_id: int) -> list[Mapping[str, Any]]:
+    request = getattr(cabinet, "request", None)
+    if not callable(request):
+        raise TypeError("manager_cabinet_request_unavailable")
+    response = await request(
+        "GET",
+        f"/seller/documents/requests?{_documents_query(shop_id)}",
+        audit_shop_id=int(shop_id),
+        accept_language=_DASHBOARD_LANGUAGE,
+    )
+    return _request_rows(response)
 
 
 def _safe_download_url(value: Any) -> str:
@@ -194,7 +263,30 @@ async def fetch_left_out_report(
     if not callable(request):
         raise TypeError("manager_cabinet_request_unavailable")
 
-    idempotency_key = f"sellerpro-left-out-{resolved_shop_id}-{uuid.uuid4().hex}"
+    # Read the cabinet's own document history first. Besides confirming that the
+    # documents endpoint is available for this manager, a previous exact report
+    # gives us safe structural params (sellerId/group/etc.) from this account.
+    # Date bounds are intentionally never cloned: an old period must not become
+    # the period of the new exact report.
+    template: dict[str, Any] = {}
+    try:
+        template = _safe_structural_template(
+            await _document_rows(cabinet, resolved_shop_id),
+            shop_id=resolved_shop_id,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Preflight is advisory. Creation remains the source of truth.
+        template = {}
+
+    params: dict[str, Any] = {"shopIds": [resolved_shop_id]}
+    params.update(template)
+
+    # Uzum Dashboard expects the idempotency key in UUID form. The R95
+    # prefixed free-form string was accepted by our synthetic test but rejected
+    # by the live cabinet with HTTP 400.
+    idempotency_key = str(uuid.uuid4())
     created = await request(
         "POST",
         "/seller/documents/create",
@@ -202,9 +294,10 @@ async def fetch_left_out_report(
             "idempotencyKey": idempotency_key,
             "jobType": JOB_TYPE,
             "contentType": CONTENT_TYPE,
-            "params": {"shopIds": [resolved_shop_id]},
+            "params": params,
         },
         audit_shop_id=resolved_shop_id,
+        accept_language=_DASHBOARD_LANGUAGE,
     )
     request_id, created_result = _created_request(created)
 
@@ -213,21 +306,9 @@ async def fetch_left_out_report(
     while result is None or not str(result.get("link") or "").strip():
         if time.monotonic() >= deadline:
             raise TimeoutError("left_out_report_generation_timeout")
-        query = urlencode(
-            {
-                "jobFilter": JOB_TYPE,
-                "shopIds": str(resolved_shop_id),
-                "page": 0,
-                "size": MAX_DOCUMENT_ROWS,
-            }
-        )
-        response = await request(
-            "GET",
-            f"/seller/documents/requests?{query}",
-            audit_shop_id=resolved_shop_id,
-        )
+        rows = await _document_rows(cabinet, resolved_shop_id)
         row = _matching_request(
-            _request_rows(response),
+            rows,
             request_id=request_id,
             shop_id=resolved_shop_id,
         )
