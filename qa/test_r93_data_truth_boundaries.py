@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+import db
+import seller_pdf_report
+from app.shop_identity import extract_shop_id, resolve_shop_identity
+from loss_history import r93_data_truth_boundaries as r93
+from seller_reports import build_compensation_workbook
+
+
+class R93ShopIdentityTests(unittest.TestCase):
+    def test_explicit_shop_id_wins_over_seller_and_organisation_ids(self) -> None:
+        source = {
+            "shopId": 41000,
+            "id": 99999,
+            "sellerId": 777,
+            "organizationId": 888,
+            "title": "ZAKAZ.UZ",
+        }
+        identity = resolve_shop_identity(source)
+        self.assertEqual(identity.shop_id, 41000)
+        self.assertTrue(identity.conflict)
+        self.assertEqual(extract_shop_id(source), 41000)
+
+    def test_seller_or_organisation_id_alone_is_never_a_shop_id(self) -> None:
+        self.assertIsNone(extract_shop_id({"sellerId": 777, "organizationId": 888}))
+        self.assertIsNone(extract_shop_id({"organization": {"id": 777}}))
+
+    def test_known_root_shop_id_remains_backward_compatible(self) -> None:
+        self.assertEqual(extract_shop_id({"id": 58524, "title": "LUNA BELLA"}), 58524)
+
+    def test_conflicting_explicit_shop_ids_fail_closed(self) -> None:
+        identity = resolve_shop_identity({"shopId": 41000, "shop_id": 58524})
+        self.assertIsNone(identity.shop_id)
+        self.assertTrue(identity.conflict)
+
+    def test_database_rejects_unprovable_connection_without_overwriting_valid_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = db.Database(str(Path(directory) / "bot.db"))
+            database.upsert_user(1001, "tester", "Test")
+            default = database.save_connection(
+                1001,
+                "encrypted-good-token",
+                [{"shopId": 41000, "title": "Shop"}],
+            )
+            self.assertEqual(default, 41000)
+            self.assertEqual(database.get_default_shop_id(1001), 41000)
+            self.assertEqual(len(database.list_shops(1001)), 1)
+
+            with self.assertRaisesRegex(ValueError, "uzum_shop_identity_unavailable"):
+                database.save_connection(
+                    1001,
+                    "encrypted-bad-replacement",
+                    [{"sellerId": 41000, "organizationId": 99}],
+                )
+
+            self.assertEqual(database.get_default_shop_id(1001), 41000)
+            self.assertEqual(database.get_encrypted_token(1001), "encrypted-good-token")
+            self.assertEqual([row["shop_id"] for row in database.list_shops(1001)], [41000])
+
+    def test_duplicate_shop_rows_are_deduplicated_by_shop_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = db.Database(str(Path(directory) / "bot.db"))
+            database.upsert_user(1002)
+            default = database.save_connection(
+                1002,
+                "token",
+                [
+                    {"shopId": 58524, "title": "First"},
+                    {"shopId": 58524, "title": "Duplicate"},
+                    {"shopId": 75921, "title": "Second"},
+                ],
+            )
+            self.assertEqual(default, 58524)
+            self.assertEqual(
+                [row["shop_id"] for row in database.list_shops(1002)],
+                [58524, 75921],
+            )
+
+
+class R93ReportIdentityTests(unittest.TestCase):
+    def test_same_title_different_products_do_not_merge_in_sales_report(self) -> None:
+        rows = [
+            {"product_id": 1, "title": "Same", "qty": 1, "revenue": 100, "payout": 80},
+            {"product_id": 2, "title": "Same", "qty": 2, "revenue": 200, "payout": 160},
+        ]
+        grouped = seller_pdf_report._group_products(rows)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual({row["product_id"] for row in grouped}, {1, 2})
+        self.assertEqual(sum(float(row["revenue"]) for row in grouped), 300)
+
+    def test_same_product_variants_can_still_aggregate(self) -> None:
+        rows = [
+            {"product_id": 7, "sku_id": 71, "title": "Dress", "qty": 1, "revenue": 100},
+            {"product_id": 7, "sku_id": 72, "title": "Dress renamed", "qty": 2, "revenue": 200},
+        ]
+        grouped = seller_pdf_report._group_products(rows)
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["product_id"], 7)
+        self.assertEqual(float(grouped[0]["qty"]), 3)
+        self.assertEqual(float(grouped[0]["revenue"]), 300)
+
+    def test_same_title_different_products_do_not_merge_in_stock_report(self) -> None:
+        rows = [
+            {"product_id": 10, "title": "Same", "fbo": 3, "fbs": 0, "total": 3},
+            {"product_id": 11, "title": "Same", "fbo": 4, "fbs": 0, "total": 4},
+        ]
+        grouped = seller_pdf_report._group_stock(rows)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual({row["product_id"] for row in grouped}, {10, 11})
+        self.assertEqual(sum(float(row["total"]) for row in grouped), 7)
+
+
+class R93LowerBoundPresentationTests(unittest.TestCase):
+    def test_source_note_explicitly_says_minimum_not_exact(self) -> None:
+        note = r93.stock_balance_source_note("ru", r93.LOWER_BOUND_SOURCE)
+        self.assertIn("минимум", note.lower())
+        self.assertIn("может быть выше", note.lower())
+        self.assertIn("нулевой", note.lower())
+
+    def test_lower_bound_workbook_has_warning_and_row_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "lower_bound.xlsx"
+            path = build_compensation_workbook(
+                [
+                    {
+                        "title": "Product",
+                        "sku": "XL",
+                        "sku_id": "77",
+                        "barcode": "0012345678901",
+                        "quantity": 2,
+                        "compensation": 50_000,
+                        "total": 100_000,
+                        "verified_lower_bound": True,
+                        "missing_source": r93.LOWER_BOUND_SOURCE,
+                    }
+                ],
+                output,
+                kind="loss",
+                lang="ru",
+            )
+            workbook = load_workbook(path)
+            sheet = workbook["Потерянные товары"]
+            self.assertIn("подтверждённый минимум", str(sheet["A1"].value).lower())
+            self.assertEqual(sheet["G2"].value, "Статус данных")
+            self.assertEqual(sheet["G3"].value, "Подтверждённый минимум")
+            self.assertEqual(sheet["D3"].value, 2)
+            workbook.close()
+
+    def test_authoritative_workbook_keeps_existing_exact_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "exact.xlsx"
+            path = build_compensation_workbook(
+                [
+                    {
+                        "title": "Exact",
+                        "sku": "L",
+                        "barcode": "1000000000001",
+                        "quantity": 1,
+                        "compensation": 90_000,
+                        "total": 90_000,
+                        "missing_source": "historical_fbo_reconciliation",
+                    }
+                ],
+                output,
+                kind="loss",
+                lang="ru",
+            )
+            workbook = load_workbook(path)
+            sheet = workbook["Потерянные товары"]
+            self.assertEqual(
+                [cell.value for cell in sheet[1]],
+                [
+                    "Название товара",
+                    "Вариант / SKU",
+                    "Штрих-код",
+                    "Потеряно, шт.",
+                    "Возмещение за 1 шт.",
+                    "Сумма",
+                ],
+            )
+            self.assertEqual(sheet["D2"].value, 1)
+            workbook.close()
+
+
+class R93CabinetScopeTests(unittest.TestCase):
+    def test_audit_scope_never_uses_seller_id(self) -> None:
+        self.assertEqual(r93.cabinet_shop_scope("/seller/shop/41000/return", None), 41000)
+        self.assertEqual(r93.cabinet_shop_scope("/seller/finance", {"shopId": 58524}), 58524)
+        self.assertIsNone(r93.cabinet_shop_scope("/seller/finance", {"sellerId": 58524}))
+
+
+if __name__ == "__main__":
+    unittest.main()
