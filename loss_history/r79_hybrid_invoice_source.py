@@ -16,6 +16,7 @@ its immutable FBO invoice history is also read and unioned with Seller invoice
 history instead of being used only as an all-or-nothing fallback.
 """
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
@@ -53,6 +54,142 @@ def _source_failure_code(error: BaseException) -> str:
     if status:
         parts.append(str(status))
     return ":".join(parts) or type(error).__name__
+
+
+def _is_manager_history_client(client: Any) -> bool:
+    return str(getattr(client, "history_source_kind", "") or "").strip() == (
+        "manager_cabinet"
+    )
+
+
+async def _load_manager_auxiliary_snapshot(
+    r75: Any,
+    legacy: Any,
+    client: Any,
+    shop_id: int,
+) -> tuple[Any, bool]:
+    """Load manager auxiliary history without unsupported FBS filter guesses.
+
+    The live seller cabinet rejected `scheme=FBS&statuses=CREATED` with HTTP
+    400.  Manager history therefore reads the cabinet's complete FBS/DBS order
+    list once and classifies status/scheme from the returned rows.  Seller
+    OpenAPI and every non-manager caller keep the original R75 matrix loader.
+    """
+
+    key = r75._cache_key(legacy, client, int(shop_id))
+    cached = r75._cache_get(key)
+    if cached is not None:
+        return cached, True
+    lock = r75._AUX_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = r75._cache_get(key)
+        if cached is not None:
+            return cached, True
+
+        async def load_return_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            return await legacy._load_pages(
+                lambda *, page, size: client.get_seller_returns(
+                    int(shop_id), page=page, size=size
+                ),
+                page_size=int(legacy.HISTORY_RETURN_PAGE_SIZE),
+                max_pages=int(legacy.HISTORY_MAX_PAGES),
+            )
+
+        async def load_finance_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            return await legacy._load_pages(
+                lambda *, page, size: client.get_finance_orders(
+                    shop_id=int(shop_id), page=page, size=size, group=False
+                ),
+                page_size=int(legacy.HISTORY_FINANCE_PAGE_SIZE),
+                max_pages=int(legacy.HISTORY_FINANCE_MAX_PAGES),
+            )
+
+        async def load_fbs_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            rows, truncated, pages = await legacy._load_pages(
+                lambda *, page, size: client.get_fbs_orders(
+                    int(shop_id),
+                    page=page,
+                    size=size,
+                    status="",
+                    statuses=None,
+                    scheme=None,
+                ),
+                page_size=int(legacy.HISTORY_FBS_PAGE_SIZE),
+                max_pages=int(legacy.HISTORY_FBS_MAX_PAGES),
+            )
+            for raw in rows:
+                order_id = legacy._identifier(
+                    legacy._first(raw, "id", "orderId", "customerOrderId")
+                )
+                if not order_id:
+                    raise ValueError("manager_fbs_order_id_missing")
+                status = legacy._status_code(
+                    legacy._first(raw, "status", "state", "orderStatus")
+                )
+                if not status:
+                    raise ValueError("manager_fbs_status_missing")
+                raw.setdefault("status", status)
+                scheme = legacy._status_code(
+                    legacy._first(
+                        raw,
+                        "scheme",
+                        "fulfillmentScheme",
+                        "deliveryScheme",
+                    )
+                )
+                if scheme:
+                    raw.setdefault("scheme", scheme)
+            return rows, truncated, pages
+
+        loaded = await asyncio.gather(
+            legacy._load_source("returns", load_return_pages),
+            legacy._load_source("fbs:manager_all", load_fbs_pages),
+            legacy._load_source("finance", load_finance_pages),
+        )
+        return_headers, returns_truncated, return_pages = loaded[0]
+        fbs_orders, fbs_truncated, fbs_pages = loaded[1]
+        finance, finance_truncated, finance_pages = loaded[2]
+
+        active_return_headers = [
+            dict(row)
+            for row in return_headers
+            if isinstance(row, Mapping)
+            and not legacy._is_canceled(row)
+            and legacy._status_code(legacy._first(row, "type", "returnType"))
+            in legacy.RETURN_TYPES
+        ]
+        semaphore = asyncio.Semaphore(int(legacy.HISTORY_DETAIL_CONCURRENCY))
+        return_details, detail_requests = await legacy._load_details(
+            active_return_headers,
+            lambda return_id: client.get_return(int(shop_id), int(return_id)),
+            id_names=("id", "returnId"),
+            semaphore=semaphore,
+        )
+
+        complete = not (
+            returns_truncated or fbs_truncated or finance_truncated
+        )
+        snapshot = r75.AuxiliarySnapshot(
+            returns=tuple(return_details),
+            fbs_orders=tuple(fbs_orders),
+            finance_orders=tuple(finance),
+            complete=bool(complete),
+            status={
+                "history_return_pages": int(return_pages),
+                "history_return_detail_requests": int(detail_requests),
+                "history_returns": len(return_headers),
+                "history_fbs_pages": int(fbs_pages),
+                "history_fbs_orders": len(fbs_orders),
+                "history_fbs_status_scope": ["ALL"],
+                "history_fbs_source_mode": "manager_unfiltered",
+                "history_finance_pages": int(finance_pages),
+                "history_finance_orders": len(finance),
+                "history_aux_truncated": not complete,
+            },
+        )
+        if snapshot.complete:
+            r75._cache_put(key, snapshot)
+        return snapshot, False
 
 
 def _first_mapping(source: Mapping[str, Any], *names: str) -> Mapping[str, Any] | None:
@@ -533,9 +670,17 @@ async def merge_flow_report(
             int(shop_id),
             language,
         )
-        aux_snapshot, aux_cache_hit = await r75.load_auxiliary_snapshot(
-            legacy, seller_client, int(shop_id)
-        )
+        if _is_manager_history_client(seller_client):
+            aux_snapshot, aux_cache_hit = await _load_manager_auxiliary_snapshot(
+                r75,
+                legacy,
+                seller_client,
+                int(shop_id),
+            )
+        else:
+            aux_snapshot, aux_cache_hit = await r75.load_auxiliary_snapshot(
+                legacy, seller_client, int(shop_id)
+            )
     except Exception as error:  # noqa: BLE001 - all source failures fail closed
         source_failure = _source_failure_code(error)
         scan_status.update(
