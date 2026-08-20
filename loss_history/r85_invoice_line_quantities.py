@@ -141,6 +141,7 @@ from . import r93_debug_data as _r93_debug_data  # noqa: E402
 from . import r93_finance_identity_probe as _r93_finance_identity_probe  # noqa: E402
 from . import r93_finance_identity_truth as _r93_finance_identity_truth  # noqa: E402
 from . import r93_outbox_claim as _r93_outbox_claim  # noqa: E402
+from . import r93_worker_leases as _r93_worker_leases  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
@@ -156,6 +157,9 @@ _r93_debug_data.install()
 _r93_finance_identity_probe.install()
 _r93_finance_identity_truth.install()
 _r93_outbox_claim.install()
+# Install after outbox so this wrapper composes around the existing late runtime
+# binding hook instead of replacing it.
+_r93_worker_leases.install()
 
 
 __all__ = [
