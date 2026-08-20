@@ -1,4 +1,4 @@
-# Seller.pro.uz R93
+# Seller.pro.uz R93.1
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
@@ -6,7 +6,8 @@ control for multiple shops.
 
 ## R93 confirmed-data contract
 
-R93 changes the client-visible data boundary from “best effort” to
+R93.1 includes the startup font-helper hotfix and keeps the R93
+client-visible data boundary from “best effort” to
 “fail closed”:
 
 - every marketplace result is classified as confirmed data, confirmed empty,

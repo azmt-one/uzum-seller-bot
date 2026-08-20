@@ -149,6 +149,7 @@ from app.fbo_acceptance import (
     _fbo_invoice_from_watch_state,
     _fbo_invoice_quantities,
     _fbo_invoice_watch_key,
+    _fbo_pdf_font_paths,
     _fmt_qty,
     _invoice_id,
     _invoice_number,
@@ -240,7 +241,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.20-r93-confirmed-data-truth"
+APP_BUILD = "2026.08.20-r93.1-startup-font-hotfix"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35551,7 +35552,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.20-r93-confirmed-data-truth"
+RELEASE_VERSION = "2026.08.20-r93.1-startup-font-hotfix"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38783,7 +38784,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.20-r93-confirmed-data-truth"
+PREMIUM_RELEASE_VERSION = "2026.08.20-r93.1-startup-font-hotfix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

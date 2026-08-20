@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
+import dis
 import os
 import sqlite3
 import sys
@@ -110,12 +112,29 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.20-r93-confirmed-data-truth"
+    == "2026.08.20-r93.1-startup-font-hotfix"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
 assert callable(main._review_text_for_display)
 assert not hasattr(main, "STAFF_UZUM_TOKEN")
+
+# Import-only smoke tests do not enter ``main()``. Verify every direct global
+# loaded by the startup coroutine is actually bound so an extracted helper
+# cannot pass unit tests and then crash the production process with NameError.
+startup_unresolved_globals = sorted(
+    {
+        instruction.argval
+        for instruction in dis.get_instructions(main.main)
+        if instruction.opname == "LOAD_GLOBAL"
+        and instruction.argval not in main.main.__globals__
+        and not hasattr(builtins, str(instruction.argval))
+    }
+)
+assert startup_unresolved_globals == []
+pdf_regular_font, pdf_bold_font = main._fbo_pdf_font_paths()
+assert pdf_regular_font.is_file()
+assert pdf_bold_font.is_file()
 
 
 def _keyboard_labels(markup: object) -> list[str]:

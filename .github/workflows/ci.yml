@@ -41,6 +41,7 @@ jobs:
           PYTHONPATH=. python qa/production_schema_smoke.py
           PYTHONPATH=. python qa/load_smoke.py
           PYTHONPATH=qa/stubs:. python qa/import_smoke.py
+          PYTHONPATH=qa/stubs:. python qa/startup_smoke.py
       - name: Validate configuration and release context
         run: |
           python qa/validate_config.py --schema config.schema.json --example .env.example

@@ -1,6 +1,6 @@
-# BotHost update R93 — confirmed data truth
+# BotHost update R93.1 — confirmed data truth startup hotfix
 
-**Release:** `2026.08.20-r93-confirmed-data-truth`  
+**Release:** `2026.08.20-r93.1-startup-font-hotfix`  
 **Status:** code-ready and locally verified; not deployed by this audit.
 
 R93 must be deployed as one complete release. Do not copy only `main.py` or
@@ -26,6 +26,7 @@ PYTHONPATH=. python qa/architecture_guard.py
 PYTHONPATH=. python qa/production_schema_smoke.py
 PYTHONPATH=. python qa/load_smoke.py
 PYTHONPATH=qa/stubs:. python qa/import_smoke.py
+PYTHONPATH=qa/stubs:. python qa/startup_smoke.py
 python qa/verify_release_manifest.py
 ```
 
@@ -44,7 +45,7 @@ Expected startup markers include:
 
 ```text
 LOSS_RECONCILIATION_R93_LOADED: public_policy=confirmed_exact_rows_only lower_bounds_diagnostic_only=True
-PREMIUM_RELEASE_LOADED version=2026.08.20-r93-confirmed-data-truth base=2026.08.20-r93-confirmed-data-truth
+PREMIUM_RELEASE_LOADED version=2026.08.20-r93.1-startup-font-hotfix base=2026.08.20-r93.1-startup-font-hotfix
 ```
 
 Then verify `/health` reports a ready database, no failed/stale worker and no
