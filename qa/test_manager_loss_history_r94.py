@@ -88,10 +88,16 @@ class ManagerHistoryClient:
         }
 
 
+class FailingFinanceManagerHistoryClient(ManagerHistoryClient):
+    async def get_finance_orders(self, **kwargs):
+        del kwargs
+        raise RuntimeError("simulated finance failure")
+
+
 class ManagerLossHistoryR94Tests(unittest.TestCase):
-    def test_manager_only_history_finds_gap_without_quantity_missing(self) -> None:
-        client = ManagerHistoryClient()
-        products = [
+    @staticmethod
+    def _products() -> list[dict[str, object]]:
+        return [
             {
                 "productId": 8001,
                 "title": "Historical product",
@@ -111,6 +117,10 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
                 ],
             }
         ]
+
+    def test_manager_only_history_finds_gap_without_quantity_missing(self) -> None:
+        client = ManagerHistoryClient()
+        products = self._products()
         merged: dict[str, dict[str, object]] = {}
         status = new_loss_scan_status()
 
@@ -147,6 +157,36 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
             row["missing_source"],
             "historical_fbo_reconciliation",
         )
+
+    def test_manager_history_preserves_exact_auxiliary_source_failure(self) -> None:
+        client = FailingFinanceManagerHistoryClient()
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+
+        remaining = asyncio.run(
+            loss_history.merge_historical_fbo_report(
+                client,
+                99999,
+                self._products(),
+                status,
+                merged,
+                lambda row: f"sku:{row.get('sku_id')}",
+                successful_filters=1,
+                total_filters=1,
+                unavailable_filters=[],
+                cabinet_client=None,
+            )
+        )
+
+        self.assertEqual(remaining, [])
+        self.assertFalse(status["history_available"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertEqual(status["history_source_error"], "finance:RuntimeError")
+        self.assertEqual(status["history_source_error_source"], "finance")
+        self.assertEqual(status["history_source_error_type"], "RuntimeError")
+        self.assertEqual(status["history_source_error_status"], 0)
+        self.assertEqual(status["history_error"], "r80_source:finance:RuntimeError")
+        self.assertEqual(merged, {})
 
 
 if __name__ == "__main__":
