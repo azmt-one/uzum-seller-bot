@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""R92 quantity/status/custody boundary with safe partial publication.
+"""R93 quantity/status/custody boundary with data-truth guards.
 
 R85 proved that the live shop can expose thousands of accepted invoice SKU
 lines while every movement baseline is still zero. R86 keeps the R85 direct
@@ -37,6 +37,10 @@ the already mapped positive gaps are monotone lower bounds: omitted accepted
 units can only increase those gaps. R92 publishes those rows explicitly as a
 verified minimum, while keeping exact/zero authority disabled. Any unmapped
 return/FBS/reverse movement still blocks publication.
+
+R93 does not change the loss formula. It hardens three integration boundaries:
+strict Shop ID routing, stable-ID report grouping, and explicit client labelling
+for R92 lower-bound results.
 """
 
 from collections.abc import Mapping
@@ -129,6 +133,7 @@ from . import r89_accepted_custody_baseline as _r89_accepted_custody_baseline  #
 from . import r90_production_truth as _r90_production_truth  # noqa: E402
 from . import r91_unmapped_identity_evidence as _r91_unmapped_identity_evidence  # noqa: E402
 from . import r92_invoice_only_lower_bound as _r92_invoice_only_lower_bound  # noqa: E402
+from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
@@ -137,6 +142,7 @@ _r89_accepted_custody_baseline.install()
 _r90_production_truth.install()
 _r91_unmapped_identity_evidence.install()
 _r92_invoice_only_lower_bound.install()
+_r93_data_truth_boundaries.install()
 
 
 __all__ = [
