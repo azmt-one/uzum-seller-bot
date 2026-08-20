@@ -8,8 +8,9 @@ admin diagnostics and is not duplicated into the client workbook.
 
 R93 adds two truth boundaries:
 
-* a verified R92 lower bound is preserved as a seller-visible minimum instead
-  of being discarded by the older ``confirmed_loss=False`` guard;
+* a verified R92 lower bound is preserved as a seller-visible mathematical
+  minimum instead of being discarded by the older ``confirmed_loss=False``
+  guard, without presenting that minimum as an Uzum decision;
 * historical compensation always starts from ``sale_price`` when the loss
   pipeline already stored a net ``price``, preventing a second commission
   deduction.
@@ -188,7 +189,7 @@ def build_compensation_workbook(
     Damage reports keep their existing layout. Exact loss reports remain the
     existing six-column format. If at least one row is an R92 verified lower
     bound, the workbook gains a visible warning and a row-level status column
-    so the minimum cannot be mistaken for an exact quantity.
+    so the minimum cannot be mistaken for an exact quantity or Uzum decision.
     """
 
     normalized_kind = str(kind).strip().lower()
@@ -218,8 +219,8 @@ def build_compensation_workbook(
                 "Variant / SKU",
                 "Shtrix-kod",
                 "Miqdor, dona",
-                "1 dona uchun qoplama",
-                "Jami",
+                "Hisobiy qoplama / 1 dona",
+                "Hisobiy jami",
                 "Ma’lumot holati",
             ]
             if uz
@@ -228,12 +229,12 @@ def build_compensation_workbook(
                 "Вариант / SKU",
                 "Штрих-код",
                 "Количество, шт.",
-                "Возмещение за 1 шт.",
-                "Сумма",
+                "Расчётное возмещение за 1 шт.",
+                "Расчётная сумма",
                 "Статус данных",
             ]
         )
-        widths = [52, 27, 21, 16, 22, 21, 30]
+        widths = [50, 26, 21, 16, 25, 22, 38]
     else:
         headers = (
             [
@@ -264,13 +265,17 @@ def build_compensation_workbook(
 
     if has_lower_bound:
         warning = (
-            "⚠ Tasdiqlangan minimal yo‘qotish ko‘rsatilgan. Ayrim eski FBO "
-            "qabul satrlari SKU bilan bog‘lanmagan, shuning uchun haqiqiy "
-            "miqdor yuqoriroq bo‘lishi mumkin. Nol tasdiqlanmagan."
+            "⚠ Mavjud ma’lumotlar bo‘yicha matematik tekshirilgan minimal "
+            "yo‘qotish ko‘rsatilgan. Bu aniq yakuniy miqdor ham, Uzum qarori "
+            "ham emas. Ayrim eski FBO qabul satrlari SKU bilan bog‘lanmagan, "
+            "shuning uchun haqiqiy miqdor yuqoriroq bo‘lishi mumkin. Nol "
+            "tasdiqlanmagan. Qoplama summasi hisobiy."
             if uz
-            else "⚠ Показан подтверждённый минимум потерь. Часть старых строк "
-            "FBO-приёмки не сопоставлена с SKU, поэтому фактическое количество "
-            "может быть выше. Нулевой результат в этом режиме не подтверждается."
+            else "⚠ Показан математически проверенный минимум потерь по "
+            "доступным данным. Это не точное итоговое количество и не решение "
+            "Uzum. Часть старых строк FBO-приёмки не сопоставлена с SKU, поэтому "
+            "фактическое количество может быть выше. Нулевой результат не "
+            "подтверждается. Сумма возмещения расчётная."
         )
         ws.cell(1, 1, warning)
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
@@ -279,7 +284,7 @@ def build_compensation_workbook(
         warning_cell.fill = warning_fill
         warning_cell.alignment = _legacy.Alignment(vertical="center", wrap_text=True)
         warning_cell.border = border
-        ws.row_dimensions[1].height = 44
+        ws.row_dimensions[1].height = 58
         header_row = 2
     else:
         header_row = 1
@@ -329,12 +334,16 @@ def build_compensation_workbook(
         if has_lower_bound:
             values.append(
                 (
-                    "Tasdiqlangan minimum"
+                    "Matematik minimum; Uzum qarori emas"
                     if uz
-                    else "Подтверждённый минимум"
+                    else "Математический минимум; не решение Uzum"
                 )
                 if _is_lower_bound_row(item)
-                else ("Tasdiqlangan" if uz else "Подтверждено")
+                else (
+                    "To‘liq FBO solishtiruvi"
+                    if uz
+                    else "Полная FBO-сверка"
+                )
             )
         ws.append(values)
         data_rows += 1
@@ -347,7 +356,7 @@ def build_compensation_workbook(
                 vertical="center",
                 wrap_text=True,
             )
-        ws.row_dimensions[row_number].height = 32
+        ws.row_dimensions[row_number].height = 36 if has_lower_bound else 32
 
     if data_rows == 0:
         empty_values: list[Any] = [
