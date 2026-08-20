@@ -57,7 +57,8 @@ jobs:
             loss_history/r93_debug_data.py \
             loss_history/r93_finance_identity_probe.py \
             loss_history/r93_finance_identity_truth.py \
-            loss_history/r93_outbox_claim.py
+            loss_history/r93_outbox_claim.py \
+            loss_history/r93_worker_leases.py
       - name: Lint extracted modules
         run: |
           ruff check app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py \
@@ -67,7 +68,8 @@ jobs:
             loss_history/r93_debug_data.py \
             loss_history/r93_finance_identity_probe.py \
             loss_history/r93_finance_identity_truth.py \
-            loss_history/r93_outbox_claim.py
+            loss_history/r93_outbox_claim.py \
+            loss_history/r93_worker_leases.py
       - name: Type-check extracted modules
         run: |
           PYTHONPATH=qa/stubs:. npx --yes pyright@1.1.411 --level error \
@@ -78,7 +80,8 @@ jobs:
             loss_history/r93_debug_data.py \
             loss_history/r93_finance_identity_probe.py \
             loss_history/r93_finance_identity_truth.py \
-            loss_history/r93_outbox_claim.py
+            loss_history/r93_outbox_claim.py \
+            loss_history/r93_worker_leases.py
 
   image:
     runs-on: ubuntu-latest
@@ -98,6 +101,7 @@ jobs:
         run: |
           docker run --rm --entrypoint python sellerpro:${{ github.sha }} -c '
           from pathlib import Path
+          from app.observability import BackgroundSupervisor
           import admin_loss_diagnostics
           import loss_history
           import seller_reports
@@ -109,6 +113,7 @@ jobs:
           from loss_history import r93_finance_identity_probe as finance_probe
           from loss_history import r93_finance_identity_truth as finance_truth
           from loss_history import r93_outbox_claim as outbox_claim
+          from loss_history import r93_worker_leases as worker_leases
           module_path = Path(loss_history.__file__).as_posix()
           assert module_path.endswith("/loss_history/__init__.py"), module_path
           assert data_truth.POLICY_VERSION == 93, data_truth.POLICY_VERSION
@@ -117,7 +122,11 @@ jobs:
           assert debug_data.POLICY_VERSION == 93, debug_data.POLICY_VERSION
           assert finance_probe.POLICY_VERSION == 93, finance_probe.POLICY_VERSION
           assert finance_truth.POLICY_VERSION == 93, finance_truth.POLICY_VERSION
+          assert worker_leases.POLICY_VERSION == 93, worker_leases.POLICY_VERSION
           assert outbox_claim.PROCESSING_LEASE_SECONDS > 0
+          assert getattr(BackgroundSupervisor.start, "_r93_worker_lease_hook", False)
+          previous = getattr(BackgroundSupervisor.start, "_r93_previous", None)
+          assert getattr(previous, "_r93_outbox_hook", False)
           print("production runtime imports R93 package:", module_path)
           '
       - name: Generate image SBOM
