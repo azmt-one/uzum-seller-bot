@@ -110,7 +110,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.14-r65-documented-fbo-loss-ledger"
+    == "2026.08.20-r93-confirmed-data-truth"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -1109,6 +1109,44 @@ async def _loss_watch_rows(
     force_refresh=False,
 ):
     assert force_refresh is True
+    row = {
+        "product_title": "QA watched loss",
+        "sku_id": 99041,
+        "barcode": 1000000099041,
+        "missing": loss_watch_quantity["value"],
+        "defected": 0,
+        "price": 100000,
+        "missing_source": "seller_openapi",
+        "defected_source": "seller_openapi",
+        "confirmed_loss": True,
+        "claim_eligible": True,
+    }
+    fetched_at = main.integrity_utc_now_text()
+    loss_truth = main.TruthSnapshot.build(
+        kind="loss",
+        shop_id=shop_id,
+        status=main.DataStatus.SUCCESS_WITH_DATA,
+        rows=[
+            {
+                "sku_key": "sku:99041",
+                "quantity": loss_watch_quantity["value"],
+                "confirmed_loss": True,
+                "claim_eligible": True,
+            }
+        ],
+        source_endpoint="/v1/product/shop/:shop_id",
+        source_scope="manager=0",
+        fetched_at=fetched_at,
+    )
+    damage_truth = main.TruthSnapshot.build(
+        kind="damage",
+        shop_id=shop_id,
+        status=main.DataStatus.SUCCESS_EMPTY,
+        rows=[],
+        source_endpoint="/v1/product/shop/:shop_id",
+        source_scope="manager=0",
+        fetched_at=fetched_at,
+    )
     main._LOSS_REPORT_STATUS[
         main._loss_report_cache_key(client, shop_id, telegram_id)
     ] = {
@@ -1116,15 +1154,10 @@ async def _loss_watch_rows(
         "defected_data_available": True,
         "truncated_filters": [],
         "sku_rows_scanned": 1,
+        "loss_truth_snapshot": loss_truth,
+        "damage_truth_snapshot": damage_truth,
     }
-    return ([{
-        "product_title": "QA watched loss",
-        "sku_id": 99041,
-        "barcode": 1000000099041,
-        "missing": loss_watch_quantity["value"],
-        "defected": 0,
-        "price": 100000,
-    }], [])
+    return ([row], [])
 
 
 async def _capture_loss_watch_message(chat_id, text, **kwargs):
@@ -1136,11 +1169,13 @@ original_loss_loader = main._load_all_time_loss_rows
 original_access_paused = main._watcher_access_is_paused
 original_access_resume = main._watcher_access_resume
 original_send_bot_message = main.send_bot_message
+original_feature_access_allowed = main.feature_access_allowed
 main.connected_watch_groups = lambda *fields, **kwargs: [loss_watch_group]
 main._load_all_time_loss_rows = _loss_watch_rows
 main._watcher_access_is_paused = lambda *args, **kwargs: False
 main._watcher_access_resume = lambda *args, **kwargs: None
 main.send_bot_message = _capture_loss_watch_message
+main.feature_access_allowed = lambda *args, **kwargs: True
 try:
     asyncio.run(main.check_loss_defect_once())
     assert loss_watch_messages == []
@@ -1153,6 +1188,7 @@ finally:
     main._watcher_access_is_paused = original_access_paused
     main._watcher_access_resume = original_access_resume
     main.send_bot_message = original_send_bot_message
+    main.feature_access_allowed = original_feature_access_allowed
 assert len(loss_watch_messages) == 1
 assert loss_watch_messages[0][0] == loss_watch_user
 assert "Новые потери" in loss_watch_messages[0][1]
@@ -1233,6 +1269,7 @@ fbo_originals = {
     "_request_fbo_invoice_products": main._request_fbo_invoice_products,
     "get_user_language": main.get_user_language,
     "main_menu_for_user": main.main_menu_for_user,
+    "feature_access_allowed": main.feature_access_allowed,
 }
 main.bot = fbo_bot
 main.connected_watch_groups = lambda *args, **kwargs: [fbo_group]
@@ -1242,6 +1279,7 @@ main._load_fbo_invoices = _qa_load_fbo_invoices
 main._request_fbo_invoice_products = _qa_load_fbo_products
 main.get_user_language = lambda telegram_id: "ru"
 main.main_menu_for_user = lambda telegram_id: None
+main.feature_access_allowed = lambda *args, **kwargs: True
 main._fbo_full_scan_at_by_group.clear()
 try:
     asyncio.run(main.check_fbo_acceptance_once())

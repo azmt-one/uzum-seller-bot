@@ -40,6 +40,13 @@ class UzumApiError(Exception):
         super().__init__(f"Uzum API error {self.status}: {safe}")
 
 
+class UzumResponseFormatError(UzumApiError):
+    """The API returned HTTP success but not the promised JSON document."""
+
+    def __init__(self) -> None:
+        super().__init__(502, "Seller API returned an invalid JSON response")
+
+
 class UzumNetworkUnavailableError(Exception):
     """Transient Seller API transport outage after bounded read retries."""
 
@@ -211,7 +218,13 @@ class UzumClient:
             )
         content_type = response.headers.get("content-type", "")
         if "application/json" in content_type or response.text.startswith(("{", "[")):
-            return response.json()
+            try:
+                return response.json()
+            except ValueError as error:
+                # An HTTP 2xx response with malformed JSON is not an empty
+                # result.  Surface an explicit format failure so callers keep
+                # their previous snapshot and render UNAVAILABLE.
+                raise UzumResponseFormatError() from error
         return response.content
 
     @classmethod

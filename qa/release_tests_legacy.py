@@ -17,6 +17,7 @@ import formatters
 import seller_pdf_report
 import seller_reports
 from app import pdf_support
+from app.premium_workbook import build_premium_workbook
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,9 @@ from uzum_client import UzumClient
 MAIN_SOURCE = (ROOT / "main.py").read_text(encoding="utf-8")
 REVIEW_AUTO_REPLY_SOURCE = (
     ROOT / "review_auto_reply.py"
+).read_text(encoding="utf-8")
+FBO_ACCEPTANCE_SOURCE = (
+    ROOT / "app" / "fbo_acceptance.py"
 ).read_text(encoding="utf-8")
 
 
@@ -42,38 +46,20 @@ def _main_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
     return matches[-1]
 
 
+def _fbo_acceptance_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
+    tree = ast.parse(FBO_ACCEPTANCE_SOURCE)
+    matches = [
+        node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == name
+    ]
+    if not matches:
+        raise AssertionError(f"FBO acceptance function not found: {name}")
+    return matches[-1]
+
+
 def _build_full_workbook(output: Path) -> Path:
-    node = _main_function("build_premium_workbook")
-    namespace = {
-        "Any": object,
-        "Path": Path,
-        "datetime": datetime,
-        "Workbook": Workbook,
-        "PatternFill": PatternFill,
-        "Side": Side,
-        "Border": Border,
-        "Font": Font,
-        "Alignment": Alignment,
-        "get_column_letter": get_column_letter,
-        "WHITE": "FFFFFF",
-        "normalize_lang": lambda value: "uz"
-        if str(value).lower().startswith("uz")
-        else "ru",
-        "_kind_label": lambda kind, lang: {
-            "sale": "Продажа",
-            "cancel": "Отмена",
-            "return": "Возврат",
-        }.get(kind, kind),
-        "_priority_label": lambda priority, lang: {
-            "critical": "Критично",
-            "warning": "Внимание",
-            "info": "Рекомендация",
-        }.get(priority, priority),
-    }
-    module = ast.Module(body=[node], type_ignores=[])
-    ast.fix_missing_locations(module)
-    exec(compile(module, "main.py", "exec"), namespace)
-    builder = namespace["build_premium_workbook"]
     product_title = (
         "Универсальный шампунь для всех типов волос, Rosee, Eco aloe, "
         "Eco Argan, Black garlic, 760 мл"
@@ -88,6 +74,7 @@ def _build_full_workbook(output: Path) -> Path:
                 "units": 4,
                 "revenue": 525946,
                 "payout_total": 430000,
+                "payout_complete": True,
             }
         ],
         "business_profit": {
@@ -95,7 +82,11 @@ def _build_full_workbook(output: Path) -> Path:
             "tax_expense": 21038,
             "tax_percent": 4,
             "uzum_expense_total": 9000,
+            "uzum_expenses_available": True,
             "external_expense_total": 20000,
+            "net_profit": 139962,
+            "complete": True,
+            "result_available": True,
         },
         "sales": [
             {
@@ -168,7 +159,7 @@ def _build_full_workbook(output: Path) -> Path:
             }
         ],
     }
-    return builder(payload, output, lang="ru")
+    return build_premium_workbook(payload, output, lang="ru")
 
 
 class ReleaseTests(unittest.TestCase):
@@ -419,7 +410,14 @@ class ReleaseTests(unittest.TestCase):
             wb = load_workbook(register, data_only=False)
             self.assertEqual(wb.sheetnames, ["Потерянные товары"])
             self.assertEqual(wb.active["A1"].value, "Название товара")
-            self.assertTrue(str(wb.active.cell(wb.active.max_row, 5).value).startswith("=SUM("))
+            self.assertTrue(
+                str(
+                    wb.active.cell(
+                        wb.active.max_row,
+                        wb.active.max_column,
+                    ).value
+                ).startswith("=SUM(")
+            )
             self.assertFalse(wb.active._charts)
             wb.close()
 
@@ -514,8 +512,11 @@ class ReleaseTests(unittest.TestCase):
                 lang="ru",
             )
             wb = load_workbook(daily, data_only=False)
-            self.assertEqual(wb["Товары"]["A2"].value, "Нет продаж")
-            self.assertEqual(wb["Товары"]["B3"].value, "=SUM(B2:B2)")
+            self.assertEqual(
+                wb["Товары"]["A2"].value,
+                "Данные временно недоступны",
+            )
+            self.assertIsNone(wb["Товары"]["B3"].value)
             wb.close()
 
     def test_sales_profit_and_important_are_not_mixed(self) -> None:
@@ -614,8 +615,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_fbo_pending_and_followup_messages_are_bilingual(self) -> None:
         source = ast.get_source_segment(
-            MAIN_SOURCE,
-            _main_function("build_fbo_acceptance_notification"),
+            FBO_ACCEPTANCE_SOURCE,
+            _fbo_acceptance_function("build_fbo_acceptance_notification"),
         )
         self.assertIn("Ничего делать не нужно", source)
         self.assertIn("Hech narsa qilish shart emas", source)
@@ -689,7 +690,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.14-r65-documented-fbo-loss-ledger"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.20-r93-confirmed-data-truth"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)
@@ -1287,7 +1288,7 @@ class ReleaseTests(unittest.TestCase):
                 "validate_pdf_file",
                 "answer_document",
             ),
-            "check_fbo_acceptance_once": (
+            "_deliver_pending_notifications": (
                 "validate_pdf_file",
                 "send_bot_document",
             ),

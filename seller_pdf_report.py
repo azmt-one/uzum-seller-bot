@@ -44,11 +44,15 @@ def _num(value: Any) -> float:
 
 
 def _money(value: Any, lang: str) -> str:
+    if value is None:
+        return "—"
     suffix = " so‘m" if str(lang).lower().startswith("uz") else " сум"
     return f"{int(round(_num(value))):,}".replace(",", " ") + suffix
 
 
 def _qty(value: Any) -> str:
+    if value is None:
+        return "—"
     number = _num(value)
     return (
         f"{number:.0f}"
@@ -129,14 +133,26 @@ def _group_products(products: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "title": title,
                 "qty": 0.0,
                 "revenue": 0.0,
+                "revenue_complete": True,
                 "payout": 0.0,
+                "payout_complete": True,
                 "profit": 0.0,
                 "known_profit": False,
             },
         )
         row["qty"] += _num(item.get("qty"))
-        row["revenue"] += _num(item.get("revenue"))
-        row["payout"] += _num(item.get("payout"))
+        if item.get("revenue") is None or not bool(
+            item.get("revenue_complete", item.get("revenue") is not None)
+        ):
+            row["revenue_complete"] = False
+        else:
+            row["revenue"] += _num(item.get("revenue"))
+        if item.get("payout") is None or not bool(
+            item.get("payout_complete", True)
+        ):
+            row["payout_complete"] = False
+        else:
+            row["payout"] += _num(item.get("payout"))
         profit_value = (
             item.get("net_profit")
             if item.get("net_profit") is not None
@@ -145,8 +161,14 @@ def _group_products(products: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         if profit_value is not None:
             row["profit"] += _num(profit_value)
             row["known_profit"] = True
+    values = list(grouped.values())
+    for row in values:
+        if not row.get("payout_complete"):
+            row["payout"] = None
+        if not row.get("revenue_complete"):
+            row["revenue"] = None
     return sorted(
-        grouped.values(),
+        values,
         key=lambda item: _num(item.get("revenue")),
         reverse=True,
     )
@@ -169,6 +191,7 @@ def _group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
                 "total": 0.0,
                 "unavailable_total": 0.0,
                 "sold_7": 0.0,
+                "_sold_7_complete": True,
                 "days_left": None,
                 "action_ru": "",
                 "action_uz": "",
@@ -185,7 +208,10 @@ def _group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
         )
         row["total"] += _num(item.get("total"))
         row["unavailable_total"] += _num(item.get("unavailable_total"))
-        row["sold_7"] += _num(item.get("sold_7"))
+        if item.get("sold_7") is None:
+            row["_sold_7_complete"] = False
+        else:
+            row["sold_7"] += _num(item.get("sold_7"))
         days_left = item.get("days_left")
         if days_left is not None:
             current = row.get("days_left")
@@ -206,6 +232,8 @@ def _group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
     result: list[dict[str, Any]] = []
     for row in grouped.values():
+        if not row.pop("_sold_7_complete", True):
+            row["sold_7"] = None
         ru_labels = row.pop("_availability_ru")
         uz_labels = row.pop("_availability_uz")
         row["availability_ru"] = (
@@ -316,6 +344,16 @@ def build_seller_pdf_report(
         "Чистая прибыль" if complete else "Результат по известным данным",
         "Sof foyda" if complete else "Ma’lum ma’lumotlar bo‘yicha natija",
     )
+    coverage_text = (
+        f"{_num(profit.get('coverage')) * 100:.1f}%"
+        if bool(
+            profit.get(
+                "coverage_complete",
+                profit.get("coverage") is not None,
+            )
+        )
+        else "—"
+    )
 
     story: list[Any] = [
         Paragraph(
@@ -355,7 +393,17 @@ def build_seller_pdf_report(
         ],
         [
             _paragraph(_t(normalized_lang, "Заказы", "Buyurtmalar"), small),
-            _paragraph(int(stats.get("orders") or 0), small_right),
+            _paragraph(
+                int(stats.get("orders") or 0)
+                if bool(
+                    stats.get(
+                        "orders_complete",
+                        stats.get("orders") is not None,
+                    )
+                )
+                else "—",
+                small_right,
+            ),
             _paragraph(_t(normalized_lang, "За выбранный период", "Tanlangan davr uchun"), small),
         ],
         [
@@ -365,12 +413,30 @@ def build_seller_pdf_report(
         ],
         [
             _paragraph(_t(normalized_lang, "Выручка", "Tushum"), small),
-            _paragraph(_money(stats.get("revenue"), normalized_lang), small_right),
+            _paragraph(
+                _money(stats.get("revenue"), normalized_lang)
+                if bool(
+                    stats.get(
+                        "revenue_complete",
+                        stats.get("revenue") is not None,
+                    )
+                )
+                else "—",
+                small_right,
+            ),
             _paragraph(_t(normalized_lang, "До вычета расходов", "Xarajatlarni ayrishdan oldin"), small),
         ],
         [
             _paragraph(_t(normalized_lang, "К выплате", "To‘lovga"), small),
-            _paragraph(_money(stats.get("payout_total"), normalized_lang), small_right),
+            _paragraph(
+                _money(
+                    stats.get("payout_total")
+                    if stats.get("payout_complete", True)
+                    else None,
+                    normalized_lang,
+                ),
+                small_right,
+            ),
             _paragraph(_t(normalized_lang, "После удержаний Uzum", "Uzum ushlanmalaridan keyin"), small),
         ],
         [
@@ -379,8 +445,8 @@ def build_seller_pdf_report(
             _paragraph(
                 _t(
                     normalized_lang,
-                    f"Покрытие себестоимостью: {_num(profit.get('coverage')) * 100:.1f}%",
-                    f"Tannarx qamrovi: {_num(profit.get('coverage')) * 100:.1f}%",
+                    f"Покрытие себестоимостью: {coverage_text}",
+                    f"Tannarx qamrovi: {coverage_text}",
                 ),
                 small,
             ),
@@ -503,18 +569,21 @@ def build_seller_pdf_report(
         ]
     )
 
+    def negative_or_none(value: Any) -> float | None:
+        return None if value is None else -_num(value)
+
     bridge_values = [
         (_t(normalized_lang, "Выручка расчёта", "Hisob tushumi"), business.get("calculation_revenue")),
-        (_t(normalized_lang, "− Комиссия Uzum", "− Uzum komissiyasi"), -_num(business.get("calculation_commission"))),
-        (_t(normalized_lang, "− Логистика", "− Logistika"), -_num(business.get("calculation_logistics"))),
-        (_t(normalized_lang, "− Другие удержания", "− Boshqa ushlanmalar"), -_num(business.get("other_payout_deductions"))),
+        (_t(normalized_lang, "− Комиссия Uzum", "− Uzum komissiyasi"), negative_or_none(business.get("calculation_commission"))),
+        (_t(normalized_lang, "− Логистика", "− Logistika"), negative_or_none(business.get("calculation_logistics"))),
+        (_t(normalized_lang, "− Другие удержания", "− Boshqa ushlanmalar"), negative_or_none(business.get("other_payout_deductions"))),
         (_t(normalized_lang, "+ Корректировка выплаты", "+ To‘lov tuzatishi"), business.get("payout_adjustment")),
         (_t(normalized_lang, "= К выплате", "= To‘lovga"), business.get("calculation_payout")),
-        (_t(normalized_lang, "− Себестоимость", "− Tannarx"), -_num(business.get("cost_total"))),
-        (_t(normalized_lang, "− Налог", "− Soliq"), -_num(business.get("tax_expense"))),
-        (_t(normalized_lang, "− Расходы Uzum", "− Uzum xarajatlari"), -_num(business.get("uzum_expense_deductions"))),
+        (_t(normalized_lang, "− Себестоимость", "− Tannarx"), negative_or_none(business.get("cost_total"))),
+        (_t(normalized_lang, "− Налог", "− Soliq"), negative_or_none(business.get("tax_expense"))),
+        (_t(normalized_lang, "− Расходы Uzum", "− Uzum xarajatlari"), negative_or_none(business.get("uzum_expense_deductions"))),
         (_t(normalized_lang, "+ Возвраты расходов", "+ Xarajat qaytarishlari"), business.get("uzum_expense_refunds")),
-        (_t(normalized_lang, "− Внешние расходы", "− Tashqi xarajatlar"), -_num(business.get("external_expense_total"))),
+        (_t(normalized_lang, "− Внешние расходы", "− Tashqi xarajatlar"), negative_or_none(business.get("external_expense_total"))),
         (f"= {result_label}", business.get("net_profit")),
     ]
     bridge_rows: list[list[Any]] = [
@@ -1408,21 +1477,46 @@ def build_seller_detail_pdf(
 
     else:
         is_profit = normalized_kind == "profit"
-        coverage = max(0.0, min(1.0, _num(summary.get("coverage"))))
+        coverage_known = bool(
+            summary.get(
+                "coverage_complete",
+                summary.get("coverage") is not None,
+            )
+        )
+        coverage = (
+            max(0.0, min(1.0, _num(summary.get("coverage"))))
+            if coverage_known
+            else None
+        )
+        coverage_text = (
+            f"{float(coverage) * 100:.1f}%"
+            if coverage is not None
+            else "-"
+        )
         has_known_profit = (
             int(_num(summary.get("known_count"))) > 0
             or _num(summary.get("known_revenue")) > 0
         )
         business = dict(payload.get("business_profit") or {})
         complete_profit = bool(business.get("complete"))
+        result_available = bool(
+            business.get(
+                "result_available",
+                business.get("net_profit") is not None,
+            )
+        )
         result_label = _t(
             normalized_lang,
             "Чистая прибыль"
             if complete_profit
-            else "Результат по известным данным",
+            else "Подтверждённый результат"
+            if result_available
+            else "Данные временно недоступны",
             "Sof foyda"
             if complete_profit
-            else "Ma’lum ma’lumotlar bo‘yicha natija",
+            else "Tasdiqlangan natija"
+            if result_available
+            else "Ma’lumot vaqtincha mavjud emas",
         )
         if is_profit:
             metrics = [
@@ -1432,21 +1526,18 @@ def build_seller_detail_pdf(
                 ),
                 (
                     _t(normalized_lang, "Выручка", "Tushum"),
-                    _money(
-                        business.get("calculation_revenue"),
-                        normalized_lang,
-                    ),
+                    _money(summary.get("revenue"), normalized_lang),
                 ),
                 (
                     _t(normalized_lang, "К выплате", "To‘lovga"),
-                    _money(
-                        business.get("calculation_payout"),
-                        normalized_lang,
-                    ),
+                    _money(summary.get("payout"), normalized_lang),
                 ),
                 (
                     result_label,
-                    _money(business.get("net_profit"), normalized_lang),
+                    _money(
+                        business.get("net_profit") if result_available else None,
+                        normalized_lang,
+                    ),
                 ),
                 (
                     _t(
@@ -1454,7 +1545,7 @@ def build_seller_detail_pdf(
                         "Покрытие себестоимостью",
                         "Tannarx qamrovi",
                     ),
-                    f"{coverage * 100:.1f}%",
+                    coverage_text,
                 ),
                 (
                     _t(
@@ -1511,7 +1602,7 @@ def build_seller_detail_pdf(
                         "Покрытие себестоимостью",
                         "Tannarx qamrovi",
                     ),
-                    f"{coverage * 100:.1f}%",
+                    coverage_text,
                 ),
                 (
                     _t(
@@ -1529,7 +1620,7 @@ def build_seller_detail_pdf(
                 value_style=metric_value,
             )
         )
-        if is_profit:
+        if is_profit and result_available:
             bridge_rows: list[list[Any]] = [
                 [
                     _paragraph(
@@ -1654,6 +1745,21 @@ def build_seller_detail_pdf(
                     ),
                 ]
             )
+        elif is_profit:
+            story.extend(
+                [
+                    Paragraph(
+                        _t(
+                            normalized_lang,
+                            "Финансовый результат временно недоступен: не подтверждён "
+                            "полный набор себестоимости, выплаты или расходов Uzum.",
+                            "Moliyaviy natija vaqtincha mavjud emas: tannarx, to‘lov "
+                            "yoki Uzum xarajatlarining to‘liq to‘plami tasdiqlanmagan.",
+                        ),
+                        note_style,
+                    )
+                ]
+            )
         story.append(
             Paragraph(
                 _t(
@@ -1680,12 +1786,13 @@ def build_seller_detail_pdf(
         ]
         partial_cost = False
         for item in rows:
-            has_cost = (
+            has_any_cost = (
                 item.get("cost_per_unit") is not None
                 and _num(item.get("known_cost_qty") or item.get("qty")) > 0
             )
-            complete = bool(item.get("cost_complete", has_cost))
-            partial_cost = partial_cost or (has_cost and not complete)
+            complete = bool(item.get("cost_complete", has_any_cost))
+            has_cost = bool(has_any_cost and complete)
+            partial_cost = partial_cost or (has_any_cost and not complete)
             net_profit = item.get("net_profit") if has_cost else None
             net_margin = item.get("net_margin") if has_cost else None
             roi = item.get("roi") if has_cost else None

@@ -19,6 +19,7 @@ import httpx
 from app.security import redact_sensitive
 
 LOGGER = logging.getLogger(__name__)
+_CABINET_READ_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0)
 
 
 class CabinetApiError(RuntimeError):
@@ -35,10 +36,16 @@ class CabinetApiError(RuntimeError):
         *,
         code: str = "",
         retryable: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         self.status = int(status)
         self.code = redact_sensitive(code, limit=120)
         self.retryable = bool(retryable)
+        self.retry_after = (
+            max(0.0, float(retry_after))
+            if retry_after is not None
+            else None
+        )
         safe_message = redact_sensitive(
             message or "Uzum cabinet request failed",
             limit=300,
@@ -177,12 +184,18 @@ class UzumCabinetClient:
             else "ru-RU"
         )
 
-    def _decode_json(self, raw: bytes) -> Any:
+    def _decode_json(self, raw: bytes, *, required: bool = False) -> Any:
         if not raw:
             return {}
         try:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
+            if required:
+                raise CabinetApiError(
+                    502,
+                    "Uzum cabinet returned an invalid JSON response",
+                    code="invalid_json",
+                ) from None
             return {}
 
     def _open(
@@ -215,7 +228,7 @@ class UzumCabinetClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                return self._decode_json(response.read())
+                return self._decode_json(response.read(), required=True)
         except urllib.error.HTTPError as error:
             payload = self._decode_json(error.read())
             message, code = _message_from_error_payload(payload)
@@ -224,11 +237,19 @@ class UzumCabinetClient:
                     message = message.replace(secret, "[redacted]")
                     code = code.replace(secret, "[redacted]")
             error_type = SlotUnavailableError if _looks_like_slot_conflict(error.code, message, code) else CabinetApiError
+            retry_after: float | None = None
+            try:
+                retry_value = error.headers.get("retry-after")
+                if retry_value:
+                    retry_after = float(retry_value)
+            except (AttributeError, TypeError, ValueError):
+                retry_after = None
             raise error_type(
                 int(error.code),
                 message,
                 code=code,
                 retryable=int(error.code) == 429 or int(error.code) >= 500,
+                retry_after=retry_after,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             raise CabinetApiError(
@@ -372,6 +393,18 @@ class UzumCabinetClient:
         return "read"
 
     @staticmethod
+    def _safe_to_retry(method: str, path: str) -> bool:
+        """Retry only operations whose semantics are known to be read-only."""
+
+        normalized_method = str(method or "GET").upper()
+        endpoint = str(path or "").split("?", 1)[0].lower().rstrip("/")
+        if normalized_method in {"GET", "HEAD", "OPTIONS"}:
+            return True
+        return normalized_method == "POST" and endpoint.endswith(
+            ("/time-slot/get", "/product-reviews")
+        )
+
+    @staticmethod
     def _shop_scope(path: str, payload: Any | None) -> int | None:
         match = re.search(r"/shop/(\d+)(?:/|$)", str(path or ""))
         if match:
@@ -463,19 +496,31 @@ class UzumCabinetClient:
                 if _looks_like_slot_conflict(response.status_code, message, code)
                 else CabinetApiError
             )
+            retry_after: float | None = None
+            retry_value = response.headers.get("retry-after")
+            if retry_value:
+                try:
+                    retry_after = max(0.0, float(retry_value))
+                except (TypeError, ValueError):
+                    retry_after = None
             raise error_type(
                 int(response.status_code),
                 message,
                 code=code,
                 retryable=int(response.status_code) == 429
                 or int(response.status_code) >= 500,
+                retry_after=retry_after,
             )
         if not response.content:
             return {}
         try:
             return response.json()
         except ValueError:
-            return {}
+            raise CabinetApiError(
+                502,
+                "Uzum cabinet returned an invalid JSON response",
+                code="invalid_json",
+            ) from None
 
     async def _refresh_async(self) -> None:
         if not self.refresh_token:
@@ -573,23 +618,51 @@ class UzumCabinetClient:
         status_code = 200
         outcome = "ok"
         try:
-            async with semaphore:
-                # Keep subclass-based deterministic tests and custom
-                # transports compatible; production uses pooled async HTTP.
-                if type(self)._open is not UzumCabinetClient._open:
-                    return await asyncio.to_thread(
-                        self._request_sync,
-                        method,
-                        path,
-                        payload,
-                        accept_language=accept_language,
+            safe_to_retry = self._safe_to_retry(method, path)
+            for attempt in range(len(_CABINET_READ_RETRY_DELAYS_SECONDS) + 1):
+                try:
+                    async with semaphore:
+                        # Keep subclass-based deterministic tests and custom
+                        # transports compatible; production uses pooled async HTTP.
+                        if type(self)._open is not UzumCabinetClient._open:
+                            return await asyncio.to_thread(
+                                self._request_sync,
+                                method,
+                                path,
+                                payload,
+                                accept_language=accept_language,
+                            )
+                        return await self._request_async(
+                            method,
+                            path,
+                            payload,
+                            accept_language=accept_language,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except CabinetApiError as error:
+                    if (
+                        not safe_to_retry
+                        or not error.retryable
+                        or attempt >= len(_CABINET_READ_RETRY_DELAYS_SECONDS)
+                    ):
+                        raise
+                    delay = max(
+                        float(error.retry_after or 0.0),
+                        _CABINET_READ_RETRY_DELAYS_SECONDS[attempt],
                     )
-                return await self._request_async(
-                    method,
-                    path,
-                    payload,
-                    accept_language=accept_language,
-                )
+                    LOGGER.warning(
+                        "Cabinet API transient read failure: retry %s/%s "
+                        "in %.1fs method=%s endpoint=%s status=%s",
+                        attempt + 1,
+                        len(_CABINET_READ_RETRY_DELAYS_SECONDS),
+                        delay,
+                        str(method or "").upper(),
+                        self._audit_endpoint(path),
+                        error.status,
+                    )
+                    await asyncio.sleep(delay)
+            raise RuntimeError("Unreachable cabinet retry state")
         except CabinetApiError as error:
             status_code = int(error.status)
             outcome = "error"

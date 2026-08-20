@@ -219,6 +219,7 @@ class StockAvailabilityTests(unittest.TestCase):
                     "fbo": 12,
                     "fbs": 0,
                     "total": 12,
+                    "raw": {"quantityActive": 12, "quantityFbs": 0},
                     "product_status": "IN_STOCK",
                     "sku_blocked": False,
                 },
@@ -229,6 +230,7 @@ class StockAvailabilityTests(unittest.TestCase):
                     "fbo": 12,
                     "fbs": 0,
                     "total": 12,
+                    "raw": {"quantityActive": 12, "quantityFbs": 0},
                     "product_status": "BLOCKED",
                     "sku_blocked": True,
                 },
@@ -264,6 +266,21 @@ class StockAvailabilityTests(unittest.TestCase):
         self.assertEqual(stats["blocked_count"], 1)
         self.assertEqual(stats["low_count"], 1)
         self.assertEqual(stats["stock_value"], 500_000)
+        self.assertTrue(stats["stock_value_complete"])
+
+    def test_dashboard_stock_value_is_unavailable_when_price_is_missing(self) -> None:
+        rows = _normalized(
+            _catalog_product(
+                product_id=70,
+                sku_id=170,
+                quantity=5,
+                status="IN_STOCK",
+            )
+        )
+        rows[0]["price"] = None
+        stats = main._build_stock_stats(rows)
+        self.assertFalse(stats["stock_value_complete"])
+        self.assertIsNone(stats["stock_value"])
 
     def test_replenishment_plan_never_orders_blocked_sku(self) -> None:
         blocked, sellable = _normalized(

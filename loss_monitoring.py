@@ -283,6 +283,10 @@ def new_loss_scan_status() -> dict[str, Any]:
         "cabinet_products_scanned": 0,
         "cabinet_sku_rows_scanned": 0,
         "missing_field_present": False,
+        "seller_missing_field_rows": 0,
+        "cabinet_missing_field_rows": 0,
+        "seller_defected_field_rows": 0,
+        "cabinet_defected_field_rows": 0,
         "missing_data_available": False,
         "missing_source": "unavailable",
         "defected_data_available": False,
@@ -838,6 +842,11 @@ def merge_loss_products(
                             previous[field] = diagnostic.get(field)
             if observation.missing_available:
                 scan_status["missing_field_present"] = True
+                scan_status[
+                    "cabinet_missing_field_rows"
+                    if cabinet_source
+                    else "seller_missing_field_rows"
+                ] += 1
             if missing_quantity_is_reportable(observation):
                 row["missing"] = observation.missing
                 source_hint = row.get("missing_source_hint")
@@ -856,6 +865,11 @@ def merge_loss_products(
             if observation.defected is not None:
                 row["defected"] = observation.defected
                 row["defected_source"] = source
+                scan_status[
+                    "cabinet_defected_field_rows"
+                    if cabinet_source
+                    else "seller_defected_field_rows"
+                ] += 1
                 if not cabinet_source:
                     scan_status["defected_data_available"] = True
             else:

@@ -129,6 +129,12 @@ from uzum_reviews import (
 )
 from app.access_control import AccessControl
 from app.analytics import product_metrics_snapshot, record_event
+from app.business_profit import (
+    _format_profit_bridge_lines,
+    _merge_noorza_stats,
+    _profit_summary_from_unit_rows,
+    calculate_business_profit,
+)
 from app.artifacts import (
     artifact_path,
     enforce_private_file,
@@ -136,8 +142,40 @@ from app.artifacts import (
 )
 from app.billing import extend_subscription_atomic, record_manual_payment_atomic
 from app.connection_notifications import build_connection_admin_notice
+from app.fbo_acceptance import (
+    _date_text_any,
+    _fbo_acceptance_items,
+    _fbo_first_value,
+    _fbo_invoice_from_watch_state,
+    _fbo_invoice_quantities,
+    _fbo_invoice_watch_key,
+    _fmt_qty,
+    _invoice_id,
+    _invoice_number,
+    _invoice_status,
+    _num_any,
+    _status_text_any,
+    _value_by_path,
+    build_fbo_acceptance_notification,
+    build_fbo_acceptance_pdf,
+    fbo_invoice_acceptance_is_terminal,
+    summarize_fbo_acceptance,
+)
+from app.data_integrity import (
+    CONFIRMED_STATUSES,
+    DataIntegrityError,
+    DataStatus,
+    DataValidationError,
+    IncompleteDataError,
+    PaginationEvidence,
+    TruthSnapshot,
+    structured_event,
+    utc_now_text as integrity_utc_now_text,
+)
 from app.metrics import ApiMetrics
 from app.observability import BackgroundSupervisor, persist_worker_state
+from app.premium_workbook import build_premium_workbook
+from app.runtime_translation import translate_runtime_text_to_uz
 from app.pdf_support import (
     resolve_pdf_font_paths,
     validate_pdf_file,
@@ -171,18 +209,6 @@ from app.stock_availability import (
 )
 
 # --- Самостоятельный генератор управленческого Excel-отчёта ---
-NAVY = "17365D"
-BLUE = "5B9BD5"
-LIGHT_BLUE = "D9EAF7"
-GREEN = "70AD47"
-LIGHT_GREEN = "E2F0D9"
-AMBER = "FFC000"
-LIGHT_AMBER = "FFF2CC"
-RED = "C00000"
-LIGHT_RED = "FCE4D6"
-GRAY = "F2F2F2"
-WHITE = "FFFFFF"
-THIN_GRAY = Side(style="thin", color="D9E1F2")
 
 
 def schema_once(function: Any) -> Any:
@@ -211,1088 +237,10 @@ def _t(lang: str, ru: str, uz: str) -> str:
     return uz if str(lang).lower() == "uz" else ru
 
 
-def _sheet_name(lang: str, ru: str, uz: str) -> str:
-    return _t(lang, ru, uz)[:31]
-
-
-def _safe_table_name(value: str) -> str:
-    result = "".join(ch if ch.isalnum() else "_" for ch in value)
-    if not result or result[0].isdigit():
-        result = "T_" + result
-    return result[:250]
-
-
-def _title(ws, text: str, *, end_col: int = 12) -> None:
-    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=end_col)
-    cell = ws.cell(1, 1, text)
-    cell.font = Font(size=18, bold=True, color=WHITE)
-    cell.fill = PatternFill("solid", fgColor=NAVY)
-    cell.alignment = Alignment(horizontal="left", vertical="center")
-    ws.row_dimensions[1].height = 30
-
-
-def _header(ws, row: int, start_col: int, end_col: int) -> None:
-    for cell in ws[row][start_col - 1:end_col]:
-        cell.font = Font(bold=True, color=WHITE)
-        cell.fill = PatternFill("solid", fgColor=NAVY)
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = Border(bottom=THIN_GRAY)
-    ws.row_dimensions[row].height = 34
-
-
-def _style_body(ws, start_row: int, end_row: int, start_col: int, end_col: int) -> None:
-    if end_row < start_row:
-        return
-    for row in ws.iter_rows(
-        min_row=start_row,
-        max_row=end_row,
-        min_col=start_col,
-        max_col=end_col,
-    ):
-        for cell in row:
-            cell.alignment = Alignment(vertical="top", wrap_text=True)
-            cell.border = Border(bottom=THIN_GRAY)
-
-
-def _add_table(ws, start_row: int, end_row: int, end_col: int, name: str) -> None:
-    if end_row <= start_row:
-        return
-    ref = f"A{start_row}:{ws.cell(start_row, end_col).column_letter}{end_row}"
-    table = Table(displayName=_safe_table_name(name), ref=ref)
-    table.tableStyleInfo = TableStyleInfo(
-        name="TableStyleMedium2",
-        showFirstColumn=False,
-        showLastColumn=False,
-        showRowStripes=True,
-        showColumnStripes=False,
-    )
-    ws.add_table(table)
-
-
-def _autowidth(ws, *, max_width: int = 42) -> None:
-    for index, column in enumerate(ws.columns, start=1):
-        letter = get_column_letter(index)
-        length = 0
-        for cell in column:
-            value = cell.value
-            if value is None:
-                continue
-            text = str(value)
-            length = max(length, max((len(x) for x in text.splitlines()), default=0))
-        ws.column_dimensions[letter].width = min(max(length + 2, 10), max_width)
-
-
-def _money(ws, columns: Iterable[str], start_row: int = 2) -> None:
-    for column in columns:
-        for cell in ws[column][start_row - 1:]:
-            cell.number_format = '#,##0'
-
-
-def _percent(ws, columns: Iterable[str], start_row: int = 2) -> None:
-    for column in columns:
-        for cell in ws[column][start_row - 1:]:
-            cell.number_format = '0.0%'
-
-
-def _date_format(ws, columns: Iterable[str], start_row: int = 2) -> None:
-    for column in columns:
-        for cell in ws[column][start_row - 1:]:
-            if isinstance(cell.value, (date, datetime)):
-                cell.number_format = 'dd.mm.yyyy hh:mm'
-
-
-def _excel_datetime(value: Any) -> Any:
-    """OpenPyXL rejects timezone-aware datetimes; keep report wall time safely."""
-    if isinstance(value, datetime) and value.tzinfo is not None:
-        return value.replace(tzinfo=None)
-    return value
-
-
-def _finalize(ws, *, freeze: str = "A2", max_width: int = 42) -> None:
-    ws.freeze_panes = freeze
-    ws.sheet_view.showGridLines = False
-    ws.sheet_properties.pageSetUpPr.fitToPage = True
-    ws.page_setup.orientation = "landscape"
-    ws.page_setup.fitToWidth = 1
-    ws.page_setup.fitToHeight = 0
-    ws.page_margins.left = 0.25
-    ws.page_margins.right = 0.25
-    ws.page_margins.top = 0.4
-    ws.page_margins.bottom = 0.4
-    _autowidth(ws, max_width=max_width)
-
-
-def _period_label(key: str, lang: str) -> str:
-    labels = {
-        "today": ("Сегодня", "Bugun"),
-        "yesterday": ("Вчера", "Kecha"),
-        "7d": ("7 дней", "7 kun"),
-        "30d": ("30 дней", "30 kun"),
-        "prev30d": ("Предыдущие 30 дней", "Oldingi 30 kun"),
-    }
-    ru, uz = labels.get(key, (key, key))
-    return _t(lang, ru, uz)
-
-
-def _kind_label(kind: str, lang: str) -> str:
-    labels = {
-        "sale": ("Продажа", "Savdo"),
-        "cancel": ("Отмена", "Bekor qilish"),
-        "return": ("Возврат", "Qaytarish"),
-    }
-    ru, uz = labels.get(kind, (kind, kind))
-    return _t(lang, ru, uz)
-
-
-def _priority_label(priority: str, lang: str) -> str:
-    labels = {
-        "critical": ("Критично", "Jiddiy"),
-        "warning": ("Внимание", "Diqqat"),
-        "info": ("Рекомендация", "Tavsiya"),
-    }
-    ru, uz = labels.get(priority, (priority, priority))
-    return _t(lang, ru, uz)
-
-
-def _build_legacy_premium_workbook(
-    payload: dict[str, Any],
-    output_path: str | Path,
-    *,
-    lang: str = "ru",
-) -> Path:
-    """Build the user-facing management workbook from normalized report data."""
-
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    wb = Workbook()
-
-    periods = list(payload.get("periods") or [])
-    sales = list(payload.get("sales") or [])
-    daily = list(payload.get("daily") or [])
-    products = list(payload.get("products") or [])
-    stock = list(payload.get("stock") or [])
-    actions = list(payload.get("actions") or [])
-    lost = list(payload.get("lost") or [])
-    notes = list(payload.get("notes") or [])
-    business_profit = dict(payload.get("business_profit") or {})
-    finance_settings = dict(payload.get("finance_settings") or {})
-
-    # 1. Executive dashboard
-    ws = wb.active
-    ws.title = _sheet_name(lang, "Сводка", "Xulosa")
-    _title(ws, _t(lang, "Управленческий отчёт Uzum Seller", "Uzum Seller boshqaruv hisoboti"), end_col=12)
-    generated_at = _excel_datetime(payload.get("generated_at"))
-    ws["A2"] = _t(lang, "Магазин", "Do‘kon")
-    ws["B2"] = str(payload.get("shop_id") or "—")
-    ws["D2"] = _t(lang, "Сформирован", "Yaratildi")
-    ws["E2"] = generated_at
-    ws["G2"] = _t(lang, "Покрытие себестоимостью", "Tannarx bilan qamrov")
-    ws["H2"] = float(payload.get("cost_coverage") or 0)
-    ws["H2"].number_format = "0.0%"
-    ws["J2"] = _t(lang, "Строк продаж загружено", "Yuklangan savdo qatorlari")
-    ws["K2"] = len(sales)
-    if isinstance(generated_at, datetime):
-        ws["E2"].number_format = "dd.mm.yyyy hh:mm"
-
-    summary_headers = [
-        _t(lang, "Период", "Davr"),
-        _t(lang, "Заказы", "Buyurtmalar"),
-        _t(lang, "Позиций", "Pozitsiyalar"),
-        _t(lang, "Товаров", "Tovarlar"),
-        _t(lang, "Отмены", "Bekor qilish"),
-        _t(lang, "Возвраты", "Qaytarish"),
-        _t(lang, "Выручка", "Tushum"),
-        _t(lang, "Комиссия", "Komissiya"),
-        _t(lang, "Логистика", "Logistika"),
-        _t(lang, "К выплате", "To‘lovga"),
-        _t(lang, "Расчётная прибыль", "Hisobiy foyda"),
-        _t(lang, "Покрытие затрат", "Xarajatlar qamrovi"),
-    ]
-    ws.append([])
-    ws.append(summary_headers)
-    summary_start = ws.max_row
-    for period in periods:
-        ws.append([
-            _period_label(str(period.get("key") or ""), lang),
-            int(period.get("orders") or 0),
-            int(period.get("rows") or 0),
-            float(period.get("units") or 0),
-            int(period.get("cancelled") or 0),
-            float(period.get("returns") or 0),
-            float(period.get("revenue") or 0),
-            float(period.get("commission") or 0),
-            float(period.get("logistics") or 0),
-            float(period.get("payout_total") or 0),
-            period.get("profit"),
-            float(period.get("cost_coverage") or 0),
-        ])
-    summary_end = ws.max_row
-    _header(ws, summary_start, 1, 12)
-    _style_body(ws, summary_start + 1, summary_end, 1, 12)
-    _money(ws, ("G", "H", "I", "J", "K"), summary_start + 1)
-    _percent(ws, ("L",), summary_start + 1)
-    _add_table(ws, summary_start, summary_end, 12, "DashboardPeriods")
-
-    action_row = summary_end + 3
-    ws.cell(action_row, 1, _t(lang, "Что требует внимания", "Nimaga e'tibor kerak"))
-    ws.cell(action_row, 1).font = Font(size=14, bold=True, color=NAVY)
-    action_headers = [
-        _t(lang, "Приоритет", "Ustuvorlik"),
-        _t(lang, "Категория", "Toifa"),
-        _t(lang, "Проблема", "Muammo"),
-        _t(lang, "Что сделать", "Nima qilish kerak"),
-        _t(lang, "Сумма/эффект", "Summa/ta'sir"),
-    ]
-    ws.append(action_headers)
-    action_header = ws.max_row
-    for action in actions[:12]:
-        ws.append([
-            _priority_label(str(action.get("priority") or "info"), lang),
-            action.get("category_uz") if lang == "uz" else action.get("category_ru"),
-            action.get("problem_uz") if lang == "uz" else action.get("problem_ru"),
-            action.get("recommendation_uz") if lang == "uz" else action.get("recommendation_ru"),
-            float(action.get("amount") or 0),
-        ])
-    action_end = ws.max_row
-    _header(ws, action_header, 1, 5)
-    _style_body(ws, action_header + 1, action_end, 1, 5)
-    _money(ws, ("E",), action_header + 1)
-    if action_end > action_header:
-        for row in range(action_header + 1, action_end + 1):
-            priority = str(ws.cell(row, 1).value or "")
-            fill = LIGHT_RED if priority in {"Критично", "Jiddiy"} else LIGHT_AMBER if priority in {"Внимание", "Diqqat"} else LIGHT_GREEN
-            for col in range(1, 6):
-                ws.cell(row, col).fill = PatternFill("solid", fgColor=fill)
-
-    note_row = action_end + 3
-    ws.cell(note_row, 1, _t(lang, "Важно", "Muhim"))
-    ws.cell(note_row, 1).font = Font(bold=True, color=RED)
-    default_note = _t(
-        lang,
-        (
-            "Результат учитывает налог, расходы Uzum и внешние расходы. Себестоимость берётся "
-            "только из Uzum purchasePrice; при неполных данных итог не считается окончательной чистой прибылью."
-            if business_profit
-            else "Расчётная прибыль учитывает комиссию, логистику и себестоимость Uzum purchasePrice. Налог и дополнительные расходы в неё не входят."
-        ),
-        (
-            "Natija soliq, Uzum xarajatlari va tashqi xarajatlarni hisobga oladi. Tannarx faqat "
-            "Uzum purchasePrice’dan olinadi; ma’lumot to‘liq bo‘lmasa, yakuniy sof foyda deb ko‘rsatilmaydi."
-            if business_profit
-            else "Hisobiy foyda komissiya, logistika va Uzum purchasePrice tannarxini hisobga oladi. Soliq va qo‘shimcha xarajatlar kiritilmagan."
-        ),
-    )
-    ws.cell(note_row + 1, 1, default_note)
-    ws.merge_cells(start_row=note_row + 1, start_column=1, end_row=note_row + 1, end_column=12)
-    ws.cell(note_row + 1, 1).alignment = Alignment(wrap_text=True, vertical="top")
-    for index, note in enumerate(notes, start=note_row + 2):
-        ws.cell(index, 1, str(note))
-        ws.merge_cells(start_row=index, start_column=1, end_row=index, end_column=12)
-        ws.cell(index, 1).alignment = Alignment(wrap_text=True, vertical="top")
-
-    if summary_end > summary_start:
-        chart = BarChart()
-        chart.type = "col"
-        chart.style = 10
-        chart.title = _t(lang, "Выручка и выплаты", "Tushum va to‘lov")
-        chart.y_axis.title = _t(lang, "сум", "so‘m")
-        chart.x_axis.title = _t(lang, "Период", "Davr")
-        data = Reference(ws, min_col=7, max_col=10, min_row=summary_start, max_row=summary_end)
-        cats = Reference(ws, min_col=1, min_row=summary_start + 1, max_row=summary_end)
-        chart.add_data(data, titles_from_data=True)
-        chart.set_categories(cats)
-        chart.height = 8
-        chart.width = 16
-        ws.add_chart(chart, "N4")
-    _finalize(ws, freeze=f"A{summary_start + 1}", max_width=48)
-
-    # 2. Business result with Uzum ledger and seller-entered external expenses
-    if business_profit:
-        result_is_complete = bool(business_profit.get("complete"))
-        result_name = _t(
-            lang,
-            "Чистая прибыль" if result_is_complete else "Результат по известным данным",
-            "Sof foyda" if result_is_complete else "Ma’lum ma’lumotlar natijasi",
-        )
-        ws = wb.create_sheet(_sheet_name(lang, "Прибыль", "Foyda"))
-        _title(ws, f"{result_name} — 30 {_t(lang, 'дней', 'kun')}", end_col=4)
-        ws.append([
-            _t(lang, "Шаг расчёта", "Hisob bosqichi"),
-            _t(lang, "Знак", "Belgi"),
-            _t(lang, "Сумма", "Summa"),
-            _t(lang, "Что означает", "Nimani anglatadi"),
-        ])
-        calculation_revenue = float(
-            business_profit.get("calculation_revenue", business_profit.get("revenue")) or 0
-        )
-        calculation_payout = float(
-            business_profit.get("calculation_payout", business_profit.get("payout_total")) or 0
-        )
-        calculation_commission = float(
-            business_profit.get("calculation_commission", business_profit.get("commission")) or 0
-        )
-        calculation_logistics = float(
-            business_profit.get("calculation_logistics", business_profit.get("logistics")) or 0
-        )
-        payout_residual = calculation_revenue - calculation_payout - calculation_commission - calculation_logistics
-        signed_uzum_expenses = float(business_profit.get("uzum_expense_total") or 0)
-        uzum_deductions = float(
-            business_profit.get("uzum_expense_deductions", max(0.0, signed_uzum_expenses)) or 0
-        )
-        uzum_refunds = float(
-            business_profit.get("uzum_expense_refunds", max(0.0, -signed_uzum_expenses)) or 0
-        )
-        ws.append([
-            _t(lang, "Выручка для расчёта", "Hisob uchun tushum"),
-            "+",
-            calculation_revenue,
-            _t(lang, "Все продажи; при неполном покрытии — только SKU с purchasePrice", "Barcha savdo; qamrov to‘liq bo‘lmasa — faqat purchasePrice bor SKU"),
-        ])
-        ws.append([_t(lang, "Комиссия Uzum", "Uzum komissiyasi"), "−", calculation_commission, _t(lang, "Уже учтена в выплате", "To‘lovda allaqachon hisobga olingan")])
-        ws.append([_t(lang, "Логистика", "Logistika"), "−", calculation_logistics, _t(lang, "Уже учтена в выплате", "To‘lovda allaqachon hisobga olingan")])
-        ws.append([_t(lang, "Другие удержания внутри выплаты", "To‘lov ichidagi boshqa ushlanmalar"), "−", float(business_profit.get("other_payout_deductions", max(0.0, payout_residual)) or 0), "Uzum Finance API"])
-        ws.append([_t(lang, "Корректировка выплаты", "To‘lov tuzatishi"), "+", float(business_profit.get("payout_adjustment", max(0.0, -payout_residual)) or 0), "Uzum Finance API"])
-        payout_row = ws.max_row + 1
-        ws.append([_t(lang, "К выплате", "To‘lovga"), "=", f"=C3-C4-C5-C6+C7", _t(lang, "Комиссия и логистика второй раз не вычитаются", "Komissiya va logistika ikkinchi marta ayrilmaydi")])
-        ws.append([_t(lang, "Себестоимость", "Tannarx"), "−", float(business_profit.get("cost_total") or 0), "Uzum purchasePrice"])
-        profit_before_tax_row = ws.max_row + 1
-        ws.append([_t(lang, "Прибыль до налога", "Soliqdan oldingi foyda"), "=", f"=C{payout_row}-C{payout_row + 1}", _t(lang, "К выплате минус себестоимость", "To‘lovga minus tannarx")])
-        ws.append([_t(lang, "Налог", "Soliq"), "−", float(business_profit.get("tax_expense") or 0), f"{float(finance_settings.get('tax_percent') or 0):.2f}%"])
-        ws.append([_t(lang, "Доп. расходы Uzum", "Uzum qo‘shimcha xarajatlari"), "−", uzum_deductions, _t(lang, "Без комиссии и логистики", "Komissiya va logistikasiz")])
-        ws.append([_t(lang, "Возвраты от Uzum", "Uzum qaytargan mablag‘"), "+", uzum_refunds, "Uzum Finance API"])
-        ws.append([_t(lang, "Внешняя реклама", "Tashqi reklama"), "−", float(business_profit.get("advertising_expense") or 0), _t(lang, "Настройка продавца", "Sotuvchi sozlamasi")])
-        ws.append([_t(lang, "Другие внешние расходы", "Boshqa tashqi xarajat"), "−", float(business_profit.get("other_expense") or 0), _t(lang, "Настройка продавца", "Sotuvchi sozlamasi")])
-        result_row = ws.max_row + 1
-        ws.append([
-            result_name,
-            "=",
-            f"=C{profit_before_tax_row}-C{profit_before_tax_row + 1}-C{profit_before_tax_row + 2}+C{profit_before_tax_row + 3}-C{profit_before_tax_row + 4}-C{profit_before_tax_row + 5}",
-            _t(lang, "Итог по показанной формуле", "Ko‘rsatilgan formula bo‘yicha yakun"),
-        ])
-        end = ws.max_row
-        _header(ws, 2, 1, 4)
-        _style_body(ws, 3, end, 1, 4)
-        _money(ws, ("C",), 3)
-        for row_number in (payout_row, profit_before_tax_row, result_row):
-            for col in range(1, 5):
-                ws.cell(row_number, col).font = Font(bold=True)
-                ws.cell(row_number, col).fill = PatternFill("solid", fgColor=LIGHT_BLUE)
-        for col in range(1, 5):
-            ws.cell(end, col).font = Font(bold=True, color=WHITE)
-            ws.cell(end, col).fill = PatternFill("solid", fgColor=GREEN if float(business_profit.get("net_profit") or 0) >= 0 else RED)
-        note_row = end + 2
-        coverage = float(business_profit.get("coverage") or 0) * 100
-        ws.cell(note_row, 1, _t(lang, "Полнота себестоимости", "Tannarx to‘liqligi"))
-        ws.cell(note_row, 2, coverage / 100)
-        ws.cell(note_row, 2).number_format = "0.0%"
-        ws.cell(note_row + 1, 1, _t(
-            lang,
-            "Себестоимость берётся только из Uzum purchasePrice. Комиссия и логистика находятся внутри суммы «К выплате» и не вычитаются повторно. Если покрытие ниже 100% или API расходов недоступен, показан только результат по известным данным.",
-            "Tannarx faqat Uzum purchasePrice’dan olinadi. Komissiya va logistika «To‘lovga» summasida va qayta ayrilmaydi. Qamrov 100% dan past yoki xarajatlar API mavjud bo‘lmasa, faqat ma’lum ma’lumotlar natijasi ko‘rsatiladi.",
-        ))
-        ws.merge_cells(start_row=note_row + 1, start_column=1, end_row=note_row + 1, end_column=4)
-        _finalize(ws, freeze="A3", max_width=55)
-
-    # Complete sales ledger
-    ws = wb.create_sheet(_sheet_name(lang, "Продажи", "Savdolar"))
-    _title(ws, _t(lang, "Все операции за 30 дней", "30 kunlik barcha operatsiyalar"), end_col=12)
-    headers = [
-        _t(lang, "Дата", "Sana"), _t(lang, "Тип", "Turi"), _t(lang, "Статус", "Holat"),
-        _t(lang, "ID заказа", "Buyurtma ID"), _t(lang, "Товар", "Tovar"), "SKU",
-        _t(lang, "Количество", "Soni"), _t(lang, "Выручка", "Tushum"),
-        _t(lang, "Комиссия", "Komissiya"), _t(lang, "Логистика", "Logistika"),
-        _t(lang, "К выплате", "To‘lovga"), _t(lang, "Выведено", "Chiqarilgan"),
-    ]
-    ws.append(headers)
-    for row in sales:
-        ws.append([
-            _excel_datetime(row.get("date")), _kind_label(str(row.get("kind") or "sale"), lang), row.get("status"),
-            str(row.get("order_id") or "—"), row.get("title"), str(row.get("sku") or "—"),
-            float(row.get("qty") or 0), float(row.get("revenue") or 0),
-            float(row.get("commission") or 0), float(row.get("logistics") or 0),
-            float(row.get("payout") or 0), float(row.get("withdrawn") or 0),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 12)
-    _style_body(ws, 3, end, 1, 12)
-    _date_format(ws, ("A",), 3)
-    _money(ws, ("H", "I", "J", "K", "L"), 3)
-    _add_table(ws, 2, end, 12, "SalesLedger")
-    _finalize(ws, freeze="A3", max_width=50)
-
-    # 3. Daily trend
-    ws = wb.create_sheet(_sheet_name(lang, "Динамика", "Dinamika"))
-    _title(ws, _t(lang, "Динамика продаж по дням", "Kunlik savdo dinamikasi"), end_col=9)
-    headers = [
-        _t(lang, "Дата", "Sana"), _t(lang, "Заказы", "Buyurtmalar"),
-        _t(lang, "Товаров", "Tovarlar"), _t(lang, "Отмены", "Bekor qilish"),
-        _t(lang, "Возвраты", "Qaytarish"), _t(lang, "Выручка", "Tushum"),
-        _t(lang, "Комиссия", "Komissiya"), _t(lang, "Логистика", "Logistika"),
-        _t(lang, "К выплате", "To‘lovga"),
-    ]
-    ws.append(headers)
-    for row in daily:
-        ws.append([
-            _excel_datetime(row.get("date")), int(row.get("orders") or 0), float(row.get("units") or 0),
-            int(row.get("cancelled") or 0), float(row.get("returns") or 0),
-            float(row.get("revenue") or 0), float(row.get("commission") or 0),
-            float(row.get("logistics") or 0), float(row.get("payout") or 0),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 9)
-    _style_body(ws, 3, end, 1, 9)
-    _date_format(ws, ("A",), 3)
-    _money(ws, ("F", "G", "H", "I"), 3)
-    _add_table(ws, 2, end, 9, "DailyTrend")
-    if end >= 3:
-        chart = LineChart()
-        chart.style = 13
-        chart.title = _t(lang, "Выручка по дням", "Kunlik tushum")
-        chart.y_axis.title = _t(lang, "сум", "so‘m")
-        data = Reference(ws, min_col=6, max_col=9, min_row=2, max_row=end)
-        cats = Reference(ws, min_col=1, min_row=3, max_row=end)
-        chart.add_data(data, titles_from_data=True)
-        chart.set_categories(cats)
-        chart.height = 9
-        chart.width = 18
-        ws.add_chart(chart, "K2")
-    _finalize(ws, freeze="A3", max_width=24)
-
-    # 4. Product profitability; formulas keep calculations auditable.
-    ws = wb.create_sheet(_sheet_name(lang, "Товары и прибыль", "Tovar va foyda"))
-    _title(ws, _t(lang, "Аналитика товаров и расчётная прибыль", "Tovarlar va hisobiy foyda tahlili"), end_col=12)
-    headers = [
-        _t(lang, "Товар", "Tovar"), "SKU", _t(lang, "Продано", "Sotildi"),
-        _t(lang, "Выручка", "Tushum"), _t(lang, "Комиссия", "Komissiya"),
-        _t(lang, "Логистика", "Logistika"), _t(lang, "К выплате", "To‘lovga"),
-        _t(lang, "Себестоимость/шт", "Tannarx/dona"), _t(lang, "Себестоимость всего", "Jami tannarx"),
-        _t(lang, "Расчётная прибыль", "Hisobiy foyda"), _t(lang, "Маржа", "Marja"),
-        _t(lang, "Себестоимость заполнена", "Tannarx kiritilgan"),
-    ]
-    ws.append(headers)
-    for product in products:
-        row_number = ws.max_row + 1
-        cost = product.get("cost_per_unit")
-        ws.append([
-            product.get("title"), str(product.get("sku") or "—"), float(product.get("qty") or 0),
-            float(product.get("revenue") or 0), float(product.get("commission") or 0),
-            float(product.get("logistics") or 0), float(product.get("payout") or 0),
-            float(cost) if cost is not None else None,
-            f'=IF(H{row_number}="","",C{row_number}*H{row_number})',
-            f'=IF(I{row_number}="","",G{row_number}-I{row_number})',
-            f'=IFERROR(J{row_number}/D{row_number},"")',
-            _t(lang, "Да", "Ha") if cost is not None else _t(lang, "Нет", "Yo‘q"),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 12)
-    _style_body(ws, 3, end, 1, 12)
-    _money(ws, ("D", "E", "F", "G", "H", "I", "J"), 3)
-    _percent(ws, ("K",), 3)
-    _add_table(ws, 2, end, 12, "ProductProfitability")
-    if end >= 3:
-        ws.conditional_formatting.add(f"J3:J{end}", CellIsRule(operator="lessThan", formula=["0"], fill=PatternFill("solid", fgColor=LIGHT_RED)))
-        ws.conditional_formatting.add(f"K3:K{end}", ColorScaleRule(start_type="min", start_color=RED, mid_type="percentile", mid_value=50, mid_color=AMBER, end_type="max", end_color=GREEN))
-    _finalize(ws, freeze="A3", max_width=50)
-
-    # 5. Cancellations and returns
-    ws = wb.create_sheet(_sheet_name(lang, "Отмены и возвраты", "Bekor va qaytarish"))
-    _title(ws, _t(lang, "Отмены и возвраты — контроль потерь", "Bekor qilish va qaytarish nazorati"), end_col=9)
-    headers = [
-        _t(lang, "Дата", "Sana"), _t(lang, "Тип", "Turi"), _t(lang, "Статус", "Holat"),
-        _t(lang, "ID заказа", "Buyurtma ID"), _t(lang, "Товар", "Tovar"), "SKU",
-        _t(lang, "Количество", "Soni"), _t(lang, "Сумма", "Summa"), _t(lang, "Потеря выплаты", "Yo‘qotilgan to‘lov"),
-    ]
-    ws.append(headers)
-    for row in (x for x in sales if x.get("kind") in {"cancel", "return"}):
-        ws.append([
-            _excel_datetime(row.get("date")), _kind_label(str(row.get("kind")), lang), row.get("status"),
-            str(row.get("order_id") or "—"), row.get("title"), str(row.get("sku") or "—"),
-            float(row.get("qty") or 0), float(row.get("revenue") or 0), float(row.get("payout") or 0),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 9)
-    _style_body(ws, 3, end, 1, 9)
-    _date_format(ws, ("A",), 3)
-    _money(ws, ("H", "I"), 3)
-    _add_table(ws, 2, end, 9, "CancellationsReturns")
-    _finalize(ws, freeze="A3", max_width=50)
-
-    # 6. Stock with sell-through forecast
-    ws = wb.create_sheet(_sheet_name(lang, "Остатки", "Qoldiqlar"))
-    _title(ws, _t(lang, "Остатки и прогноз пополнения", "Qoldiq va to‘ldirish prognozi"), end_col=20)
-    headers = [
-        "Product ID", "SKU ID", "Barcode", _t(lang, "Товар", "Tovar"), "SKU",
-        _t(lang, "Цена продажи", "Sotuv narxi"), _t(lang, "Себестоимость Uzum", "Uzum tannarxi"),
-        "ИКПУ / МХИК", _t(lang, "Платное хранение", "Pullik saqlash"),
-        _t(lang, "Тариф хранения", "Saqlash tarifi"), _t(lang, "Начислено хранения", "Saqlash hisoblandi"),
-        "FBO", "FBS/DBS", _t(lang, "Итого", "Jami"),
-        _t(lang, "Продано за 7 дней", "7 kunda sotildi"), _t(lang, "Хватит, дней", "Yetadi, kun"),
-        _t(lang, "Потеряно", "Yo‘qolgan"), _t(lang, "Брак", "Yaroqsiz"),
-        _t(lang, "Статус", "Holat"), _t(lang, "Рекомендуемое действие", "Tavsiya etilgan amal"),
-    ]
-    ws.append(headers)
-    for row in stock:
-        ws.append([
-            str(row.get("product_id") or ""), str(row.get("sku_id") or ""), str(row.get("barcode") or ""),
-            row.get("title"), str(row.get("sku") or ""), float(row.get("price") or 0),
-            row.get("purchase_price"), str(row.get("ikpu") or ""),
-            _t(lang, "Да", "Ha") if row.get("paid_storage") else _t(lang, "Нет", "Yo‘q"),
-            row.get("paid_storage_price_item"), row.get("paid_storage_amount"),
-            float(row.get("fbo") or 0), float(row.get("fbs") or 0), float(row.get("total") or 0),
-            float(row.get("sold_7") or 0), row.get("days_left"), float(row.get("missing") or 0),
-            float(row.get("defected") or 0), row.get("status"),
-            row.get("action_uz") if lang == "uz" else row.get("action_ru"),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 20)
-    _style_body(ws, 3, end, 1, 20)
-    _money(ws, ("F", "G", "J", "K"), 3)
-    _add_table(ws, 2, end, 20, "StockForecast")
-    if end >= 3:
-        ws.conditional_formatting.add(f"N3:N{end}", ColorScaleRule(start_type="min", start_color=RED, mid_type="percentile", mid_value=50, mid_color=AMBER, end_type="max", end_color=GREEN))
-        ws.conditional_formatting.add(f"P3:P{end}", ColorScaleRule(start_type="min", start_color=RED, mid_type="percentile", mid_value=50, mid_color=AMBER, end_type="max", end_color=GREEN))
-    _finalize(ws, freeze="A3", max_width=48)
-
-    # 7. Full action list
-    ws = wb.create_sheet(_sheet_name(lang, "Требует внимания", "E'tibor kerak"))
-    _title(ws, _t(lang, "Готовый список действий для селлера", "Seller uchun tayyor amallar ro‘yxati"), end_col=8)
-    headers = [
-        _t(lang, "Приоритет", "Ustuvorlik"), _t(lang, "Категория", "Toifa"),
-        _t(lang, "Товар", "Tovar"), "SKU", _t(lang, "Проблема", "Muammo"),
-        _t(lang, "Что сделать", "Nima qilish kerak"), _t(lang, "Сумма/эффект", "Summa/ta'sir"),
-        _t(lang, "Источник", "Manba"),
-    ]
-    ws.append(headers)
-    for action in actions:
-        ws.append([
-            _priority_label(str(action.get("priority") or "info"), lang),
-            action.get("category_uz") if lang == "uz" else action.get("category_ru"),
-            action.get("title"), str(action.get("sku") or ""),
-            action.get("problem_uz") if lang == "uz" else action.get("problem_ru"),
-            action.get("recommendation_uz") if lang == "uz" else action.get("recommendation_ru"),
-            float(action.get("amount") or 0), action.get("source"),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 8)
-    _style_body(ws, 3, end, 1, 8)
-    _money(ws, ("G",), 3)
-    _add_table(ws, 2, end, 8, "SellerActions")
-    if end >= 3:
-        for row in range(3, end + 1):
-            priority = str(ws.cell(row, 1).value or "")
-            fill = LIGHT_RED if priority in {"Критично", "Jiddiy"} else LIGHT_AMBER if priority in {"Внимание", "Diqqat"} else LIGHT_GREEN
-            for col in range(1, 9):
-                ws.cell(row, col).fill = PatternFill("solid", fgColor=fill)
-    _finalize(ws, freeze="A3", max_width=52)
-
-    # 8. All-time lost and defective stock reported by Uzum per SKU
-    ws = wb.create_sheet(_sheet_name(lang, "Потери за весь период", "Barcha davr yo‘qotish"))
-    _title(ws, _t(lang, "Потерянные товары и брак за весь период", "Barcha davrdagi yo‘qolgan va yaroqsiz tovarlar"), end_col=13)
-    headers = [
-        "Product ID", "SKU ID", "Barcode", _t(lang, "Товар", "Tovar"), "SKU", _t(lang, "Цена продажи", "Sotuv narxi"),
-        _t(lang, "Потеряно", "Yo‘qolgan"), _t(lang, "Брак", "Yaroqsiz"),
-        _t(lang, "Всего проблемных", "Jami muammoli"),
-        _t(lang, "Ориентировочная стоимость", "Taxminiy qiymat"),
-        _t(lang, "Текущий остаток", "Joriy qoldiq"),
-        _t(lang, "Карточка", "Kartochka"), _t(lang, "Статус", "Holat"),
-    ]
-    ws.append(headers)
-    for row in lost:
-        missing = float(row.get("missing") or 0)
-        defected = float(row.get("defected") or 0)
-        ws.append([
-            str(row.get("product_id") or ""), str(row.get("sku_id") or ""), str(row.get("barcode") or ""),
-            row.get("title"), str(row.get("sku") or ""), float(row.get("price") or 0),
-            missing, defected, missing + defected, float(row.get("estimated_loss") or 0),
-            float(row.get("total") or 0),
-            _t(lang, "В архиве", "Arxivda") if row.get("archived") else _t(lang, "Активная", "Faol"),
-            row.get("status"),
-        ])
-    end = ws.max_row
-    _header(ws, 2, 1, 13)
-    _style_body(ws, 3, end, 1, 13)
-    _money(ws, ("F", "J"), 3)
-    _add_table(ws, 2, end, 13, "LostDefectiveAllTime")
-    _finalize(ws, freeze="A3", max_width=50)
-
-    wb.save(output)
-    return output
-
-
-def build_premium_workbook(
-    payload: dict[str, Any],
-    output_path: str | Path,
-    *,
-    lang: str = "ru",
-) -> Path:
-    """Build a plain management workbook without decorative charts or cards."""
-
-    # Keep the builder safe when it is reused as a standalone report function.
-    from app.security import excel_safe_data
-
-    payload = excel_safe_data(payload)
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    uz = normalize_lang(lang) == "uz"
-    periods = list(payload.get("periods") or [])
-    sales = list(payload.get("sales") or [])
-    products = list(payload.get("products") or [])
-    stock = list(payload.get("stock") or [])
-    actions = list(payload.get("actions") or [])
-    lost = list(payload.get("lost") or [])
-    loss_data_available = bool(payload.get("loss_data_available", True))
-    business = dict(payload.get("business_profit") or {})
-    generated_at = payload.get("generated_at")
-    shop_id = payload.get("shop_id") or "—"
-
-    header_fill = PatternFill("solid", fgColor="5B6065")
-    total_fill = PatternFill("solid", fgColor="E7E7E7")
-    border_side = Side(style="thin", color="A6A6A6")
-    thin_border = Border(
-        left=border_side,
-        right=border_side,
-        top=border_side,
-        bottom=border_side,
-    )
-
-    def plain_title(ws: Any, title: str, end_col: int) -> None:
-        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=end_col)
-        cell = ws.cell(1, 1, title)
-        cell.font = Font(name="Arial", size=15, bold=True, color="000000")
-        cell.alignment = Alignment(vertical="center")
-        ws.row_dimensions[1].height = 25
-        ws.cell(2, 1, "Do‘kon ID" if uz else "ID магазина")
-        ws.cell(2, 2, str(shop_id))
-        ws.cell(2, 3, "Tuzilgan" if uz else "Сформирован")
-        ws.cell(
-            2,
-            4,
-            generated_at.strftime("%d.%m.%Y %H:%M")
-            if isinstance(generated_at, datetime)
-            else str(generated_at or "—"),
-        )
-        for cell_item in ws[2]:
-            cell_item.font = Font(name="Arial", size=9)
-
-    def plain_header(ws: Any, row_number: int, headers: list[str]) -> None:
-        for column, value in enumerate(headers, start=1):
-            cell = ws.cell(row_number, column, value)
-            cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
-            cell.fill = header_fill
-            cell.alignment = Alignment(
-                horizontal="center",
-                vertical="center",
-                wrap_text=True,
-            )
-            cell.border = thin_border
-        ws.row_dimensions[row_number].height = 28
-
-    def plain_rows(
-        ws: Any,
-        start_row: int,
-        end_row: int,
-        *,
-        center_columns: set[int] | None = None,
-    ) -> None:
-        centers = center_columns or set()
-        for row in ws.iter_rows(min_row=start_row, max_row=end_row):
-            for cell in row:
-                cell.font = Font(name="Arial", size=9)
-                cell.alignment = Alignment(
-                    horizontal="center" if cell.column in centers else "left",
-                    vertical="top",
-                    wrap_text=True,
-                )
-                cell.border = thin_border
-
-    def finish_sheet(
-        ws: Any,
-        widths: list[float],
-        *,
-        freeze: str = "A4",
-        landscape: bool = True,
-    ) -> None:
-        ws.freeze_panes = freeze
-        ws.sheet_view.showGridLines = False
-        ws.auto_filter.ref = (
-            f"A3:{get_column_letter(ws.max_column)}{ws.max_row}"
-            if ws.max_row >= 3
-            else None
-        )
-        for index, width in enumerate(widths, start=1):
-            ws.column_dimensions[get_column_letter(index)].width = width
-        ws.page_setup.orientation = "landscape" if landscape else "portrait"
-        ws.sheet_properties.pageSetUpPr.fitToPage = True
-        ws.page_setup.fitToWidth = 1
-        ws.page_setup.fitToHeight = 0
-        ws.print_title_rows = "3:3"
-        ws.oddFooter.center.text = (
-            "Seller.pro.uz · Uzum API ma’lumotlari"
-            if uz
-            else "Seller.pro.uz · данные Uzum API"
-        )
-        ws.oddFooter.right.text = "Стр. &P / &N"
-
-    wb = Workbook()
-
-    # 1. One-page summary.
-    ws = wb.active
-    ws.title = "Xulosa" if uz else "Сводка"
-    plain_title(
-        ws,
-        "Seller.pro.uz · 30 kunlik hisobot"
-        if uz
-        else "Seller.pro.uz · Отчёт за 30 дней",
-        4,
-    )
-    plain_header(
-        ws,
-        3,
-        ["Ko‘rsatkich", "Qiymat", "Nimani anglatadi", "Manba"]
-        if uz
-        else ["Показатель", "Значение", "Что означает", "Источник"],
-    )
-    period_30 = next(
-        (item for item in periods if str(item.get("key")) == "30d"),
-        {},
-    )
-    summary_rows = [
-        (
-            "Buyurtmalar" if uz else "Заказы",
-            int(period_30.get("orders") or 0),
-            "Davrdagi buyurtmalar soni" if uz else "Количество заказов за период",
-            "Finance API",
-        ),
-        (
-            "Sotilgan birliklar" if uz else "Продано, шт.",
-            float(period_30.get("units") or 0),
-            "Bekor va qaytarishsiz" if uz else "Без отмен и возвратов",
-            "Finance API",
-        ),
-        (
-            "Tushum" if uz else "Выручка",
-            float(period_30.get("revenue") or 0),
-            "Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов",
-            "Finance API",
-        ),
-        (
-            "To‘lovga" if uz else "К выплате",
-            float(period_30.get("payout_total") or 0),
-            "Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum",
-            "Finance API",
-        ),
-        (
-            "Tannarx" if uz else "Себестоимость",
-            float(business.get("cost_total") or 0),
-            "Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice",
-            "Products API",
-        ),
-        (
-            "Soliq" if uz else "Налог",
-            float(business.get("tax_expense") or 0),
-            f"{float(business.get('tax_percent') or 0):.2f}% tushumdan"
-            if uz
-            else f"{float(business.get('tax_percent') or 0):.2f}% от выручки",
-            "Sozlamalar" if uz else "Настройки",
-        ),
-        (
-            "Uzum xarajatlari" if uz else "Доп. расходы Uzum",
-            float(business.get("uzum_expense_total") or 0),
-            "Qaytarishlar hisobga olingan" if uz else "С учётом возвратов расходов",
-            "Expenses API",
-        ),
-        (
-            "Tashqi xarajatlar" if uz else "Внешние расходы",
-            float(business.get("external_expense_total") or 0),
-            "Reklama va boshqa xarajatlar" if uz else "Реклама и прочие расходы",
-            "Sozlamalar" if uz else "Настройки",
-        ),
-    ]
-    for row in summary_rows:
-        ws.append(row)
-    result_row = ws.max_row + 1
-    ws.cell(result_row, 1, "Natija" if uz else "Результат")
-    ws.cell(
-        result_row,
-        2,
-        "=B7-B8-B9-B10-B11",
-    )
-    ws.cell(
-        result_row,
-        3,
-        "Ma’lumot to‘liq bo‘lsa sof foyda"
-        if uz
-        else "Чистая прибыль при полных данных",
-    )
-    ws.cell(result_row, 4, "Hisob" if uz else "Расчёт")
-    plain_rows(ws, 4, result_row, center_columns={2})
-    for row_number in range(4, result_row + 1):
-        ws.cell(row_number, 2).number_format = '#,##0;[Red]-#,##0;–'
-    for cell in ws[result_row]:
-        cell.font = Font(name="Arial", size=9, bold=True)
-        cell.fill = total_fill
-    finish_sheet(ws, [26, 20, 48, 20], freeze="A4", landscape=False)
-
-    # 2. Sales ledger. Variant is shown only when it differs from product title.
-    ws = wb.create_sheet("Savdo" if uz else "Продажи")
-    plain_title(ws, "30 kunlik savdo" if uz else "Продажи за 30 дней", 10)
-    plain_header(
-        ws,
-        3,
-        [
-            "Sana", "Holat", "Buyurtma", "Tovar nomi", "Variant",
-            "Soni", "Tushum", "Komissiya", "Logistika", "To‘lov",
-        ]
-        if uz
-        else [
-            "Дата", "Статус", "Заказ", "Название товара", "Вариант",
-            "Кол-во", "Выручка", "Комиссия", "Логистика", "К выплате",
-        ],
-    )
-    for item in sales:
-        title = str(item.get("title") or "—").strip()
-        variant = str(item.get("sku") or "").strip()
-        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
-            variant = ""
-        ws.append([
-            item.get("date").strftime("%d.%m.%Y %H:%M")
-            if isinstance(item.get("date"), datetime)
-            else str(item.get("date") or ""),
-            _kind_label(str(item.get("kind") or ""), lang),
-            str(item.get("order_id") or ""),
-            title,
-            variant,
-            float(item.get("qty") or 0),
-            float(item.get("revenue") or 0),
-            float(item.get("commission") or 0),
-            float(item.get("logistics") or 0),
-            float(item.get("payout") or 0),
-        ])
-    if not sales:
-        ws.append([
-            "—",
-            "Savdo yo‘q" if uz else "Нет продаж",
-            "",
-            "—",
-            "",
-            0,
-            0,
-            0,
-            0,
-            0,
-        ])
-    sales_total = ws.max_row + 1
-    ws.cell(sales_total, 1, "Umumiy" if uz else "Итого")
-    for column in (6, 7, 8, 9, 10):
-        letter = get_column_letter(column)
-        ws.cell(sales_total, column, f"=SUM({letter}4:{letter}{sales_total - 1})")
-    plain_rows(ws, 4, sales_total, center_columns={1, 2, 3, 6})
-    for row_number in range(4, sales_total + 1):
-        if isinstance(ws.cell(row_number, 1).value, datetime):
-            ws.cell(row_number, 1).number_format = "dd.mm.yyyy hh:mm"
-        for column in (7, 8, 9, 10):
-            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
-    for cell in ws[sales_total]:
-        cell.font = Font(name="Arial", size=9, bold=True)
-        cell.fill = total_fill
-    finish_sheet(ws, [18, 16, 20, 52, 26, 10, 16, 16, 16, 16])
-
-    # 3. Product profitability.
-    ws = wb.create_sheet("Tovarlar" if uz else "Товары")
-    plain_title(ws, "Tovarlar bo‘yicha natija" if uz else "Результат по товарам", 8)
-    plain_header(
-        ws,
-        3,
-        [
-            "Tovar nomi", "Variant", "Soni", "Tushum", "To‘lov",
-            "Tannarx", "Soliq", "Foyda",
-        ]
-        if uz
-        else [
-            "Название товара", "Вариант", "Кол-во", "Выручка", "К выплате",
-            "Себестоимость", "Налог", "Прибыль товара",
-        ],
-    )
-    for item in products:
-        title = str(item.get("title") or "—").strip()
-        variant = str(item.get("sku") or "").strip()
-        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
-            variant = ""
-        ws.append([
-            title,
-            variant,
-            float(item.get("qty") or 0),
-            float(item.get("revenue") or 0),
-            float(item.get("payout") or 0),
-            item.get("cost_total"),
-            float(item.get("tax_expense") or 0),
-            item.get("net_profit"),
-        ])
-    if not products:
-        ws.append(["Savdo yo‘q" if uz else "Нет продаж", "", 0, 0, 0, None, 0, None])
-    product_total = ws.max_row + 1
-    ws.cell(product_total, 1, "Umumiy" if uz else "Итого")
-    for column in range(3, 9):
-        letter = get_column_letter(column)
-        ws.cell(product_total, column, f"=SUM({letter}4:{letter}{product_total - 1})")
-    plain_rows(ws, 4, product_total, center_columns={3})
-    for row_number in range(4, product_total + 1):
-        for column in range(4, 9):
-            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
-    for cell in ws[product_total]:
-        cell.font = Font(name="Arial", size=9, bold=True)
-        cell.fill = total_fill
-    finish_sheet(ws, [58, 28, 10, 17, 17, 17, 17, 17])
-
-    # 4. Stock, one clear row per Uzum product/variant.
-    ws = wb.create_sheet("Ombor" if uz else "Склад")
-    plain_title(
-        ws,
-        "Jismoniy va sotuvga mavjud qoldiq"
-        if uz
-        else "Физический и доступный остаток",
-        11,
-    )
-    plain_header(
-        ws,
-        3,
-        [
-            "Tovar nomi", "Variant", "FBO omborda", "FBS omborda",
-            "Jami omborda", "Sotuvga", "Mavjud emas", "7 kunda sotildi",
-            "Kun qoldi", "Holat", "Nima qilish",
-        ]
-        if uz
-        else [
-            "Название товара", "Вариант", "FBO физически", "FBS физически",
-            "Всего на складе", "Доступно к продаже", "Недоступно",
-            "Продано за 7 дней", "Хватит на дней", "Статус", "Что сделать",
-        ],
-    )
-    for item in stock:
-        title = str(item.get("title") or "—").strip()
-        variant = str(item.get("sku") or "").strip()
-        if variant.casefold() == title.casefold() or variant in {"", "-", "—"}:
-            variant = ""
-        physical_total = item.get("physical_total")
-        if physical_total is None:
-            physical_total = float(item.get("fbo") or 0) + float(
-                item.get("fbs") or 0
-            )
-        sellable_total = item.get("sellable_total")
-        if sellable_total is None:
-            sellable_total = item.get("total")
-        unavailable_total = item.get("unavailable_total")
-        if unavailable_total is None:
-            unavailable_total = max(
-                0.0,
-                float(physical_total or 0) - float(sellable_total or 0),
-            )
-        availability = (
-            item.get("availability_uz")
-            if uz
-            else item.get("availability_ru")
-        )
-        if not availability:
-            availability = (
-                "Sotuvga mavjud"
-                if uz and float(unavailable_total or 0) <= 0
-                else "Доступен к продаже"
-                if float(unavailable_total or 0) <= 0
-                else "Sotuvga qisman mavjud"
-                if uz
-                else "Частично доступен"
-            )
-        ws.append([
-            title,
-            variant,
-            float(item.get("fbo") or 0),
-            float(item.get("fbs") or 0),
-            float(physical_total or 0),
-            float(sellable_total or 0),
-            float(unavailable_total or 0),
-            float(item.get("sold_7") or 0),
-            item.get("days_left"),
-            availability,
-            item.get("action_uz") if uz else item.get("action_ru"),
-        ])
-    if not stock:
-        ws.append([
-            "Omborda qoldiq yo‘q" if uz else "Остатков на складе нет",
-            "",
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            None,
-            "—",
-            "Keyinroq qayta tekshiring" if uz else "Повторите проверку позже",
-        ])
-    stock_total = ws.max_row + 1
-    ws.cell(stock_total, 1, "Umumiy" if uz else "Итого")
-    for column in (3, 4, 5, 6, 7, 8):
-        letter = get_column_letter(column)
-        ws.cell(stock_total, column, f"=SUM({letter}4:{letter}{stock_total - 1})")
-    plain_rows(ws, 4, stock_total, center_columns={3, 4, 5, 6, 7, 8, 9})
-    for cell in ws[stock_total]:
-        cell.font = Font(name="Arial", size=9, bold=True)
-        cell.fill = total_fill
-    finish_sheet(ws, [52, 25, 14, 14, 16, 17, 15, 16, 14, 24, 44])
-
-    # 5. Problems are kept separate so unlike sums are never added together.
-    ws = wb.create_sheet("Muammolar" if uz else "Проблемы")
-    plain_title(
-        ws,
-        "Tekshirish kerak" if uz else "Что требует проверки",
-        6,
-    )
-    plain_header(
-        ws,
-        3,
-        ["Muhimlik", "Bo‘lim", "Tovar nomi", "Muammo", "Nima qilish", "Manba"]
-        if uz
-        else ["Важность", "Раздел", "Название товара", "Проблема", "Что сделать", "Источник"],
-    )
-    for item in actions:
-        ws.append([
-            _priority_label(str(item.get("priority") or ""), lang),
-            item.get("category_uz") if uz else item.get("category_ru"),
-            item.get("title"),
-            item.get("problem_uz") if uz else item.get("problem_ru"),
-            item.get("recommendation_uz") if uz else item.get("recommendation_ru"),
-            item.get("source"),
-        ])
-    if not actions:
-        ws.append([
-            "—",
-            "—",
-            "—",
-            (
-                "Tekshirilgan bo‘limlarda faol muammo topilmadi"
-                if uz and loss_data_available
-                else "Tekshirilgan bo‘limlarda muammo topilmadi; yo‘qotishlar tekshirilmadi"
-                if uz
-                else "В проверенных разделах активных проблем не найдено"
-                if loss_data_available
-                else "В проверенных разделах проблем не найдено; потери не проверены"
-            ),
-            "—",
-            "Uzum API",
-        ])
-    plain_rows(ws, 4, ws.max_row, center_columns={1})
-    finish_sheet(ws, [15, 22, 48, 48, 52, 22])
-
-    wb.calculation.fullCalcOnLoad = True
-    wb.calculation.forceFullCalc = True
-    wb.save(output)
-    wb.close()
-    return output
-
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.04-auto-access-review-losses-v2"
+APP_BUILD = "2026.08.20-r93-confirmed-data-truth"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -3128,7 +2076,6 @@ def payment_request_caption(row: dict[str, Any]) -> str:
     )
 
 
-
 # --- Юнит-экономика / себестоимость SKU ---
 @schema_once
 def init_unit_economy_tables() -> None:
@@ -3748,7 +2695,6 @@ def list_blocked_users(limit: int = 50) -> list[dict[str, Any]]:
             (int(limit),),
         ).fetchall()
     return [dict(r) for r in rows]
-
 
 
 @schema_once
@@ -4863,6 +3809,7 @@ def init_product_value_tables() -> None:
                 category TEXT NOT NULL,
                 title TEXT,
                 amount REAL NOT NULL DEFAULT 0,
+                amount_known INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'active',
                 snoozed_until TEXT,
                 first_seen TEXT NOT NULL,
@@ -4881,11 +3828,34 @@ def init_product_value_tables() -> None:
                 action_key TEXT,
                 event_type TEXT NOT NULL,
                 amount REAL NOT NULL DEFAULT 0,
+                amount_known INTEGER NOT NULL DEFAULT 0,
                 description TEXT,
                 created_at TEXT NOT NULL
             )
             """
         )
+        existing_action_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(business_actions)"
+            ).fetchall()
+        }
+        if "amount_known" not in existing_action_columns:
+            conn.execute(
+                "ALTER TABLE business_actions "
+                "ADD COLUMN amount_known INTEGER NOT NULL DEFAULT 0"
+            )
+        existing_value_event_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(business_value_events)"
+            ).fetchall()
+        }
+        if "amount_known" not in existing_value_event_columns:
+            conn.execute(
+                "ALTER TABLE business_value_events "
+                "ADD COLUMN amount_known INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS scheduled_report_delivery (
@@ -4921,11 +3891,37 @@ def init_product_value_tables() -> None:
                 missing_qty INTEGER NOT NULL DEFAULT 0,
                 defected_qty INTEGER NOT NULL DEFAULT 0,
                 price REAL NOT NULL DEFAULT 0,
+                price_known INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (telegram_id, shop_id, sku_key)
             )
             """
         )
+        existing_loss_snapshot_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(product_loss_snapshot)"
+            ).fetchall()
+        }
+        loss_snapshot_migrations = {
+            "missing_source": "TEXT NOT NULL DEFAULT 'legacy_unverified'",
+            "defected_source": "TEXT NOT NULL DEFAULT 'legacy_unverified'",
+            "source_endpoint": "TEXT NOT NULL DEFAULT ''",
+            "source_scope": "TEXT NOT NULL DEFAULT ''",
+            "missing_data_status": "TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED'",
+            "defected_data_status": "TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED'",
+            "loss_snapshot_id": "TEXT NOT NULL DEFAULT ''",
+            "damage_snapshot_id": "TEXT NOT NULL DEFAULT ''",
+            "fetched_at": "TEXT",
+            "claim_eligible": "INTEGER NOT NULL DEFAULT 0",
+            "confirmed_loss": "INTEGER NOT NULL DEFAULT 0",
+            "price_known": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, declaration in loss_snapshot_migrations.items():
+            if column not in existing_loss_snapshot_columns:
+                conn.execute(
+                    f"ALTER TABLE product_loss_snapshot ADD COLUMN {column} {declaration}"
+                )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS loss_defect_events (
@@ -4942,11 +3938,23 @@ def init_product_value_tables() -> None:
                 missing_qty INTEGER NOT NULL DEFAULT 0,
                 defected_qty INTEGER NOT NULL DEFAULT 0,
                 estimated_value REAL NOT NULL DEFAULT 0,
+                estimated_value_known INTEGER NOT NULL DEFAULT 0,
                 detected_at TEXT NOT NULL,
                 UNIQUE (telegram_id, shop_id, event_key)
             )
             """
         )
+        existing_loss_event_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(loss_defect_events)"
+            ).fetchall()
+        }
+        if "estimated_value_known" not in existing_loss_event_columns:
+            conn.execute(
+                "ALTER TABLE loss_defect_events "
+                "ADD COLUMN estimated_value_known INTEGER NOT NULL DEFAULT 0"
+            )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_loss_defect_events_period
@@ -5016,16 +4024,41 @@ def init_product_value_tables() -> None:
                 product_title TEXT,
                 sku_title TEXT,
                 quantity REAL NOT NULL DEFAULT 0,
+                quantity_known INTEGER NOT NULL DEFAULT 0,
                 revenue REAL NOT NULL DEFAULT 0,
+                revenue_known INTEGER NOT NULL DEFAULT 0,
                 commission REAL NOT NULL DEFAULT 0,
                 logistics REAL NOT NULL DEFAULT 0,
                 payout REAL NOT NULL DEFAULT 0,
+                commission_known INTEGER NOT NULL DEFAULT 0,
+                logistics_known INTEGER NOT NULL DEFAULT 0,
+                payout_known INTEGER NOT NULL DEFAULT 0,
                 sold_at TEXT,
                 detected_at TEXT NOT NULL,
                 PRIMARY KEY (telegram_id, shop_id, event_key)
             )
             """
         )
+        existing_sales_digest_columns = {
+            str(row[1])
+            for row in conn.execute(
+                "PRAGMA table_info(sales_digest_queue)"
+            ).fetchall()
+        }
+        for column in (
+            "quantity_known",
+            "revenue_known",
+            "commission_known",
+            "logistics_known",
+            "payout_known",
+        ):
+            if column not in existing_sales_digest_columns:
+                # Historical rows predate provenance flags and therefore must
+                # remain unavailable rather than being reclassified as zero.
+                conn.execute(
+                    f"ALTER TABLE sales_digest_queue ADD COLUMN {column} "
+                    "INTEGER NOT NULL DEFAULT 0"
+                )
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_sales_digest_queue_pending
@@ -5330,16 +4363,19 @@ def sync_business_actions(
         for action in actions:
             key = str(action.get("action_key") or _business_action_key(action))
             action["action_key"] = key
+            amount_value = action.get("amount")
+            amount_known = amount_value is not None
             conn.execute(
                 """
                 INSERT INTO business_actions (
                     telegram_id, shop_id, action_key, category, title, amount,
-                    state, first_seen, last_seen
-                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                    amount_known, state, first_seen, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
                 ON CONFLICT (telegram_id, shop_id, action_key) DO UPDATE SET
                     category = excluded.category,
                     title = excluded.title,
                     amount = excluded.amount,
+                    amount_known = excluded.amount_known,
                     last_seen = excluded.last_seen
                 """,
                 (
@@ -5348,7 +4384,8 @@ def sync_business_actions(
                     key,
                     str(action.get("category_ru") or ""),
                     str(action.get("title") or ""),
-                    max(0.0, float(action.get("amount") or 0)),
+                    max(0.0, float(amount_value or 0)),
+                    int(amount_known),
                     now_text,
                     now_text,
                 ),
@@ -5386,7 +4423,7 @@ def update_business_action_state(
     with db.connect() as conn:
         row = conn.execute(
             """
-            SELECT category, title, amount, state, snoozed_until
+            SELECT category, title, amount, amount_known, state, snoozed_until
             FROM business_actions
             WHERE telegram_id = ? AND shop_id = ? AND action_key = ?
             """,
@@ -5420,14 +4457,15 @@ def update_business_action_state(
                 """
                 INSERT INTO business_value_events (
                     telegram_id, shop_id, action_key, event_type, amount,
-                    description, created_at
-                ) VALUES (?, ?, ?, 'resolved_action', ?, ?, ?)
+                    amount_known, description, created_at
+                ) VALUES (?, ?, ?, 'resolved_action', ?, ?, ?, ?)
                 """,
                 (
                     int(telegram_id),
                     int(shop_id),
                     str(action_key),
                     max(0.0, float(row["amount"] or 0)),
+                    int(row["amount_known"] or 0),
                     f"{row['category']}: {row['title']}",
                     _dt_to_db(now) or "",
                 ),
@@ -5436,13 +4474,22 @@ def update_business_action_state(
     return True
 
 
-def resolved_business_value(telegram_id: int, shop_id: int) -> float:
+def _resolved_business_value_state(
+    telegram_id: int,
+    shop_id: int,
+) -> tuple[float, bool]:
     now = datetime.now(UZT)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     with db.connect() as conn:
         row = conn.execute(
             """
-            SELECT COALESCE(SUM(amount), 0) AS total
+            SELECT
+                COALESCE(SUM(
+                    CASE WHEN amount_known = 1 THEN amount ELSE 0 END
+                ), 0) AS total,
+                COALESCE(SUM(
+                    CASE WHEN amount_known = 1 THEN 0 ELSE 1 END
+                ), 0) AS unknown_count
             FROM business_value_events
             WHERE telegram_id = ? AND shop_id = ?
               AND event_type = 'resolved_action' AND created_at >= ?
@@ -5453,7 +4500,17 @@ def resolved_business_value(telegram_id: int, shop_id: int) -> float:
                 _dt_to_db(month_start.astimezone(timezone.utc)) or "",
             ),
         ).fetchone()
-    return float(row["total"] or 0) if row else 0.0
+    if not row:
+        return 0.0, True
+    return (
+        float(row["total"] or 0),
+        int(row["unknown_count"] or 0) == 0,
+    )
+
+
+def resolved_business_value(telegram_id: int, shop_id: int) -> float:
+    """Compatibility accessor; use the state helper for user-facing totals."""
+    return _resolved_business_value_state(telegram_id, shop_id)[0]
 
 
 def scheduled_report_was_sent(telegram_id: int, kind: str, period_key: str) -> bool:
@@ -5519,13 +4576,26 @@ def load_product_loss_snapshot(
         rows = conn.execute(
             """
             SELECT sku_key, product_title, sku_title, sku_id, barcode,
-                   missing_qty, defected_qty, price
+                   missing_qty, defected_qty, price, price_known, missing_source,
+                   defected_source, source_endpoint, source_scope,
+                   missing_data_status, defected_data_status,
+                   loss_snapshot_id, damage_snapshot_id, fetched_at,
+                   claim_eligible, confirmed_loss
             FROM product_loss_snapshot
             WHERE telegram_id = ? AND shop_id = ?
             """,
             (int(telegram_id), int(shop_id)),
         ).fetchall()
-    return {str(row["sku_key"]): dict(row) for row in rows}
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = dict(row)
+        item["price"] = (
+            float(item["price"])
+            if int(item.get("price_known") or 0) == 1
+            else None
+        )
+        result[str(row["sku_key"])] = item
+    return result
 
 
 def save_product_loss_snapshot(
@@ -5552,8 +4622,13 @@ def save_product_loss_snapshot(
                 """
                 INSERT INTO product_loss_snapshot (
                     telegram_id, shop_id, sku_key, product_title, sku_title,
-                    sku_id, barcode, missing_qty, defected_qty, price, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    sku_id, barcode, missing_qty, defected_qty, price,
+                    price_known,
+                    missing_source, defected_source, source_endpoint,
+                    source_scope, missing_data_status, defected_data_status,
+                    loss_snapshot_id, damage_snapshot_id, fetched_at,
+                    claim_eligible, confirmed_loss, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (telegram_id, shop_id, sku_key) DO UPDATE SET
                     product_title = excluded.product_title,
                     sku_title = excluded.sku_title,
@@ -5562,6 +4637,18 @@ def save_product_loss_snapshot(
                     missing_qty = excluded.missing_qty,
                     defected_qty = excluded.defected_qty,
                     price = excluded.price,
+                    price_known = excluded.price_known,
+                    missing_source = excluded.missing_source,
+                    defected_source = excluded.defected_source,
+                    source_endpoint = excluded.source_endpoint,
+                    source_scope = excluded.source_scope,
+                    missing_data_status = excluded.missing_data_status,
+                    defected_data_status = excluded.defected_data_status,
+                    loss_snapshot_id = excluded.loss_snapshot_id,
+                    damage_snapshot_id = excluded.damage_snapshot_id,
+                    fetched_at = excluded.fetched_at,
+                    claim_eligible = excluded.claim_eligible,
+                    confirmed_loss = excluded.confirmed_loss,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -5575,6 +4662,25 @@ def save_product_loss_snapshot(
                     max(0, int(item.get("missing_qty") or 0)),
                     max(0, int(item.get("defected_qty") or 0)),
                     max(0.0, float(item.get("price") or 0)),
+                    int(
+                        bool(
+                            item.get(
+                                "price_known",
+                                item.get("price") is not None,
+                            )
+                        )
+                    ),
+                    str(item.get("missing_source") or "unavailable"),
+                    str(item.get("defected_source") or "unavailable"),
+                    str(item.get("source_endpoint") or ""),
+                    str(item.get("source_scope") or ""),
+                    str(item.get("missing_data_status") or DataStatus.UNAVAILABLE.value),
+                    str(item.get("defected_data_status") or DataStatus.UNAVAILABLE.value),
+                    str(item.get("loss_snapshot_id") or ""),
+                    str(item.get("damage_snapshot_id") or ""),
+                    str(item.get("fetched_at") or now_text),
+                    int(bool(item.get("claim_eligible"))),
+                    int(bool(item.get("confirmed_loss"))),
                     now_text,
                 ),
             )
@@ -5614,8 +4720,9 @@ def record_loss_defect_events(
                 INSERT OR IGNORE INTO loss_defect_events (
                     telegram_id, shop_id, event_key, sku_key, product_title,
                     sku_id, barcode, missing_delta, defected_delta,
-                    missing_qty, defected_qty, estimated_value, detected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    missing_qty, defected_qty, estimated_value,
+                    estimated_value_known, detected_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(telegram_id),
@@ -5630,6 +4737,7 @@ def record_loss_defect_events(
                     max(0, int(item.get("missing_qty") or 0)),
                     max(0, int(item.get("defected_qty") or 0)),
                     max(0.0, float(item.get("estimated_value") or 0)),
+                    int(item.get("estimated_value") is not None),
                     detected_at,
                 ),
             )
@@ -5651,7 +4759,7 @@ def list_loss_defect_events(
             """
             SELECT product_title, sku_id, barcode, missing_delta,
                    defected_delta, missing_qty, defected_qty,
-                   estimated_value, detected_at
+                   estimated_value, estimated_value_known, detected_at
             FROM loss_defect_events
             WHERE telegram_id = ? AND shop_id = ?
               AND detected_at >= ? AND detected_at <= ?
@@ -5664,7 +4772,16 @@ def list_loss_defect_events(
                 _dt_to_db(date_to) or "",
             ),
         ).fetchall()
-    return [dict(row) for row in rows]
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["estimated_value"] = (
+            float(item["estimated_value"])
+            if int(item.get("estimated_value_known") or 0) == 1
+            else None
+        )
+        result.append(item)
+    return result
 
 
 def get_fbo_acceptance_watch_state(
@@ -6057,7 +5174,6 @@ def set_user_language(telegram_id: int, lang: str) -> None:
         conn.commit()
 
 
-
 # Создаём таблицу языков после определения функции, чтобы не было NameError при запуске.
 
 def language_title(lang: str) -> str:
@@ -6113,151 +5229,7 @@ def tr_user(telegram_id: int | None, key: str) -> str:
     return tr(get_user_language(telegram_id), key)
 
 
-
 # --- Автоперевод сообщений с данными на узбекский ---
-def _translate_runtime_text_to_uz_base(text: str) -> str:
-    """Лёгкий пост-процессор: переводит основные русские ответы и отчёты на узбекский.
-
-    Меню уже переключается отдельными клавиатурами. Этот слой нужен для старых
-    функций, где текст отчётов был собран на русском внутри бизнес-логики.
-    Числа, ID, SKU, статусы и суммы не меняются.
-    """
-    if not isinstance(text, str) or not text:
-        return text
-
-    replacements = [
-        # waiting / service
-        ("⌛ Считаю баланс за 30 дней...", "⌛ 30 kunlik balans hisoblanmoqda..."),
-        ("⌛ Считаю баланс по всем магазинам за 30 дней...", "⌛ Barcha do‘konlar bo‘yicha 30 kunlik balans hisoblanmoqda..."),
-        ("⌛ Считаю продажи за сегодня...", "⌛ Bugungi sotuvlar hisoblanmoqda..."),
-        ("⌛ Считаю продажи за вчера...", "⌛ Kechagi sotuvlar hisoblanmoqda..."),
-        ("⌛ Считаю продажи за 7 дней...", "⌛ 7 kunlik sotuvlar hisoblanmoqda..."),
-        ("⏳ Считаю продажи за сегодня, 7 и 30 дней...", "⏳ Bugun, 7 kun va 30 kunlik sotuvlar hisoblanmoqda..."),
-        ("⏳ Считаю заказы по статусам...", "⏳ Buyurtmalar statuslar bo‘yicha hisoblanmoqda..."),
-        ("⌛ Считаю топ товаров", "⌛ Top tovarlar hisoblanmoqda"),
-        ("⌛ Считаю, на сколько дней хватит остатков...", "⌛ Qoldiq necha kunga yetishi hisoblanmoqda..."),
-        ("⏳ Готовлю Excel-отчёт...", "⏳ Excel hisobot tayyorlanmoqda..."),
-        ("⏳ Собираю утренний отчёт...", "⏳ Ertalabki hisobot tayyorlanmoqda..."),
-
-        # titles
-        ("💰 <b>Баланс Uzum FBO за 30 дней</b>", "💰 <b>Uzum FBO balansi 30 kun uchun</b>"),
-        ("💰 <b>Продажи Uzum FBO/FBS за сегодня</b>", "💰 <b>Bugungi Uzum FBO/FBS sotuvlari</b>"),
-        ("💰 <b>Продажи Uzum FBO/FBS за вчера</b>", "💰 <b>Kechagi Uzum FBO/FBS sotuvlari</b>"),
-        ("💰 <b>Продажи Uzum FBO/FBS за 7 дней</b>", "💰 <b>7 kunlik Uzum FBO/FBS sotuvlari</b>"),
-        ("💰 <b>Продажи Uzum FBO/FBS за 30 дней</b>", "💰 <b>30 kunlik Uzum FBO/FBS sotuvlari</b>"),
-        ("🌐 <b>Баланс по всем магазинам за 30 дней</b>", "🌐 <b>Barcha do‘konlar bo‘yicha 30 kunlik balans</b>"),
-        ("📊 <b>Сводка продаж</b>", "📊 <b>Sotuvlar xulosasi</b>"),
-        ("📊 <b>Сводка заказов</b>", "📊 <b>Buyurtmalar xulosasi</b>"),
-        ("📦 <b>Остатки</b>", "📦 <b>Qoldiq</b>"),
-        ("⚠️ <b>Умное 'Заканчивается'</b>", "⚠️ <b>Qoldiq prognozi</b>"),
-        ("🏆 <b>Топ товаров", "🏆 <b>Top tovarlar"),
-        ("🐢 <b>Товары без продаж", "🐢 <b>Sotilmayotgan tovarlar"),
-        ("🏪 <b>Ваши магазины</b>", "🏪 <b>Do‘konlaringiz</b>"),
-        ("📄 <b>FBO-накладные поставки</b>", "📄 <b>FBO yuk xatlari</b>"),
-        ("📦 <b>Состав FBO-накладной</b>", "📦 <b>FBO yuk xati tarkibi</b>"),
-        ("🌙 <b>Утренний отчёт Uzum</b>", "🌙 <b>Uzum ertalabki hisoboti</b>"),
-        ("🛒 <b>Новая продажа Uzum FBO</b>", "🛒 <b>Yangi Uzum FBO sotuvi</b>"),
-        ("⚠️ <b>Заканчиваются товары</b>", "⚠️ <b>Tovarlar tugayapti</b>"),
-        ("❌ <b>Товары закончились</b>", "❌ <b>Tovarlar tugagan</b>"),
-        ("💎 <b>Моя подписка</b>", "💎 <b>Mening obunam</b>"),
-        ("👑 <b>Админ-панель</b>", "👑 <b>Admin panel</b>"),
-
-        # labels, finance
-        ("Магазинов найдено:", "Topilgan do‘konlar:"),
-        ("Магазинов:", "Do‘konlar soni:"),
-        ("Магазин:", "Do‘kon:"),
-        ("Текущий магазин:", "Joriy do‘kon:"),
-        ("Активный магазин:", "Faol do‘kon:"),
-        ("Позиции продаж:", "Sotuv pozitsiyalari:"),
-        ("Кол-во товаров:", "Tovarlar soni:"),
-        ("Возвраты:", "Qaytarishlar:"),
-        ("Выручка:", "Tushum:"),
-        ("Комиссия Uzum:", "Uzum komissiyasi:"),
-        ("Комиссия:", "Komissiya:"),
-        ("Логистика:", "Logistika:"),
-        ("К выплате всего:", "Jami to‘lovga:"),
-        ("К выплате:", "To‘lovga:"),
-        ("Уже выведено:", "Allaqachon chiqarilgan:"),
-        ("Остаток к выплате:", "To‘lovga qoldi:"),
-        ("Статусы:", "Statuslar:"),
-        ("Цена продажи:", "Sotuv narxi:"),
-        ("ID заказа:", "Buyurtma ID:"),
-        ("ID продажи:", "Sotuv ID:"),
-        ("Статус:", "Status:"),
-        ("Дата:", "Sana:"),
-        ("Товар:", "Tovar:"),
-        ("Кол-во:", "Soni:"),
-        ("Кол-во товаров", "Tovarlar soni"),
-        ("Позиции продаж", "Sotuv pozitsiyalari"),
-        ("Возвраты", "Qaytarishlar"),
-        ("Выручка", "Tushum"),
-        ("Логистика", "Logistika"),
-        ("Комиссия", "Komissiya"),
-        ("К выплате", "To‘lovga"),
-        ("Уже выведено", "Allaqachon chiqarilgan"),
-        ("Остаток к выплате", "To‘lovga qoldi"),
-        ("Позиций продаж", "Sotuv pozitsiyalari"),
-
-        # products / stock
-        ("Всего товаров:", "Jami tovarlar:"),
-        ("Всего:", "Jami:"),
-        ("Остаток:", "Qoldiq:"),
-        ("Итого:", "Jami:"),
-        ("Разница:", "Farq:"),
-        ("Проверить остатки:", "Qoldiqni tekshirish:"),
-        ("Уменьшился остаток по SKU", "SKU bo‘yicha qoldiq kamaydi"),
-        ("Это может быть продажа, резерв, списание или изменение склада.", "Bu sotuv, rezerv, hisobdan chiqarish yoki ombor o‘zgarishi bo‘lishi mumkin."),
-        ("Товары, которые заканчиваются", "Tugayotgan tovarlar"),
-        ("Остаток меньше или равен", "Qoldiq kam yoki teng"),
-        ("Товар закончился", "Tovar tugagan"),
-        ("Потерянные товары", "Yo‘qolgan tovarlar"),
-        ("Потеряно:", "Yo‘qolgan:"),
-        ("Примерная сумма:", "Taxminiy summa:"),
-        ("Продано:", "Sotilgan:"),
-        ("Продаж не найдено.", "Sotuvlar topilmadi."),
-        ("Не нашёл товаров с остатком и нулевыми продажами.", "Qoldig‘i bor, lekin sotuvi yo‘q tovarlar topilmadi."),
-        ("Расчёт примерный", "Hisob-kitob taxminiy"),
-        ("хватит примерно на", "taxminan yetadi"),
-        ("дней", "kun"),
-        ("дня", "kun"),
-        ("день", "kun"),
-        ("шт.", "dona"),
-        ("шт", "dona"),
-        ("сум", "so‘m"),
-
-        # invoices / excel
-        ("Накладная:", "Yuk xati:"),
-        ("Накладная №", "Yuk xati №"),
-        ("Создана:", "Yaratilgan:"),
-        ("Окно поставки:", "Yetkazib berish oynasi:"),
-        ("К поставке:", "Yetkazishga:"),
-        ("Принято:", "Qabul qilingan:"),
-        ("Сумма:", "Summa:"),
-        ("Состав:", "Tarkibi:"),
-        ("По накладной:", "Yuk xati bo‘yicha:"),
-        ("Расхождение:", "Farq:"),
-        ("Закупочная цена:", "Xarid narxi:"),
-        ("Excel-отчёт готов", "Excel hisobot tayyor"),
-        ("Отчёт готов", "Hisobot tayyor"),
-
-        # explanations / errors
-                ("Finance API пока не вернул строки продаж за сегодня. Если в кабинете продажа уже есть, она может появиться здесь позже.",
-         "Finance API bugungi sotuvlarni hali qaytarmadi. Agar kabinetda sotuv ko‘rinsa, bu yerda biroz keyin paydo bo‘lishi mumkin."),
-        ("за выбранный период", "tanlangan davr uchun"),
-        ("за сегодня", "bugun uchun"),
-        ("за вчера", "kecha uchun"),
-        ("за 7 дней", "7 kun uchun"),
-        ("за 30 дней", "30 kun uchun"),
-        ("за последние 30 дней", "oxirgi 30 kun uchun"),
-        ("Ничего не найдено", "Hech narsa topilmadi"),
-        ("Данных нет", "Ma’lumot yo‘q"),
-        ("ошибка", "xatolik"),
-        ("Ошибка", "Xatolik"),
-        ("Попробуйте позже", "Keyinroq urinib ko‘ring"),
-    ]
-    for old, new in replacements:
-        text = text.replace(old, new)
-    return text
 
 
 async def answer_message(
@@ -6332,176 +5304,10 @@ async def send_bot_document(
 # --- Чистка узбекского текста ---
 # Первый переводчик выше специально не трогает бизнес-логику, а делает замену текста на лету.
 # Здесь финальный слой: убирает смешанные русско-узбекские фразы вроде "Продажи за 30 kun".
-_LEGACY_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_base
-
-
-def _translate_runtime_text_to_uz_legacy(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return text
-    text = _LEGACY_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
-
-    fixes = [
-        # Заголовки продаж — без смеси русского и узбекского
-        ("💰 <b>Продажи сегодня</b>", "💰 <b>Bugungi savdo</b>"),
-        ("💰 <b>Продажи bugun uchun</b>", "💰 <b>Bugungi savdo</b>"),
-        ("💰 <b>Продажи за 7 kun</b>", "💰 <b>7 kunlik savdo</b>"),
-        ("💰 <b>Продажи 7 kun uchun</b>", "💰 <b>7 kunlik savdo</b>"),
-        ("💰 <b>Продажи за 30 kun</b>", "💰 <b>30 kunlik savdo</b>"),
-        ("💰 <b>Продажи 30 kun uchun</b>", "💰 <b>30 kunlik savdo</b>"),
-        ("💰 <b>Продажи tanlangan davr uchun</b>", "💰 <b>Tanlangan davr savdosi</b>"),
-        ("💰 <b>Продажи kecha uchun</b>", "💰 <b>Kechagi savdo</b>"),
-        ("💰 <b>Продажи за выбранный период</b>", "💰 <b>Tanlangan davr savdosi</b>"),
-
-        # Частые поля в финансовых отчётах
-        ("Проданных строк/позиций:", "Sotuv pozitsiyalari:"),
-        ("Sotilgan строк/позitsiyalar:", "Sotuv pozitsiyalari:"),
-        ("Sotilgan qator/pozitsiyalar:", "Sotuv pozitsiyalari:"),
-        ("Позиций/строк:", "Sotuv pozitsiyalari:"),
-        ("строк:", "qatorlar:"),
-        ("Строк:", "Qatorlar:"),
-        ("Штук:", "Soni:"),
-        ("штук:", "soni:"),
-        ("Средняя строка:", "O‘rtacha savdo:"),
-        ("O‘rtacha строка:", "O‘rtacha savdo:"),
-        ("Отменённых строк:", "Bekor qilinganlar:"),
-        ("Отмененных строк:", "Bekor qilinganlar:"),
-        ("Bekor qilingan qatorlar:", "Bekor qilinganlar:"),
-        ("Топ товаров по so‘mme:", "Summa bo‘yicha top tovarlar:"),
-        ("Топ товаров по so‘mме:", "Summa bo‘yicha top tovarlar:"),
-        ("Топ товаров по сумме:", "Summa bo‘yicha top tovarlar:"),
-        ("Юнит-экономика", "Unit iqtisodiyot"),
-        ("Себестоимость", "Tannarx"),
-        ("Прибыль", "Foyda"),
-        ("Маржа", "Marja"),
-        ("Top товаров по so‘mme:", "Summa bo‘yicha top tovarlar:"),
-        ("Top товаров по сумме:", "Summa bo‘yicha top tovarlar:"),
-        ("Top tovarlar по so‘mme:", "Summa bo‘yicha top tovarlar:"),
-        ("Top tovarlar по сумме:", "Summa bo‘yicha top tovarlar:"),
-        ("по so‘mme", "summa bo‘yicha"),
-        ("по so‘mме", "summa bo‘yicha"),
-        ("по сумме", "summa bo‘yicha"),
-        ("Без названия", "Nomsiz"),
-
-        # Периоды и служебные фразы
-        ("за 30 kun", "30 kun uchun"),
-        ("за 7 kun", "7 kun uchun"),
-        ("за 1 kun", "1 kun uchun"),
-        ("Сегодня", "Bugun"),
-        ("Вчера", "Kecha"),
-        ("7 дней", "7 kun"),
-        ("30 дней", "30 kun"),
-        ("Ответ Finance API пришёл, но строки продаж не найдены.", "Finance API javob berdi, lekin savdo qatorlari topilmadi."),
-        ("Фрагмент ответа:", "Javobdan parcha:"),
-        ("Подробно:", "Batafsil:"),
-        ("Показаны первые", "Birinchi"),
-        ("позиций из", "pozitsiya ko‘rsatildi, jami"),
-
-        # Остатки, накладные, общие поля
-        ("Товары без продаж", "Sotilmayotgan tovarlar"),
-        ("Не продаётся", "Sotilmayapti"),
-        ("Прогноз остатков", "Qoldiq prognozi"),
-        ("Все магазины", "Barcha do‘konlar"),
-        ("Накладные FBO", "FBO yuk xatlari"),
-        ("Состав накладной", "Yuk xati tarkibi"),
-        ("Потерянные", "Yo‘qolganlar"),
-        ("Заканчивается", "Tugayapti"),
-        ("Заканчиваются", "Tugayapti"),
-        ("Остатки", "Qoldiq"),
-        ("Остаток", "Qoldiq"),
-        ("Продано", "Sotilgan"),
-        ("Возврат", "Qaytarilgan"),
-        ("Возвраты", "Qaytarilganlar"),
-        ("Комиссия Uzum", "Uzum komissiyasi"),
-        ("Комиссия", "Komissiya"),
-        ("Логистика", "Logistika"),
-        ("Выручка", "Tushum"),
-        ("К выплате всего", "Jami to‘lovga"),
-        ("К выплате", "To‘lovga"),
-        ("Уже выведено", "Chiqarilgan"),
-        ("Остаток к выплате", "To‘lovga qoldi"),
-        ("Статусы", "Statuslar"),
-        ("Статус", "Status"),
-        ("Магазин", "Do‘kon"),
-        ("Товар", "Tovar"),
-        ("Дата", "Sana"),
-        ("Цена продажи", "Sotuv narxi"),
-        ("ID заказа", "Buyurtma ID"),
-        ("ID продажи", "Sotuv ID"),
-        ("Кол-во", "Soni"),
-        ("Итого", "Jami"),
-        ("Сумма", "Summa"),
-        ("Разница", "Farq"),
-        ("Расхождение", "Farq"),
-        ("Принято", "Qabul qilingan"),
-        ("К поставке", "Yetkazishga"),
-        ("Накладная", "Yuk xati"),
-        ("Отзывы", "Sharhlar"),
-        ("Последние отзывы", "Oxirgi sharhlar"),
-        ("Новый отзыв", "Yangi sharh"),
-        ("Отзыв", "Sharh"),
-        ("Оценка", "Baho"),
-        ("Клиент", "Mijoz"),
-        ("Ответ продавца", "Sotuvchi javobi"),
-    ]
-    for old, new in fixes:
-        text = text.replace(old, new)
-
-    # Безопасная замена валюты/единиц: только как отдельные слова в суммах.
-    import re
-    text = re.sub(r"(?<=\d)\s*сум\b", " so‘m", text)
-    text = re.sub(r"(?<=\d)\s*шт\.?\b", " dona", text)
-    return text
-
 
 
 # --- Дополнительная чистка узбекского перевода: магазины и уведомления ---
-_CLEAN3_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_legacy
 
-
-def _translate_runtime_text_to_uz_clean3(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return text
-    text = _CLEAN3_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
-
-    fixes = [
-        # Магазины
-        ("🏪 <b>Ваши do‘konlari:</b>", "🏪 <b>Do‘konlaringiz:</b>"),
-        ("🏪 <b>Ваши do‘konlar:</b>", "🏪 <b>Do‘konlaringiz:</b>"),
-        ("🏪 <b>Ваши магазины:</b>", "🏪 <b>Do‘konlaringiz:</b>"),
-        ("Текущий основной Do‘kon:", "Joriy asosiy do‘kon:"),
-        ("Текущий основной магазин:", "Joriy asosiy do‘kon:"),
-        ("Joriy основной do‘kon:", "Joriy asosiy do‘kon:"),
-        ("Чтобы выбрать:", "Tanlash uchun:"),
-        ("не выбран", "tanlanmagan"),
-
-        # Уведомления: заголовки и статусы
-        ("💸 <b>Уведомления о новых продажах</b>", "💸 <b>Yangi savdolar xabarnomalari</b>"),
-        ("💸 <b>Yangi продажа xabarnomalari</b>", "💸 <b>Yangi savdolar xabarnomalari</b>"),
-        ("🔔 <b>Уведомления</b>", "🔔 <b>Xabarnomalar</b>"),
-        ("🔔 <b>Уведомления:</b>", "🔔 <b>Xabarnomalar:</b>"),
-        ("Уведомления о новых продажах", "Yangi savdolar xabarnomalari"),
-        ("Holat: ✅ включены", "Holat: ✅ yoqilgan"),
-        ("Holat: ❌ выключены", "Holat: ❌ o‘chirilgan"),
-        ("Status: ✅ включены", "Holat: ✅ yoqilgan"),
-        ("Status: ❌ выключены", "Holat: ❌ o‘chirilgan"),
-        ("Статус: ✅ включены", "Holat: ✅ yoqilgan"),
-        ("Статус: ❌ выключены", "Holat: ❌ o‘chirilgan"),
-        ("Проверка каждые:", "Tekshiruv har:"),
-        ("Tekshiruv har: <b>", "Tekshiruv har <b>"),
-        ("сек.", "soniya"),
-        ("Состояние: продажи уже запомнены", "Holat: savdolar allaqachon eslab qolingan"),
-        ("Состояние: инициализация при следующей проверке", "Holat: keyingi tekshiruvda ishga tushadi"),
-        ("Holat: продажи уже запомнены", "Holat: savdolar allaqachon eslab qolingan"),
-        ("Holat: инициализация при следующей проверке", "Holat: keyingi tekshiruvda ishga tushadi"),
-        ("Бот смотрит Finance API bugun uchun.", "Bot bugungi savdolarni Finance API orqali tekshiradi."),
-        ("Бот смотрит Finance API за сегодня.", "Bot bugungi savdolarni Finance API orqali tekshiradi."),
-        ("Если Finance API отдаёт продажу с задержкой, уведомление тоже придёт с задержкой.", "Agar Finance API savdoni kechikib bersa, xabarnoma ham kechikib keladi."),
-        ("Bot bugungi savdolarni Finance API orqali tekshiradi. Agar Finance API savdoni kechikib bersa, xabarnoma ham kechikib keladi.", "Bot bugungi savdolarni Finance API orqali tekshiradi. Agar savdo kechikib ko‘rinsa, xabarnoma ham biroz kechikib kelishi mumkin."),
-        ("Do‘kon:", "Do‘kon:"),
-    ]
-    for old, new in fixes:
-        text = text.replace(old, new)
-    return text
 
 def language_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -9276,6 +8082,12 @@ async def load_products(
     product_filter: str = "ALL",
 ) -> list[Any]:
     all_products: list[Any] = []
+    evidence = PaginationEvidence(
+        endpoint="/v1/product/shop/:shop_id",
+        shop_id=int(shop_id),
+        page_size=max(1, int(page_size)),
+        max_pages=max(1, int(max_pages)),
+    )
     for page in range(max_pages):
         data = await client.get_products(
             shop_id,
@@ -9285,6 +8097,7 @@ async def load_products(
             product_filter=product_filter,
         )
         items = extract_items(data)
+        evidence.observe(data, page=page, records=len(items))
         if not items:
             break
         all_products.extend(items)
@@ -9301,6 +8114,25 @@ async def load_products(
                 break
         elif len(items) < page_size:
             break
+        if page + 1 >= max_pages:
+            evidence.mark_limit()
+    evidence.require_complete()
+    logging.info(
+        structured_event(
+            "DATA_FETCH_SUCCESS",
+            function="load_products",
+            shop_id=int(shop_id),
+            endpoint=evidence.endpoint,
+            pages=evidence.pages_fetched,
+            raw_records=evidence.raw_records,
+            expected_total=evidence.expected_total,
+            data_status=(
+                DataStatus.SUCCESS_WITH_DATA.value
+                if all_products
+                else DataStatus.SUCCESS_EMPTY.value
+            ),
+        )
+    )
     return all_products
 
 
@@ -9315,7 +8147,14 @@ async def load_cabinet_loss_products(
     """Load the product shape used by the authenticated seller cabinet."""
 
     all_products: list[Any] = []
-    for page in range(max(1, int(max_pages))):
+    bounded_pages = max(1, int(max_pages))
+    evidence = PaginationEvidence(
+        endpoint="/seller/shop/:shop_id/product/getProducts",
+        shop_id=int(shop_id),
+        page_size=max(1, int(page_size)),
+        max_pages=bounded_pages,
+    )
+    for page in range(bounded_pages):
         data = await cabinet.get_loss_products_page(
             shop_id,
             page=page,
@@ -9323,6 +8162,7 @@ async def load_cabinet_loss_products(
             product_filter=product_filter,
         )
         items = extract_items(data)
+        evidence.observe(data, page=page, records=len(items))
         if not items:
             break
         all_products.extend(items)
@@ -9338,6 +8178,9 @@ async def load_cabinet_loss_products(
                 break
         elif len(items) < page_size:
             break
+        if page + 1 >= bounded_pages:
+            evidence.mark_limit()
+    evidence.require_complete()
     return all_products
 
 
@@ -9382,6 +8225,12 @@ def _normalize_current_stock_row(source: dict[str, Any]) -> dict[str, Any]:
     active = _official_stock_number(raw, "quantityActive")
     fbs = _official_stock_number(raw, "quantityFbs")
     if active is not None or fbs is not None:
+        if active is None or fbs is None:
+            raise DataValidationError(
+                "Stock row is missing one documented quantity component",
+                endpoint="/v1/product/shop/:shop_id",
+                details={"sku_key": _stock_row_identity(row)},
+            )
         # Official Swagger descriptions:
         # quantityActive — active SKU units at the warehouse;
         # quantityFbs — units available under Fulfillment by Seller.
@@ -9393,24 +8242,58 @@ def _normalize_current_stock_row(source: dict[str, Any]) -> dict[str, Any]:
         row["total"] = fbo_units + fbs_units
         row["stock_source"] = "quantityActive + quantityFbs"
     else:
-        # Compatibility fallback for a different/older response shape.
-        fbo_units = max(0.0, float(_num_from_value(row.get("fbo")) or 0.0))
-        fbs_units = max(0.0, float(_num_from_value(row.get("fbs")) or 0.0))
-        total = _num_from_value(row.get("total"))
+        # Compatibility is accepted only when both components are explicit in
+        # the raw response.  ``flatten_sku_rows`` historically derived FBO by
+        # subtracting a missing FBS field from total, which is not evidence.
+        fbo_units_raw = _official_stock_number(
+            raw,
+            "quantityFbo",
+            "quantityFBO",
+            "fboQuantity",
+            "quantityWarehouse",
+            "warehouseQuantity",
+        )
+        fbs_units_raw = _official_stock_number(
+            raw,
+            "fbsQuantity",
+            "quantityDbs",
+            "dbsQuantity",
+        )
+        if fbo_units_raw is None or fbs_units_raw is None:
+            raise DataValidationError(
+                "Stock response has no complete authoritative FBO/FBS pair",
+                endpoint="/v1/product/shop/:shop_id",
+                details={"sku_key": _stock_row_identity(row)},
+            )
+        fbo_units = max(0.0, float(fbo_units_raw))
+        fbs_units = max(0.0, float(fbs_units_raw))
+        total = _official_stock_number(
+            raw,
+            "quantityAvailable",
+            "availableQuantity",
+            "availableAmount",
+            "quantity",
+        )
         row["fbo"] = fbo_units
         row["fbs"] = fbs_units
-        row["total"] = max(0.0, float(total)) if total is not None else fbo_units + fbs_units
+        if total is not None and abs(float(total) - (fbo_units + fbs_units)) > 0.00001:
+            raise DataValidationError(
+                "Stock total conflicts with FBO/FBS components",
+                endpoint="/v1/product/shop/:shop_id",
+                details={"sku_key": _stock_row_identity(row)},
+            )
+        row["total"] = fbo_units + fbs_units
         row["stock_source"] = "compatibility"
 
     # Uzum also exposes an official per-SKU average.  It is used only as a
     # fallback when a Finance API row cannot be matched to this SKU.
-    row["avg_daily_sales_api"] = max(
-        0.0,
-        float(_official_stock_number(raw, "avgdsales", "avgDailySales") or 0.0),
+    avg_sales = _official_stock_number(raw, "avgdsales", "avgDailySales")
+    avg_active = _official_stock_number(raw, "avgdquantity", "avgDailyQuantity")
+    row["avg_daily_sales_api"] = (
+        max(0.0, float(avg_sales)) if avg_sales is not None else None
     )
-    row["avg_daily_active_api"] = max(
-        0.0,
-        float(_official_stock_number(raw, "avgdquantity", "avgDailyQuantity") or 0.0),
+    row["avg_daily_active_api"] = (
+        max(0.0, float(avg_active)) if avg_active is not None else None
     )
     # Keep documented financial/catalog values distinct from sale price.
     if row.get("purchase_price") is None:
@@ -9658,7 +8541,9 @@ async def sync_uzum_sku_financials(
     """Refresh purchase prices/catalog fields exclusively from Uzum.
 
     A temporary blank/error response never overwrites a non-empty cache.  This
-    keeps reports stable during an Uzum outage while the UI marks cached data.
+    preserves the last confirmed snapshot for the explicitly labelled status
+    screen. Financial report callers must inspect ``stale`` and exclude that
+    cache from live calculations.
     """
     key = (int(telegram_id), int(shop_id))
     cached_rows = list_uzum_sku_financials(*key)
@@ -9977,7 +8862,6 @@ async def set_language_callback(callback: CallbackQuery) -> None:
     await callback.answer("OK")
     if callback.message:
         await answer_message(callback.message, tr(lang, "language_set"), reply_markup=main_menu_for_user(telegram_id))
-
 
 
 # ---------------------------------------------------------------------------
@@ -11272,8 +10156,6 @@ async def ping_uzum(message: Message) -> None:
         await send_api_error(message, e)
 
 
-
-
 def shop_selection_markup(
     shops_list: list[dict[str, Any]],
     current_shop_id: int | None,
@@ -11757,7 +10639,6 @@ async def orders(message: Message) -> None:
         await send_api_error(message, e)
 
 
-
 # --- Продажи / Финансы ---
 # Используем официальный Finance endpoint Uzum Seller OpenAPI:
 # GET /v1/finance/orders?shopIds=...&dateFrom=...&dateTo=...
@@ -12080,8 +10961,6 @@ async def _load_finance_orders(
     return _localized_finance_rows(rows, client), first_response
 
 
-
-
 def _short_period_title(days: int) -> str:
     if days == 1:
         return "сегодня"
@@ -12102,25 +10981,45 @@ async def _sales_period_stats(
 
 
 def _format_sales_summary_line(title: str, stats: dict[str, Any]) -> str:
+    revenue_text = (
+        _format_money(float(stats["revenue"]))
+        if stats.get("revenue_complete") and stats.get("revenue") is not None
+        else "временно недоступно"
+    )
+    average_text = (
+        _format_money(float(stats["avg"]))
+        if stats.get("revenue_complete") and stats.get("avg") is not None
+        else "временно недоступно"
+    )
     return (
         f"<b>{escape(title)}</b>\n"
-        f"• Выручка: <b>{_format_money(float(stats['revenue']))}</b>\n"
-        f"• Позиций/строк: <b>{stats['active_rows']}</b>\n"
-        f"• Штук: <b>{float(stats['units']):.0f}</b>\n"
-        f"• Средняя строка: <b>{_format_money(float(stats['avg']))}</b>"
+        f"• Выручка: <b>{revenue_text}</b>\n"
+        f"• Позиций/строк: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang='ru')}</b>\n"
+        f"• Штук: <b>{_finance_quantity_text(stats, lang='ru')}</b>\n"
+        f"• Средняя строка: <b>{average_text}</b>"
     )
 
 
 def _format_sales_details(days: int, shop_id: int, stats: dict[str, Any], first_response: Any | None) -> str:
     title = _short_period_title(days)
+    revenue_text = (
+        _format_money(float(stats["revenue"]))
+        if stats.get("revenue_complete") and stats.get("revenue") is not None
+        else "временно недоступно"
+    )
+    average_text = (
+        _format_money(float(stats["avg"]))
+        if stats.get("revenue_complete") and stats.get("avg") is not None
+        else "временно недоступно"
+    )
     lines = [
         f"💰 <b>Продажи {title}</b>",
         f"Магазин: <code>{shop_id}</code>",
         "",
-        f"Выручка: <b>{_format_money(float(stats['revenue']))}</b>",
-        f"Проданных строк/позиций: <b>{stats['active_rows']}</b>",
-        f"Штук: <b>{float(stats['units']):.0f}</b>",
-        f"Средняя строка: <b>{_format_money(float(stats['avg']))}</b>",
+        f"Выручка: <b>{revenue_text}</b>",
+        f"Проданных строк/позиций: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang='ru')}</b>",
+        f"Штук: <b>{_finance_quantity_text(stats, lang='ru')}</b>",
+        f"Средняя строка: <b>{average_text}</b>",
         f"Отменённых строк: <b>{stats['cancelled']}</b>",
     ]
 
@@ -12137,6 +11036,14 @@ def _format_sales_details(days: int, shop_id: int, stats: dict[str, Any], first_
                 f"{float(item.get('qty') or 0):.0f} шт, "
                 f"{_format_money(float(item.get('revenue') or 0))}"
             )
+
+    if not stats.get("revenue_complete") or not stats.get("units_complete"):
+        lines.extend(
+            [
+                "",
+                "⚠️ Uzum передал неполные суммы или количества; денежные итоги скрыты.",
+            ]
+        )
 
     if stats.get("rows") == 0 and first_response is not None:
         lines.append("")
@@ -12171,9 +11078,7 @@ def _deep_pick_number(obj: Any, names: tuple[str, ...]) -> float | None:
     return None
 
 
-
-
-def _finance_commission(item: dict[str, Any]) -> float:
+def _finance_commission_value(item: dict[str, Any]) -> float | None:
     value = _deep_pick_number(
         item,
         (
@@ -12181,10 +11086,16 @@ def _finance_commission(item: dict[str, Any]) -> float:
             "marketplaceCommission", "sellerCommission", "fee", "feeAmount",
         ),
     )
-    return abs(value or 0.0)
+    return abs(float(value)) if value is not None else None
 
 
-def _finance_logistics(item: dict[str, Any]) -> float:
+def _finance_commission(item: dict[str, Any]) -> float:
+    """Known commission subtotal; use the completeness flag before display."""
+
+    return float(_finance_commission_value(item) or 0.0)
+
+
+def _finance_logistics_value(item: dict[str, Any]) -> float | None:
     value = _deep_pick_number(
         item,
         (
@@ -12193,7 +11104,13 @@ def _finance_logistics(item: dict[str, Any]) -> float:
             "deliveryCost", "shipping", "shippingAmount",
         ),
     )
-    return abs(value or 0.0)
+    return abs(float(value)) if value is not None else None
+
+
+def _finance_logistics(item: dict[str, Any]) -> float:
+    """Known logistics subtotal; use the completeness flag before display."""
+
+    return float(_finance_logistics_value(item) or 0.0)
 
 
 def _finance_payout_direct(item: dict[str, Any]) -> float | None:
@@ -12206,7 +11123,7 @@ def _finance_payout_direct(item: dict[str, Any]) -> float | None:
     )
 
 
-def _finance_withdrawn(item: dict[str, Any]) -> float:
+def _finance_withdrawn_value(item: dict[str, Any]) -> float | None:
     value = _deep_pick_number(
         item,
         (
@@ -12214,7 +11131,13 @@ def _finance_withdrawn(item: dict[str, Any]) -> float:
             "transferredAmount", "alreadyWithdrawn",
         ),
     )
-    return max(0.0, value or 0.0)
+    return max(0.0, float(value)) if value is not None else None
+
+
+def _finance_withdrawn(item: dict[str, Any]) -> float:
+    """Known withdrawn subtotal; use the completeness flag before display."""
+
+    return float(_finance_withdrawn_value(item) or 0.0)
 
 
 async def _finance_orders_request_extra(
@@ -12282,6 +11205,157 @@ def _finance_rows_outside_requested_window(
     return False
 
 
+def _finance_row_revision_datetime(item: dict[str, Any]) -> datetime | None:
+    value = _deep_pick_value(
+        item,
+        (
+            "updatedAt",
+            "modifiedAt",
+            "statusUpdatedAt",
+            "lastModifiedAt",
+            "dateUpdated",
+        ),
+    )
+    return _datetime_for_report(value)
+
+
+def _validate_finance_row_contract(
+    item: dict[str, Any],
+    *,
+    shop_id: int,
+    date_from_ms: int,
+    date_to_ms: int,
+) -> None:
+    for field in ("shopId", "shop_id", "sellerId", "seller_id"):
+        if field not in item or item.get(field) in (None, ""):
+            continue
+        try:
+            returned_shop = int(item[field])
+        except (TypeError, ValueError) as error:
+            raise DataValidationError(
+                "Finance row contains an invalid shop identifier",
+                endpoint="/v1/finance/orders",
+                shop_id=shop_id,
+                details={"field": field},
+            ) from error
+        if returned_shop != int(shop_id):
+            raise DataValidationError(
+                "Finance response contains a row from another shop",
+                endpoint="/v1/finance/orders",
+                shop_id=shop_id,
+                details={"field": field, "returned_shop_id": returned_shop},
+            )
+
+    quantity = _deep_pick_number(
+        item,
+        (
+            "amount",
+            "quantity",
+            "count",
+            "qty",
+            "skuAmount",
+            "productAmount",
+            "quantityPurchased",
+            "orderedQuantity",
+            "orderAmount",
+        ),
+    )
+    if quantity is None:
+        raise DataValidationError(
+            "Finance row has no authoritative quantity",
+            endpoint="/v1/finance/orders",
+            shop_id=shop_id,
+            details={"identity": finance_identity_key(item)},
+        )
+    if quantity < 0:
+        raise DataValidationError(
+            "Finance row quantity is negative",
+            endpoint="/v1/finance/orders",
+            shop_id=shop_id,
+            details={"identity": finance_identity_key(item)},
+        )
+    priced_quantity = max(
+        float(quantity),
+        float(_finance_cancelled_qty(item)),
+        float(_finance_return_qty(item)),
+    )
+    if priced_quantity > 0 and _finance_unit_price(item) is None and _finance_explicit_total(item) is None:
+        raise DataValidationError(
+            "Finance row has quantity but no authoritative price/total",
+            endpoint="/v1/finance/orders",
+            shop_id=shop_id,
+            details={"identity": finance_identity_key(item)},
+        )
+
+    row_date = _finance_order_datetime(item)
+    if row_date is None:
+        raise DataValidationError(
+            "Finance row has no parseable period timestamp",
+            endpoint="/v1/finance/orders",
+            shop_id=shop_id,
+            details={"identity": finance_identity_key(item)},
+        )
+    start = datetime.fromtimestamp(float(date_from_ms) / 1000.0, UZT).replace(tzinfo=None)
+    end = datetime.fromtimestamp(float(date_to_ms) / 1000.0, UZT).replace(tzinfo=None)
+    if not (start - timedelta(days=1) <= row_date <= end + timedelta(days=1)):
+        raise DataValidationError(
+            "Finance row is outside the requested period",
+            endpoint="/v1/finance/orders",
+            shop_id=shop_id,
+            details={"identity": finance_identity_key(item)},
+        )
+
+
+def _deduplicate_finance_rows(
+    rows: list[dict[str, Any]],
+    *,
+    shop_id: int,
+) -> list[dict[str, Any]]:
+    """Deduplicate by immutable order-line identity, never by mutable JSON."""
+
+    selected: dict[str, dict[str, Any]] = {}
+    signatures: dict[str, str] = {}
+    order: list[str] = []
+    for item in rows:
+        identity = finance_identity_key(item)
+        signature = hashlib.sha256(
+            json.dumps(
+                item,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        current = selected.get(identity)
+        if current is None:
+            selected[identity] = item
+            signatures[identity] = signature
+            order.append(identity)
+            continue
+        if signatures[identity] == signature:
+            continue
+
+        current_revision = _finance_row_revision_datetime(current)
+        item_revision = _finance_row_revision_datetime(item)
+        if (
+            current_revision is None
+            or item_revision is None
+            or current_revision == item_revision
+        ):
+            raise DataValidationError(
+                "Conflicting duplicate Finance rows have no decisive revision",
+                endpoint="/v1/finance/orders",
+                shop_id=shop_id,
+                details={"identity": identity},
+            )
+        if item_revision > current_revision:
+            selected[identity] = item
+            signatures[identity] = signature
+
+    return [selected[identity] for identity in order]
+
+
 async def _load_finance_range_flexible(
     client: UzumClient,
     shop_id: int,
@@ -12301,8 +11375,8 @@ async def _load_finance_range_flexible(
     max_pages = max(1, int(max_pages or FINANCE_REPORT_MAX_PAGES))
     page_size = max(1, min(100, int(page_size or 100)))
     attempts: list[tuple[str, str, list[tuple[str, Any]]]] = [
-        ("совместимый диапазон", "compatibility", []),
         ("официальный диапазон ms", "milliseconds", []),
+        ("совместимый диапазон", "compatibility", []),
     ]
     all_rows: list[dict[str, Any]] = []
     first_response: Any | None = None
@@ -12310,13 +11384,16 @@ async def _load_finance_range_flexible(
     first_error: Exception | None = None
     range_mismatch_error: Exception | None = None
     successful_attempts = 0
-    truncated = False
     for label, date_mode, extra in attempts:
         attempt_rows_list: list[dict[str, Any]] = []
-        attempt_seen: set[str] = set()
         attempt_first_response: Any | None = None
-        attempt_truncated = False
         attempt_range_mismatch = False
+        evidence = PaginationEvidence(
+            endpoint="/v1/finance/orders",
+            shop_id=int(shop_id),
+            page_size=page_size,
+            max_pages=max_pages,
+        )
         try:
             attempt_rows = 0
             attempt_pages = 0
@@ -12335,6 +11412,7 @@ async def _load_finance_range_flexible(
                 if attempt_first_response is None:
                     attempt_first_response = data
                 rows = _deep_items(data)
+                evidence.observe(data, page=page, records=len(rows))
                 if not rows:
                     break
                 if _finance_rows_outside_requested_window(
@@ -12354,21 +11432,28 @@ async def _load_finance_range_flexible(
                     )
                     break
                 attempt_rows += len(rows)
-                for row in rows:
-                    raw = json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
-                    sig = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                    if sig not in attempt_seen:
-                        attempt_seen.add(sig)
-                        attempt_rows_list.append(row)
+                attempt_rows_list.extend(rows)
                 if len(rows) < page_size:
                     break
                 if page + 1 >= max_pages:
-                    attempt_truncated = True
+                    evidence.mark_limit()
                 await asyncio.sleep(0.04)
             if attempt_range_mismatch:
                 used_attempts.append(f"{label}: отклонён по датам строк")
                 await asyncio.sleep(0.05)
                 continue
+            evidence.require_complete()
+            for row in attempt_rows_list:
+                _validate_finance_row_contract(
+                    row,
+                    shop_id=shop_id,
+                    date_from_ms=date_from_ms,
+                    date_to_ms=date_to_ms,
+                )
+            attempt_rows_list = _deduplicate_finance_rows(
+                attempt_rows_list,
+                shop_id=shop_id,
+            )
             successful_attempts += 1
             if first_response is None:
                 first_response = attempt_first_response
@@ -12376,7 +11461,6 @@ async def _load_finance_range_flexible(
             if attempt_rows_list:
                 all_rows = attempt_rows_list
                 first_response = attempt_first_response
-                truncated = attempt_truncated
                 break
             await asyncio.sleep(0.15)
         except Exception as e:
@@ -12400,16 +11484,22 @@ async def _load_finance_range_flexible(
         # One timestamp mode returned an empty page, while the other failed for
         # a reason unrelated to the request shape. The true result is unknown.
         raise first_error
-    if truncated:
-        warning = f"Достигнут защитный лимит {max_pages * page_size} строк"
-        used_attempts.append(warning)
-        logging.warning(
-            "Finance report reached row limit shop=%s from=%s to=%s limit=%s",
-            shop_id,
-            date_from_ms,
-            date_to_ms,
-            max_pages * page_size,
+    logging.info(
+        structured_event(
+            "DATA_FETCH_SUCCESS",
+            function="_load_finance_range_flexible",
+            shop_id=int(shop_id),
+            endpoint="/v1/finance/orders",
+            normalized_records=len(all_rows),
+            date_from_ms=int(date_from_ms),
+            date_to_ms=int(date_to_ms),
+            data_status=(
+                DataStatus.SUCCESS_WITH_DATA.value
+                if all_rows
+                else DataStatus.SUCCESS_EMPTY.value
+            ),
         )
+    )
     return (
         _localized_finance_rows(all_rows, client),
         first_response,
@@ -12458,7 +11548,13 @@ async def _load_uzum_expense_rows_attempt(
     date_to: int,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
+    evidence = PaginationEvidence(
+        endpoint="/v1/finance/expenses",
+        shop_id=int(shop_id),
+        page_size=100,
+        max_pages=UZUM_EXPENSE_MAX_PAGES,
+    )
     for page in range(UZUM_EXPENSE_MAX_PAGES):
         data = await client.get_expenses(
             shop_id=int(shop_id),
@@ -12468,23 +11564,50 @@ async def _load_uzum_expense_rows_attempt(
             size=100,
         )
         rows = expense_items(data)
+        evidence.observe(data, page=page, records=len(rows))
         if not rows:
             break
         for row in rows:
-            raw = json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
-            signature = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            if signature not in seen:
-                seen.add(signature)
+            identity_value = _deep_pick_value(
+                row,
+                (
+                    "expenseId",
+                    "operationId",
+                    "transactionId",
+                    "documentId",
+                    "id",
+                ),
+            )
+            canonical = json.dumps(
+                row,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            identity = (
+                f"id:{identity_value}"
+                if identity_value not in (None, "", "-", "—")
+                else f"hash:{signature}"
+            )
+            previous_signature = seen.get(identity)
+            if previous_signature is None:
+                seen[identity] = signature
                 result.append(row)
+            elif previous_signature != signature:
+                raise DataValidationError(
+                    "Conflicting duplicate expense rows",
+                    endpoint="/v1/finance/expenses",
+                    shop_id=shop_id,
+                    details={"identity": identity},
+                )
         if len(rows) < 100:
             break
+        if page + 1 >= UZUM_EXPENSE_MAX_PAGES:
+            evidence.mark_limit()
         await asyncio.sleep(0.04)
-    if len(result) >= UZUM_EXPENSE_MAX_PAGES * 100:
-        logging.warning(
-            "Uzum expenses reached safety limit shop=%s rows=%s",
-            shop_id,
-            len(result),
-        )
+    evidence.require_complete()
     return result
 
 
@@ -12617,20 +11740,20 @@ def _format_noorza_today(shop_id: int, stats: dict[str, Any], rows: list[dict[st
     return (
         "💰 <b>Продажи за сегодня</b>\n"
         f"🏪 Магазин: <code>{shop_id}</code>\n\n"
-        f"🛒 Заказов: <b>{int(stats.get('orders') or 0)}</b>\n"
-        f"🧾 Позиций: <b>{int(stats['rows'])}</b>\n"
-        f"📦 Товаров продано: <b>{float(stats['units']):.0f} шт.</b>\n"
+        f"🛒 Заказов: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='ru')}</b>\n"
+        f"🧾 Позиций: <b>{_finance_count_text(stats, 'rows', 'rows_complete', lang='ru')}</b>\n"
+        f"📦 Товаров продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b>\n"
         f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b>\n"
-        f"↩️ Возвратов: <b>{float(stats['returns']):.0f} шт.</b>\n\n"
-        f"💵 Выручка: <b>{_format_money(float(stats['revenue']))}</b>\n"
-        f"🏷 Комиссия Uzum: <b>{_format_money(float(stats['commission']))}</b> "
-        f"({float(stats.get('commission_rate') or 0) * 100:.1f}%)\n"
-        f"🚚 Логистика: <b>{_format_money(float(stats['logistics']))}</b> "
-        f"({float(stats.get('logistics_rate') or 0) * 100:.1f}%)\n\n"
-        f"✅ К выплате: <b>{_format_money(float(stats['payout_total']))}</b>\n"
-        f"💳 Уже выведено: <b>{_format_money(float(stats['withdrawn']))}</b>\n"
-        f"🧾 Остаток к выплате: <b>{_format_money(float(stats['left_to_withdraw']))}</b>\n"
-        f"🛍 Средний чек: <b>{_format_money(float(stats.get('average_order') or 0))}</b>" + extra
+        f"↩️ Возвратов: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='ru')} шт.</b>\n\n"
+        f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>\n"
+        f"🏷 Комиссия Uzum: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang='ru')}</b> "
+        f"({_finance_rate_text(stats, 'commission_rate', 'commission_complete', lang='ru')})\n"
+        f"🚚 Логистика: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang='ru')}</b> "
+        f"({_finance_rate_text(stats, 'logistics_rate', 'logistics_complete', lang='ru')})\n\n"
+        f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}</b>\n"
+        f"💳 Уже выведено: <b>{_finance_metric_text(stats, 'withdrawn', 'withdrawn_complete', lang='ru')}</b>\n"
+        f"🧾 Остаток к выплате: <b>{_finance_metric_text(stats, 'left_to_withdraw', 'left_to_withdraw_complete', lang='ru')}</b>\n"
+        f"🛍 Средний чек: <b>{_optional_money_text(stats.get('average_order'), lang='ru')}</b>" + extra
     )
 
 
@@ -12650,6 +11773,102 @@ def _format_change(value: float | None, *, lang: str = "ru") -> str:
     return f"📉 {value * 100:.1f}%"
 
 
+def _finance_metric_text(
+    stats: dict[str, Any],
+    key: str,
+    complete_key: str,
+    *,
+    lang: str,
+) -> str:
+    if not bool(stats.get(complete_key, stats.get(key) is not None)):
+        return "vaqtincha mavjud emas" if normalize_lang(lang) == "uz" else "временно недоступно"
+    return _format_money(float(stats.get(key) or 0.0))
+
+
+def _finance_count_text(
+    stats: dict[str, Any],
+    key: str,
+    complete_key: str,
+    *,
+    lang: str,
+) -> str:
+    if not bool(stats.get(complete_key, stats.get(key) is not None)):
+        return (
+            "vaqtincha mavjud emas"
+            if normalize_lang(lang) == "uz"
+            else "временно недоступно"
+        )
+    return str(int(stats.get(key) or 0))
+
+
+def _finance_quantity_text(
+    stats: dict[str, Any],
+    key: str = "units",
+    complete_key: str = "units_complete",
+    *,
+    lang: str,
+) -> str:
+    if not bool(stats.get(complete_key, stats.get(key) is not None)):
+        return (
+            "vaqtincha mavjud emas"
+            if normalize_lang(lang) == "uz"
+            else "временно недоступно"
+        )
+    value = float(stats.get(key) or 0)
+    return f"{value:.0f}" if value.is_integer() else f"{value:g}"
+
+
+def _optional_money_text(value: Any, *, lang: str = "ru") -> str:
+    if value is None:
+        return (
+            "vaqtincha mavjud emas"
+            if normalize_lang(lang) == "uz"
+            else "временно недоступно"
+        )
+    return _format_money(float(value))
+
+
+def _optional_percent_text(value: Any, *, lang: str = "ru") -> str:
+    if value is None:
+        return (
+            "vaqtincha mavjud emas"
+            if normalize_lang(lang) == "uz"
+            else "временно недоступно"
+        )
+    return f"{float(value):.1f}%"
+
+
+def _cost_coverage_text(
+    summary: dict[str, Any],
+    *,
+    lang: str = "ru",
+) -> str:
+    if not bool(
+        summary.get(
+            "coverage_complete",
+            summary.get("revenue_complete", summary.get("coverage") is not None),
+        )
+    ) or summary.get("coverage") is None:
+        return (
+            "vaqtincha mavjud emas"
+            if normalize_lang(lang) == "uz"
+            else "временно недоступно"
+        )
+    return f"{float(summary['coverage']) * 100:.1f}%"
+
+
+def _finance_rate_text(
+    stats: dict[str, Any],
+    key: str,
+    complete_key: str,
+    *,
+    lang: str,
+) -> str:
+    if not bool(stats.get(complete_key)) or stats.get(key) is None:
+        return "mavjud emas" if normalize_lang(lang) == "uz" else "недоступно"
+    return f"{float(stats[key]) * 100:.1f}%"
+
+
 def _format_premium_period_report(
     title_ru: str,
     title_uz: str,
@@ -12661,13 +11880,31 @@ def _format_premium_period_report(
     lang: str = "ru",
 ) -> str:
     lang = normalize_lang(lang)
-    revenue_change = _format_change(
-        _percent_change(float(stats.get("revenue") or 0), float(previous_stats.get("revenue") or 0)),
-        lang=lang,
+    revenue_change = (
+        _format_change(
+            _percent_change(
+                float(stats.get("revenue") or 0),
+                float(previous_stats.get("revenue") or 0),
+            ),
+            lang=lang,
+        )
+        if stats.get("revenue_complete", stats.get("revenue") is not None)
+        and previous_stats.get(
+            "revenue_complete",
+            previous_stats.get("revenue") is not None,
+        )
+        else ("mavjud emas" if lang == "uz" else "недоступно")
     )
-    payout_change = _format_change(
-        _percent_change(float(stats.get("payout_total") or 0), float(previous_stats.get("payout_total") or 0)),
-        lang=lang,
+    payout_change = (
+        _format_change(
+            _percent_change(
+                float(stats.get("payout_total") or 0),
+                float(previous_stats.get("payout_total") or 0),
+            ),
+            lang=lang,
+        )
+        if stats.get("payout_complete") and previous_stats.get("payout_complete")
+        else ("mavjud emas" if lang == "uz" else "недоступно")
     )
     top_products = list(stats.get("top_products") or [])[:3]
 
@@ -12676,15 +11913,15 @@ def _format_premium_period_report(
             f"📊 <b>{escape(title_uz)}</b>",
             f"🏪 Do‘kon: <code>{shop_id}</code>",
             "",
-            f"🛒 Buyurtmalar: <b>{int(stats.get('orders') or 0)}</b> | 🧾 Pozitsiyalar: <b>{int(stats.get('rows') or 0)}</b>",
-            f"📦 Sotildi: <b>{float(stats.get('units') or 0):.0f} dona</b>",
-            f"❌ Bekor qilish: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Qaytarish: <b>{float(stats.get('returns') or 0):.0f} dona</b>",
+            f"🛒 Buyurtmalar: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='uz')}</b> | 🧾 Pozitsiyalar: <b>{_finance_count_text(stats, 'rows', 'rows_complete', lang='uz')}</b>",
+            f"📦 Sotildi: <b>{_finance_quantity_text(stats, lang='uz')} dona</b>",
+            f"❌ Bekor qilish: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Qaytarish: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='uz')} dona</b>",
             "",
-            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-            f"🏷 Uzum komissiyasi: <b>{_format_money(float(stats.get('commission') or 0))}</b> ({float(stats.get('commission_rate') or 0) * 100:.1f}%)",
-            f"🚚 Logistika: <b>{_format_money(float(stats.get('logistics') or 0))}</b> ({float(stats.get('logistics_rate') or 0) * 100:.1f}%)",
-            f"✅ To‘lovga: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
-            f"🛍 O‘rtacha chek: <b>{_format_money(float(stats.get('average_order') or 0))}</b>",
+            f"💵 Tushum: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='uz')}</b>",
+            f"🏷 Uzum komissiyasi: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang=lang)}</b> ({_finance_rate_text(stats, 'commission_rate', 'commission_complete', lang=lang)})",
+            f"🚚 Logistika: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang=lang)}</b> ({_finance_rate_text(stats, 'logistics_rate', 'logistics_complete', lang=lang)})",
+            f"✅ To‘lovga: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang=lang)}</b>",
+            f"🛍 O‘rtacha chek: <b>{_optional_money_text(stats.get('average_order'), lang='uz')}</b>",
             "",
             f"🔄 Oldingi shu davrga nisbatan: tushum {revenue_change}, to‘lov {payout_change}",
             "",
@@ -12703,15 +11940,15 @@ def _format_premium_period_report(
             f"📊 <b>{escape(title_ru)}</b>",
             f"🏪 Магазин: <code>{shop_id}</code>",
             "",
-            f"🛒 Заказов: <b>{int(stats.get('orders') or 0)}</b> | 🧾 Позиций: <b>{int(stats.get('rows') or 0)}</b>",
-            f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b>",
-            f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Возвратов: <b>{float(stats.get('returns') or 0):.0f} шт.</b>",
+            f"🛒 Заказов: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='ru')}</b> | 🧾 Позиций: <b>{_finance_count_text(stats, 'rows', 'rows_complete', lang='ru')}</b>",
+            f"📦 Продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b>",
+            f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Возвратов: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='ru')} шт.</b>",
             "",
-            f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-            f"🏷 Комиссия Uzum: <b>{_format_money(float(stats.get('commission') or 0))}</b> ({float(stats.get('commission_rate') or 0) * 100:.1f}%)",
-            f"🚚 Логистика: <b>{_format_money(float(stats.get('logistics') or 0))}</b> ({float(stats.get('logistics_rate') or 0) * 100:.1f}%)",
-            f"✅ К выплате: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
-            f"🛍 Средний чек: <b>{_format_money(float(stats.get('average_order') or 0))}</b>",
+            f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>",
+            f"🏷 Комиссия Uzum: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang=lang)}</b> ({_finance_rate_text(stats, 'commission_rate', 'commission_complete', lang=lang)})",
+            f"🚚 Логистика: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang=lang)}</b> ({_finance_rate_text(stats, 'logistics_rate', 'logistics_complete', lang=lang)})",
+            f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang=lang)}</b>",
+            f"🛍 Средний чек: <b>{_optional_money_text(stats.get('average_order'), lang='ru')}</b>",
             "",
             f"🔄 К предыдущему такому же периоду: выручка {revenue_change}, выплата {payout_change}",
             "",
@@ -12984,31 +12221,69 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
             shop_id,
             telegram_id=telegram_id,
         )
-        if (
-            kind == "loss"
-            and not scan_status.get("missing_data_available")
-        ):
-            snapshot_rows = _loss_rows_from_snapshot(
-                load_product_loss_snapshot(telegram_id, shop_id)
+        truth_key = "loss_truth_snapshot" if kind == "loss" else "damage_truth_snapshot"
+        truth = scan_status.get(truth_key)
+        if not isinstance(truth, TruthSnapshot) or truth.status not in CONFIRMED_STATUSES:
+            reasons = list(getattr(truth, "notes", ()) or ())
+            logging.error(
+                structured_event(
+                    "DATA_VALIDATION_FAILED",
+                    function="_send_compensation_register",
+                    kind=kind,
+                    shop_id=int(shop_id),
+                    data_status=(
+                        truth.status.value
+                        if isinstance(truth, TruthSnapshot)
+                        else DataStatus.UNAVAILABLE.value
+                    ),
+                    reasons=reasons,
+                )
             )
-            if snapshot_rows:
-                stock_rows = snapshot_rows
-                scan_status["missing_data_available"] = True
-                scan_status["missing_source"] = "last_known_snapshot"
-                scan_status["missing_data_stale"] = True
-        candidate_sources: list[dict[str, Any]] = []
-        if kind == "loss" and not scan_status.get("history_authoritative"):
-            confirmed_keys = {
-                _loss_row_key(row)
-                for row in stock_rows
-                if _loss_qty(row, "missing") > 0
-            }
-            candidate_sources = [
-                row
-                for row in stock_balance_candidate_rows(scan_status)
-                if str(row.get("sku_key") or "") not in confirmed_keys
-            ]
+            unavailable_text = (
+                "⚠️ <b>Ma’lumotlar vaqtincha mavjud emas</b>\n\n"
+                "Uzum hozir to‘liq va tekshirilgan javob bermadi. Bot taxminiy "
+                "son yoki eski qiymatni ko‘rsatmaydi. Keyinroq qayta urinib ko‘ring."
+                if uz
+                else "⚠️ <b>Данные временно недоступны</b>\n\n"
+                "Uzum сейчас не подтвердил полный результат. Бот не показывает "
+                "частичное, расчётное или старое значение как факт. Повторите позже."
+            )
+            await answer_message(
+                message,
+                unavailable_text,
+                reply_markup=stock_menu_for_message(message),
+            )
+            return
         rows, summary = prepare_compensation_rows(stock_rows, kind=kind)
+        expected_quantity = int(round(truth.total("quantity")))
+        actual_quantity = int(summary.get("quantity") or 0)
+        if actual_quantity != expected_quantity:
+            logging.error(
+                structured_event(
+                    "DATA_RECONCILIATION_FAILED",
+                    shop_id=int(shop_id),
+                    kind=kind,
+                    snapshot_id=truth.snapshot_id,
+                    source_total=expected_quantity,
+                    report_total=actual_quantity,
+                )
+            )
+            raise DataValidationError(
+                "Loss report projection does not match its source snapshot",
+                endpoint=truth.source_endpoint,
+                shop_id=shop_id,
+                details={"snapshot_id": truth.snapshot_id},
+            )
+        logging.info(
+            structured_event(
+                "DATA_RECONCILIATION_OK",
+                shop_id=int(shop_id),
+                kind=kind,
+                snapshot_id=truth.snapshot_id,
+                source_total=expected_quantity,
+                report_total=actual_quantity,
+            )
+        )
         logging.info(
             "Compensation report prepared shop=%s kind=%s rows=%s units=%s "
             "known_total=%s missing_values=%s source=%s",
@@ -13021,16 +12296,6 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
             str(scan_status.get("missing_source") or "unavailable"),
         )
         if not rows:
-            if kind == "loss" and await _send_loss_candidate_register(
-                message,
-                telegram_id=telegram_id,
-                shop_id=shop_id,
-                lang=lang,
-                source_rows=candidate_sources,
-                unavailable_filters=unavailable_filters,
-                truncated=bool(scan_status.get("truncated_filters")),
-            ):
-                return
             text = _empty_loss_report_text(
                 kind=kind,
                 shop_id=shop_id,
@@ -13088,6 +12353,10 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                     scan_status.get("missing_source"),
                     stale=bool(scan_status.get("missing_data_stale")),
                 )
+            caption += (
+                f"\n🔎 Snapshot: <code>{truth.snapshot_id[:16]}</code> · "
+                f"{escape(truth.fetched_at)}"
+            )
             if unavailable_filters:
                 caption += (
                     "\n⚠️ Ayrim Uzum filtrlari vaqtincha ishlamadi; hisobot to‘liq bo‘lmasligi mumkin."
@@ -13112,16 +12381,16 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 caption=caption,
                 reply_markup=stock_menu_for_message(message),
             )
-        if kind == "loss":
-            await _send_loss_candidate_register(
-                message,
-                telegram_id=telegram_id,
-                shop_id=shop_id,
-                lang=lang,
-                source_rows=candidate_sources,
-                unavailable_filters=unavailable_filters,
-                truncated=bool(scan_status.get("truncated_filters")),
+        logging.info(
+            structured_event(
+                "REPORT_GENERATED",
+                surface="excel",
+                kind=kind,
+                shop_id=int(shop_id),
+                snapshot_id=truth.snapshot_id,
+                displayed_quantity=actual_quantity,
             )
+        )
     except Exception as error:
         await send_api_error(message, error)
 
@@ -13192,6 +12461,8 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             shop_id,
             telegram_id=telegram_id,
         )
+        loss_truth = scan_status.get("loss_truth_snapshot")
+        damage_truth = scan_status.get("damage_truth_snapshot")
         if unavailable_filters or scan_status.get("truncated_filters"):
             await answer_message(message, 
                 (
@@ -13204,13 +12475,46 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 reply_markup=stock_menu_for_message(message),
             )
             return
-        loss_rows, loss_summary = prepare_compensation_rows(stock_rows, kind="loss")
-        damage_rows, damage_summary = prepare_compensation_rows(stock_rows, kind="damage")
-        candidate_rows, candidate_summary = prepare_loss_candidate_rows(
-            []
-            if scan_status.get("history_authoritative")
-            else stock_balance_candidate_rows(scan_status)
+        loss_rows, loss_summary = (
+            prepare_compensation_rows(stock_rows, kind="loss")
+            if isinstance(loss_truth, TruthSnapshot)
+            and loss_truth.status in CONFIRMED_STATUSES
+            else ([], {"rows": 0, "quantity": 0, "missing_compensation": 0})
         )
+        damage_rows, damage_summary = (
+            prepare_compensation_rows(stock_rows, kind="damage")
+            if isinstance(damage_truth, TruthSnapshot)
+            and damage_truth.status in CONFIRMED_STATUSES
+            else ([], {"rows": 0, "quantity": 0, "missing_compensation": 0})
+        )
+        candidate_rows: list[dict[str, Any]] = []
+        candidate_summary: dict[str, Any] = {"rows": 0, "quantity": 0}
+
+        for truth, summary, kind_name in (
+            (loss_truth, loss_summary, "loss"),
+            (damage_truth, damage_summary, "damage"),
+        ):
+            if not isinstance(truth, TruthSnapshot) or truth.status not in CONFIRMED_STATUSES:
+                continue
+            expected = int(round(truth.total("quantity")))
+            actual = int(summary.get("quantity") or 0)
+            if expected != actual:
+                logging.error(
+                    structured_event(
+                        "DATA_RECONCILIATION_FAILED",
+                        shop_id=int(shop_id),
+                        kind=kind_name,
+                        snapshot_id=truth.snapshot_id,
+                        source_total=expected,
+                        report_total=actual,
+                    )
+                )
+                raise DataValidationError(
+                    "Claim document projection does not match source snapshot",
+                    endpoint=truth.source_endpoint,
+                    shop_id=shop_id,
+                    details={"snapshot_id": truth.snapshot_id},
+                )
         if not loss_rows and not damage_rows:
             if candidate_rows:
                 await answer_message(
@@ -13309,6 +12613,14 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             if lang == "uz"
             else "📑 Документы готовы · " + ", ".join(summary_parts)
         )
+        snapshot_parts = [
+            truth.snapshot_id[:16]
+            for truth in (loss_truth, damage_truth)
+            if isinstance(truth, TruthSnapshot)
+            and truth.status in CONFIRMED_STATUSES
+        ]
+        if snapshot_parts:
+            caption += "\n🔎 Snapshot: <code>" + ", ".join(snapshot_parts) + "</code>"
         if loss_rows:
             caption += stock_balance_source_note(
                 lang, scan_status.get("missing_source")
@@ -13373,61 +12685,6 @@ def _extract_list_any(data: Any) -> list[Any]:
     return []
 
 
-def _value_by_path(item: Any, *paths: str) -> Any:
-    if not isinstance(item, dict):
-        return None
-    for path in paths:
-        cur: Any = item
-        ok = True
-        for part in path.split("."):
-            if isinstance(cur, dict) and part in cur:
-                cur = cur.get(part)
-            else:
-                ok = False
-                break
-        if ok and cur not in (None, ""):
-            return cur
-    return None
-
-
-def _status_text_any(value: Any) -> str:
-    if isinstance(value, dict):
-        return str(
-            value.get("text")
-            or value.get("title")
-            or value.get("name")
-            or value.get("value")
-            or value.get("code")
-            or value.get("status")
-            or "—"
-        )
-    if value in (None, ""):
-        return "—"
-    return str(value)
-
-
-def _date_text_any(value: Any) -> str:
-    if not value:
-        return "—"
-    text = str(value).strip()
-    parsed = _dt_from_db(text)
-    if parsed:
-        return _fmt_dt(parsed)
-    return text[:19].replace("T", " ")
-
-
-def _num_any(value: Any) -> float:
-    n = _num_from_value(value)
-    return float(n or 0)
-
-
-def _fmt_qty(value: Any) -> str:
-    n = _num_any(value)
-    if abs(n - int(n)) < 0.00001:
-        return str(int(n))
-    return str(round(n, 2)).rstrip("0").rstrip(".")
-
-
 async def _request_fbo_invoices(
     client: UzumClient,
     shop_id: int,
@@ -13448,17 +12705,56 @@ async def _load_fbo_invoices(
     page_size: int = 20,
 ) -> tuple[list[dict[str, Any]], Any | None]:
     rows: list[dict[str, Any]] = []
+    seen: dict[str, str] = {}
     first_response: Any | None = None
-    for page in range(max_pages):
+    bounded_pages = max(1, int(max_pages))
+    evidence = PaginationEvidence(
+        endpoint="/v1/shop/:shop_id/invoice",
+        shop_id=int(shop_id),
+        page_size=max(1, int(page_size)),
+        max_pages=bounded_pages,
+    )
+    for page in range(bounded_pages):
         data = await _request_fbo_invoices(client, shop_id, page=page, size=page_size)
         if first_response is None:
             first_response = data
         items = _extract_list_any(data)
+        evidence.observe(data, page=page, records=len(items))
         if not items:
             break
-        rows.extend([x for x in items if isinstance(x, dict)])
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            canonical = json.dumps(
+                item,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            raw_identity = _invoice_id(item)
+            identity = (
+                f"invoice:{raw_identity}"
+                if raw_identity not in (None, "", "-", "—")
+                else f"hash:{signature}"
+            )
+            previous = seen.get(identity)
+            if previous is None:
+                seen[identity] = signature
+                rows.append(item)
+            elif previous != signature:
+                raise DataValidationError(
+                    "Conflicting duplicate FBO invoices",
+                    endpoint=evidence.endpoint,
+                    shop_id=shop_id,
+                    details={"identity": identity},
+                )
         if len(items) < page_size:
             break
+        if page + 1 >= bounded_pages:
+            evidence.mark_limit()
+    evidence.require_complete()
     return rows, first_response
 
 
@@ -13470,24 +12766,6 @@ async def _request_fbo_invoice_products(
     params = [("invoiceId", int(invoice_id))]
     path = f"/v1/shop/{int(shop_id)}/invoice/products?" + urlencode(params)
     return await client._request("GET", path)
-
-
-def _invoice_id(item: dict[str, Any]) -> Any:
-    return _value_by_path(item, "id", "invoiceId", "invoice.id")
-
-
-def _invoice_number(item: dict[str, Any]) -> str:
-    return str(
-        _value_by_path(item, "invoiceNumber", "number", "invoice.number", "deliveryCertificate")
-        or _invoice_id(item)
-        or "—"
-    )
-
-
-def _invoice_status(item: dict[str, Any]) -> str:
-    return _status_text_any(
-        _value_by_path(item, "invoiceStatus", "status", "state", "invoiceStatus.value")
-    )
 
 
 def _fbo_cabinet_invoice_status(item: dict[str, Any]) -> str:
@@ -17079,8 +16357,6 @@ async def fbo_invoice_products_callback(callback: CallbackQuery) -> None:
     )
 
 
-
-
 @dp.message(Command("sales"))
 async def sales(message: Message) -> None:
     req = await require_connection(message)
@@ -17192,12 +16468,20 @@ async def cancellations_report(message: Message) -> None:
         problem_rows = _problem_finance_rows(rows)
         cancelled = sum(1 for item in problem_rows if item.get("kind") == "cancel")
         returned = sum(1 for item in problem_rows if item.get("kind") == "return")
-        amount = sum(float(item.get("revenue") or 0) for item in problem_rows)
+        amount_complete = all(
+            item.get("revenue") is not None for item in problem_rows
+        )
+        amount = (
+            sum(float(item["revenue"]) for item in problem_rows)
+            if amount_complete
+            else None
+        )
+        amount_text = _optional_money_text(amount, lang=lang)
         title = "🚫 <b>Bekor qilish va qaytarishlar — 30 kun</b>" if lang == "uz" else "🚫 <b>Отмены и возвраты — 30 дней</b>"
         summary = [
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             f"❌ Bekor qilish: <b>{cancelled}</b> | ↩️ Qaytarish: <b>{returned}</b>" if lang == "uz" else f"❌ Отмен: <b>{cancelled}</b> | ↩️ Возвратов: <b>{returned}</b>",
-            f"💵 Pozitsiyalar summasi: <b>{_format_money(amount)}</b>" if lang == "uz" else f"💵 Сумма проблемных позиций: <b>{_format_money(amount)}</b>",
+            f"💵 Pozitsiyalar summasi: <b>{amount_text}</b>" if lang == "uz" else f"💵 Сумма проблемных позиций: <b>{amount_text}</b>",
         ]
         if not problem_rows:
             empty_text = (
@@ -17215,13 +16499,13 @@ async def cancellations_report(message: Message) -> None:
             f"{title}\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
             f"❌ Bekor qilish: <b>{cancelled}</b> | ↩️ Qaytarish: <b>{returned}</b>\n"
-            f"💵 Pozitsiyalar summasi: <b>{_format_money(amount)}</b>\n"
+            f"💵 Pozitsiyalar summasi: <b>{amount_text}</b>\n"
             "📎 Batafsil ro‘yxat, status va sabablar PDF faylda."
             if lang == "uz"
             else f"{title}\n"
             f"🏪 Магазин: <code>{shop_id}</code>\n"
             f"❌ Отмен: <b>{cancelled}</b> | ↩️ Возвратов: <b>{returned}</b>\n"
-            f"💵 Сумма проблемных позиций: <b>{_format_money(amount)}</b>\n"
+            f"💵 Сумма проблемных позиций: <b>{amount_text}</b>\n"
             "📎 Подробный список, статусы и причины находятся в PDF."
         )
         sent = await _send_detail_pdf_document(
@@ -17237,6 +16521,7 @@ async def cancellations_report(message: Message) -> None:
                     "row_count": len(problem_rows),
                     "qty": qty,
                     "amount": amount,
+                    "amount_complete": amount_complete,
                 },
                 "rows": problem_rows,
             },
@@ -17274,7 +16559,7 @@ async def cancellations_report(message: Message) -> None:
                 f"{escape(_short_text(str(item.get('title') or 'Товар'), 70))}\n"
                 f"🔖 SKU: <code>{escape(_short_text(str(item.get('sku') or '-'), 55))}</code>\n"
                 f"🆔 <code>{escape(str(item.get('order_id') or '-'))}</code> | "
-                f"{_format_money(float(item.get('revenue') or 0))}\n"
+                f"{_optional_money_text(item.get('revenue'), lang=lang)}\n"
                 f"📌 {escape(status)}{reason_line}"
             )
         await send_paginated_list(
@@ -17288,7 +16573,6 @@ async def cancellations_report(message: Message) -> None:
         )
     except Exception as e:
         await send_api_error(message, e)
-
 
 
 # --- Общая сводка магазина / заказы по статусам ---
@@ -17327,41 +16611,43 @@ FBS_SUMMARY_STATUSES: tuple[str, ...] = (
 ORDER_SUMMARY_REQUEST_DELAY_SECONDS = float(os.getenv("ORDER_SUMMARY_REQUEST_DELAY_SECONDS", "0.45") or "0.45")
 
 
-def _extract_count(data: Any) -> int:
+def _extract_count(data: Any) -> int | None:
     if isinstance(data, bool):
-        return 0
+        return None
     if isinstance(data, (int, float)):
-        return int(data)
+        number = float(data)
+        return int(number) if number >= 0 and number.is_integer() else None
     if isinstance(data, str):
         try:
-            return int(float(data))
-        except Exception:
-            return 0
+            number = float(data.strip())
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return int(number) if number >= 0 and number.is_integer() else None
     if isinstance(data, dict):
-        for key in ("payload", "data", "result", "value", "count", "total", "totalElements", "totalAmount"):
+        for key in (
+            "payload",
+            "data",
+            "result",
+            "value",
+            "count",
+            "total",
+            "totalElements",
+            "totalAmount",
+        ):
             if key in data:
                 value = data.get(key)
                 if isinstance(value, dict):
                     nested = _extract_count(value)
-                    if nested:
+                    if nested is not None:
                         return nested
                 else:
                     number = _num_from_value(value)
-                    if number is not None:
+                    if number is not None and number >= 0 and float(number).is_integer():
                         return int(number)
-        # Последняя попытка — ищем первое числовое поле.
-        for value in data.values():
-            if isinstance(value, (dict, list)):
-                nested = _extract_count(value)
-                if nested:
-                    return nested
-            else:
-                number = _num_from_value(value)
-                if number is not None:
-                    return int(number)
+        return None
     if isinstance(data, list):
         return len(data)
-    return 0
+    return None
 
 
 async def _fbs_order_count(
@@ -17380,7 +16666,15 @@ async def _fbs_order_count(
     ]
     path = "/v2/fbs/orders/count?" + urlencode(params)
     data = await client._request("GET", path)
-    return _extract_count(data)
+    count = _extract_count(data)
+    if count is None:
+        raise DataValidationError(
+            "FBS order count response has no documented numeric total",
+            endpoint="/v2/fbs/orders/count",
+            shop_id=int(shop_id),
+            details={"status_filter": str(status)},
+        )
+    return count
 
 
 async def _orders_counts_for_days(
@@ -17485,6 +16779,7 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
     zero_count = 0
     with_stock_count = 0
     stock_value = 0.0
+    stock_value_complete = True
     active_count = 0
 
     for r in rows:
@@ -17494,7 +16789,7 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         total = stock_sellable_quantity(r)
         fbo = stock_sellable_quantity(r, "fbo")
         fbs = stock_sellable_quantity(r, "fbs")
-        price = _num_from_value(r.get("price")) or 0.0
+        price = _num_from_value(r.get("price"))
 
         total_units += total
         fbo_units += fbo
@@ -17503,7 +16798,11 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         physical_fbo_units += physical_fbo
         physical_fbs_units += physical_fbs
         unavailable_units += max(0.0, physical_total - total)
-        stock_value += max(0.0, total) * max(0.0, price)
+        if total > 0:
+            if price is None:
+                stock_value_complete = False
+            else:
+                stock_value += max(0.0, total) * max(0.0, float(price))
         if not stock_sale_eligible(r):
             if physical_total > 0:
                 unavailable_count += 1
@@ -17538,7 +16837,8 @@ def _build_stock_stats(rows: list[dict[str, Any]]) -> dict[str, float | int]:
         "with_stock_count": with_stock_count,
         "low_count": low_count,
         "zero_count": zero_count,
-        "stock_value": stock_value,
+        "stock_value": stock_value if stock_value_complete else None,
+        "stock_value_complete": stock_value_complete,
         "active_count": active_count,
     }
 
@@ -17616,13 +16916,28 @@ async def dashboard(message: Message) -> None:
         def display_count(value: int | None) -> str:
             return str(int(value)) if value is not None else "— (не удалось проверить)"
 
+        def display_sales_money(stats: dict[str, Any]) -> str:
+            return (
+                _format_money(float(stats["revenue"]))
+                if stats.get("revenue_complete")
+                and stats.get("revenue") is not None
+                else "временно недоступно"
+            )
+
+        stock_value_text = (
+            _format_money(float(st["stock_value"]))
+            if st.get("stock_value_complete")
+            and st.get("stock_value") is not None
+            else "временно недоступно"
+        )
+
         await answer_message(message, 
             f"📈 <b>Сводка магазина</b>\n"
             f"Магазин: <code>{shop_id}</code>\n\n"
             f"💰 <b>Продажи Finance API</b>\n"
-            f"• 7 дней: <b>{_format_money(float(sales_7['revenue']))}</b> / строк: <b>{sales_7['active_rows']}</b>\n"
+            f"• 7 дней: <b>{display_sales_money(sales_7)}</b> / строк: <b>{sales_7['active_rows']}</b>\n"
             f"• Возвращено за 7 дней: <b>{float(sales_7.get('returns') or 0):.0f} шт.</b>\n"
-            f"• 30 дней: <b>{_format_money(float(sales_30['revenue']))}</b> / строк: <b>{sales_30['active_rows']}</b>\n\n"
+            f"• 30 дней: <b>{display_sales_money(sales_30)}</b> / строк: <b>{sales_30['active_rows']}</b>\n\n"
             f"🛒 <b>Заказы FBS/DBS за 7 дней</b>\n"
             f"• Активные статусы: <b>{display_count(active_orders)}</b>\n"
             f"• Завершено: <b>{display_count(completed_7)}</b>\n"
@@ -17638,7 +16953,7 @@ async def dashboard(message: Message) -> None:
             f"• SKU с доступным остатком: <b>{int(st['with_stock_count'])}</b>\n"
             f"• Заканчиваются ≤ {LOW_STOCK_THRESHOLD}: <b>{int(st['low_count'])}</b>\n"
             f"• Нет в наличии: <b>{int(st['zero_count'])}</b>\n"
-            f"• Примерная стоимость доступного остатка: <b>{_format_money(float(st['stock_value']))}</b>\n\n"
+            f"• Текущая стоимость доступного остатка: <b>{stock_value_text}</b>\n\n"
             "ℹ️ <i>Заблокированные, архивные и находящиеся на модерации "
             "товары не входят в доступный остаток, но остаются в физическом.</i>\n\n"
             "Подробнее: <b>💰 Продажи</b>, <b>📦 Склад</b>, "
@@ -17647,7 +16962,6 @@ async def dashboard(message: Message) -> None:
         )
     except Exception as e:
         await send_api_error(message, e)
-
 
 
 # --- Отзывы покупателей ---
@@ -18341,24 +17655,26 @@ async def _send_cabinet_review_reply(
     return "failed", last_error or "review_reply_endpoint_not_found", last_path
 
 
-def _review_rating_value(review: dict[str, Any]) -> int:
+def _review_rating_value(review: dict[str, Any]) -> int | None:
     try:
-        return int(
-            float(
-                pick(
-                    review,
-                    "rating",
-                    "stars",
-                    "mark",
-                    "grade",
-                    "score",
-                    default=0,
-                )
-                or 0
-            )
+        raw = pick(
+            review,
+            "rating",
+            "stars",
+            "mark",
+            "grade",
+            "score",
+            default=None,
         )
-    except (TypeError, ValueError):
-        return 0
+        if raw is None or isinstance(raw, bool):
+            return None
+        number = float(raw)
+        if not number.is_integer():
+            return None
+        rating = int(number)
+        return rating if 1 <= rating <= 5 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _review_records_for_shop(
@@ -18431,7 +17747,11 @@ def _review_queue_records(
         return sorted([
             row
             for row in unanswered
-            if 0 < _review_rating_value(_cabinet_review_payload(row)) <= 3
+            if (
+                (rating := _review_rating_value(_cabinet_review_payload(row)))
+                is not None
+                and rating <= 3
+            )
         ], key=priority)
     if normalized == "answered":
         return [row for row in records if _review_record_is_answered(row)]
@@ -18774,7 +18094,11 @@ def _review_reply_suggestions(
     rating = _review_rating_value(review)
     topic = _review_reply_topic(review)
     uz = normalize_lang(lang) == "uz"
-    positive = rating >= 4 and not _review_has_negative_cue(review)
+    positive = (
+        rating is not None
+        and rating >= 4
+        and not _review_has_negative_cue(review)
+    )
     product = " ".join(
         str(localized_product_title(review, lang, default="") or "").split()
     )[:70].replace("<", "").replace(">", "")
@@ -23077,7 +22401,6 @@ async def admin_dead_letter_retry(callback: CallbackQuery) -> None:
     )
 
 
-
 @dp.message(F.text.in_({
     "🔌 Подключения Uzum",
     "🔌 Uzum ulanishlari",
@@ -23229,8 +22552,6 @@ async def admin_extend(message: Message) -> None:
         event_key=f"subscription:extended:{target}:{_fmt_dt(new_until)}",
         reply_markup=main_menu_for_user(target),
     )
-
-
 
 
 @dp.message(Command("paid"))
@@ -24481,8 +23802,6 @@ def _finance_datetime_for_report(item: dict[str, Any]) -> datetime | None:
     return _finance_order_datetime(item)
 
 
-
-
 def _daily_report_rows(
     rows: list[dict[str, Any]],
     date_from_ms: int,
@@ -24504,14 +23823,49 @@ def _daily_report_rows(
         stats = _build_noorza_today_stats(day_rows)
         result.append({
             "date": datetime(current.year, current.month, current.day),
-            "orders": int(stats.get("orders") or 0),
-            "units": float(stats.get("units") or 0),
+            "orders": (
+                int(stats.get("orders") or 0)
+                if stats.get("orders_complete")
+                else None
+            ),
+            "orders_complete": bool(stats.get("orders_complete")),
+            "units": (
+                float(stats.get("units") or 0)
+                if stats.get("units_complete")
+                else None
+            ),
+            "units_complete": bool(stats.get("units_complete")),
             "cancelled": int(stats.get("cancelled") or 0),
-            "returns": float(stats.get("returns") or 0),
-            "revenue": float(stats.get("revenue") or 0),
-            "commission": float(stats.get("commission") or 0),
-            "logistics": float(stats.get("logistics") or 0),
-            "payout": float(stats.get("payout_total") or 0),
+            "returns": (
+                float(stats.get("returns") or 0)
+                if stats.get("returns_complete")
+                else None
+            ),
+            "returns_complete": bool(stats.get("returns_complete")),
+            "revenue": (
+                float(stats.get("revenue") or 0)
+                if stats.get("revenue_complete")
+                else None
+            ),
+            "revenue_complete": bool(stats.get("revenue_complete")),
+            "commission": (
+                float(stats.get("commission") or 0)
+                if stats.get("commission_complete")
+                else None
+            ),
+            "logistics": (
+                float(stats.get("logistics") or 0)
+                if stats.get("logistics_complete")
+                else None
+            ),
+            "payout": (
+                float(stats.get("payout_total") or 0)
+                if stats.get("payout_complete")
+                else None
+            ),
+            "commission_complete": bool(stats.get("commission_complete")),
+            "logistics_complete": bool(stats.get("logistics_complete")),
+            "payout_complete": bool(stats.get("payout_complete")),
         })
         current += timedelta(days=1)
     return result
@@ -24525,11 +23879,18 @@ def _period_payload(
     stats = _build_noorza_today_stats(rows)
     unit_rows = _build_unit_rows_from_finance(rows, costs)
     profit = _profit_summary_from_unit_rows(unit_rows, stats)
+    profit_value = profit.get("profit")
     return {
         "key": key,
         **stats,
-        "profit": float(profit.get("profit") or 0) if float(profit.get("known_revenue") or 0) > 0 else None,
-        "cost_coverage": float(profit.get("coverage") or 0),
+        "profit": float(profit_value) if profit_value is not None else None,
+        "cost_coverage": (
+            float(profit["coverage"])
+            if profit.get("coverage_complete")
+            and profit.get("coverage") is not None
+            else None
+        ),
+        "cost_coverage_complete": bool(profit.get("coverage_complete")),
     }
 
 
@@ -24538,12 +23899,23 @@ def _build_stock_report_rows(
     sales_7: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     sold_qty: dict[str, float] = {}
+    sales_matching_complete = True
     for item in sales_7:
         status = _finance_status(item)
         if _is_cancelled_status(status) or _is_returned_status(status):
             continue
-        for key in _sale_match_keys(item):
-            sold_qty[key] = sold_qty.get(key, 0.0) + _finance_qty(item)
+        if not _finance_quantity_is_known(item):
+            sales_matching_complete = False
+            continue
+        qty = _finance_qty(item)
+        if qty <= 0:
+            continue
+        match_keys = _sale_match_keys(item)
+        if not match_keys:
+            sales_matching_complete = False
+            continue
+        for key in match_keys:
+            sold_qty[key] = sold_qty.get(key, 0.0) + qty
 
     unique_keys_by_row = _unique_stock_match_keys(stock_rows)
     normalized: list[dict[str, Any]] = []
@@ -24560,14 +23932,26 @@ def _build_stock_report_rows(
             row.get("availability_state") or "unknown"
         )
         sale_eligible = stock_sale_eligible(row)
-        price = float(_num_any(row.get("price")))
+        price_value = _num_from_value(row.get("price"))
+        price = (
+            max(0.0, float(price_value))
+            if price_value is not None
+            else None
+        )
         missing = float(_num_any(row.get("missing")))
         defected = float(_num_any(row.get("defected")))
-        qty_7 = max([sold_qty.get(key, 0.0) for key in row_keys] or [0.0])
-        avg_day = qty_7 / 7.0
+        qty_7 = (
+            max([sold_qty.get(key, 0.0) for key in row_keys] or [0.0])
+            if sales_matching_complete
+            else None
+        )
+        avg_day = float(qty_7) / 7.0 if qty_7 is not None else None
         days_left = (
-            round(total / avg_day, 1)
-            if sale_eligible and avg_day > 0 and total > 0
+            round(total / float(avg_day), 1)
+            if sale_eligible
+            and avg_day is not None
+            and avg_day > 0
+            and total > 0
             else None
         )
         if availability_state == "blocked":
@@ -24594,6 +23978,11 @@ def _build_stock_report_rows(
             action_ru, action_uz = "Пополнить остаток или скрыть карточку", "Qoldiqni to‘ldirish yoki kartani yashirish"
         elif missing > 0 or defected > 0:
             action_ru, action_uz = "Сверить склад, акт и компенсацию Uzum", "Ombor, dalolatnoma va Uzum kompensatsiyasini tekshirish"
+        elif qty_7 is None:
+            action_ru, action_uz = (
+                "Повторить проверку: Finance не передал количество или идентификатор SKU",
+                "Qayta tekshiring: Finance miqdor yoki SKU identifikatorini bermadi",
+            )
         elif days_left is not None and days_left <= SMART_LOW_STOCK_DAYS:
             action_ru, action_uz = "Срочно запланировать поставку", "Zudlik bilan yetkazib berishni rejalashtirish"
         elif total <= LOW_STOCK_THRESHOLD:
@@ -24628,6 +24017,7 @@ def _build_stock_report_rows(
             "restriction_reason": stock_restriction_reason(row),
             "sale_eligible": sale_eligible,
             "sold_7": qty_7,
+            "sold_7_complete": qty_7 is not None,
             "days_left": days_left,
             "missing": missing,
             "defected": defected,
@@ -24644,7 +24034,11 @@ def _build_stock_report_rows(
         if missing > 0 or defected > 0:
             lost.append({
                 **item,
-                "estimated_loss": price * (missing + defected),
+                "estimated_loss": (
+                    float(price) * (missing + defected)
+                    if price is not None
+                    else None
+                ),
             })
     normalized.sort(key=lambda value: (float(value.get("total") or 0), str(value.get("title") or "")))
     lost.sort(key=lambda value: float(value.get("estimated_loss") or 0), reverse=True)
@@ -24668,7 +24062,7 @@ def _build_premium_actions(
         problem_uz: str,
         recommendation_ru: str,
         recommendation_uz: str,
-        amount: float = 0.0,
+        amount: float | None = None,
         source: str = "",
     ) -> None:
         actions.append({
@@ -24689,7 +24083,12 @@ def _build_premium_actions(
         total = float(item.get("total") or 0)
         missing = float(item.get("missing") or 0)
         defected = float(item.get("defected") or 0)
-        price = float(item.get("price") or 0)
+        price_value = _num_from_value(item.get("price"))
+        price = (
+            max(0.0, float(price_value))
+            if price_value is not None
+            else None
+        )
         days_left = item.get("days_left")
         title = str(item.get("title") or "—")
         sku = str(item.get("sku") or "")
@@ -24701,7 +24100,12 @@ def _build_premium_actions(
                 f"Barcha davrda yo‘qolgan {missing:.0f}, yaroqsiz {defected:.0f} dona." if all_time else f"Yo‘qolgan {missing:.0f}, yaroqsiz {defected:.0f} dona.",
                 "Проверить акты, остатки и возможную компенсацию.",
                 "Dalolatnoma, qoldiq va kompensatsiyani tekshiring.",
-                price * (missing + defected), "Products API — накопительно" if all_time else "Остатки",
+                (
+                    price * (missing + defected)
+                    if price is not None
+                    else None
+                ),
+                "Products API — накопительно" if all_time else "Остатки",
             )
         if item.get("loss_only"):
             continue
@@ -24772,7 +24176,7 @@ def _build_premium_actions(
                     problem_uz,
                     recommendation_ru,
                     recommendation_uz,
-                    price * physical_total,
+                    price * physical_total if price is not None else None,
                     "Статусы Product API",
                 )
             continue
@@ -24783,7 +24187,12 @@ def _build_premium_actions(
                 "Карточка активна без доступного остатка.", "Kartada mavjud qoldiq yo‘q.",
                 (f"Поставить около {recommended} шт. или временно скрыть карточку." if recommended else "Проверить спрос и временно скрыть карточку."),
                 (f"Taxminan {recommended} dona yetkazing yoki kartani vaqtincha yashiring." if recommended else "Talabni tekshiring va kartani vaqtincha yashiring."),
-                float(item.get("risk_value") or 0), "Остатки + прогноз",
+                (
+                    float(item["risk_value"])
+                    if item.get("risk_value") is not None
+                    else None
+                ),
+                "Остатки + прогноз",
             )
         elif isinstance(days_left, (int, float)) and float(days_left) <= SMART_LOW_STOCK_DAYS:
             recommended = int(item.get("recommended_qty") or 0)
@@ -24794,7 +24203,12 @@ def _build_premium_actions(
                 f"Остатка примерно на {float(days_left):.1f} дня.", f"Qoldiq taxminan {float(days_left):.1f} kunga yetadi.",
                 f"Заказать {recommended} шт. до {reorder_text}." if recommended else "Срочно проверить план поставки.",
                 f"{recommended} dona buyurtma qiling." if recommended else "Yetkazib berish rejasini tekshiring.",
-                float(item.get("risk_value") or 0), "Прогноз поставки",
+                (
+                    float(item["risk_value"])
+                    if item.get("risk_value") is not None
+                    else None
+                ),
+                "Прогноз поставки",
             )
         elif total <= float(item.get("low_stock_threshold") or LOW_STOCK_THRESHOLD):
             recommended = int(item.get("recommended_qty") or 0)
@@ -24803,20 +24217,35 @@ def _build_premium_actions(
                 f"Осталось {total:.0f} шт.", f"{total:.0f} dona qoldi.",
                 f"Запланировать поставку {recommended} шт." if recommended else "Проверить необходимость пополнения.",
                 f"{recommended} dona yetkazishni rejalashtiring." if recommended else "To‘ldirish zarurligini tekshiring.",
-                float(item.get("risk_value") or 0), "Остатки + прогноз",
+                (
+                    float(item["risk_value"])
+                    if item.get("risk_value") is not None
+                    else None
+                ),
+                "Остатки + прогноз",
             )
-        elif float(item.get("sold_7") or 0) <= 0:
+        elif bool(
+            item.get(
+                "sold_7_complete",
+                item.get("sold_7") is not None,
+            )
+        ) and float(item.get("sold_7") or 0) <= 0:
             add(
                 "warning", "Нет продаж", "Savdo yo‘q", title, sku,
                 "Есть остаток, но не было продаж за 7 дней.", "Qoldiq bor, lekin 7 kunda savdo bo‘lmagan.",
                 "Проверить цену, фото, описание и рекламу.", "Narx, rasm, tavsif va reklamani tekshiring.",
-                price * total, "Продажи + остатки",
+                price * total if price is not None else None,
+                "Продажи + остатки",
             )
 
     for item in products:
         title = str(item.get("title") or "—")
         sku = str(item.get("sku") or "")
-        revenue = float(item.get("revenue") or 0)
+        revenue = (
+            float(item["revenue"])
+            if item.get("revenue") is not None
+            else None
+        )
         if item.get("cost_per_unit") is None:
             add(
                 "warning", "Нет себестоимости", "Tannarx yo‘q", title, sku,
@@ -24824,9 +24253,23 @@ def _build_premium_actions(
                 "Проверить purchasePrice в карточке или накладной Uzum.", "Uzum kartasi yoki yuk xatidagi purchasePrice ni tekshiring.",
                 revenue, "Себестоимость Uzum",
             )
+        elif item.get("profit") is None or item.get("margin") is None:
+            add(
+                "warning",
+                "Неполные финансовые данные",
+                "Moliyaviy ma’lumotlar to‘liq emas",
+                title,
+                sku,
+                "Uzum не передал все поля для расчёта прибыли и маржи.",
+                "Uzum foyda va marjani hisoblash uchun barcha maydonlarni bermadi.",
+                "Повторить проверку позже; не принимать решение по нулевой марже.",
+                "Keyinroq qayta tekshiring; nol marja asosida qaror qilmang.",
+                revenue,
+                "Finance API",
+            )
         else:
-            profit = float(item.get("profit") or 0)
-            margin = float(item.get("margin") or 0)
+            profit = float(item["profit"])
+            margin = float(item["margin"])
             if profit < 0:
                 add(
                     "critical", "Убыточный товар", "Zararli tovar", title, sku,
@@ -24849,7 +24292,13 @@ def _build_premium_actions(
             f"За 30 дней отменено позиций: {cancellations}.", f"30 kunda bekor qilingan pozitsiyalar: {cancellations}.",
             "Нажать «❌ Отмены и возвраты» и проверить причины. Кнопка только открывает отчёт.",
             "«❌ Bekor va qaytarish» tugmasini bosib sabablarni tekshiring. Tugma faqat hisobotni ochadi.",
-            float(sales_stats.get("cancelled_value") or 0), "Finance API",
+            (
+                float(sales_stats["cancelled_value"])
+                if sales_stats.get("cancelled_value_complete")
+                and sales_stats.get("cancelled_value") is not None
+                else None
+            ),
+            "Finance API",
         )
     priority_order = {"critical": 0, "warning": 1, "info": 2}
     for action in actions:
@@ -24897,13 +24346,17 @@ async def _build_full_excel_report(
         await asyncio.sleep(0.1)
 
     stock_raw = await load_sku_rows(client, shop_id, max_pages=50)
-    await sync_uzum_sku_financials(
+    cost_status = await sync_uzum_sku_financials(
         client,
         telegram_id,
         shop_id,
         stock_rows=stock_raw,
     )
-    costs = get_unit_cost_map(telegram_id, shop_id)
+    costs = (
+        {}
+        if cost_status.get("stale")
+        else get_unit_cost_map(telegram_id, shop_id)
+    )
     period_payloads = [
         _period_payload(key, finance_by_period.get(key, []), costs)
         for key in ("today", "yesterday", "7d", "30d", "prev30d")
@@ -24950,7 +24403,11 @@ async def _build_full_excel_report(
         )
         if plan_item:
             stock_item.update({
-                "risk_value": float(plan_item.get("risk_value") or 0),
+                "risk_value": (
+                    float(plan_item["risk_value"])
+                    if plan_item.get("risk_value") is not None
+                    else None
+                ),
                 "recommended_qty": int(plan_item.get("recommended_qty") or 0),
                 "reorder_date": plan_item.get("reorder_date"),
                 "avg_daily": float(plan_item.get("avg_daily") or 0),
@@ -24986,11 +24443,10 @@ async def _build_full_excel_report(
         {**row, "missing": 0, "defected": 0}
         for row in stock_rows
     ]
-    stats_30["cancelled_value"] = sum(
-        _finance_gross_revenue(item)
-        for item in rows_30
-        if _is_cancelled_status(_finance_status(item))
-    )
+    (
+        stats_30["cancelled_value"],
+        stats_30["cancelled_value_complete"],
+    ) = _finance_cancelled_value_summary(rows_30)
     actions = _build_premium_actions(stock_rows_for_actions + lost_rows, product_rows, stats_30)
 
     notes: list[str] = []
@@ -25017,7 +24473,13 @@ async def _build_full_excel_report(
     payload = {
         "shop_id": shop_id,
         "generated_at": generated_at,
-        "cost_coverage": float(profit_30.get("coverage") or 0),
+        "cost_coverage": (
+            float(profit_30["coverage"])
+            if profit_30.get("coverage_complete")
+            and profit_30.get("coverage") is not None
+            else None
+        ),
+        "cost_coverage_complete": bool(profit_30.get("coverage_complete")),
         "business_profit": business_profit,
         "finance_settings": finance_settings,
         "periods": period_payloads,
@@ -25263,6 +24725,12 @@ def _pdf_management_actions(
         for row in stock_rows
         if str(row.get("availability_state") or "sellable") == "sellable"
         and float(row.get("total") or 0) > 0
+        and bool(
+            row.get(
+                "sold_7_complete",
+                row.get("sold_7") is not None,
+            )
+        )
         and float(row.get("sold_7") or 0) <= 0
     )
     if no_sales_count and len(actions) < 4:
@@ -25362,7 +24830,14 @@ async def _collect_seller_pdf_payload(
             shop_id,
         )
 
-    costs = get_unit_cost_map(telegram_id, shop_id)
+    # A failed refresh may leave a useful historical cache for the dedicated
+    # status screen, but a live financial report must not consume it as fact.
+    # Finance-line purchasePrice remains available through the raw rows.
+    costs = (
+        {}
+        if cost_data_stale
+        else get_unit_cost_map(telegram_id, shop_id)
+    )
     finance_settings = ensure_finance_settings(telegram_id, shop_id)
     products = _build_unit_rows_from_finance(
         rows,
@@ -25383,9 +24858,6 @@ async def _collect_seller_pdf_payload(
         days=period_days,
         uzum_expenses=uzum_expenses,
     )
-    if cost_data_stale:
-        business_profit["complete"] = False
-
     cumulative_defects: list[dict[str, Any]] = []
     loss_data_available = True
     unavailable_loss_filters: list[str] = []
@@ -25675,12 +25147,34 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
         enforce_private_file(filename)
         stats = dict(payload.get("stats") or {})
         profit = dict(payload.get("profit") or {})
-        coverage = float(profit.get("coverage") or 0)
-        if float(stats.get("revenue") or 0) <= 0:
+        coverage_complete = bool(
+            profit.get(
+                "coverage_complete",
+                profit.get("coverage") is not None,
+            )
+        )
+        coverage = (
+            float(profit["coverage"])
+            if coverage_complete and profit.get("coverage") is not None
+            else None
+        )
+        if not bool(stats.get("revenue_complete")):
+            quality_note = (
+                "Moliyaviy yakunlar vaqtincha mavjud emas."
+                if lang == "uz"
+                else "Финансовые итоги временно недоступны."
+            )
+        elif float(stats.get("revenue") or 0) <= 0:
             quality_note = (
                 "Davrda savdo topilmadi."
                 if lang == "uz"
                 else "За период продажи не найдены."
+            )
+        elif coverage is None:
+            quality_note = (
+                "Tannarx qamrovi vaqtincha mavjud emas."
+                if lang == "uz"
+                else "Покрытие себестоимостью временно недоступно."
             )
         elif coverage >= 0.999:
             quality_note = (
@@ -25901,8 +25395,6 @@ def connected_shop_titles_for_user(telegram_id: int) -> dict[int, str]:
     return result
 
 
-
-
 async def order_watch_loop() -> None:
     await asyncio.sleep(10)
     logging.info(
@@ -25964,8 +25456,6 @@ def stock_row_key(row: dict[str, Any]) -> str:
             return f"{key}:{value}"
     raw = json.dumps(row, ensure_ascii=False, sort_keys=True, default=str)
     return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()
-
-
 
 
 async def low_stock_watch_loop() -> None:
@@ -26035,8 +25525,6 @@ _seen_out_of_stock_keys_by_user: dict[int, set[str]] = {}
 _out_of_stock_watch_initialized: set[int] = set()
 
 
-
-
 async def out_of_stock_watch_loop() -> None:
     await asyncio.sleep(30)
     logging.info(
@@ -26096,8 +25584,6 @@ async def outofstock_notify_status(message: Message) -> None:
 # Этот watcher смотрит финансовые строки продаж за сегодня и присылает уведомление о новых строках.
 _seen_sale_keys_by_user: dict[int, set[str]] = {}
 _sales_watch_initialized: set[int] = set()
-
-
 
 
 def _deep_pick_value(obj: Any, names: tuple[str, ...]) -> Any:
@@ -26169,10 +25655,6 @@ def format_sale_line(item: dict[str, Any]) -> str:
     )
 
 
-
-
-
-
 async def sales_watch_loop() -> None:
     await asyncio.sleep(40)
     logging.info(
@@ -26211,7 +25693,6 @@ async def sales_notify_status(message: Message) -> None:
         "Бот смотрит Finance API за сегодня. Если Finance API отдаёт продажу с задержкой, уведомление тоже придёт с задержкой.",
         reply_markup=menu_for_message(message),
     )
-
 
 
 # --- Уведомления об изменении остатков: FBO + FBS/DBS ---
@@ -26362,8 +25843,6 @@ def _stock_change_requires_notice(
     return physical_decreased or availability_changed
 
 
-
-
 async def stock_change_watch_loop() -> None:
     await asyncio.sleep(70)
     logging.info(
@@ -26404,7 +25883,6 @@ async def stock_change_notify_status(message: Message) -> None:
         "Так можно поймать FBO-продажи, даже если Finance API показывает нули.",
         reply_markup=menu_for_message(message),
     )
-
 
 
 # --- Умный раздел: что требует внимания ---
@@ -26498,17 +25976,33 @@ async def _build_attention_summary(message: Message) -> str | None:
     date_from, date_to = _days_range_ms(DEAD_STOCK_DAYS)
     sales_rows, _ = await _load_finance_orders(client, shop_id, date_from_ms=date_from, date_to_ms=date_to, max_pages=5, page_size=100)
     sold_keys: set[str] = set()
+    dead_sales_complete = True
     for item in sales_rows:
-        if not _is_cancelled_status(_finance_status(item)):
-            sold_keys.update(_sale_match_keys(item))
-    dead_count = 0
+        status = _finance_status(item)
+        if _is_cancelled_status(status) or _is_returned_status(status):
+            continue
+        if not _finance_quantity_is_known(item):
+            dead_sales_complete = False
+            continue
+        if _finance_qty(item) <= 0:
+            continue
+        match_keys = _sale_match_keys(item)
+        if not match_keys:
+            dead_sales_complete = False
+            continue
+        sold_keys.update(match_keys)
+    dead_count: int | None = 0 if dead_sales_complete else None
     for row in stock_rows:
         if not stock_sale_eligible(row):
             continue
         if stock_sellable_quantity(row) <= 0:
             continue
         keys = _stock_match_keys(row)
-        if keys and not keys.intersection(sold_keys):
+        if (
+            dead_count is not None
+            and keys
+            and not keys.intersection(sold_keys)
+        ):
             dead_count += 1
 
     # 4) Юнит-экономика: нет себестоимости и низкая маржа
@@ -26544,7 +26038,7 @@ async def _build_attention_summary(message: Message) -> str | None:
         rec = _attention_recommendation_uz(
             low_count,
             zero_count,
-            dead_count,
+            int(dead_count or 0),
             int(missing_cost or 0),
             int(low_margin or 0),
             cancels_today,
@@ -26561,7 +26055,7 @@ async def _build_attention_summary(message: Message) -> str | None:
             f"❌ Qoldig‘i tugagan: <b>{zero_count}</b>\n"
             f"⛔ Omborda bor, sotuvga mavjud emas: <b>{unavailable_count}</b> SKU · "
             f"<b>{unavailable_units}</b> dona\n"
-            f"🐢 {DEAD_STOCK_DAYS} kun sotilmagan: <b>{dead_count}</b>\n"
+            f"🐢 {DEAD_STOCK_DAYS} kun sotilmagan: <b>{dead_count if dead_count is not None else 'tekshirilmadi'}</b>\n"
             f"🧾 Tannarxi kiritilmagan: <b>{missing_cost if missing_cost is not None else 'tekshirilmadi'}</b>\n"
             f"📉 Past marja: <b>{low_margin if low_margin is not None else 'tekshirilmadi'}</b>\n"
             f"❌ Bugungi bekor qilishlar: <b>{cancels_today}</b>\n"
@@ -26573,7 +26067,7 @@ async def _build_attention_summary(message: Message) -> str | None:
     rec = _attention_recommendation_ru(
         low_count,
         zero_count,
-        dead_count,
+        int(dead_count or 0),
         int(missing_cost or 0),
         int(low_margin or 0),
         cancels_today,
@@ -26590,7 +26084,7 @@ async def _build_attention_summary(message: Message) -> str | None:
         f"❌ Закончились: <b>{zero_count}</b>\n"
         f"⛔ Есть на складе, но недоступно: <b>{unavailable_count}</b> SKU · "
         f"<b>{unavailable_units}</b> шт.\n"
-        f"🐢 Без продаж {DEAD_STOCK_DAYS} дней: <b>{dead_count}</b>\n"
+        f"🐢 Без продаж {DEAD_STOCK_DAYS} дней: <b>{dead_count if dead_count is not None else 'не удалось проверить'}</b>\n"
         f"🧾 Без себестоимости: <b>{missing_cost if missing_cost is not None else 'не удалось проверить'}</b>\n"
         f"📉 Низкая маржа: <b>{low_margin if low_margin is not None else 'не удалось проверить'}</b>\n"
         f"❌ Отмены сегодня: <b>{cancels_today}</b>\n"
@@ -26630,32 +26124,47 @@ def _save_dashboard_sales_cache(
             today_rows.append(item)
     stats = _build_noorza_today_stats(today_rows)
     known_profit: float | None = None
-    cost_coverage = 0.0
+    cost_coverage: float | None = None
+    cost_coverage_complete = False
     try:
-        costs = get_unit_cost_map(telegram_id, shop_id)
         finance_settings = ensure_finance_settings(telegram_id, shop_id)
+        # This synchronous cache writer cannot refresh the product catalogue.
+        # Using its previous purchasePrice snapshot here would let stale costs
+        # leak into the live dashboard.  Finance-line purchasePrice remains
+        # admissible because it belongs to the exact sale row being reduced.
         unit_rows = _build_unit_rows_from_finance(
             today_rows,
-            costs,
+            {},
             tax_percent=float(
                 finance_settings.get("tax_percent") or 0
             ),
         )
-        known_units = sum(
-            float(row.get("known_cost_qty") or 0)
-            for row in unit_rows
+        unit_summary = _profit_summary_from_unit_rows(unit_rows, stats)
+        cost_coverage_complete = bool(
+            unit_summary.get("coverage_complete")
+            and unit_summary.get("coverage") is not None
         )
-        sold_units = sum(
-            float(row.get("qty") or 0)
-            for row in unit_rows
+        cost_coverage = (
+            float(unit_summary["coverage"])
+            if cost_coverage_complete
+            else None
         )
-        if known_units > 0:
-            known_profit = sum(
-                float(row.get("net_profit") or 0)
-                for row in unit_rows
-                if row.get("net_profit") is not None
-            )
-            cost_coverage = known_units / max(known_units, sold_units)
+        if (
+            stats.get("revenue_complete")
+            and float(stats.get("revenue") or 0) <= 0
+            and not unit_rows
+        ):
+            # A complete, empty Finance response proves a zero result.
+            known_profit = 0.0
+            cost_coverage = 1.0
+            cost_coverage_complete = True
+        elif (
+            cost_coverage is not None
+            and cost_coverage >= 0.999
+            and bool(stats.get("payout_complete"))
+            and unit_summary.get("net_profit_after_tax") is not None
+        ):
+            known_profit = float(unit_summary["net_profit_after_tax"])
     except Exception:
         logging.exception(
             "Today dashboard profit cache failed user=%s shop=%s",
@@ -26664,13 +26173,36 @@ def _save_dashboard_sales_cache(
         )
     payload = {
         "sales": {
-            "orders": int(stats.get("orders") or 0),
-            "units": float(stats.get("units") or 0),
-            "revenue": float(stats.get("revenue") or 0),
-            "payout": float(stats.get("payout_total") or 0),
+            "business_date": datetime.now(UZT).date().isoformat(),
+            "orders": (
+                int(stats.get("orders") or 0)
+                if stats.get("orders_complete")
+                else None
+            ),
+            "orders_complete": bool(stats.get("orders_complete")),
+            "units": (
+                float(stats.get("units") or 0)
+                if stats.get("units_complete")
+                else None
+            ),
+            "units_complete": bool(stats.get("units_complete")),
+            "revenue": (
+                float(stats.get("revenue") or 0)
+                if stats.get("revenue_complete")
+                else None
+            ),
+            "revenue_complete": bool(stats.get("revenue_complete")),
+            "payout": (
+                float(stats.get("payout_total") or 0)
+                if stats.get("payout_complete")
+                else None
+            ),
+            "payout_complete": bool(stats.get("payout_complete")),
             "cancelled": int(stats.get("cancelled") or 0),
             "known_profit": known_profit,
+            "profit_complete": known_profit is not None,
             "cost_coverage": cost_coverage,
+            "cost_coverage_complete": cost_coverage_complete,
         }
     }
     now_text = _dt_to_db(_utc_now()) or ""
@@ -26709,7 +26241,16 @@ def _save_dashboard_sales_cache(
         connection.commit()
 
 
+def _dashboard_timestamp_is_fresh(value: Any, *, max_age_seconds: int) -> bool:
+    timestamp = _dt_from_db(value)
+    if timestamp is None:
+        return False
+    age = (_utc_now() - timestamp).total_seconds()
+    return -60.0 <= age <= max(60, int(max_age_seconds))
+
+
 def _today_dashboard_text(telegram_id: int) -> str:
+    init_cabinet_review_tables()
     lang = get_user_language(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id)
     if shop_id is None:
@@ -26721,11 +26262,13 @@ def _today_dashboard_text(telegram_id: int) -> str:
     shop_id = int(shop_id)
     sales: dict[str, Any] | None = None
     refreshed_at: str | None = None
+    sales_stale_at: str | None = None
     zero_count: int | None = None
     low_count: int | None = None
-    unavailable_stock_count = 0
-    review_pending = 0
-    review_critical = 0
+    unavailable_stock_count: int | None = None
+    stock_stale_at: str | None = None
+    review_pending: int | None = None
+    review_critical: int | None = None
     fbs_today = 0
     with db.connect() as connection:
         cache = connection.execute(
@@ -26740,13 +26283,30 @@ def _today_dashboard_text(telegram_id: int) -> str:
             try:
                 payload = json.loads(str(cache["payload_json"] or "{}"))
                 if isinstance(payload, dict) and isinstance(payload.get("sales"), dict):
-                    sales = dict(payload["sales"])
                     refreshed_at = str(cache["refreshed_at"] or "")
+                    candidate_sales = dict(payload["sales"])
+                    business_date = str(
+                        candidate_sales.get("business_date") or ""
+                    )
+                    sales_fresh = bool(
+                        business_date == datetime.now(UZT).date().isoformat()
+                        and _dashboard_timestamp_is_fresh(
+                            refreshed_at,
+                            max_age_seconds=max(
+                                900,
+                                int(SALE_CHECK_INTERVAL_SECONDS) * 3,
+                            ),
+                        )
+                    )
+                    if sales_fresh:
+                        sales = candidate_sales
+                    else:
+                        sales_stale_at = refreshed_at
             except Exception as suppressed_error:
                 logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
         stock = connection.execute(
             """
-            SELECT snapshot_json
+            SELECT snapshot_json, updated_at
             FROM stock_watch_snapshot
             WHERE telegram_id = ? AND shop_id = ?
               AND watch_type IN ('low', 'zero', 'change')
@@ -26757,8 +26317,23 @@ def _today_dashboard_text(telegram_id: int) -> str:
         ).fetchone()
         if stock:
             try:
+                stock_updated_at = str(stock["updated_at"] or "")
+                stock_fresh = _dashboard_timestamp_is_fresh(
+                    stock_updated_at,
+                    max_age_seconds=max(
+                        900,
+                        int(
+                            max(
+                                LOW_STOCK_CHECK_INTERVAL_SECONDS,
+                                OUT_OF_STOCK_CHECK_INTERVAL_SECONDS,
+                                STOCK_CHANGE_CHECK_INTERVAL_SECONDS,
+                            )
+                            * 1.5
+                        ),
+                    ),
+                )
                 snapshot = json.loads(str(stock["snapshot_json"] or "{}"))
-                if isinstance(snapshot, dict):
+                if stock_fresh and isinstance(snapshot, dict):
                     totals = [
                         int(
                             (item or {}).get("sellable_total")
@@ -26789,25 +26364,48 @@ def _today_dashboard_text(telegram_id: int) -> str:
                         for value in totals
                         if 0 < value <= LOW_STOCK_THRESHOLD
                     )
+                elif not stock_fresh:
+                    stock_stale_at = stock_updated_at
             except Exception as suppressed_error:
                 logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
-        review_rows = connection.execute(
+        review_scope = connection.execute(
             """
-            SELECT review_json
-            FROM cabinet_review_items
+            SELECT last_checked_at, last_error
+            FROM cabinet_review_scopes
             WHERE telegram_id = ? AND shop_id = ?
-              AND COALESCE(reply_status, '') <> 'sent'
             """,
             (int(telegram_id), shop_id),
-        ).fetchall()
-        review_pending = len(review_rows)
-        for row in review_rows:
-            try:
-                review = json.loads(str(row["review_json"] or "{}"))
-                if _review_rating_value(review) <= 3:
-                    review_critical += 1
-            except Exception:
-                continue
+        ).fetchone()
+        if (
+            review_scope
+            and not str(review_scope["last_error"] or "").strip()
+            and _dashboard_timestamp_is_fresh(
+                review_scope["last_checked_at"],
+                max_age_seconds=max(
+                    900,
+                    int(REVIEW_CHECK_INTERVAL_SECONDS) * 3,
+                ),
+            )
+        ):
+            review_rows = connection.execute(
+                """
+                SELECT review_json
+                FROM cabinet_review_items
+                WHERE telegram_id = ? AND shop_id = ?
+                  AND COALESCE(reply_status, '') <> 'sent'
+                """,
+                (int(telegram_id), shop_id),
+            ).fetchall()
+            review_pending = len(review_rows)
+            review_critical = 0
+            for row in review_rows:
+                try:
+                    review = json.loads(str(row["review_json"] or "{}"))
+                    rating = _review_rating_value(review)
+                    if rating is not None and rating <= 3:
+                        review_critical += 1
+                except Exception:
+                    continue
         start_uzt = datetime.now(UZT).replace(
             hour=0,
             minute=0,
@@ -26828,44 +26426,58 @@ def _today_dashboard_text(telegram_id: int) -> str:
 
     if sales is None:
         sales_lines = (
-            "💰 Savdo: <b>yangilash kerak</b>"
+            "💰 Savdo: <b>ma’lumotlar vaqtincha mavjud emas</b>"
             if lang == "uz"
-            else "💰 Продажи: <b>нужно обновить</b>"
+            else "💰 Продажи: <b>данные временно недоступны</b>"
         )
+        if sales_stale_at:
+            sales_lines += (
+                f"\n🕒 Oxirgi tasdiqlangan tekshiruv: <b>{_fmt_dt(sales_stale_at)}</b>"
+                if lang == "uz"
+                else f"\n🕒 Последняя подтверждённая проверка: <b>{_fmt_dt(sales_stale_at)}</b>"
+            )
     else:
         known_profit = sales.get("known_profit")
         profit_line = (
             (
-                f"📈 Ma’lum foyda*: <b>{_format_money(float(known_profit))}</b> "
-                f"({float(sales.get('cost_coverage') or 0) * 100:.0f}% savdo)"
+                f"📈 Foyda: <b>{_format_money(float(known_profit))}</b>"
                 if lang == "uz"
-                else f"📈 Прибыль по известным данным*: "
-                f"<b>{_format_money(float(known_profit))}</b> "
-                f"({float(sales.get('cost_coverage') or 0) * 100:.0f}% продаж)"
+                else f"📈 Прибыль: <b>{_format_money(float(known_profit))}</b>"
             )
             if known_profit is not None
             else (
-                "📈 Ma’lum foyda*: <b>purchasePrice yetarli emas</b>"
+                "📈 Foyda: <b>ma’lumotlar vaqtincha mavjud emas</b>"
                 if lang == "uz"
-                else "📈 Прибыль по известным данным*: "
-                "<b>не хватает purchasePrice</b>"
+                else "📈 Прибыль: <b>данные временно недоступны</b>"
             )
         )
+        revenue_text = _finance_metric_text(
+            sales,
+            "revenue",
+            "revenue_complete",
+            lang=lang,
+        )
+        orders_text = _finance_count_text(
+            sales,
+            "orders",
+            "orders_complete",
+            lang=lang,
+        )
         sales_lines = (
-            f"💰 Tushum: <b>{_format_money(float(sales.get('revenue') or 0))}</b>\n"
-            f"🛍 Buyurtmalar: <b>{int(sales.get('orders') or 0)}</b> · "
-            f"{float(sales.get('units') or 0):g} dona\n"
+            f"💰 Tushum: <b>{revenue_text}</b>\n"
+            f"🛍 Buyurtmalar: <b>{orders_text}</b> · "
+            f"{_finance_quantity_text(sales, lang='uz')} dona\n"
             f"{profit_line}"
             if lang == "uz"
-            else f"💰 Выручка: <b>{_format_money(float(sales.get('revenue') or 0))}</b>\n"
-            f"🛍 Заказы: <b>{int(sales.get('orders') or 0)}</b> · "
-            f"{float(sales.get('units') or 0):g} шт.\n"
+            else f"💰 Выручка: <b>{revenue_text}</b>\n"
+            f"🛍 Заказы: <b>{orders_text}</b> · "
+            f"{_finance_quantity_text(sales, lang='ru')} шт.\n"
             f"{profit_line}"
         )
     stock_line = (
-        "📦 Qoldiq: <b>tekshiruv kutilmoqda</b>"
+        "📦 Qoldiq: <b>ma’lumotlar vaqtincha mavjud emas</b>"
         if zero_count is None and lang == "uz"
-        else "📦 Остатки: <b>ожидается проверка</b>"
+        else "📦 Остатки: <b>данные временно недоступны</b>"
         if zero_count is None
         else (
             f"📦 Tugagan: <b>{zero_count}</b> · tez tugaydi: <b>{low_count}</b>"
@@ -26885,16 +26497,30 @@ def _today_dashboard_text(telegram_id: int) -> str:
             )
         )
     )
+    if zero_count is None and stock_stale_at:
+        stock_line += (
+            f" · oxirgi tekshiruv {_fmt_dt(stock_stale_at)}"
+            if lang == "uz"
+            else f" · последняя проверка {_fmt_dt(stock_stale_at)}"
+        )
+    review_line = (
+        "⭐ Javobsiz: <b>ma’lumotlar vaqtincha mavjud emas</b>"
+        if lang == "uz" and review_pending is None
+        else "⭐ Без ответа: <b>данные временно недоступны</b>"
+        if review_pending is None
+        else f"⭐ Javobsiz: <b>{review_pending}</b> (1–3★: <b>{int(review_critical or 0)}</b>)"
+        if lang == "uz"
+        else f"⭐ Без ответа: <b>{review_pending}</b> (1–3★: <b>{int(review_critical or 0)}</b>)"
+    )
     age = _fmt_dt(refreshed_at) if refreshed_at else "—"
     if lang == "uz":
         return (
             "📍 <b>Bugun</b>\n\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
             f"{sales_lines}\n"
-            f"🔔 Yangi FBS: <b>{fbs_today}</b>\n"
+            f"🔔 Bugungi FBS bildirishnomalari: <b>{fbs_today}</b>\n"
             f"{stock_line}\n"
-            f"⭐ Javobsiz sharhlar: <b>{review_pending}</b> "
-            f"(1–3★: <b>{review_critical}</b>)\n"
+            f"{review_line}\n"
             f"❌ Bugungi bekor qilishlar: "
             f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
             f"Yangilangan: <b>{age}</b>\n"
@@ -26905,10 +26531,9 @@ def _today_dashboard_text(telegram_id: int) -> str:
         "📍 <b>Сегодня</b>\n\n"
         f"🏪 Магазин: <code>{shop_id}</code>\n"
         f"{sales_lines}\n"
-        f"🔔 Новые FBS: <b>{fbs_today}</b>\n"
+        f"🔔 Уведомлений о новых FBS сегодня: <b>{fbs_today}</b>\n"
         f"{stock_line}\n"
-        f"⭐ Без ответа: <b>{review_pending}</b> "
-        f"(1–3★: <b>{review_critical}</b>)\n"
+        f"{review_line}\n"
         f"❌ Отмены сегодня: "
         f"<b>{int((sales or {}).get('cancelled') or 0)}</b>\n\n"
         f"Обновлено: <b>{age}</b>\n"
@@ -27370,7 +26995,6 @@ async def button_main_menu(message: Message) -> None:
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id) + "\n\n" + text
     await answer_message(message, text, reply_markup=menu_for_message(message))
-
 
 
 # --- Печать SKU-этикеток ---------------------------------------------------
@@ -28023,9 +27647,6 @@ async def button_outofstock_notify_status(message: Message) -> None:
     await outofstock_notify_status(message)
 
 
-
-
-
 # --- PRO FEATURES: multi-shop, analytics, reports, reminders ---
 def _shop_id_from_any(shop: Any) -> int | None:
     if isinstance(shop, dict):
@@ -28128,11 +27749,15 @@ def _stock_row_total(row: dict[str, Any]) -> int:
     return int(value or 0)
 
 
-def _stock_row_price(row: dict[str, Any]) -> float:
-    value = _num_from_value(pick(row, "sellPrice", "price", "purchasePrice", "oldPrice"))
+def _stock_row_price(row: dict[str, Any]) -> float | None:
+    # Only a current selling price can support a stock-value/revenue figure.
+    # purchasePrice is cost, while oldPrice may be a superseded list price;
+    # mixing either into a revenue projection produces a plausible but false
+    # amount.
+    value = _num_from_value(pick(row, "sellPrice", "price"))
     if value is None:
-        value = _deep_pick_number(row, ("sellPrice", "price", "purchasePrice", "oldPrice"))
-    return float(value or 0.0)
+        value = _deep_pick_number(row, ("sellPrice", "price"))
+    return max(0.0, float(value)) if value is not None else None
 
 
 def _match_key(kind: str, value: Any) -> str | None:
@@ -28144,10 +27769,6 @@ def _match_key(kind: str, value: Any) -> str | None:
     if not normalized or normalized in {"-", "—", "none", "null", "0"}:
         return None
     return f"{kind}:{normalized}"
-
-
-
-
 
 
 def _unique_stock_match_keys(stock_rows: list[dict[str, Any]]) -> list[set[str]]:
@@ -28165,69 +27786,30 @@ def _unique_stock_match_keys(stock_rows: list[dict[str, Any]]) -> list[set[str]]
     return [{key for key in keys if counts.get(key) == 1} for keys in all_keys]
 
 
-def _merge_noorza_stats(stats_list: list[dict[str, Any]]) -> dict[str, Any]:
-    result = {
-        "rows": 0.0,
-        "orders": 0.0,
-        "cancelled": 0.0,
-        "returned_rows": 0.0,
-        "units": 0.0,
-        "returns": 0.0,
-        "revenue": 0.0,
-        "commission": 0.0,
-        "logistics": 0.0,
-        "payout_total": 0.0,
-        "withdrawn": 0.0,
-        "left_to_withdraw": 0.0,
-        "statuses": {},
-    }
-    statuses: dict[str, int] = {}
-    products: dict[str, dict[str, Any]] = {}
-    for stats in stats_list:
-        for key in ("rows", "orders", "cancelled", "returned_rows", "units", "returns", "revenue", "commission", "logistics", "payout_total", "withdrawn", "left_to_withdraw"):
-            result[key] = float(result.get(key) or 0) + float(stats.get(key) or 0)
-        for status, count in (stats.get("statuses") or {}).items():
-            statuses[str(status)] = statuses.get(str(status), 0) + int(count or 0)
-        for product in stats.get("top_products") or []:
-            key = " ".join(str(product.get("title") or "—").casefold().split())
-            entry = products.setdefault(key, {
-                "title": product.get("title"),
-                "qty": 0.0,
-                "revenue": 0.0,
-                "payout": 0.0,
-            })
-            for field in ("qty", "revenue", "payout"):
-                entry[field] = float(entry.get(field) or 0) + float(product.get(field) or 0)
-    result["statuses"] = statuses
-    revenue = float(result.get("revenue") or 0)
-    orders = float(result.get("orders") or 0)
-    units = float(result.get("units") or 0)
-    total_outcomes = float(result.get("rows") or 0) + float(result.get("cancelled") or 0) + float(result.get("returned_rows") or 0)
-    result["average_order"] = revenue / max(1.0, orders)
-    result["average_unit"] = revenue / max(1.0, units)
-    result["commission_rate"] = float(result.get("commission") or 0) / revenue if revenue > 0 else 0.0
-    result["logistics_rate"] = float(result.get("logistics") or 0) / revenue if revenue > 0 else 0.0
-    result["cancellation_rate"] = float(result.get("cancelled") or 0) / max(1.0, total_outcomes)
-    result["top_products"] = sorted(products.values(), key=lambda value: float(value.get("revenue") or 0), reverse=True)[:5]
-    return result
-
-
 def _format_all_shops_balance(days_title: str, shops_count: int, stats: dict[str, Any], per_shop: list[str]) -> str:
-    text = (
-        f"🌐 <b>Баланс по всем магазинам {escape(days_title)}</b>\n\n"
-        f"🏪 Магазинов: <b>{shops_count}</b>\n"
-        f"🛒 Заказов: <b>{int(stats.get('orders') or 0)}</b>\n"
-        f"🧾 Позиций: <b>{int(stats['rows'])}</b>\n"
-        f"📦 Товаров продано: <b>{float(stats['units']):.0f} шт.</b>\n"
-        f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b>\n"
-        f"↩️ Возвратов: <b>{float(stats['returns']):.0f} шт.</b>\n\n"
-        f"💵 Выручка: <b>{_format_money(float(stats['revenue']))}</b>\n"
-        f"🏷 Комиссия Uzum: <b>{_format_money(float(stats['commission']))}</b>\n"
-        f"🚚 Логистика: <b>{_format_money(float(stats['logistics']))}</b>\n\n"
-        f"✅ К выплате: <b>{_format_money(float(stats['payout_total']))}</b>\n"
-        f"💳 Уже выведено: <b>{_format_money(float(stats['withdrawn']))}</b>\n"
-        f"🧾 Остаток к выплате: <b>{_format_money(float(stats['left_to_withdraw']))}</b>"
-    )
+    if not bool(stats.get("shop_scope_complete", True)):
+        text = (
+            f"🌐 <b>Баланс по всем магазинам {escape(days_title)}</b>\n\n"
+            f"🏪 Магазинов: <b>{shops_count}</b>\n"
+            "⚠️ <b>Сводный итог временно недоступен:</b> Uzum не вернул "
+            "подтверждённые данные хотя бы по одному магазину."
+        )
+    else:
+        text = (
+            f"🌐 <b>Баланс по всем магазинам {escape(days_title)}</b>\n\n"
+            f"🏪 Магазинов: <b>{shops_count}</b>\n"
+            f"🛒 Заказов: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='ru')}</b>\n"
+            f"🧾 Позиций: <b>{_finance_count_text(stats, 'rows', 'rows_complete', lang='ru')}</b>\n"
+            f"📦 Товаров продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b>\n"
+            f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b>\n"
+            f"↩️ Возвратов: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='ru')} шт.</b>\n\n"
+            f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>\n"
+            f"🏷 Комиссия Uzum: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang='ru')}</b>\n"
+            f"🚚 Логистика: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang='ru')}</b>\n\n"
+            f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}</b>\n"
+            f"💳 Уже выведено: <b>{_finance_metric_text(stats, 'withdrawn', 'withdrawn_complete', lang='ru')}</b>\n"
+            f"🧾 Остаток к выплате: <b>{_finance_metric_text(stats, 'left_to_withdraw', 'left_to_withdraw_complete', lang='ru')}</b>"
+        )
     if per_shop:
         text += "\n\n<b>🏪 По магазинам:</b>\n" + "\n".join(per_shop[:20])
     return text
@@ -28273,13 +27855,15 @@ async def _all_shops_finance_stats(
             name = f" — {escape(shop['name'])}" if shop.get("name") else ""
             if lang == "uz":
                 per_shop.append(
-                    f"• <code>{sid}</code>{name}: {_format_money(float(stats['revenue']))}, "
-                    f"{float(stats['units']):.0f} dona, to‘lovga {_format_money(float(stats['payout_total']))}"
+                    f"• <code>{sid}</code>{name}: {_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='uz')}, "
+                    f"{_finance_quantity_text(stats, lang='uz')} dona, to‘lovga "
+                    f"{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='uz')}"
                 )
             else:
                 per_shop.append(
-                    f"• <code>{sid}</code>{name}: {_format_money(float(stats['revenue']))}, "
-                    f"{float(stats['units']):.0f} шт., к выплате {_format_money(float(stats['payout_total']))}"
+                    f"• <code>{sid}</code>{name}: {_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}, "
+                    f"{_finance_quantity_text(stats, lang='ru')} шт., к выплате "
+                    f"{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}"
                 )
             await asyncio.sleep(0.2)
         except Exception as e:
@@ -28307,7 +27891,9 @@ async def _all_shops_finance_stats(
         raise BackgroundUzumAccessPaused(
             "All connected shops are paused after Uzum access denial"
         )
-    return _merge_noorza_stats(stats_list), per_shop, len(shops_list)
+    merged = _merge_noorza_stats(stats_list)
+    merged["shop_scope_complete"] = len(stats_list) == len(shops_list)
+    return merged, per_shop, len(shops_list)
 
 
 async def _all_shops_business_stats(
@@ -28365,7 +27951,11 @@ async def _all_shops_business_stats(
                 )
 
             settings = ensure_finance_settings(telegram_id, sid)
-            costs = get_unit_cost_map(telegram_id, sid)
+            costs = (
+                {}
+                if cost_cache_stale
+                else get_unit_cost_map(telegram_id, sid)
+            )
             products = _build_unit_rows_from_finance(
                 rows,
                 costs,
@@ -28385,8 +27975,6 @@ async def _all_shops_business_stats(
                 days=days,
                 uzum_expenses=expense_summary,
             )
-            if cost_cache_stale:
-                business["complete"] = False
             result.update(
                 {
                     "stats": stats,
@@ -28407,55 +27995,64 @@ async def _all_shops_business_stats(
     cost_summaries = [dict(row.get("cost_summary") or {}) for row in successful]
     total_revenue = float(totals.get("revenue") or 0)
     known_revenue = sum(float(row.get("known_revenue") or 0) for row in cost_summaries)
-    coverage = known_revenue / total_revenue if total_revenue > 0 else 0.0
+    shop_scope_complete = len(successful) == len(shops_list) and bool(shops_list)
+    coverage_complete = bool(
+        shop_scope_complete
+        and successful
+        and totals.get("revenue_complete")
+        and all(bool(row.get("coverage_complete")) for row in cost_summaries)
+    )
+    coverage: float | None = (
+        known_revenue / total_revenue
+        if coverage_complete and total_revenue > 0
+        else 1.0
+        if coverage_complete and total_revenue <= 0
+        else None
+    )
+    result_available = bool(
+        shop_scope_complete
+        and businesses
+        and all(bool(row.get("result_available")) for row in businesses)
+    )
+
+    def aggregate_business_field(field: str) -> float | None:
+        values = [row.get(field) for row in businesses]
+        if not result_available or not values or any(value is None for value in values):
+            return None
+        return sum(float(value) for value in values)
+
     totals.update(
         {
-            "cost_total": sum(float(row.get("cost_total") or 0) for row in businesses),
-            "known_profit": sum(float(row.get("known_profit") or 0) for row in businesses),
-            "calculation_revenue": sum(
-                float(row.get("calculation_revenue") or 0) for row in businesses
+            "cost_total": aggregate_business_field("cost_total"),
+            "known_profit": aggregate_business_field("known_profit"),
+            "calculation_revenue": aggregate_business_field("calculation_revenue"),
+            "calculation_payout": aggregate_business_field("calculation_payout"),
+            "calculation_commission": aggregate_business_field("calculation_commission"),
+            "calculation_logistics": aggregate_business_field("calculation_logistics"),
+            "other_payout_deductions": aggregate_business_field("other_payout_deductions"),
+            "payout_adjustment": aggregate_business_field("payout_adjustment"),
+            "tax_expense": aggregate_business_field("tax_expense"),
+            "uzum_expense_total": aggregate_business_field("uzum_expense_total"),
+            "uzum_expense_deductions": aggregate_business_field("uzum_expense_deductions"),
+            "uzum_expense_refunds": aggregate_business_field("uzum_expense_refunds"),
+            "external_expense_total": aggregate_business_field("external_expense_total"),
+            "net_profit": aggregate_business_field("net_profit"),
+            "coverage": (
+                max(0.0, min(1.0, coverage))
+                if coverage is not None
+                else None
             ),
-            "calculation_payout": sum(
-                float(row.get("calculation_payout") or 0) for row in businesses
-            ),
-            "calculation_commission": sum(
-                float(row.get("calculation_commission") or 0) for row in businesses
-            ),
-            "calculation_logistics": sum(
-                float(row.get("calculation_logistics") or 0) for row in businesses
-            ),
-            "other_payout_deductions": sum(
-                float(row.get("other_payout_deductions") or 0) for row in businesses
-            ),
-            "payout_adjustment": sum(
-                float(row.get("payout_adjustment") or 0) for row in businesses
-            ),
-            "tax_expense": sum(float(row.get("tax_expense") or 0) for row in businesses),
-            "uzum_expense_total": sum(
-                float(row.get("uzum_expense_total") or 0) for row in businesses
-            ),
-            "uzum_expense_deductions": sum(
-                float(row.get("uzum_expense_deductions") or 0) for row in businesses
-            ),
-            "uzum_expense_refunds": sum(
-                float(row.get("uzum_expense_refunds") or 0) for row in businesses
-            ),
-            "external_expense_total": sum(
-                float(row.get("advertising_expense") or 0)
-                + float(row.get("storage_expense") or 0)
-                + float(row.get("other_expense") or 0)
-                for row in businesses
-            ),
-            "net_profit": sum(float(row.get("net_profit") or 0) for row in businesses),
-            "coverage": max(0.0, min(1.0, coverage)),
+            "coverage_complete": coverage_complete,
             "missing_count": sum(
                 int(row.get("missing_count") or 0) for row in businesses
             ),
             "expenses_available": bool(successful)
             and all(bool(row.get("uzum_expenses_available")) for row in businesses),
-            "complete": len(successful) == len(shops_list)
+            "complete": shop_scope_complete
             and bool(successful)
             and all(bool(row.get("complete")) for row in businesses),
+            "result_available": result_available,
+            "shop_scope_complete": shop_scope_complete,
             "successful_shops": len(successful),
             "failed_shops": max(0, len(shops_list) - len(successful)),
         }
@@ -28474,7 +28071,8 @@ def _format_all_shops_business(
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
     complete = bool(totals.get("complete"))
-    coverage = float(totals.get("coverage") or 0)
+    shop_scope_complete = bool(totals.get("shop_scope_complete", True))
+    coverage_text = _cost_coverage_text(totals, lang=lang)
     result_label = (
         "Sof foyda"
         if uz and complete
@@ -28484,27 +28082,40 @@ def _format_all_shops_business(
         if complete
         else "Результат по известным данным"
     )
+    aggregate_counts = (
+        f"🛒 Buyurtma: <b>{_finance_count_text(totals, 'orders', 'orders_complete', lang='uz')}</b> | "
+        f"📦 Sotildi: <b>{_finance_quantity_text(totals, lang='uz')}</b>\n"
+        f"❌ Bekor: <b>{int(totals.get('cancelled') or 0)}</b> | "
+        f"↩️ Qaytarish: <b>{_finance_quantity_text(totals, 'returns', 'returns_complete', lang='uz')}</b>"
+        if uz and shop_scope_complete
+        else "⚠️ Umumiy savdo ko‘rsatkichlari vaqtincha mavjud emas"
+        if uz
+        else f"🛒 Заказов: <b>{_finance_count_text(totals, 'orders', 'orders_complete', lang='ru')}</b> | "
+        f"📦 Продано: <b>{_finance_quantity_text(totals, lang='ru')}</b>\n"
+        f"❌ Отмен: <b>{int(totals.get('cancelled') or 0)}</b> | "
+        f"↩️ Возвратов: <b>{_finance_quantity_text(totals, 'returns', 'returns_complete', lang='ru')}</b>"
+        if shop_scope_complete
+        else "⚠️ Сводные показатели продаж временно недоступны"
+    )
     if uz:
         lines = [
             f"🌐 <b>Barcha do‘konlar — {days} kun</b>",
             f"🏪 Do‘konlar: <b>{shops_count}</b>",
             "",
-            f"🛒 Buyurtma: <b>{int(totals.get('orders') or 0)}</b> | 📦 Sotildi: <b>{float(totals.get('units') or 0):.0f}</b>",
-            f"❌ Bekor: <b>{int(totals.get('cancelled') or 0)}</b> | ↩️ Qaytarish: <b>{float(totals.get('returns') or 0):.0f}</b>",
+            aggregate_counts,
             "",
             *_format_profit_bridge_lines(totals, lang=lang),
-            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>",
+            f"📌 Tannarx qamrovi: <b>{coverage_text}</b>",
         ]
     else:
         lines = [
             f"🌐 <b>Все магазины — {days} дней</b>",
             f"🏪 Магазинов: <b>{shops_count}</b>",
             "",
-            f"🛒 Заказов: <b>{int(totals.get('orders') or 0)}</b> | 📦 Продано: <b>{float(totals.get('units') or 0):.0f}</b>",
-            f"❌ Отмен: <b>{int(totals.get('cancelled') or 0)}</b> | ↩️ Возвратов: <b>{float(totals.get('returns') or 0):.0f}</b>",
+            aggregate_counts,
             "",
             *_format_profit_bridge_lines(totals, lang=lang),
-            f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>",
+            f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>",
         ]
 
     if not complete:
@@ -28555,10 +28166,16 @@ def _format_all_shops_business(
             if shop_complete
             else "известный результат"
         )
+        shop_result = _optional_money_text(
+            business.get("net_profit")
+            if business.get("result_available")
+            else None,
+            lang=lang,
+        )
         lines.append(
-            f"• <code>{sid}</code>{name_part}: {_format_money(float(stats.get('revenue') or 0))}, "
-            f"{shop_label} <b>{_format_money(float(business.get('net_profit') or 0))}</b>, "
-            f"{float(business.get('coverage') or 0) * 100:.0f}%"
+            f"• <code>{sid}</code>{name_part}: {_finance_metric_text(stats, 'revenue', 'revenue_complete', lang=lang)}, "
+            f"{shop_label} <b>{shop_result}</b>, "
+            f"{_cost_coverage_text(business, lang=lang)}"
         )
 
     lines.extend(
@@ -28643,41 +28260,12 @@ def _finance_product_group_key(item: dict[str, Any], title: str) -> str:
 async def _top_products_for_shop(client: UzumClient, shop_id: int, days: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     date_from, date_to = _days_range_ms(days)
     rows, _ = await _load_finance_orders(client, shop_id, date_from_ms=date_from, date_to_ms=date_to, max_pages=5, page_size=100)
-    groups: dict[str, dict[str, Any]] = {}
-    for item in rows:
-        status = _finance_status(item)
-        if _is_cancelled_status(status) or _is_returned_status(status):
-            continue
-        title = _finance_product_title(item)
-        key = _finance_product_group_key(item, title)
-        variant = _finance_sku_title(item)
-        entry = groups.setdefault(
-            key,
-            {
-                "title": title,
-                "qty": 0.0,
-                "revenue": 0.0,
-                "payout": 0.0,
-                "_variants": set(),
-            },
-        )
-        if variant and variant not in {"-", "—"}:
-            entry["_variants"].add(variant.casefold())
-        gross = _finance_gross_revenue(item)
-        commission = _finance_commission(item)
-        logistics = _finance_logistics(item)
-        payout_direct = _finance_payout_direct(item)
-        payout = payout_direct if payout_direct is not None else max(0.0, gross - commission - logistics)
-        entry["qty"] += _finance_qty(item)
-        entry["revenue"] += gross
-        entry["payout"] += max(0.0, payout)
-    top: list[dict[str, Any]] = []
-    for entry in groups.values():
-        variants = entry.pop("_variants")
-        entry["variant_count"] = max(1, len(variants))
-        top.append(entry)
-    top.sort(key=lambda x: float(x.get("revenue") or 0), reverse=True)
-    return top, _build_noorza_today_stats(rows)
+    stats = _build_noorza_today_stats(rows)
+    # The ranking is the same canonical projection used by every sales
+    # surface. If any row lacks a proven amount, the reducer deliberately
+    # suppresses a revenue-ranked list instead of ordering products by partial
+    # totals.
+    return list(stats.get("top_products") or []), stats
 
 
 @dp.message(Command("top", "top_products"))
@@ -28693,7 +28281,27 @@ async def top_products(message: Message) -> None:
     try:
         top, stats = await _top_products_for_shop(client, shop_id, days)
         if not top:
-            text = f"🏆 <b>{days} kunlik top tovarlar</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nSavdolar topilmadi." if lang == "uz" else f"🏆 <b>Топ товаров за {days} дней</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nПродаж не найдено."
+            data_unavailable = bool(
+                int(stats.get("rows") or 0) > 0
+                and not stats.get("revenue_complete")
+            )
+            text = (
+                f"🏆 <b>{days} kunlik top tovarlar</b>\n"
+                f"🏪 Do‘kon: <code>{shop_id}</code>\n\n"
+                + (
+                    "Ma’lumotlar vaqtincha mavjud emas: Uzum barcha savdo summalarini bermadi."
+                    if data_unavailable
+                    else "Savdolar topilmadi."
+                )
+                if lang == "uz"
+                else f"🏆 <b>Топ товаров за {days} дней</b>\n"
+                f"🏪 Магазин: <code>{shop_id}</code>\n\n"
+                + (
+                    "Данные временно недоступны: Uzum передал суммы не по всем продажам."
+                    if data_unavailable
+                    else "Продаж не найдено."
+                )
+            )
             await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
         title = f"🏆 <b>{days} kunlik top tovarlar</b>" if lang == "uz" else f"🏆 <b>Топ товаров за {days} дней</b>"
@@ -28719,14 +28327,14 @@ async def top_products(message: Message) -> None:
                     f"{idx}. <b>{title_item}</b>{variants_line}\n"
                     f"🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
                     f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-                    f"✅ To‘lovga: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"✅ To‘lovga: <b>{_finance_metric_text(item, 'payout', 'payout_complete', lang='uz')}</b>"
                 )
             else:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{variants_line}\n"
                     f"🔢 Продано: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
                     f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-                    f"✅ К выплате: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"✅ К выплате: <b>{_finance_metric_text(item, 'payout', 'payout_complete', lang='ru')}</b>"
                 )
         await send_paginated_list(message, kind="top", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
     except Exception as e:
@@ -28747,9 +28355,39 @@ async def dead_stock(message: Message) -> None:
         date_from, date_to = _days_range_ms(days)
         sales_rows, _ = await _load_finance_orders(client, shop_id, date_from_ms=date_from, date_to_ms=date_to, max_pages=5, page_size=100)
         sold_keys: set[str] = set()
+        matching_complete = True
         for item in sales_rows:
-            if not _is_cancelled_status(_finance_status(item)):
-                sold_keys.update(_sale_match_keys(item))
+            status = _finance_status(item)
+            if _is_cancelled_status(status) or _is_returned_status(status):
+                continue
+            if not _finance_quantity_is_known(item):
+                matching_complete = False
+                continue
+            if _finance_qty(item) <= 0:
+                continue
+            match_keys = _sale_match_keys(item)
+            if not match_keys:
+                matching_complete = False
+                continue
+            sold_keys.update(match_keys)
+        if not matching_complete:
+            text = (
+                f"🐢 <b>{days} kun sotilmagan tovarlar</b>\n"
+                f"🏪 Do‘kon: <code>{shop_id}</code>\n\n"
+                "Ma’lumot vaqtincha mavjud emas: Finance ayrim savdolarda "
+                "miqdor yoki SKU identifikatorini bermadi."
+                if lang == "uz"
+                else f"🐢 <b>Товары без продаж за {days} дней</b>\n"
+                f"🏪 Магазин: <code>{shop_id}</code>\n\n"
+                "Данные временно недоступны: Finance не передал "
+                "количество или идентификатор SKU в части продаж."
+            )
+            await answer_message(
+                message,
+                text,
+                reply_markup=sales_menu_for_message(message),
+            )
+            return
         stock_rows = await load_sku_rows(client, shop_id, max_pages=50)
         candidates: list[dict[str, Any]] = []
         for row in stock_rows:
@@ -28761,18 +28399,43 @@ async def dead_stock(message: Message) -> None:
             keys = _stock_match_keys(row)
             if keys and not keys.intersection(sold_keys):
                 price = _stock_row_price(row)
-                candidates.append({"row": row, "total": total, "price": price, "value": total * price})
-        candidates.sort(key=lambda x: float(x.get("value") or 0), reverse=True)
+                candidates.append({
+                    "row": row,
+                    "total": total,
+                    "price": price,
+                    "value": total * price if price is not None else None,
+                })
+        candidates.sort(
+            key=lambda x: (
+                x.get("value") is not None,
+                float(x.get("value") or 0),
+            ),
+            reverse=True,
+        )
         if not candidates:
             text = f"🐢 <b>{days} kun sotilmagan tovarlar</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nQoldiqda turib sotilmayotgan tovarlar topilmadi." if lang == "uz" else f"🐢 <b>Товары без продаж за {days} дней</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nНе нашёл товаров с остатком и нулевыми продажами."
             await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
-        total_value = sum(float(x.get("value") or 0) for x in candidates)
+        total_value = (
+            sum(float(x["value"]) for x in candidates)
+            if all(x.get("value") is not None for x in candidates)
+            else None
+        )
         title = f"🐢 <b>{days} kun sotilmagan tovarlar</b>" if lang == "uz" else f"🐢 <b>Товары без продаж за {days} дней</b>"
         summary = [
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             f"📦 Pozitsiyalar: <b>{len(candidates)}</b>" if lang == "uz" else f"📦 Позиций: <b>{len(candidates)}</b>",
-            f"💰 Taxminan muzlagan summa: <b>{_format_money(total_value)}</b>" if lang == "uz" else f"💰 Примерно заморожено: <b>{_format_money(total_value)}</b>",
+            (
+                f"💰 Qoldiqning joriy sotuv qiymati: <b>{_format_money(total_value)}</b>"
+                if total_value is not None
+                else "💰 Qoldiq qiymati: <b>vaqtincha mavjud emas</b>"
+            )
+            if lang == "uz"
+            else (
+                f"💰 Текущая стоимость остатка по цене продажи: <b>{_format_money(total_value)}</b>"
+                if total_value is not None
+                else "💰 Стоимость остатка: <b>временно недоступно</b>"
+            ),
         ]
         items: list[str] = []
         for idx, item in enumerate(candidates, start=1):
@@ -28780,10 +28443,20 @@ async def dead_stock(message: Message) -> None:
             title_item = escape(_short_text(_stock_row_title(row), 85))
             sku = escape(_short_text(_stock_row_sku(row), 60))
             sku_line = f"\n🔖 SKU: <code>{sku}</code>" if sku else ""
+            price_text = (
+                _format_money(float(item["price"]))
+                if item.get("price") is not None
+                else ("vaqtincha mavjud emas" if lang == "uz" else "временно недоступно")
+            )
+            value_text = (
+                _format_money(float(item["value"]))
+                if item.get("value") is not None
+                else ("vaqtincha mavjud emas" if lang == "uz" else "временно недоступно")
+            )
             if lang == "uz":
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Sotuvga mavjud: <b>{int(item['total'])} dona</b> | 💵 Narx: {_format_money(float(item['price']))} | 💰 Summa: <b>{_format_money(float(item['value']))}</b>")
+                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Sotuvga mavjud: <b>{int(item['total'])} dona</b> | 💵 Narx: {price_text} | 💰 Summa: <b>{value_text}</b>")
             else:
-                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Доступный остаток: <b>{int(item['total'])} шт.</b> | 💵 Цена: {_format_money(float(item['price']))} | 💰 Сумма: <b>{_format_money(float(item['value']))}</b>")
+                items.append(f"{idx}. <b>{title_item}</b>{sku_line}\n📦 Доступный остаток: <b>{int(item['total'])} шт.</b> | 💵 Цена: {price_text} | 💰 Сумма: <b>{value_text}</b>")
         await send_paginated_list(message, kind="dead", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
     except Exception as e:
         await send_api_error(message, e)
@@ -28804,21 +28477,30 @@ def build_replenishment_plan(
         now_local = now_local.astimezone(UZT)
 
     velocity: dict[str, dict[int, float]] = {}
+    undated_velocity_keys: set[str] = set()
+    sales_matching_complete = True
     for item in sales_rows:
         status = _finance_status(item)
         if _is_cancelled_status(status) or _is_returned_status(status):
+            continue
+        if not _finance_quantity_is_known(item):
+            sales_matching_complete = False
             continue
         qty = max(0.0, float(_finance_qty(item)))
         if qty <= 0:
             continue
         dt = _finance_datetime_for_report(item)
-        if dt is not None:
-            dt_local = dt.replace(tzinfo=UZT) if dt.tzinfo is None else dt.astimezone(UZT)
-            age_days = max(0.0, (now_local - dt_local).total_seconds() / 86400.0)
-        else:
-            age_days = None
-        windows = (7, 14, 30) if age_days is None else tuple(day for day in (7, 14, 30) if age_days <= day)
-        for key in _sale_match_keys(item):
+        match_keys = _sale_match_keys(item)
+        if not match_keys:
+            sales_matching_complete = False
+            continue
+        if dt is None:
+            undated_velocity_keys.update(match_keys)
+            continue
+        dt_local = dt.replace(tzinfo=UZT) if dt.tzinfo is None else dt.astimezone(UZT)
+        age_days = max(0.0, (now_local - dt_local).total_seconds() / 86400.0)
+        windows = tuple(day for day in (7, 14, 30) if age_days <= day)
+        for key in match_keys:
             bucket = velocity.setdefault(key, {7: 0.0, 14: 0.0, 30: 0.0})
             for day in windows:
                 bucket[day] += qty
@@ -28835,6 +28517,10 @@ def build_replenishment_plan(
         if not stock_sale_eligible(row):
             continue
         total = max(0, int(stock_sellable_quantity(row)))
+        finance_velocity_complete = bool(
+            sales_matching_complete
+            and not keys.intersection(undated_velocity_keys)
+        )
         quantities = {
             day: max([velocity.get(key, {}).get(day, 0.0) for key in keys] or [0.0])
             for day in (7, 14, 30)
@@ -28850,7 +28536,7 @@ def build_replenishment_plan(
             else 0.0
         )
         api_avg_daily = max(0.0, float(_num_from_value(row.get("avg_daily_sales_api")) or 0.0))
-        if finance_avg_daily > 0:
+        if finance_avg_daily > 0 and finance_velocity_complete:
             avg_daily = finance_avg_daily
             forecast_source = "finance_30d"
         elif api_avg_daily > 0:
@@ -28858,9 +28544,12 @@ def build_replenishment_plan(
             # forecast when Finance API uses a different SKU representation.
             avg_daily = api_avg_daily
             forecast_source = "uzum_avgdsales"
-        else:
+        elif finance_velocity_complete:
             avg_daily = 0.0
             forecast_source = "no_sales"
+        else:
+            avg_daily = 0.0
+            forecast_source = "unavailable"
         days_left = (float(total) / avg_daily) if avg_daily > 0 else None
         reorder_in_days = (
             max(0.0, float(days_left) - lead_days - safety_days)
@@ -28873,11 +28562,15 @@ def build_replenishment_plan(
         recommended_qty = max(0, target_units - total)
         if avg_daily <= 0 and total <= threshold:
             recommended_qty = 0
-        price = max(0.0, _stock_row_price(row))
+        price = _stock_row_price(row)
         risk_days = max(0.0, float(lead_days + safety_days) - float(days_left or 0)) if avg_daily > 0 else 0.0
         if total <= 0 and avg_daily > 0:
             risk_days = max(risk_days, min(7.0, float(target_days)))
-        risk_value = avg_daily * risk_days * price
+        risk_value = (
+            avg_daily * risk_days * float(price)
+            if price is not None
+            else None
+        )
         trend_percent = (
             (avg_7 / avg_30 - 1.0) * 100.0
             if forecast_source == "finance_30d" and avg_7 > 0 and avg_30 > 0
@@ -28902,6 +28595,7 @@ def build_replenishment_plan(
             "finance_avg_daily": finance_avg_daily,
             "api_avg_daily": api_avg_daily,
             "forecast_source": forecast_source,
+            "finance_velocity_complete": finance_velocity_complete,
             "days_left": days_left,
             "stockout_date": stockout_date,
             "reorder_date": reorder_date,
@@ -28922,7 +28616,7 @@ def build_replenishment_plan(
 
 def _split_replenishment_plan(
     plan: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Separate real supply actions from low-stock rows without demand."""
     actionable = [
         item
@@ -28934,8 +28628,14 @@ def _split_replenishment_plan(
         item
         for item in plan
         if float(item.get("avg_daily") or 0.0) <= 0
+        and item.get("forecast_source") == "no_sales"
     ]
-    return actionable, no_demand
+    unavailable = [
+        item
+        for item in plan
+        if item.get("forecast_source") == "unavailable"
+    ]
+    return actionable, no_demand, unavailable
 
 
 @dp.message(Command("smart_lowstock", "forecast_stock", "supply_plan", "replenishment"))
@@ -28953,7 +28653,7 @@ async def smart_lowstock(message: Message) -> None:
         stock_rows = await load_sku_rows(client, shop_id, max_pages=50)
         settings = ensure_product_settings(telegram_id)
         raw_plan = build_replenishment_plan(stock_rows, sales_rows, settings)
-        alerts, no_demand = _split_replenishment_plan(raw_plan)
+        alerts, no_demand, unavailable = _split_replenishment_plan(raw_plan)
         lead_days = int(settings.get("lead_time_days") or 0)
         safety_days = int(settings.get("safety_days") or 0)
         target_days = int(settings.get("target_cover_days") or 30)
@@ -28970,6 +28670,22 @@ async def smart_lowstock(message: Message) -> None:
         api_average_count = sum(1 for item in alerts if item.get("forecast_source") == "uzum_avgdsales")
 
         if not alerts:
+            if unavailable:
+                text = (
+                    "⚠️ <b>Ma’lumotlar vaqtincha mavjud emas</b>\n"
+                    f"🏪 Do‘kon: <code>{shop_id}</code>\n\n"
+                    f"Uzum <b>{len(unavailable)}</b> SKU savdosi uchun sanani "
+                    "bermadi. Bot ularni 7/14/30 kunlik tezlikka taxminan "
+                    "qo‘shmadi va yetkazib berish miqdorini hisoblamadi."
+                    if lang == "uz"
+                    else "⚠️ <b>Данные временно недоступны</b>\n"
+                    f"🏪 Магазин: <code>{shop_id}</code>\n\n"
+                    f"Uzum не передал дату продаж для <b>{len(unavailable)}</b> SKU. "
+                    "Бот не стал приблизительно относить их к окнам 7/14/30 дней "
+                    "и не рассчитал объём поставки."
+                )
+                await answer_message(message, text, reply_markup=stock_menu_for_message(message))
+                return
             no_demand_note = (
                 f"\n\nℹ️ Past qoldiqli, ammo savdosiz SKU: <b>{len(no_demand)}</b>. "
                 "Ularga yetkazib berish tavsiya qilinmaydi."
@@ -29022,6 +28738,13 @@ async def smart_lowstock(message: Message) -> None:
                 if no_demand
                 else ""
             ),
+            (
+                f"⚠️ Sana yetishmaydigan SKU: {len(unavailable)} — hisoblanmadi."
+                if lang == "uz" and unavailable
+                else f"⚠️ SKU без даты продаж: {len(unavailable)} — не рассчитаны."
+                if unavailable
+                else ""
+            ),
         ]
         items: list[str] = []
         for idx, item in enumerate(alerts, start=1):
@@ -29052,13 +28775,13 @@ async def smart_lowstock(message: Message) -> None:
             fbo = max(0, int(_num_from_value(row.get("fbo")) or 0))
             fbs = max(0, int(_num_from_value(row.get("fbs")) or 0))
             source = item.get("forecast_source")
-            risk_value = float(item.get("risk_value") or 0)
+            risk_value = item.get("risk_value")
             risk_line = ""
-            if risk_value > 0:
+            if risk_value is not None and float(risk_value) > 0:
                 risk_line = (
-                    f"\n💸 Sotuv xavfi: <b>{_format_money(risk_value)}</b>"
+                    f"\n💸 Sotuv xavfi: <b>{_format_money(float(risk_value))}</b>"
                     if lang == "uz"
-                    else f"\n💸 Возможная упущенная выручка: <b>{_format_money(risk_value)}</b>"
+                    else f"\n💸 Возможная упущенная выручка: <b>{_format_money(float(risk_value))}</b>"
                 )
             if lang == "uz":
                 days_text = f"taxminan {float(days_left):.1f} kun"
@@ -29170,6 +28893,12 @@ async def _daily_fbs_scheme_index(
     max_pages = max(1, min(20, int(os.getenv("DAILY_FBS_SCHEME_MAX_PAGES", "6") or "6")))
     for status in ("COMPLETED", "CANCELED", "RETURNED"):
         try:
+            evidence = PaginationEvidence(
+                endpoint="/v2/fbs/orders",
+                shop_id=int(shop_id),
+                page_size=50,
+                max_pages=max_pages,
+            )
             for page in range(max_pages):
                 data = await client.get_fbs_orders(
                     shop_id,
@@ -29180,6 +28909,7 @@ async def _daily_fbs_scheme_index(
                     date_to=int(end.timestamp() * 1000),
                 )
                 items = [item for item in _extract_list_any(data) if isinstance(item, dict)]
+                evidence.observe(data, page=page, records=len(items))
                 for item in items:
                     order_id = str(
                         _deep_pick_value(item, ("orderId", "id", "orderNumber")) or ""
@@ -29188,7 +28918,10 @@ async def _daily_fbs_scheme_index(
                         result[order_id] = item
                 if len(items) < 50:
                     break
+                if page + 1 >= max_pages:
+                    evidence.mark_limit()
                 await asyncio.sleep(0.04)
+            evidence.require_complete()
         except Exception as error:
             access_kind = _uzum_access_error_kind(error)
             if access_kind in {"token_inactive", "shop_unavailable"}:
@@ -29200,13 +28933,14 @@ async def _daily_fbs_scheme_index(
                     shop_id=shop_id,
                     telegram_ids=[],
                 )
-                return result
+                raise
             logging.info(
                 "Daily FBS/DBS scheme mapping unavailable shop=%s status=%s: %s",
                 shop_id,
                 status,
                 str(error)[:160],
             )
+            raise
     return result
 
 
@@ -29244,15 +28978,26 @@ def _market_daily_shop_payload(
     profit = _profit_summary_from_unit_rows(products, accepted_stats)
 
     cancellation_orders: set[str] = set()
+    cancellation_orders_complete = True
     cancellation_units = 0.0
     cancellation_value = 0.0
+    cancellation_value_complete = True
     cancellation_reasons: dict[str, int] = {}
     for item in accepted_rows:
         cancelled_qty = _finance_cancelled_qty(item)
         if cancelled_qty <= 0 and not _has_cancel_event_status(_finance_status(item)):
             continue
-        cancellation_orders.add(_finance_order_key_for_stats(item))
+        order_id = _finance_order_id(item)
+        if order_id in {"", "-", "—"}:
+            cancellation_orders_complete = False
+        else:
+            cancellation_orders.add(order_id)
         cancellation_units += cancelled_qty
+        if cancelled_qty > 0 and not _finance_revenue_is_known(
+            item,
+            cancelled_qty,
+        ):
+            cancellation_value_complete = False
         cancellation_value += _finance_cancelled_revenue(item, cancelled_qty)
         reason = _finance_cancel_reason(item) or "UZUM_REASON_NOT_PROVIDED"
         cancellation_reasons[reason] = cancellation_reasons.get(reason, 0) + 1
@@ -29285,16 +29030,41 @@ def _market_daily_shop_payload(
         for item in products
         if item.get("net_profit") is not None
     )
-    result = float(business.get("net_profit") or 0)
+    result = (
+        float(business["net_profit"])
+        if business.get("net_profit") is not None
+        else None
+    )
     revenue = float(accepted_stats.get("revenue") or 0)
-    coverage = float(profit.get("coverage") or 0)
+    revenue_complete = bool(accepted_stats.get("revenue_complete"))
+    coverage_complete = bool(profit.get("coverage_complete"))
+    coverage: float | None = (
+        float(profit["coverage"])
+        if coverage_complete and profit.get("coverage") is not None
+        else None
+    )
     complete = bool(
-        (coverage >= 0.999 or revenue <= 0)
+        revenue_complete
+        and coverage_complete
+        and coverage is not None
+        and (coverage >= 0.999 or revenue <= 0)
         and expense_summary.get("available")
+        and accepted_stats.get("commission_complete")
+        and accepted_stats.get("logistics_complete")
+        and accepted_stats.get("payout_complete")
+        and accepted_stats.get("withdrawn_complete")
+    )
+    business["complete"] = bool(business.get("complete") and complete)
+    business["finance_complete"] = bool(
+        accepted_stats.get("revenue_complete")
+        and accepted_stats.get("commission_complete")
+        and accepted_stats.get("logistics_complete")
+        and accepted_stats.get("payout_complete")
     )
     return {
         "shop_id": int(shop_id),
         "shop_name": str(shop_name or ""),
+        "finance_data_available": True,
         "accepted": accepted_stats,
         "issued": issued_stats,
         "previous_issued": previous_issued_stats,
@@ -29305,10 +29075,17 @@ def _market_daily_shop_payload(
         "known_net_product_profit": known_net,
         "result": result,
         "cost_coverage": coverage,
+        "cost_coverage_complete": coverage_complete,
         "complete": complete,
-        "cancellations": len({value for value in cancellation_orders if value not in {"", "-", "—"}}),
+        "cancellations": (
+            len(cancellation_orders) if cancellation_orders_complete else None
+        ),
+        "cancellations_complete": cancellation_orders_complete,
         "cancellation_units": cancellation_units,
-        "cancellation_value": cancellation_value,
+        "cancellation_value": (
+            cancellation_value if cancellation_value_complete else None
+        ),
+        "cancellation_value_complete": cancellation_value_complete,
         "cancellation_reasons": cancellation_reasons,
         "schemes": schemes,
         "external_expenses": external,
@@ -29372,9 +29149,16 @@ async def _collect_market_daily_report(
                     else item
                     for item in rows
                 ]
+            cost_cache_stale = False
             try:
-                await sync_uzum_sku_financials(client, telegram_id, shop_id)
+                cost_status = await sync_uzum_sku_financials(
+                    client,
+                    telegram_id,
+                    shop_id,
+                )
+                cost_cache_stale = bool(cost_status.get("stale"))
             except Exception as error:
+                cost_cache_stale = True
                 # Historical Finance purchasePrice remains usable.  The exact
                 # coverage below will reveal any SKU that still lacks a cost.
                 if _uzum_access_error_kind(error):
@@ -29391,7 +29175,11 @@ async def _collect_market_daily_report(
                         "Daily report cost fallback sync failed shop=%s",
                         shop_id,
                     )
-            costs = get_unit_cost_map(telegram_id, shop_id)
+            costs = (
+                {}
+                if cost_cache_stale
+                else get_unit_cost_map(telegram_id, shop_id)
+            )
             settings = ensure_finance_settings(telegram_id, shop_id)
             expenses = await load_uzum_expense_summary(
                 client,
@@ -29452,7 +29240,22 @@ async def _collect_market_daily_report(
     products.sort(key=lambda item: float(item.get("revenue") or 0), reverse=True)
     total_revenue = float(accepted.get("revenue") or 0)
     known_revenue = sum(float((item.get("profit") or {}).get("known_revenue") or 0) for item in per_shop)
-    coverage = known_revenue / total_revenue if total_revenue > 0 else 0.0
+    coverage_complete = bool(
+        per_shop
+        and not errors
+        and accepted.get("revenue_complete")
+        and all(
+            bool((item.get("profit") or {}).get("coverage_complete"))
+            for item in per_shop
+        )
+    )
+    coverage: float | None = (
+        known_revenue / total_revenue
+        if coverage_complete and total_revenue > 0
+        else 1.0
+        if coverage_complete and total_revenue <= 0
+        else None
+    )
     schemes = {"FBO": 0, "FBS": 0, "DBS": 0, "UNKNOWN": 0}
     reasons: dict[str, int] = {}
     categories: dict[str, float] = {}
@@ -29467,6 +29270,12 @@ async def _collect_market_daily_report(
         for key, amount in (item.get("expense_names") or {}).items():
             expense_names[str(key)] = expense_names.get(str(key), 0.0) + float(amount or 0)
     complete = bool(per_shop) and not errors and all(bool(item.get("complete")) for item in per_shop)
+    cancellations_complete = bool(per_shop) and all(
+        bool(item.get("cancellations_complete")) for item in per_shop
+    )
+    cancellation_value_complete = bool(per_shop) and all(
+        bool(item.get("cancellation_value_complete")) for item in per_shop
+    )
     business_fields = (
         "calculation_revenue",
         "calculation_payout",
@@ -29483,17 +29292,32 @@ async def _collect_market_daily_report(
         "external_expense_total",
         "net_profit",
     )
-    aggregate_business = {
-        field: sum(
-            float((item.get("business") or {}).get(field) or 0)
+    aggregate_business: dict[str, Any] = {}
+    for field in business_fields:
+        values = [
+            (item.get("business") or {}).get(field)
             for item in per_shop
+        ]
+        aggregate_business[field] = (
+            sum(float(value) for value in values)
+            if values and all(value is not None for value in values)
+            else None
         )
-        for field in business_fields
-    }
     aggregate_business.update(
         {
             "complete": complete,
-            "coverage": max(0.0, min(1.0, coverage)),
+            "result_available": bool(per_shop)
+            and not errors
+            and all(
+                bool((item.get("business") or {}).get("result_available"))
+                for item in per_shop
+            ),
+            "coverage": (
+                max(0.0, min(1.0, coverage))
+                if coverage is not None
+                else None
+            ),
+            "coverage_complete": coverage_complete,
             "missing_count": sum(
                 int((item.get("business") or {}).get("missing_count") or 0)
                 for item in per_shop
@@ -29511,28 +29335,52 @@ async def _collect_market_daily_report(
         "shop_label": (
             str(per_shop[0].get("shop_name") or per_shop[0]["shop_id"])
             if len(per_shop) == 1
-            else f"{len(per_shop)} shops"
+            else f"{len(shops)} shops"
         ),
         "shops_count": len(shops),
         "successful_shops": len(per_shop),
+        "finance_data_available": bool(shops)
+        and not errors
+        and len(per_shop) == len(shops),
         "accepted": accepted,
         "issued": issued,
         "previous_issued": previous_issued,
         "products": products,
         "per_shop": per_shop,
-        "cost_coverage": max(0.0, min(1.0, coverage)),
+        "cost_coverage": (
+            max(0.0, min(1.0, coverage))
+            if coverage is not None
+            else None
+        ),
+        "cost_coverage_complete": coverage_complete,
         "complete": complete,
         "business": aggregate_business,
-        "result": sum(float(item.get("result") or 0) for item in per_shop),
+        "result": (
+            sum(float(item["result"]) for item in per_shop)
+            if per_shop
+            and not errors
+            and all(item.get("result") is not None for item in per_shop)
+            else None
+        ),
         "known_net_product_profit": sum(float(item.get("known_net_product_profit") or 0) for item in per_shop),
         "additional_expenses": sum(float(item.get("additional_expenses") or 0) for item in per_shop),
         "refunds": sum(float(item.get("refunds") or 0) for item in per_shop),
         "external_expenses": sum(float(item.get("external_expenses") or 0) for item in per_shop),
         "ledger_deductions": sum(float(item.get("ledger_deductions") or 0) for item in per_shop),
         "ledger_refunds": sum(float(item.get("ledger_refunds") or 0) for item in per_shop),
-        "cancellations": sum(int(item.get("cancellations") or 0) for item in per_shop),
+        "cancellations": (
+            sum(int(item.get("cancellations") or 0) for item in per_shop)
+            if cancellations_complete
+            else None
+        ),
+        "cancellations_complete": cancellations_complete,
         "cancellation_units": sum(float(item.get("cancellation_units") or 0) for item in per_shop),
-        "cancellation_value": sum(float(item.get("cancellation_value") or 0) for item in per_shop),
+        "cancellation_value": (
+            sum(float(item.get("cancellation_value") or 0) for item in per_shop)
+            if cancellation_value_complete
+            else None
+        ),
+        "cancellation_value_complete": cancellation_value_complete,
         "cancellation_reasons": reasons,
         "schemes": schemes,
         "expense_categories": categories,
@@ -29548,73 +29396,110 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
     previous_issued = dict(payload.get("previous_issued") or {})
     complete = bool(payload.get("complete"))
     business = dict(payload.get("business") or {})
+    finance_data_available = bool(payload.get("finance_data_available", True))
+    if not finance_data_available:
+        shops_count = int(payload.get("shops_count") or 0)
+        successful_shops = int(payload.get("successful_shops") or 0)
+        report_date = payload.get("date")
+        date_text = (
+            report_date.strftime("%d.%m.%Y")
+            if hasattr(report_date, "strftime")
+            else str(report_date or "—")
+        )
+        if uz:
+            return (
+                "🟣 <b>Seller.pro.uz · kunlik hisobot</b>\n"
+                f"📅 <b>{date_text}</b> · 🏪 {shops_count} ta do‘kon\n\n"
+                "⚠️ <b>Ma’lumotlar vaqtincha mavjud emas.</b>\n"
+                "Barcha do‘konlar bo‘yicha Uzum ma’lumotlari olinmadi, "
+                "shuning uchun qisman yig‘indi ko‘rsatilmaydi.\n"
+                f"Tekshirildi: <b>{successful_shops}/{shops_count}</b>."
+            )
+        return (
+            "🟣 <b>Seller.pro.uz · дневной отчёт</b>\n"
+            f"📅 <b>{date_text}</b> · 🏪 магазинов: {shops_count}\n\n"
+            "⚠️ <b>Данные временно недоступны.</b>\n"
+            "Данные Uzum получены не по всем магазинам, поэтому частичный "
+            "итог не показывается.\n"
+            f"Проверено: <b>{successful_shops}/{shops_count}</b>."
+        )
     if uz:
         lines = [
             "🟣 <b>Seller.pro.uz · kunlik hisobot</b>",
             f"📅 <b>{payload.get('date').strftime('%d.%m.%Y')}</b> · 🏪 {int(payload.get('shops_count') or 0)} ta do‘kon",
             "",
-            f"📥 <b>Qabul qilingan buyurtmalar: {int(accepted.get('orders') or 0)}</b>",
-            f"🛍 Sotilgan tovarlar: <b>{float(accepted.get('units') or 0):.0f} dona</b>",
+            f"📥 <b>Qabul qilingan buyurtmalar: {_finance_count_text(accepted, 'orders', 'orders_complete', lang='uz')}</b>",
+            f"🛍 Sotilgan tovarlar: <b>{_finance_quantity_text(accepted, lang='uz')} dona</b>",
             "",
             *_format_profit_bridge_lines(business, lang=lang),
             "",
-            f"📤 <b>Olib ketilgan buyurtmalar: {int(issued.get('orders') or 0)}</b> <i>(ma’lumot uchun)</i>",
-            f"🛍 Sotilgan tovarlar: <b>{float(issued.get('units') or 0):.0f} dona</b>",
-            f"💰 Daromad: <b>{_format_money(float(issued.get('revenue') or 0))}</b>",
-            f"💳 Chiqarishga: <b>{_format_money(float(issued.get('payout_total') or 0))}</b>",
+            f"📤 <b>Olib ketilgan buyurtmalar: {_finance_count_text(issued, 'orders', 'orders_complete', lang='uz')}</b> <i>(ma’lumot uchun)</i>",
+            f"🛍 Sotilgan tovarlar: <b>{_finance_quantity_text(issued, lang='uz')} dona</b>",
+            f"💰 Daromad: <b>{_finance_metric_text(issued, 'revenue', 'revenue_complete', lang='uz')}</b>",
+            f"💳 Chiqarishga: <b>{_finance_metric_text(issued, 'payout_total', 'payout_complete', lang='uz')}</b>",
             "",
-            f"❌ Bekor qilingan buyurtmalar: <b>{int(payload.get('cancellations') or 0)}</b>",
-            f"💸 Bekor qilingan summa: <b>{_format_money(float(payload.get('cancellation_value') or 0))}</b>",
+            f"❌ Bekor qilingan buyurtmalar: <b>{_finance_count_text(payload, 'cancellations', 'cancellations_complete', lang='uz')}</b>",
+            f"💸 Bekor qilingan summa: <b>{_finance_metric_text(payload, 'cancellation_value', 'cancellation_value_complete', lang='uz')}</b>",
         ]
     else:
         lines = [
             "🟣 <b>Seller.pro.uz · дневной отчёт</b>",
             f"📅 <b>{payload.get('date').strftime('%d.%m.%Y')}</b> · 🏪 магазинов: {int(payload.get('shops_count') or 0)}",
             "",
-            f"📥 <b>Принято заказов: {int(accepted.get('orders') or 0)}</b>",
-            f"🛍 Продано товаров: <b>{float(accepted.get('units') or 0):.0f} шт.</b>",
+            f"📥 <b>Принято заказов: {_finance_count_text(accepted, 'orders', 'orders_complete', lang='ru')}</b>",
+            f"🛍 Продано товаров: <b>{_finance_quantity_text(accepted, lang='ru')} шт.</b>",
             "",
             *_format_profit_bridge_lines(business, lang=lang),
             "",
-            f"📤 <b>Выдано заказов: {int(issued.get('orders') or 0)}</b> <i>(справочно, второй раз в прибыль не входит)</i>",
-            f"🛍 Выдано товаров: <b>{float(issued.get('units') or 0):.0f} шт.</b>",
-            f"💰 Выручка: <b>{_format_money(float(issued.get('revenue') or 0))}</b>",
-            f"💳 К выплате: <b>{_format_money(float(issued.get('payout_total') or 0))}</b>",
+            f"📤 <b>Выдано заказов: {_finance_count_text(issued, 'orders', 'orders_complete', lang='ru')}</b> <i>(справочно, второй раз в прибыль не входит)</i>",
+            f"🛍 Выдано товаров: <b>{_finance_quantity_text(issued, lang='ru')} шт.</b>",
+            f"💰 Выручка: <b>{_finance_metric_text(issued, 'revenue', 'revenue_complete', lang='ru')}</b>",
+            f"💳 К выплате: <b>{_finance_metric_text(issued, 'payout_total', 'payout_complete', lang='ru')}</b>",
             "",
-            f"❌ Отменено заказов: <b>{int(payload.get('cancellations') or 0)}</b>",
-            f"💸 Сумма отмен: <b>{_format_money(float(payload.get('cancellation_value') or 0))}</b>",
+            f"❌ Отменено заказов: <b>{_finance_count_text(payload, 'cancellations', 'cancellations_complete', lang='ru')}</b>",
+            f"💸 Сумма отмен: <b>{_finance_metric_text(payload, 'cancellation_value', 'cancellation_value_complete', lang='ru')}</b>",
         ]
 
     report_date = payload.get("date")
     previous_date = report_date - timedelta(days=1)
     today = datetime.now(UZT).date()
-    current_payout = float(issued.get("payout_total") or 0)
-    previous_payout = float(previous_issued.get("payout_total") or 0)
+    current_payout = _finance_metric_text(
+        issued,
+        "payout_total",
+        "payout_complete",
+        lang=lang,
+    )
+    previous_payout = _finance_metric_text(
+        previous_issued,
+        "payout_total",
+        "payout_complete",
+        lang=lang,
+    )
     if report_date == today:
         if uz:
             lines.extend([
                 "",
-                f"💵 Kecha chiqarilgan buyurtmalar bo‘yicha taxminiy to‘lov: <b>{_format_money(previous_payout)}</b> · {int(previous_issued.get('orders') or 0)} ta buyurtma",
-                f"💵 Bugun chiqarilgan buyurtmalar bo‘yicha taxminiy to‘lov: <b>{_format_money(current_payout)}</b> · {int(issued.get('orders') or 0)} ta buyurtma",
+                f"💵 Kecha chiqarilgan buyurtmalar bo‘yicha to‘lov: <b>{previous_payout}</b> · {int(previous_issued.get('orders') or 0)} ta buyurtma",
+                f"💵 Bugun chiqarilgan buyurtmalar bo‘yicha to‘lov: <b>{current_payout}</b> · {int(issued.get('orders') or 0)} ta buyurtma",
             ])
         else:
             lines.extend([
                 "",
-                f"💵 Вчера ориентировочно к выплате по выданным заказам: <b>{_format_money(previous_payout)}</b> · заказов: {int(previous_issued.get('orders') or 0)}",
-                f"💵 Сегодня ориентировочно к выплате по выданным заказам: <b>{_format_money(current_payout)}</b> · заказов: {int(issued.get('orders') or 0)}",
+                f"💵 Вчера к выплате по выданным заказам: <b>{previous_payout}</b> · заказов: {int(previous_issued.get('orders') or 0)}",
+                f"💵 Сегодня к выплате по выданным заказам: <b>{current_payout}</b> · заказов: {int(issued.get('orders') or 0)}",
             ])
     else:
         if uz:
             lines.extend([
                 "",
-                f"💵 {previous_date.strftime('%d.%m.%Y')} uchun taxminiy to‘lov: <b>{_format_money(previous_payout)}</b> · {int(previous_issued.get('orders') or 0)} ta buyurtma",
-                f"💵 {report_date.strftime('%d.%m.%Y')} uchun taxminiy to‘lov: <b>{_format_money(current_payout)}</b> · {int(issued.get('orders') or 0)} ta buyurtma",
+                f"💵 {previous_date.strftime('%d.%m.%Y')} uchun to‘lov: <b>{previous_payout}</b> · {int(previous_issued.get('orders') or 0)} ta buyurtma",
+                f"💵 {report_date.strftime('%d.%m.%Y')} uchun to‘lov: <b>{current_payout}</b> · {int(issued.get('orders') or 0)} ta buyurtma",
             ])
         else:
             lines.extend([
                 "",
-                f"💵 Ориентировочно к выплате за {previous_date.strftime('%d.%m.%Y')}: <b>{_format_money(previous_payout)}</b> · заказов: {int(previous_issued.get('orders') or 0)}",
-                f"💵 Ориентировочно к выплате за {report_date.strftime('%d.%m.%Y')}: <b>{_format_money(current_payout)}</b> · заказов: {int(issued.get('orders') or 0)}",
+                f"💵 К выплате за {previous_date.strftime('%d.%m.%Y')}: <b>{previous_payout}</b> · заказов: {int(previous_issued.get('orders') or 0)}",
+                f"💵 К выплате за {report_date.strftime('%d.%m.%Y')}: <b>{current_payout}</b> · заказов: {int(issued.get('orders') or 0)}",
             ])
 
     reasons = sorted(
@@ -29664,16 +29549,23 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
         amount_value = float(amount or 0)
         if amount_value < 0:
             lines.append(f"  ➤ {escape(_short_text(name, 55))}: {_format_money(abs(amount_value))}")
+    coverage_text = _cost_coverage_text(
+        {
+            "coverage": payload.get("cost_coverage"),
+            "coverage_complete": payload.get("cost_coverage_complete"),
+        },
+        lang=lang,
+    )
     lines.append(
-        f"📌 Tannarx qamrovi: <b>{float(payload.get('cost_coverage') or 0) * 100:.1f}%</b>"
+        f"📌 Tannarx qamrovi: <b>{coverage_text}</b>"
         if uz
-        else f"📌 Покрытие себестоимостью: <b>{float(payload.get('cost_coverage') or 0) * 100:.1f}%</b>"
+        else f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>"
     )
     if not complete:
         lines.append(
-            "⚠️ Bu yakuniy sof foyda emas: ayrim purchasePrice/xarajat ma’lumotlari yetishmaydi."
+            "⚠️ Bu yakuniy sof foyda emas: ayrim purchasePrice/komissiya/logistika/xarajat ma’lumotlari yetishmaydi."
             if uz
-            else "⚠️ Это не окончательная чистая прибыль: не хватает части purchasePrice/расходов."
+            else "⚠️ Это не окончательная чистая прибыль: не хватает части purchasePrice/комиссии/логистики/расходов."
         )
     if payload.get("errors"):
         lines.append(
@@ -30064,18 +29956,38 @@ async def _unit_economy_for_shop(client: UzumClient, telegram_id: int, shop_id: 
         date_to,
     )
     cost_status = await sync_uzum_sku_financials(client, telegram_id, shop_id)
-    costs = get_unit_cost_map(telegram_id, shop_id)
+    costs = (
+        {}
+        if cost_status.get("stale")
+        else get_unit_cost_map(telegram_id, shop_id)
+    )
     finance_settings = ensure_finance_settings(telegram_id, shop_id)
     top = _build_unit_rows_from_finance(
         rows,
         costs,
         tax_percent=float(finance_settings.get("tax_percent") or 0),
     )
-    return top, _build_noorza_today_stats(rows), int(cost_status.get("with_cost") or 0)
+    confirmed_costs = sum(
+        int(item.get("known_variant_count") or 0)
+        for item in top
+        if item.get("cost_per_unit") is not None
+    )
+    return top, _build_noorza_today_stats(rows), confirmed_costs
 
 
 def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], stats: dict[str, Any], saved_costs: int, lang: str = "ru") -> str:
     lang = normalize_lang(lang)
+    if not rows and (
+        not stats.get("units_complete")
+        or not stats.get("revenue_complete")
+    ):
+        return (
+            f"🧾 <b>Unit iqtisodiyot</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\n"
+            "Ma’lumotlar vaqtincha mavjud emas: Uzum savdo miqdori yoki summasini to‘liq bermadi."
+            if lang == "uz"
+            else f"🧾 <b>Юнит-экономика</b>\n🏪 Магазин: <code>{shop_id}</code>\n\n"
+            "Данные временно недоступны: Uzum передал неполное количество или сумму продажи."
+        )
     if lang == "uz":
         if not rows:
             return (
@@ -30087,13 +29999,13 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
         lines = [
             f"🧾 <b>Unit iqtisodiyot — {days} kun</b>",
             f"🏪 Do‘kon: <code>{shop_id}</code>",
-            f"📦 Sotilgan: <b>{float(stats.get('units') or 0):.0f} dona</b>",
-            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-            f"✅ To‘lovga: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
+            f"📦 Sotilgan: <b>{_finance_quantity_text(stats, lang='uz')} dona</b>",
+            f"💵 Tushum: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='uz')}</b>",
+            f"✅ To‘lovga: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='uz')}</b>",
             f"🔄 Uzum bergan tannarxlar: <b>{saved_costs}</b>",
         ]
         if known_items:
-            lines.append(f"💰 Taxminiy sof foyda: <b>{_format_money(total_known_profit)}</b>")
+            lines.append(f"💰 Tasdiqlangan tovar natijasi: <b>{_format_money(total_known_profit)}</b>")
         lines.append("\n<b>Top tovarlar:</b>")
         for idx, item in enumerate(rows[:10], start=1):
             title_raw = str(item.get("title") or "—")
@@ -30103,15 +30015,20 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
             cost = item.get("cost_per_unit")
             if cost is None:
                 hint = "\n   ⚠️ Uzum bu SKU uchun tannarx bermagan"
+            elif item.get("profit") is None:
+                hint = (
+                    f"\n   🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
+                    "💰 Foyda: <b>vaqtincha mavjud emas</b>"
+                )
             else:
-                profit = float(item.get("profit") or 0)
-                margin = float(item.get("margin") or 0)
+                profit = float(item["profit"])
+                margin = float(item["margin"])
                 hint = f"\n   🧾 Tannarx: <b>{_format_money(float(cost))}</b> | 💰 Foyda: <b>{_format_money(profit)}</b> | 📈 Marja: <b>{margin:.1f}%</b>"
             lines.append(
                 f"{idx}. <b>{title}</b>{sku_line}\n"
                 f"   🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
-                f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-                f"✅ To‘lovga: <b>{_format_money(float(item.get('payout') or 0))}</b>" + hint
+                f"💵 Tushum: <b>{_optional_money_text(item.get('revenue'), lang='uz')}</b> | "
+                f"✅ To‘lovga: <b>{_format_money(float(item['payout'])) if item.get('payout') is not None else 'vaqtincha mavjud emas'}</b>" + hint
             )
         lines.append("\nTannarx faqat Uzum ma’lumotidan olinadi.")
         return "\n\n".join(lines)
@@ -30126,13 +30043,13 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
     lines = [
         f"🧾 <b>Юнит-экономика за {days} дней</b>",
         f"🏪 Магазин: <code>{shop_id}</code>",
-        f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b>",
-        f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-        f"✅ К выплате: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
+        f"📦 Продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b>",
+        f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>",
+        f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}</b>",
         f"🔄 Себестоимостей получено от Uzum: <b>{saved_costs}</b>",
     ]
     if known_items:
-        lines.append(f"💰 Примерная чистая прибыль: <b>{_format_money(total_known_profit)}</b>")
+        lines.append(f"💰 Подтверждённый результат по товарам: <b>{_format_money(total_known_profit)}</b>")
     lines.append("\n<b>Топ товаров:</b>")
     for idx, item in enumerate(rows[:10], start=1):
         title_raw = str(item.get("title") or "—")
@@ -30142,15 +30059,20 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
         cost = item.get("cost_per_unit")
         if cost is None:
             hint = "\n   ⚠️ Uzum не передал себестоимость для этого SKU"
+        elif item.get("profit") is None:
+            hint = (
+                f"\n   🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
+                "💰 Прибыль: <b>временно недоступна</b>"
+            )
         else:
-            profit = float(item.get("profit") or 0)
-            margin = float(item.get("margin") or 0)
+            profit = float(item["profit"])
+            margin = float(item["margin"])
             hint = f"\n   🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | 💰 Прибыль: <b>{_format_money(profit)}</b> | 📈 Маржа: <b>{margin:.1f}%</b>"
         lines.append(
             f"{idx}. <b>{title}</b>{sku_line}\n"
             f"   🔢 Кол-во: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
-            f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-            f"✅ К выплате: <b>{_format_money(float(item.get('payout') or 0))}</b>" + hint
+            f"💵 Выручка: <b>{_optional_money_text(item.get('revenue'), lang='ru')}</b> | "
+            f"✅ К выплате: <b>{_format_money(float(item['payout'])) if item.get('payout') is not None else 'временно недоступно'}</b>" + hint
         )
     lines.append("\nСебестоимость берётся только из данных Uzum.")
     return "\n\n".join(lines)
@@ -30168,51 +30090,87 @@ async def unit_economy(message: Message) -> None:
     try:
         rows, stats, saved_costs = await _unit_economy_for_shop(client, telegram_id, shop_id, days=30)
         if not rows:
-            text = f"🧾 <b>Unit iqtisodiyot</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\nSavdolar topilmadi." if lang == "uz" else f"🧾 <b>Юнит-экономика</b>\n🏪 Магазин: <code>{shop_id}</code>\n\nПродаж не найдено."
+            incomplete = bool(
+                not stats.get("units_complete")
+                or not stats.get("revenue_complete")
+            )
+            text = (
+                f"🧾 <b>Unit iqtisodiyot</b>\n🏪 Do‘kon: <code>{shop_id}</code>\n\n"
+                + (
+                    "Ma’lumotlar vaqtincha mavjud emas: Uzum savdo miqdori yoki summasini to‘liq bermadi."
+                    if incomplete
+                    else "Savdolar topilmadi."
+                )
+                if lang == "uz"
+                else f"🧾 <b>Юнит-экономика</b>\n🏪 Магазин: <code>{shop_id}</code>\n\n"
+                + (
+                    "Данные временно недоступны: Uzum передал неполное количество или сумму продажи."
+                    if incomplete
+                    else "Продаж не найдено."
+                )
+            )
             await answer_message(message, text, reply_markup=sales_menu_for_message(message))
             return
         unit_summary = _profit_summary_from_unit_rows(rows, stats)
-        total_known_profit = float(unit_summary.get("net_profit_after_tax") or 0)
+        total_known_profit_value = unit_summary.get("net_profit_after_tax")
+        profit_available = total_known_profit_value is not None
+        total_known_profit = (
+            float(total_known_profit_value)
+            if profit_available
+            else None
+        )
         known_items = int(unit_summary.get("known_count") or 0)
-        coverage = float(unit_summary.get("coverage") or 0)
+        coverage = (
+            float(unit_summary["coverage"])
+            if unit_summary.get("coverage_complete")
+            and unit_summary.get("coverage") is not None
+            else None
+        )
+        coverage_text = _cost_coverage_text(unit_summary, lang=lang)
+        revenue_text = _finance_metric_text(
+            stats,
+            "revenue",
+            "revenue_complete",
+            lang=lang,
+        )
         title = "🧾 <b>Unit iqtisodiyot — 30 kun</b>" if lang == "uz" else "🧾 <b>Юнит-экономика за 30 дней</b>"
         summary = [
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
-            f"📦 Sotilgan: <b>{float(stats.get('units') or 0):.0f} dona</b> | 💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>" if lang == "uz" else f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b> | 💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
+            f"📦 Sotilgan: <b>{_finance_quantity_text(stats, lang='uz')} dona</b> | 💵 Tushum: <b>{revenue_text}</b>" if lang == "uz" else f"📦 Продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b> | 💵 Выручка: <b>{revenue_text}</b>",
             f"🔄 Uzum tannarxlari: <b>{saved_costs}</b>" if lang == "uz" else f"🔄 Себестоимостей из Uzum: <b>{saved_costs}</b>",
-            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>" if lang == "uz" else f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>",
+            f"📌 Tannarx qamrovi: <b>{coverage_text}</b>" if lang == "uz" else f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>",
         ]
-        if known_items:
+        if profit_available:
             summary.append(
-                f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(total_known_profit)}</b>"
+                f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit))}</b>"
                 if lang == "uz"
-                else f"💰 Прибыль товаров после налога: <b>{_format_money(total_known_profit)}</b>"
+                else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit))}</b>"
             )
         date_from, date_to = _days_range_ms(30)
         profit_caption = (
-            f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(total_known_profit)}</b>"
-            if lang == "uz" and known_items
-            else "⚠️ Uzum tannarx bermagan, foydani hisoblab bo‘lmaydi."
+            f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit))}</b>"
+            if lang == "uz" and profit_available
+            else "⚠️ To‘liq tannarx yoki to‘lov tasdiqlanmagan; foyda vaqtincha mavjud emas."
             if lang == "uz"
-            else f"💰 Прибыль товаров после налога: <b>{_format_money(total_known_profit)}</b>"
-            if known_items
-            else "⚠️ Uzum не передал себестоимость, прибыль рассчитать нельзя."
+            else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit))}</b>"
+            if profit_available
+            else "⚠️ Не подтверждена полная себестоимость или выплата; прибыль временно недоступна."
         )
         caption = (
             f"{title}\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-            f"📦 Sotilgan: <b>{float(stats.get('units') or 0):.0f} dona</b> | "
-            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>\n"
+            f"📦 Sotilgan: <b>{_finance_quantity_text(stats, lang='uz')} dona</b> | "
+            f"💵 Tushum: <b>{revenue_text}</b>\n"
             f"{profit_caption}\n"
-            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>\n"
+            f"📌 Tannarx qamrovi: <b>{coverage_text}</b>\n"
             "📎 Barcha tovarlar bo‘yicha hisob PDF faylda."
             if lang == "uz"
             else f"{title}\n"
             f"🏪 Магазин: <code>{shop_id}</code>\n"
-            f"📦 Продано: <b>{float(stats.get('units') or 0):.0f} шт.</b> | "
-            f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>\n"
+            f"📦 Продано: <b>{_finance_quantity_text(stats, lang='ru')} шт.</b> | "
+            f"💵 Выручка: <b>{revenue_text}</b>\n"
             f"{profit_caption}\n"
-            f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>\n"
+            f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>\n"
             "📎 Расчёт по всем товарам находится в PDF."
         )
         sent = await _send_detail_pdf_document(
@@ -30223,11 +30181,28 @@ async def unit_economy(message: Message) -> None:
                 "generated_at": datetime.now(UZT).replace(tzinfo=None),
                 "period_label": _pdf_report_period_label(date_from, date_to),
                 "summary": {
-                    "units": float(stats.get("units") or 0),
-                    "revenue": float(stats.get("revenue") or 0),
-                    "payout": float(stats.get("payout_total") or 0),
+                    "units": (
+                        float(stats.get("units") or 0)
+                        if stats.get("units_complete")
+                        else None
+                    ),
+                    "units_complete": bool(stats.get("units_complete")),
+                    "revenue": (
+                        float(stats["revenue"])
+                        if stats.get("revenue_complete")
+                        and stats.get("revenue") is not None
+                        else None
+                    ),
+                    "payout": (
+                        float(stats.get("payout_total") or 0)
+                        if stats.get("payout_complete")
+                        else None
+                    ),
                     "net_profit": total_known_profit,
                     "coverage": coverage,
+                    "coverage_complete": bool(
+                        unit_summary.get("coverage_complete")
+                    ),
                     "missing_count": int(unit_summary.get("missing_count") or 0),
                     "known_count": known_items,
                     "known_revenue": float(unit_summary.get("known_revenue") or 0),
@@ -30272,9 +30247,17 @@ async def unit_economy(message: Message) -> None:
                     if lang == "uz"
                     else "\n⚠️ Uzum не передал себестоимость для этого SKU"
                 )
+            elif item.get("net_profit") is None:
+                hint = (
+                    f"\n🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
+                    "💰 Soliqdan keyingi foyda: <b>vaqtincha mavjud emas</b>"
+                    if lang == "uz"
+                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
+                    "💰 Прибыль после налога: <b>временно недоступна</b>"
+                )
             else:
-                profit = float(item.get("net_profit") or 0)
-                margin = float(item.get("net_margin") or 0)
+                profit = float(item["net_profit"])
+                margin = float(item["net_margin"])
                 roi = item.get("roi")
                 roi_text = "—" if roi is None else f"{float(roi):.1f}%"
                 hint = (
@@ -30290,16 +30273,16 @@ async def unit_economy(message: Message) -> None:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
                     f"🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
-                    f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-                    f"✅ To‘lovga: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"💵 Tushum: <b>{_optional_money_text(item.get('revenue'), lang='uz')}</b> | "
+                    f"✅ To‘lovga: <b>{_optional_money_text(item.get('payout'), lang='uz')}</b>"
                     f"{hint}"
                 )
             else:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
                     f"🔢 Кол-во: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
-                    f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
-                    f"✅ К выплате: <b>{_format_money(float(item.get('payout') or 0))}</b>"
+                    f"💵 Выручка: <b>{_optional_money_text(item.get('revenue'), lang='ru')}</b> | "
+                    f"✅ К выплате: <b>{_optional_money_text(item.get('payout'), lang='ru')}</b>"
                     f"{hint}"
                 )
         await send_paginated_list(message, kind="unit", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
@@ -30387,7 +30370,6 @@ async def delete_cost_command(message: Message) -> None:
     return
 
 
-
 @dp.message(Command("cost_template", "costs_template", "template_costs"))
 async def cost_template_command(message: Message, state: FSMContext | None = None) -> None:
     if state is not None:
@@ -30403,295 +30385,31 @@ async def import_costs_command(message: Message, state: FSMContext) -> None:
     return
 
 
-def _profit_summary_from_unit_rows(rows: list[dict[str, Any]], stats: dict[str, Any]) -> dict[str, Any]:
-    known_rows = [r for r in rows if float(r.get("known_cost_qty") or (r.get("qty") if r.get("cost_per_unit") is not None else 0) or 0) > 0]
-    cost_total = sum(float(r.get("cost_total") or 0) for r in known_rows)
-    known_profit = sum(float(r.get("profit") or 0) for r in known_rows)
-    known_net_profit = sum(float(r.get("net_profit") if r.get("net_profit") is not None else r.get("profit") or 0) for r in known_rows)
-    known_revenue = sum(
-        float(r.get("known_revenue") if r.get("known_revenue") is not None else r.get("revenue") or 0)
-        for r in known_rows
-    )
-    known_payout = sum(
-        float(r.get("known_payout") if r.get("known_payout") is not None else r.get("payout") or 0)
-        for r in known_rows
-    )
-    known_commission = sum(float(r.get("known_commission") or 0) for r in known_rows)
-    known_logistics = sum(float(r.get("known_logistics") or 0) for r in known_rows)
-    missing = [r for r in rows if not bool(r.get("cost_complete", r.get("cost_per_unit") is not None))]
-    missing_count = sum(
-        int(r.get("missing_variant_count") or 1)
-        for r in missing
-    )
-    known_count = sum(
-        int(
-            r.get("known_variant_count")
-            if r.get("known_variant_count") is not None
-            else 1
-        )
-        for r in known_rows
-    )
-    total_count = sum(max(1, int(r.get("variant_count") or 1)) for r in rows)
-    total_revenue = float(stats.get("revenue") or 0)
-    margin = (known_profit / known_revenue * 100.0) if known_revenue > 0 else 0.0
-    coverage = known_revenue / total_revenue if total_revenue > 0 else 0.0
-    return {
-        "cost_total": cost_total,
-        "profit": known_profit,
-        "net_profit_after_tax": known_net_profit,
-        "margin": margin,
-        "coverage": max(0.0, min(1.0, coverage)),
-        "missing_count": missing_count,
-        "known_count": known_count,
-        "total_count": total_count,
-        "total_revenue": total_revenue,
-        "known_revenue": known_revenue,
-        "known_payout": known_payout,
-        "known_commission": known_commission,
-        "known_logistics": known_logistics,
-        "missing": missing,
-    }
-
-
-def calculate_business_profit(
-    cost_summary: dict[str, Any],
-    stats: dict[str, Any],
-    settings: dict[str, Any],
-    *,
-    days: int = 30,
-    uzum_expenses: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Apply tax, actual Uzum expenses and external seller expenses.
-
-    The result deliberately keeps cost coverage visible: if some SKUs have no
-    cost, net profit is an incomplete estimate and must not be presented as an
-    accounting fact.
-    """
-    period_ratio = max(0.0, float(days)) / 30.0
-    revenue = float(stats.get("revenue") or 0)
-    tax_percent = max(0.0, min(100.0, float(settings.get("tax_percent") or 0)))
-    coverage = max(0.0, min(1.0, float(cost_summary.get("coverage") or 0)))
-    missing_count = int(cost_summary.get("missing_count") or 0)
-    cost_data_complete = coverage >= 0.999 or (revenue <= 0 and missing_count == 0)
-    # When purchasePrice is incomplete, presenting tax for all revenue against
-    # profit from only known-cost rows mixes two different bases.  Keep the
-    # visible result internally consistent and expose the full-period tax
-    # separately for audit.
-    known_revenue = float(cost_summary.get("known_revenue") or 0)
-    tax_basis_revenue = revenue if cost_data_complete else known_revenue
-    calculation_payout = (
-        float(stats.get("payout_total") or 0)
-        if cost_data_complete
-        else float(cost_summary.get("known_payout") or 0)
-    )
-    calculation_commission = (
-        float(stats.get("commission") or 0)
-        if cost_data_complete
-        else float(cost_summary.get("known_commission") or 0)
-    )
-    calculation_logistics = (
-        float(stats.get("logistics") or 0)
-        if cost_data_complete
-        else float(cost_summary.get("known_logistics") or 0)
-    )
-    payout_residual = (
-        tax_basis_revenue
-        - calculation_payout
-        - calculation_commission
-        - calculation_logistics
-    )
-    other_payout_deductions = max(0.0, payout_residual)
-    payout_adjustment = max(0.0, -payout_residual)
-    tax_expense = tax_basis_revenue * tax_percent / 100.0
-    full_period_tax_expense = revenue * tax_percent / 100.0
-    advertising = max(0.0, float(settings.get("advertising_monthly") or 0)) * period_ratio
-    # Paid storage is loaded from the booked Uzum expense ledger below.  Keep
-    # the legacy value only for transparency and never deduct it a second time.
-    legacy_storage = max(0.0, float(settings.get("storage_monthly") or 0)) * period_ratio
-    storage = 0.0
-    other = max(0.0, float(settings.get("other_monthly") or 0)) * period_ratio
-    expense_summary = dict(uzum_expenses or {})
-    uzum_expenses_available = bool(expense_summary.get("available", uzum_expenses is None))
-    signed_expense_total = float(expense_summary.get("total") or 0)
-    uzum_expense_deductions = float(
-        expense_summary.get("deductions")
-        if expense_summary.get("deductions") is not None
-        else max(0.0, signed_expense_total)
-    )
-    uzum_expense_refunds = float(
-        expense_summary.get("refunds")
-        if expense_summary.get("refunds") is not None
-        else max(0.0, -signed_expense_total)
-    )
-    uzum_expense_total = uzum_expense_deductions - uzum_expense_refunds
-    cost_total = float(cost_summary.get("cost_total") or 0)
-    known_profit = calculation_payout - cost_total
-    external_expense_total = advertising + storage + other
-    net_profit = (
-        known_profit
-        - tax_expense
-        - uzum_expense_deductions
-        + uzum_expense_refunds
-        - external_expense_total
-    )
-    return {
-        "days": int(days),
-        "revenue": revenue,
-        "commission": float(stats.get("commission") or 0),
-        "logistics": float(stats.get("logistics") or 0),
-        "payout_total": float(stats.get("payout_total") or 0),
-        "calculation_revenue": tax_basis_revenue,
-        "calculation_payout": calculation_payout,
-        "calculation_commission": calculation_commission,
-        "calculation_logistics": calculation_logistics,
-        "other_payout_deductions": other_payout_deductions,
-        "payout_adjustment": payout_adjustment,
-        "cost_total": cost_total,
-        "known_profit": known_profit,
-        "tax_expense": tax_expense,
-        "tax_percent": tax_percent,
-        "full_period_tax_expense": full_period_tax_expense,
-        "tax_basis_revenue": tax_basis_revenue,
-        "uzum_expense_total": uzum_expense_total,
-        "uzum_expense_deductions": uzum_expense_deductions,
-        "uzum_expense_refunds": uzum_expense_refunds,
-        "uzum_storage_expense": float(expense_summary.get("storage") or 0),
-        "uzum_advertising_expense": float(expense_summary.get("advertising") or 0),
-        "uzum_penalty_expense": float(expense_summary.get("penalty") or 0),
-        "uzum_other_expense": float(expense_summary.get("other") or 0),
-        "uzum_order_charge_already_in_payout": float(
-            expense_summary.get("order_charge") or 0
-        ),
-        "uzum_expenses_available": uzum_expenses_available,
-        "advertising_expense": advertising,
-        "storage_expense": storage,
-        "legacy_storage_expense_ignored": legacy_storage,
-        "other_expense": other,
-        "external_expense_total": external_expense_total,
-        "operating_expenses": (
-            tax_expense + uzum_expense_total + advertising + storage + other
-        ),
-        "net_profit": net_profit,
-        "net_margin": (net_profit / revenue * 100.0) if revenue > 0 else 0.0,
-        "coverage": coverage,
-        "complete": cost_data_complete and uzum_expenses_available,
-        "missing_count": missing_count,
-    }
-
-
-def _format_profit_bridge_lines(
-    business: dict[str, Any],
-    *,
-    lang: str = "ru",
-) -> list[str]:
-    """Return one reconciled, human-readable path from revenue to result."""
-    uz = normalize_lang(lang) == "uz"
-    complete = bool(business.get("complete"))
-    result_label = (
-        "Sof foyda"
-        if uz and complete
-        else "Ma’lum ma’lumotlar bo‘yicha natija"
-        if uz
-        else "Чистая прибыль"
-        if complete
-        else "Результат по известным данным"
-    )
-    lines = [
-        "🧮 <b>Natija qanday hisoblandi</b>" if uz else "🧮 <b>Как получился результат</b>",
-        f"1. Tushum: <b>{_format_money(float(business.get('calculation_revenue') or 0))}</b>"
-        if uz
-        else f"1. Выручка: <b>{_format_money(float(business.get('calculation_revenue') or 0))}</b>",
-        f"2. − Uzum komissiyasi: <b>{_format_money(float(business.get('calculation_commission') or 0))}</b>"
-        if uz
-        else f"2. − Комиссия Uzum: <b>{_format_money(float(business.get('calculation_commission') or 0))}</b>",
-        f"3. − Logistika: <b>{_format_money(float(business.get('calculation_logistics') or 0))}</b>"
-        if uz
-        else f"3. − Логистика: <b>{_format_money(float(business.get('calculation_logistics') or 0))}</b>",
-    ]
-    other_payout = float(business.get("other_payout_deductions") or 0)
-    payout_adjustment = float(business.get("payout_adjustment") or 0)
-    lines.append(
-        f"4. − To‘lov ichidagi boshqa ushlanmalar: <b>{_format_money(other_payout)}</b>"
-        if uz
-        else f"4. − Другие удержания внутри выплаты: <b>{_format_money(other_payout)}</b>"
-    )
-    if payout_adjustment > 0.5:
-        lines.append(
-            f"4a. + Uzum to‘lov tuzatishi: <b>{_format_money(payout_adjustment)}</b>"
-            if uz
-            else f"4а. + Корректировка выплаты Uzum: <b>{_format_money(payout_adjustment)}</b>"
-        )
-    uzum_breakdown_values = (
-        float(business.get("uzum_storage_expense") or 0),
-        float(business.get("uzum_advertising_expense") or 0),
-        float(business.get("uzum_penalty_expense") or 0),
-        float(business.get("uzum_other_expense") or 0),
-    )
-    uzum_breakdown = (
-        f"   ↳ saqlash: {_format_money(uzum_breakdown_values[0])} · reklama: {_format_money(uzum_breakdown_values[1])} · "
-        f"jarima: {_format_money(uzum_breakdown_values[2])} · boshqa: {_format_money(uzum_breakdown_values[3])}"
-        if uz
-        else f"   ↳ хранение: {_format_money(uzum_breakdown_values[0])} · реклама: {_format_money(uzum_breakdown_values[1])} · "
-        f"штрафы: {_format_money(uzum_breakdown_values[2])} · прочее: {_format_money(uzum_breakdown_values[3])}"
-    )
-    lines.extend(
-        [
-            f"= To‘lovga: <b>{_format_money(float(business.get('calculation_payout') or 0))}</b>"
-            if uz
-            else f"= К выплате: <b>{_format_money(float(business.get('calculation_payout') or 0))}</b>",
-            f"5. − Tannarx: <b>{_format_money(float(business.get('cost_total') or 0))}</b>"
-            if uz
-            else f"5. − Себестоимость: <b>{_format_money(float(business.get('cost_total') or 0))}</b>",
-            f"= Soliqdan oldingi foyda: <b>{_format_money(float(business.get('known_profit') or 0))}</b>"
-            if uz
-            else f"= Прибыль до налога: <b>{_format_money(float(business.get('known_profit') or 0))}</b>",
-            f"6. − Soliq ({float(business.get('tax_percent') or 0):g}%): <b>{_format_money(float(business.get('tax_expense') or 0))}</b>"
-            if uz
-            else f"6. − Налог ({float(business.get('tax_percent') or 0):g}%): <b>{_format_money(float(business.get('tax_expense') or 0))}</b>",
-            f"7. − Uzum qo‘shimcha xarajatlari: <b>{_format_money(float(business.get('uzum_expense_deductions') or 0))}</b>"
-            if uz
-            else f"7. − Доп. расходы Uzum: <b>{_format_money(float(business.get('uzum_expense_deductions') or 0))}</b>",
-            *([uzum_breakdown] if any(abs(value) > 0.001 for value in uzum_breakdown_values) else []),
-            f"8. + Uzum qaytargan mablag‘: <b>{_format_money(float(business.get('uzum_expense_refunds') or 0))}</b>"
-            if uz
-            else f"8. + Возвраты от Uzum: <b>{_format_money(float(business.get('uzum_expense_refunds') or 0))}</b>",
-            f"9. − Tashqi xarajatlar: <b>{_format_money(float(business.get('external_expense_total') or 0))}</b>"
-            if uz
-            else f"9. − Внешние расходы: <b>{_format_money(float(business.get('external_expense_total') or 0))}</b>",
-            f"<b>= {result_label}: {_format_money(float(business.get('net_profit') or 0))}</b>",
-        ]
-    )
-    lines.append(
-        "<i>Komissiya va logistika «to‘lovga» summasida allaqachon hisobga olingan va ikkinchi marta ayrilmaydi.</i>"
-        if uz
-        else "<i>Комиссия и логистика уже учтены в «к выплате» и второй раз не вычитаются.</i>"
-    )
-    if not complete:
-        lines.append(
-            "⚠️ Hisob faqat tannarxi ma’lum bo‘lgan savdolar bo‘yicha."
-            if uz
-            else "⚠️ Расчёт относится только к продажам с известной себестоимостью."
-        )
-    return lines
-
-
 def _format_profit_report(shop_id: int, rows: list[dict[str, Any]], stats: dict[str, Any], lang: str = "ru") -> str:
     summary = _profit_summary_from_unit_rows(rows, stats)
-    top_profit = sorted([r for r in rows if r.get("cost_per_unit") is not None], key=lambda r: float(r.get("profit") or 0), reverse=True)[:10]
+    top_profit = sorted(
+        [
+            r
+            for r in rows
+            if r.get("cost_per_unit") is not None and r.get("profit") is not None
+        ],
+        key=lambda r: float(r["profit"]),
+        reverse=True,
+    )[:10]
     if lang == "uz":
         lines = [
             "💰 <b>30 kunlik foyda</b>",
             f"🏪 Do‘kon: <code>{shop_id}</code>",
             "",
-            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-            f"🏷 Uzum komissiyasi: <b>{_format_money(float(stats.get('commission') or 0))}</b>",
-            f"🚚 Logistika: <b>{_format_money(float(stats.get('logistics') or 0))}</b>",
-            f"📦 Tannarx: <b>{_format_money(float(summary['cost_total']))}</b>",
+            f"💵 Tushum: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='uz')}</b>",
+            f"🏷 Uzum komissiyasi: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang='uz')}</b>",
+            f"🚚 Logistika: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang='uz')}</b>",
+            f"📦 Tannarx: <b>{_optional_money_text(summary.get('cost_total') if summary.get('coverage_complete') else None, lang='uz')}</b>",
             "",
-            f"✅ To‘lovga: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
-            f"💰 Hisobiy foyda: <b>{_format_money(float(summary['profit']))}</b>",
-            f"📈 Marja: <b>{float(summary['margin']):.1f}%</b>",
-            f"📌 Tannarx bilan qamrov: <b>{float(summary['coverage']) * 100:.1f}%</b>",
+            f"✅ To‘lovga: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='uz')}</b>",
+            f"💰 Hisobiy foyda: <b>{_optional_money_text(summary.get('profit'), lang='uz')}</b>",
+            f"📈 Marja: <b>{_optional_percent_text(summary.get('margin'), lang='uz')}</b>",
+            f"📌 Tannarx bilan qamrov: <b>{_cost_coverage_text(summary, lang='uz')}</b>",
         ]
         if summary["missing_count"]:
             lines.append(f"\n⚠️ Uzum tannarx bermagan SKU: <b>{summary['missing_count']}</b>")
@@ -30705,15 +30423,15 @@ def _format_profit_report(shop_id: int, rows: list[dict[str, Any]], stats: dict[
         "💰 <b>Прибыль за 30 дней</b>",
         f"🏪 Магазин: <code>{shop_id}</code>",
         "",
-        f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-        f"🏷 Комиссия Uzum: <b>{_format_money(float(stats.get('commission') or 0))}</b>",
-        f"🚚 Логистика: <b>{_format_money(float(stats.get('logistics') or 0))}</b>",
-        f"📦 Себестоимость: <b>{_format_money(float(summary['cost_total']))}</b>",
+        f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>",
+        f"🏷 Комиссия Uzum: <b>{_finance_metric_text(stats, 'commission', 'commission_complete', lang='ru')}</b>",
+        f"🚚 Логистика: <b>{_finance_metric_text(stats, 'logistics', 'logistics_complete', lang='ru')}</b>",
+        f"📦 Себестоимость: <b>{_optional_money_text(summary.get('cost_total') if summary.get('coverage_complete') else None, lang='ru')}</b>",
         "",
-        f"✅ К выплате: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
-        f"💰 Расчётная прибыль: <b>{_format_money(float(summary['profit']))}</b>",
-        f"📈 Маржа: <b>{float(summary['margin']):.1f}%</b>",
-        f"📌 Покрытие себестоимостью: <b>{float(summary['coverage']) * 100:.1f}%</b>",
+        f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}</b>",
+        f"💰 Расчётная прибыль: <b>{_optional_money_text(summary.get('profit'), lang='ru')}</b>",
+        f"📈 Маржа: <b>{_optional_percent_text(summary.get('margin'), lang='ru')}</b>",
+        f"📌 Покрытие себестоимостью: <b>{_cost_coverage_text(summary, lang='ru')}</b>",
     ]
     if summary["missing_count"]:
         lines.append(f"\n⚠️ Uzum не передал себестоимость: <b>{summary['missing_count']}</b> SKU")
@@ -30752,36 +30470,68 @@ async def profit_report(message: Message) -> None:
             uzum_expenses=uzum_expenses,
         )
         known = sorted(
-            [r for r in rows if r.get("cost_per_unit") is not None],
-            key=lambda r: float(r.get("net_profit") or 0),
+            [
+                r
+                for r in rows
+                if r.get("cost_per_unit") is not None
+                and r.get("net_profit") is not None
+            ],
+            key=lambda r: float(r["net_profit"]),
             reverse=True,
         )
         complete_profit = bool(business_profit.get("complete"))
+        result_available = bool(business_profit.get("result_available"))
         result_label = (
             "Sof foyda"
             if lang == "uz" and complete_profit
-            else "Ma’lum ma’lumotlar bo‘yicha natija"
+            else "Ma’lumot vaqtincha mavjud emas"
+            if lang == "uz" and not result_available
+            else "Tasdiqlangan natija"
             if lang == "uz"
             else "Чистая прибыль"
             if complete_profit
-            else "Результат по известным данным"
+            else "Данные временно недоступны"
+            if not result_available
+            else "Подтверждённый результат"
         )
-        coverage = float(summary_stats.get("coverage") or 0)
+        coverage = (
+            float(summary_stats["coverage"])
+            if summary_stats.get("coverage_complete")
+            and summary_stats.get("coverage") is not None
+            else None
+        )
+        coverage_text = _cost_coverage_text(summary_stats, lang=lang)
+        revenue_text = _finance_metric_text(
+            stats,
+            "revenue",
+            "revenue_complete",
+            lang=lang,
+        )
+        payout_text = _finance_metric_text(
+            stats,
+            "payout_total",
+            "payout_complete",
+            lang=lang,
+        )
+        result_text = _optional_money_text(
+            business_profit.get("net_profit") if result_available else None,
+            lang=lang,
+        )
         short_caption = (
             "💰 <b>30 kunlik foyda</b>\n"
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-            f"💵 Tushum: <b>{_format_money(float(business_profit.get('calculation_revenue') or 0))}</b>\n"
-            f"✅ To‘lovga: <b>{_format_money(float(business_profit.get('calculation_payout') or 0))}</b>\n"
-            f"💰 {result_label}: <b>{_format_money(float(business_profit.get('net_profit') or 0))}</b>\n"
-            f"📌 Tannarx qamrovi: <b>{coverage * 100:.1f}%</b>\n"
+            f"💵 Tushum: <b>{revenue_text}</b>\n"
+            f"✅ To‘lovga: <b>{payout_text}</b>\n"
+            f"💰 {result_label}: <b>{result_text}</b>\n"
+            f"📌 Tannarx qamrovi: <b>{coverage_text}</b>\n"
             "📎 Batafsil hisob va barcha tovarlar PDF faylda."
             if lang == "uz"
             else "💰 <b>Прибыль за 30 дней</b>\n"
             f"🏪 Магазин: <code>{shop_id}</code>\n"
-            f"💵 Выручка: <b>{_format_money(float(business_profit.get('calculation_revenue') or 0))}</b>\n"
-            f"✅ К выплате: <b>{_format_money(float(business_profit.get('calculation_payout') or 0))}</b>\n"
-            f"💰 {result_label}: <b>{_format_money(float(business_profit.get('net_profit') or 0))}</b>\n"
-            f"📌 Покрытие себестоимостью: <b>{coverage * 100:.1f}%</b>\n"
+            f"💵 Выручка: <b>{revenue_text}</b>\n"
+            f"✅ К выплате: <b>{payout_text}</b>\n"
+            f"💰 {result_label}: <b>{result_text}</b>\n"
+            f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>\n"
             "📎 Подробный расчёт и все товары находятся в PDF."
         )
         sent = await _send_detail_pdf_document(
@@ -30795,17 +30545,33 @@ async def profit_report(message: Message) -> None:
                     expense_to,
                 ),
                 "summary": {
-                    "units": float(stats.get("units") or 0),
-                    "revenue": float(
-                        business_profit.get("calculation_revenue") or 0
+                    "units": (
+                        float(stats.get("units") or 0)
+                        if stats.get("units_complete")
+                        else None
                     ),
-                    "payout": float(
-                        business_profit.get("calculation_payout") or 0
+                    "units_complete": bool(stats.get("units_complete")),
+                    "revenue": (
+                        float(stats["revenue"])
+                        if stats.get("revenue_complete")
+                        and stats.get("revenue") is not None
+                        else None
                     ),
-                    "net_profit": float(
-                        business_profit.get("net_profit") or 0
+                    "payout": (
+                        float(stats.get("payout_total") or 0)
+                        if stats.get("payout_complete")
+                        else None
+                    ),
+                    "net_profit": (
+                        float(business_profit["net_profit"])
+                        if result_available
+                        and business_profit.get("net_profit") is not None
+                        else None
                     ),
                     "coverage": coverage,
+                    "coverage_complete": bool(
+                        summary_stats.get("coverage_complete")
+                    ),
                     "missing_count": int(
                         summary_stats.get("missing_count") or 0
                     ),
@@ -30843,9 +30609,9 @@ async def profit_report(message: Message) -> None:
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             "",
             *_format_profit_bridge_lines(business_profit, lang=lang),
-            f"📌 Tannarx qamrovi: <b>{float(summary_stats['coverage']) * 100:.1f}%</b>"
+            f"📌 Tannarx qamrovi: <b>{coverage_text}</b>"
             if lang == "uz"
-            else f"📌 Покрытие себестоимостью: <b>{float(summary_stats['coverage']) * 100:.1f}%</b>",
+            else f"📌 Покрытие себестоимостью: <b>{coverage_text}</b>",
             (
                 "ℹ️ Tovar foydasi soliqdan keyin, lekin umumiy Uzum va tashqi xarajatlarni taqsimlamasdan ko‘rsatiladi."
                 if lang == "uz"
@@ -30902,14 +30668,14 @@ async def profit_report(message: Message) -> None:
             if lang == "uz":
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
-                    f"Tushum: {_format_money(float(r.get('revenue') or 0))} · To‘lovga: {_format_money(float(r.get('payout') or 0))}\n"
+                    f"Tushum: {_optional_money_text(r.get('revenue'), lang='uz')} · To‘lovga: {_optional_money_text(r.get('payout'), lang='uz')}\n"
                     f"Tannarx: {_format_money(float(r.get('cost_total') or 0))} · Soliq: {_format_money(float(r.get('tax_expense') or 0))}\n"
                     f"💰 Tovar foydasi: <b>{_format_money(net_profit)}</b> · ROI: <b>{roi_text}</b>"
                 )
             else:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
-                    f"Выручка: {_format_money(float(r.get('revenue') or 0))} · К выплате: {_format_money(float(r.get('payout') or 0))}\n"
+                    f"Выручка: {_optional_money_text(r.get('revenue'), lang='ru')} · К выплате: {_optional_money_text(r.get('payout'), lang='ru')}\n"
                     f"Себестоимость: {_format_money(float(r.get('cost_total') or 0))} · Налог: {_format_money(float(r.get('tax_expense') or 0))}\n"
                     f"💰 Прибыль товара: <b>{_format_money(net_profit)}</b> · ROI: <b>{roi_text}</b>"
                 )
@@ -31071,13 +30837,31 @@ async def _build_scheduled_period_text(
         date_to - shift,
         respect_access_pause=respect_access_pause,
     )
-    revenue_change = _format_change(
-        _percent_change(float(stats.get("revenue") or 0), float(previous.get("revenue") or 0)),
-        lang=lang,
+    revenue_change = (
+        _format_change(
+            _percent_change(
+                float(stats.get("revenue") or 0),
+                float(previous.get("revenue") or 0),
+            ),
+            lang=lang,
+        )
+        if stats.get("revenue_complete", stats.get("revenue") is not None)
+        and previous.get(
+            "revenue_complete",
+            previous.get("revenue") is not None,
+        )
+        else ("mavjud emas" if lang == "uz" else "недоступно")
     )
-    payout_change = _format_change(
-        _percent_change(float(stats.get("payout_total") or 0), float(previous.get("payout_total") or 0)),
-        lang=lang,
+    payout_change = (
+        _format_change(
+            _percent_change(
+                float(stats.get("payout_total") or 0),
+                float(previous.get("payout_total") or 0),
+            ),
+            lang=lang,
+        )
+        if stats.get("payout_complete") and previous.get("payout_complete")
+        else ("mavjud emas" if lang == "uz" else "недоступно")
     )
     top = list(stats.get("top_products") or [])[:3]
     if lang == "uz":
@@ -31086,10 +30870,10 @@ async def _build_scheduled_period_text(
             title,
             f"Davr: <b>{days} kun</b> | Do‘konlar: <b>{shops_count}</b>",
             "",
-            f"🛒 Buyurtma: <b>{int(stats.get('orders') or 0)}</b> | 📦 Sotildi: <b>{float(stats.get('units') or 0):.0f}</b>",
-            f"❌ Bekor: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Qaytarish: <b>{float(stats.get('returns') or 0):.0f}</b>",
-            f"💵 Tushum: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-            f"✅ To‘lovga: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
+            f"🛒 Buyurtma: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='uz')}</b> | 📦 Sotildi: <b>{_finance_quantity_text(stats, lang='uz')}</b>",
+            f"❌ Bekor: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Qaytarish: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='uz')}</b>",
+            f"💵 Tushum: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='uz')}</b>",
+            f"✅ To‘lovga: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='uz')}</b>",
             f"🔄 Oldingi davrga: tushum {revenue_change}, to‘lov {payout_change}",
         ]
         if per_shop:
@@ -31110,10 +30894,10 @@ async def _build_scheduled_period_text(
         title,
         f"Период: <b>{days} дней</b> | Магазинов: <b>{shops_count}</b>",
         "",
-        f"🛒 Заказов: <b>{int(stats.get('orders') or 0)}</b> | 📦 Продано: <b>{float(stats.get('units') or 0):.0f}</b>",
-        f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Возвратов: <b>{float(stats.get('returns') or 0):.0f}</b>",
-        f"💵 Выручка: <b>{_format_money(float(stats.get('revenue') or 0))}</b>",
-        f"✅ К выплате: <b>{_format_money(float(stats.get('payout_total') or 0))}</b>",
+        f"🛒 Заказов: <b>{_finance_count_text(stats, 'orders', 'orders_complete', lang='ru')}</b> | 📦 Продано: <b>{_finance_quantity_text(stats, lang='ru')}</b>",
+        f"❌ Отмен: <b>{int(stats.get('cancelled') or 0)}</b> | ↩️ Возвратов: <b>{_finance_quantity_text(stats, 'returns', 'returns_complete', lang='ru')}</b>",
+        f"💵 Выручка: <b>{_finance_metric_text(stats, 'revenue', 'revenue_complete', lang='ru')}</b>",
+        f"✅ К выплате: <b>{_finance_metric_text(stats, 'payout_total', 'payout_complete', lang='ru')}</b>",
         f"🔄 К предыдущему периоду: выручка {revenue_change}, выплата {payout_change}",
     ]
     if per_shop:
@@ -31567,6 +31351,12 @@ async def check_new_orders_once() -> None:
             client = _uzum_client_for_group(token, group)
             items: list[dict[str, Any]] = []
             response_keys: set[str] = set()
+            evidence = PaginationEvidence(
+                endpoint="/v2/fbs/orders",
+                shop_id=shop_id,
+                page_size=FBS_ORDER_WATCH_PAGE_SIZE,
+                max_pages=FBS_ORDER_WATCH_PAGES,
+            )
             for page in range(FBS_ORDER_WATCH_PAGES):
                 data = await client.get_fbs_orders(
                     shop_id,
@@ -31579,6 +31369,7 @@ async def check_new_orders_once() -> None:
                     for item in extract_items(data)
                     if isinstance(item, dict)
                 ]
+                evidence.observe(data, page=page, records=len(page_items))
                 for item in page_items:
                     key = order_key(item)
                     if key in response_keys:
@@ -31587,6 +31378,9 @@ async def check_new_orders_once() -> None:
                     items.append(item)
                 if len(page_items) < FBS_ORDER_WATCH_PAGE_SIZE:
                     break
+                if page + 1 >= FBS_ORDER_WATCH_PAGES:
+                    evidence.mark_limit()
+            evidence.require_complete()
             _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
@@ -31646,10 +31440,6 @@ async def check_new_orders_once() -> None:
 # может её не прислать. Этот блок отслеживает именно изменение статуса.
 CANCEL_NOTIFICATIONS = os.getenv("CANCEL_NOTIFICATIONS", "1").strip().lower() in {"1", "true", "yes", "on", "да"}
 _sale_status_by_user: dict[int, dict[str, str]] = {}
-
-
-
-
 
 
 # Переопределяем watcher продаж: теперь он присылает и новые продажи, и новые отмены.
@@ -32991,14 +32781,11 @@ def _finance_rows_for_last_days(
         now_naive = now_local
     cutoff = now_naive - timedelta(days=max(1, int(days)))
     dated: list[dict[str, Any]] = []
-    unknown: list[dict[str, Any]] = []
     for item in rows:
         dt = _finance_datetime_for_report(item)
-        if dt is None:
-            unknown.append(item)
-        elif dt >= cutoff:
+        if dt is not None and dt >= cutoff:
             dated.append(item)
-    return dated if dated else unknown
+    return dated
 
 
 async def _collect_business_control_data(
@@ -33014,19 +32801,22 @@ async def _collect_business_control_data(
         date_to,
     )
     stats = _build_noorza_today_stats(finance_rows)
-    stats["cancelled_value"] = sum(
-        _finance_gross_revenue(item)
-        for item in finance_rows
-        if _is_cancelled_status(_finance_status(item))
-    )
+    (
+        stats["cancelled_value"],
+        stats["cancelled_value_complete"],
+    ) = _finance_cancelled_value_summary(finance_rows)
     stock_raw = await load_sku_rows(client, shop_id, max_pages=50)
-    await sync_uzum_sku_financials(
+    cost_status = await sync_uzum_sku_financials(
         client,
         telegram_id,
         shop_id,
         stock_rows=stock_raw,
     )
-    costs = get_unit_cost_map(telegram_id, shop_id)
+    costs = (
+        {}
+        if cost_status.get("stale")
+        else get_unit_cost_map(telegram_id, shop_id)
+    )
     product_rows = _build_unit_rows_from_finance(finance_rows, costs)
     sales_7 = _finance_rows_for_last_days(finance_rows, 7)
     stock_rows, _ = _build_stock_report_rows(stock_raw, sales_7)
@@ -33044,7 +32834,11 @@ async def _collect_business_control_data(
         )
         if plan_item:
             stock_item.update({
-                "risk_value": float(plan_item.get("risk_value") or 0),
+                "risk_value": (
+                    float(plan_item["risk_value"])
+                    if plan_item.get("risk_value") is not None
+                    else None
+                ),
                 "recommended_qty": int(plan_item.get("recommended_qty") or 0),
                 "reorder_date": plan_item.get("reorder_date"),
                 "avg_daily": float(plan_item.get("avg_daily") or 0),
@@ -33221,23 +33015,48 @@ def _business_value_text(
 ) -> str:
     lang = get_user_language(telegram_id)
     actions = list(data.get("actions") or [])
-    active_total = sum(max(0.0, float(item.get("amount") or 0)) for item in actions)
-    resolved_total = resolved_business_value(telegram_id, shop_id)
+    active_amount_complete = all(
+        item.get("amount") is not None for item in actions
+    )
+    active_total = (
+        sum(max(0.0, float(item["amount"])) for item in actions)
+        if active_amount_complete
+        else None
+    )
+    resolved_total, resolved_amount_complete = _resolved_business_value_state(
+        telegram_id,
+        shop_id,
+    )
     categories: dict[str, float] = {}
-    for item in actions:
+    for item in (actions if active_amount_complete else []):
         name = str(
             (item.get("category_uz") if lang == "uz" else item.get("category_ru"))
             or "—"
         )
-        categories[name] = categories.get(name, 0.0) + max(0.0, float(item.get("amount") or 0))
+        categories[name] = categories.get(name, 0.0) + max(
+            0.0,
+            float(item["amount"]),
+        )
     top_categories = sorted(categories.items(), key=lambda pair: pair[1], reverse=True)[:5]
     if lang == "uz":
         lines = [
             "📈 <b>Botning biznes uchun foydasi</b>",
             f"🏪 Do‘kon: <code>{shop_id}</code>",
             "",
-            f"🎯 Hozir nazoratdagi potensial summa: <b>{_format_money(active_total)}</b>",
-            f"✅ Shu oy bajarilgan vazifalar summasi: <b>{_format_money(resolved_total)}</b>",
+            "🎯 Hozir nazoratdagi potensial summa: <b>"
+            + (
+                _format_money(active_total)
+                if active_total is not None
+                else "vaqtincha mavjud emas"
+            )
+            + "</b>",
+            "✅ Shu oy bajarilgan vazifalar summasi: <b>"
+            + (
+                _format_money(resolved_total)
+                if resolved_amount_complete
+                else "vaqtincha mavjud emas"
+            )
+            + "</b>",
             f"📋 Faol vazifalar: <b>{len(actions)}</b>",
         ]
         if top_categories:
@@ -33249,8 +33068,20 @@ def _business_value_text(
         "📈 <b>Польза бота для бизнеса</b>",
         f"🏪 Магазин: <code>{shop_id}</code>",
         "",
-        f"🎯 Сейчас под контролем: <b>{_format_money(active_total)}</b>",
-        f"✅ Сумма отмеченных решёнными задач за месяц: <b>{_format_money(resolved_total)}</b>",
+        "🎯 Сейчас под контролем: <b>"
+        + (
+            _format_money(active_total)
+            if active_total is not None
+            else "временно недоступно"
+        )
+        + "</b>",
+        "✅ Сумма отмеченных решёнными задач за месяц: <b>"
+        + (
+            _format_money(resolved_total)
+            if resolved_amount_complete
+            else "временно недоступно"
+        )
+        + "</b>",
         f"📋 Активных задач: <b>{len(actions)}</b>",
     ]
     if top_categories:
@@ -33400,440 +33231,14 @@ async def recover_payment_receipt_after_restart(message: Message, state: FSMCont
 
 # --- Финальная чистка узбекских сообщений для клиентов ---
 # Убирает оставшиеся русские фразы в разделах уведомлений, подписки и помощи.
-_FINAL_UZ_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_clean3
-
-
-def _translate_runtime_text_to_uz_final(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return text
-    text = _FINAL_UZ_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
-
-    fixes = [
-        # Уведомления о низких остатках
-        ("📉 <b>Уведомления о низких остатках</b>", "📉 <b>Kam qoldiq xabarnomalari</b>"),
-        ("Уведомления о низких остатках", "Kam qoldiq xabarnomalari"),
-        ("📉 <b>Низкие остатки</b>", "📉 <b>Kam qoldiq</b>"),
-        ("Низкие остатки", "Kam qoldiq"),
-        ("Порог:", "Chegara:"),
-        ("Chegara: ≤", "Chegara: ≤"),
-        ("шт.", "dona"),
-        ("Проверка каждые:", "Tekshiruv har"),
-        ("Tekshiruv har: <b>", "Tekshiruv har <b>"),
-        ("Tekshiruv har <b>1800</b> soniya", "Tekshiruv har <b>1800</b> soniyada"),
-        ("Tekshiruv har <b>300</b> soniya", "Tekshiruv har <b>300</b> soniyada"),
-        ("Tekshiruv har <b>60</b> soniya", "Tekshiruv har <b>60</b> soniyada"),
-        ("Состояние: остатки уже запомнены", "Holat: qoldiqlar allaqachon eslab qolingan"),
-        ("Состояние: нулевые остатки уже запомнены", "Holat: nol qoldiqlar allaqachon eslab qolingan"),
-        ("Состояние: инициализация при следующей проверке", "Holat: keyingi tekshiruvda ishga tushadi"),
-        ("Holat: остатки уже запомнены", "Holat: qoldiqlar allaqachon eslab qolingan"),
-        ("Holat: нулевые остатки уже запомнены", "Holat: nol qoldiqlar allaqachon eslab qolingan"),
-        ("Holat: инициализация при следующей проверке", "Holat: keyingi tekshiruvda ishga tushadi"),
-        ("Бот уведомит, когда товар впервые опустится до порога или ниже.", "Tovar birinchi marta belgilangan chegaragacha yoki undan pastga tushganda bot xabar beradi."),
-        ("Бот уведомит, когда товар впервые опустится до остатка <b>0</b>.", "Tovar qoldig‘i birinchi marta <b>0</b> bo‘lganda bot xabar beradi."),
-
-        # Подписка / тарифы
-        ("💎 <b>Uzum Seller Assistant obunasi</b>", "💎 <b>Uzum Seller Assistant obunasi</b>"),
-        ("Nimalar kiradi:", "Nimalar kiradi:"),
-        ("1 месяц", "1 oy"),
-        ("3 месяца", "3 oy"),
-        ("6 месяцев", "6 oy"),
-        ("1 oy — 300 000 so‘m | 3 oy — 800 000 so‘m | 6 oy — 1 500 000 so‘m | Без ограничений по количеству магазинов", "1 oy — 300 000 so‘m | 3 oy — 800 000 so‘m | 6 oy — 1 500 000 so‘m | Do‘konlar soni cheklanmagan"),
-        ("Без ограничений по количеству магазинов", "Do‘konlar soni cheklanmagan"),
-        ("Без ограничений по количеству do‘konlar", "Do‘konlar soni cheklanmagan"),
-        ("To‘lov uchun administratorga yozing:", "To‘lov uchun administratorga yozing:"),
-        ("Нажмите кнопку ниже, напишите администратору и отправьте чек. После проверки доступ будет продлён.", "Quyidagi tugmani bosing, administratorga yozing va chekni yuboring. Tekshiruvdan keyin kirish uzaytiriladi."),
-        ("Нажмите кнопку ниже, напишите администратору и отправьте чек.", "Quyidagi tugmani bosing, administratorga yozing va chekni yuboring."),
-        ("После проверки доступ будет продлён.", "Tekshiruvdan keyin kirish uzaytiriladi."),
-        ("Чек tekshirilgach, administrator kirishni uzaytiradi.", "Chek tekshirilgach, administrator kirishni uzaytiradi."),
-        ("Подписка", "Obuna"),
-        ("подписка", "obuna"),
-
-        # Остатки / продажи / статусы
-        ("Статус:", "Holat:"),
-        ("Status:", "Holat:"),
-        ("Holat: ✅ включены", "Holat: ✅ yoqilgan"),
-        ("Holat: ❌ выключены", "Holat: ❌ o‘chirilgan"),
-        ("включены", "yoqilgan"),
-        ("выключены", "o‘chirilgan"),
-        ("Магазин:", "Do‘kon:"),
-        ("Do‘kon:", "Do‘kon:"),
-        ("сум", "so‘m"),
-        ("сек", "soniya"),
-
-        # Команды и подсказки
-        ("Нажмите кнопку ниже", "Quyidagi tugmani bosing"),
-        ("напишите администратору", "administratorga yozing"),
-        ("отправьте чек", "chekni yuboring"),
-        ("Проверка", "Tekshiruv"),
-        ("Состояние", "Holat"),
-        ("Порог", "Chegara"),
-    ]
-    for old, new in fixes:
-        text = text.replace(old, new)
-
-    # Небольшая нормализация после замен
-    text = text.replace("soniya.", "soniya")
-    text = text.replace("soniyaiya", "soniya")
-    text = text.replace("Holat::", "Holat:")
-    text = text.replace("Chegara::", "Chegara:")
-    text = text.replace("Tekshiruv har: har", "Tekshiruv har")
-    text = text.replace("Tekshiruv har har", "Tekshiruv har")
-    return text
 
 
 # --- FULL CHECK: финальная узбекская чистка перед запуском ---
 # Этот слой специально стоит самым последним: исправляет смешанные русско-узбекские
 # фразы, которые появляются из старых русских отчётов после автоматической замены.
-_FULL_CHECK_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_final
-
-
-def _translate_runtime_text_to_uz_full_check(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return text
-    text = _FULL_CHECK_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
-
-    fixes = [
-        # Частые артефакты от замен "день/дней" внутри слова "сегодня/средняя"
-        ("сегоkun", "bugun"),
-        ("Сегоkun", "Bugun"),
-        ("сегодня", "bugun"),
-        ("Сегодня", "Bugun"),
-        ("Среkunя строка", "O‘rtacha savdo"),
-        ("Средняя строка", "O‘rtacha savdo"),
-        ("O‘rtacha строка", "O‘rtacha savdo"),
-        ("Отменённых qatorlar", "Bekor qilinganlar"),
-        ("Отмененных qatorlar", "Bekor qilinganlar"),
-        ("Отменённых строк", "Bekor qilinganlar"),
-        ("Отмененных строк", "Bekor qilinganlar"),
-
-        # Подключение API
-        ("🔌 <b>Подключение магазина</b>", "🔌 <b>Do‘konni ulash</b>"),
-        ("Чтобы подключить магазин, создайте API-ключ в кабинете Uzum Seller и отправьте его сюда.", "Do‘konni ulash uchun Uzum Seller kabinetida API-kalit yarating va shu yerga yuboring."),
-        ("🎥 Видеоинструкция", "🎥 Videoqo‘llanma"),
-        ("📌 Текстовая инструкция", "📌 Matnli qo‘llanma"),
-        ("Отправьте API-ключ следующим сообщением.", "API-kalitni keyingi xabarda yuboring."),
-        ("Отмена:", "Bekor qilish:"),
-        ("Похоже, это не Uzum API-токен.", "Bu Uzum API-kalitiga o‘xshamaydi."),
-        ("Отправьте полный токен или нажмите", "To‘liq kalitni yuboring yoki bosing"),
-        ("✅ <b>Магазин уже подключён</b>", "✅ <b>Do‘kon allaqachon ulangan</b>"),
-        ("Если вы случайно нажали <b>🔌 Подключить</b>, ничего страшного — старый API-ключ не удалён и не слетит.", "Agar <b>🔌 Ulash</b> tugmasini tasodifan bosgan bo‘lsangiz, xavotir olmang — eski API-kalit o‘chirilmaydi."),
-        ("Чтобы заменить API-ключ, используйте только команду", "API-kalitni almashtirish uchun faqat quyidagi buyruqdan foydalaning:"),
-        ("Чтобы полностью удалить подключение:", "Ulanishni butunlay o‘chirish uchun:"),
-        ("🔐 <b>Uzum API-ключ не принят</b>", "🔐 <b>Uzum API-kalit qabul qilinmadi</b>"),
-        ("Возможно, ключ неверный, удалён или истёк.", "Kalit noto‘g‘ri, o‘chirilgan yoki muddati tugagan bo‘lishi mumkin."),
-        ("Создайте новый ключ в кабинете Uzum Seller и подключите его через", "Uzum Seller kabinetida yangi kalit yarating va uni ulang:"),
-        ("✅ Подключение к Uzum API удалено. Можно подключить заново через", "✅ Uzum API ulanishi o‘chirildi. Qayta ulash uchun:"),
-
-        # Видео / инструкция / безопасность / поддержка
-        ("🎥 <b>Видеоинструкция по подключению API</b>", "🎥 <b>API ulash bo‘yicha videoqo‘llanma</b>"),
-        ("В видео коротко показано:", "Videoda qisqa ko‘rsatilgan:"),
-        ("Где в кабинете Uzum Seller находятся ключи API.", "Uzum Seller kabinetida API kalitlari qayerda joylashgani."),
-        ("Как создать новый ключ.", "Yangi kalitni qanday yaratish."),
-        ("Как подключить ключ к боту через", "Kalitni botga qanday ulash:"),
-        ("Нажмите кнопку ниже, чтобы открыть видео", "Videoni ochish uchun quyidagi tugmani bosing"),
-        ("▶️ Смотреть видео", "▶️ Videoni ko‘rish"),
-        ("🔑 <b>Как подключить Uzum API к боту</b>", "🔑 <b>Uzum API-kalitni botga qanday ulash mumkin</b>"),
-        ("API-ключ создаётся только в вашем кабинете Uzum Seller.", "API-kalit faqat sizning Uzum Seller kabinetingizda yaratiladi."),
-        ("Это не пароль от кабинета, ключ можно удалить в любой момент.", "Bu kabinet paroli emas, kalitni istalgan vaqtda o‘chirishingiz mumkin."),
-        ("Где взять API-ключ:", "API-kalitni qayerdan olish mumkin:"),
-        ("Нажмите на профиль / аватарку в правом верхнем углу.", "O‘ng yuqori burchakdagi profil / avatarkani bosing."),
-        ("Откройте", "Oching:"),
-        ("Ключи API", "API kalitlari"),
-        ("Создать ключ", "Kalit yaratish"),
-        ("Скопируйте ключ.", "Kalitni nusxalang."),
-        ("Вернитесь в бот и отправьте ключ через", "Botga qayting va kalitni yuboring:"),
-        ("🔐 <b>Безопасность API-ключа</b>", "🔐 <b>API-kalit xavfsizligi</b>"),
-        ("Ваш Uzum API-ключ не показывается в боте и не отправляется обратно сообщением.", "Uzum API-kalitingiz botda ko‘rsatilmaydi va qayta xabar qilib yuborilmaydi."),
-        ("После подключения бот старается удалить сообщение, где был отправлен ключ.", "Ulangandan keyin bot kalit yuborilgan xabarni o‘chirishga harakat qiladi."),
-        ("В базе хранится только защищённая версия ключа.", "Bazaga kalitning faqat himoyalangan ko‘rinishi saqlanadi."),
-        ("Вы можете в любой момент удалить подключение командой", "Ulanishni istalgan vaqtda quyidagi buyruq bilan o‘chirishingiz mumkin:"),
-        ("🛟 <b>Поддержка Uzum Seller Assistant</b>", "🛟 <b>Uzum Seller Assistant yordami</b>"),
-        ("Ваш Telegram ID:", "Telegram ID’ingiz:"),
-        ("Если бот не показывает данные, проверьте:", "Agar bot ma’lumot ko‘rsatmasa, tekshiring:"),
-        ("API-ключ активен в кабинете Uzum Seller.", "API-kalit Uzum Seller kabinetida faol."),
-        ("У ключа есть доступ к нужному магазину.", "Kalit kerakli do‘konga kirish huquqiga ega."),
-        ("В кабинете Uzum есть продажи за выбранный период.", "Uzum kabinetida tanlangan davr uchun savdolar bor."),
-        ("Если меняли API-ключ — нажмите", "Agar API-kalitni almashtirgan bo‘lsangiz, bosing:"),
-
-        # Подписка
-        ("💎 <b>Подписка Uzum Seller Assistant</b>", "💎 <b>Uzum Seller Assistant obunasi</b>"),
-        ("Что входит:", "Nimalar kiradi:"),
-        ("продажи FBO/FBS за сегодня, вчера, 7 и 30 дней", "bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar"),
-        ("остатки и товары, которые заканчиваются", "qoldiqlar va tugab borayotgan tovarlar"),
-        ("потерянные товары, если Uzum отдаёт их в API", "Uzum API bersa, yo‘qolgan tovarlar"),
-        ("уведомления о новых продажах", "yangi savdolar haqida xabarnomalar"),
-        ("работа с несколькими магазинами", "bir nechta do‘kon bilan ishlash"),
-        ("Excel-отчёт и утренний отчёт", "Excel hisobot va ertalabki hisobot"),
-        ("для нового пользователя", "yangi foydalanuvchi uchun"),
-        ("💰 <b>Тарифы</b>", "💰 <b>Tariflar</b>"),
-        ("Для оплаты напишите администратору", "To‘lov uchun administratorga yozing"),
-        ("После проверки чекa администратор продлит доступ.", "Chek tekshirilgach, administrator kirishni uzaytiradi."),
-        ("Проверить статус", "Holatni tekshirish"),
-        ("Демо до:", "Demo muddati:"),
-        ("Оплачено до:", "To‘langan sana:"),
-        ("Тарифы:", "Tariflar:"),
-        ("История оплат:", "To‘lovlar tarixi:"),
-        ("Поддержка:", "Yordam:"),
-        ("Заменить API-ключ:", "API-kalitni almashtirish:"),
-        ("Удалить API-ключ:", "API-kalitni o‘chirish:"),
-        ("⛔ Obuna закончилась", "⛔ Obuna muddati tugagan"),
-        ("⛔ Подписка закончилась", "⛔ Obuna muddati tugagan"),
-        ("👑 Админ-доступ: без ограничений", "👑 Admin kirish: cheklovsiz"),
-        ("⛔ Пользователь заблокирован", "⛔ Foydalanuvchi bloklangan"),
-
-        # Разделы / меню / общее
-        ("Русский", "Rus tili"),
-        ("Выберите действие", "Amalni tanlang"),
-        ("Выберите раздел", "Bo‘limni tanlang"),
-        ("Главное меню", "Asosiy menyu"),
-        ("Действие отменено.", "Amal bekor qilindi."),
-        ("Язык интерфейса", "Interfeys tili"),
-        ("Выберите язык, на котором бот будет показывать меню и основные подсказки.", "Bot menyu va asosiy ko‘rsatmalarni qaysi tilda ko‘rsatishini tanlang."),
-        ("Язык изменён", "Til o‘zgartirildi"),
-        ("Админ-панель доступна только владельцу бота.", "Admin panel faqat bot egasi uchun."),
-        ("Доступ ограничен", "Kirish cheklangan"),
-        ("Бесплатный демо-доступ или подписка закончились.", "Bepul demo-kirish yoki obuna muddati tugagan."),
-        ("Ваш Uzum-токен и настройки сохранены — после продления всё снова заработает.", "Uzum tokeningiz va sozlamalaringiz saqlanadi — obuna uzaytirilgach hammasi yana ishlaydi."),
-        ("Проверить подписку", "Obunani tekshirish"),
-        ("Оплата", "To‘lov"),
-        ("Сначала подключите магазин", "Avval do‘konni ulang"),
-        ("Сначала подключите Uzum API-токен", "Avval Uzum API-kalitini ulang"),
-        ("Продажи", "Savdo"),
-        ("Склад", "Ombor"),
-        ("Уведомления", "Xabarnomalar"),
-        ("Отчёты", "Hisobotlar"),
-        ("Что проверить", "Tekshirish"),
-        ("Помощь", "Yordam"),
-        ("Подключить", "Ulash"),
-        ("Магазины", "Do‘konlar"),
-        ("Пользователь", "Foydalanuvchi"),
-        ("Доступ", "Kirish"),
-        ("Проверить подключение", "Ulanishni tekshirish"),
-        ("Что делать", "Nima qilish kerak"),
-        ("отправьте Uzum API-ключ", "Uzum API-kalitini yuboring"),
-
-        # Продажи / финансы / отчёты
-        ("💰 <b>Продажи за bugun</b>", "💰 <b>Bugungi savdo</b>"),
-        ("💰 <b>Продажи за Bugun</b>", "💰 <b>Bugungi savdo</b>"),
-        ("💰 <b>Продажи ", "💰 <b>Savdo "),
-        ("Продаж:", "Savdolar:"),
-        ("Товаров продано:", "Sotilgan tovarlar:"),
-        ("Возвратов:", "Qaytarilganlar:"),
-        ("Продаж не найдено", "Savdolar topilmadi"),
-        ("Пока продаж tanlangan davr uchun не найдено.", "Tanlangan davr uchun hali savdolar topilmadi."),
-        ("Если продажа только появилась в кабинете, она может отобразиться чуть позже.", "Agar savdo kabinetda endi paydo bo‘lgan bo‘lsa, botda biroz keyin ko‘rinishi mumkin."),
-        ("Ответ Finance API пришёл, но строки продаж не найдены.", "Finance API javob berdi, lekin savdo qatorlari topilmadi."),
-        ("Фрагмент ответа", "Javobdan parcha"),
-        ("Показаны первые", "Birinchi"),
-        ("позиций из", "pozitsiya ko‘rsatildi, jami"),
-        ("Новая продажа", "Yangi savdo"),
-        ("Заказ", "Buyurtma"),
-        ("Цена:", "Narx:"),
-        ("Чистая прибыль", "Sof foyda"),
-        ("Топ товаров по прибыли", "Foyda bo‘yicha top tovarlar"),
-        ("Top tovarlar по прибыли", "Foyda bo‘yicha top tovarlar"),
-        ("Загрузить себестоимость", "Tannarxni yuklash"),
-        ("Себестоимостей сохранено", "Saqlangan tannarxlar"),
-        ("Себестоимость ещё не указана", "Tannarx hali ko‘rsatilmagan"),
-        ("Добавить", "Qo‘shish"),
-        ("Укажите себестоимость так", "Tannarxni shunday kiriting"),
-        ("Например", "Masalan"),
-        ("Теперь проверьте", "Endi tekshiring"),
-        ("Юнит-экономику", "Unit iqtisodiyot"),
-        ("Unit iqtisodiyot за", "Unit iqtisodiyot"),
-
-        # Склад / товары / накладные
-        ("📦 <b>Товары магазина</b>", "📦 <b>Do‘kon tovarlari</b>"),
-        ("Tovarы магазина", "Do‘kon tovarlari"),
-        ("📊 <b>Остатки FBO / склад Uzum</b>", "📊 <b>FBO qoldiqlari / Uzum ombori</b>"),
-        ("Qoldiq FBO / склад Uzum", "FBO qoldiqlari / Uzum ombori"),
-        ("Проверяю потерянные товары", "Yo‘qolgan tovarlar tekshirilmoqda"),
-        ("Раздел использует поле quantityMissing из Products API. Если в кабинете Uzum потери считаются по актам иначе, сумма может отличаться.", "Bo‘lim Products API’dagi quantityMissing maydonidan foydalanadi. Agar Uzum kabinetida yo‘qotishlar boshqacha hisoblangan bo‘lsa, summa farq qilishi mumkin."),
-        ("Загружаю FBO-накладные поставки", "FBO yuk xatlari yuklanmoqda"),
-        ("Чтобы посмотреть состав, отправьте", "Tarkibini ko‘rish uchun yuboring"),
-        ("Например:", "Masalan:"),
-        ("Заказов по основным статусам не найдено", "Asosiy statuslar bo‘yicha buyurtmalar topilmadi"),
-        ("Собираю общую сводку магазина", "Do‘kon bo‘yicha umumiy xulosa tayyorlanmoqda"),
-        ("остаток изменился", "qoldiq o‘zgardi"),
-        ("Показать товары с низким остатком", "Kam qoldiqdagi tovarlarni ko‘rsatish"),
-        ("Готовлю подробный Excel-отчёт", "Batafsil Excel hisobot tayyorlanmoqda"),
-        ("Это может занять 20–60 секунд", "Bu 20–60 soniya vaqt olishi mumkin"),
-        ("собираю продажи, остатки и FBO-накладные", "savdolar, qoldiqlar va FBO yuk xatlari yig‘ilmoqda"),
-
-        # Уведомления / отмены
-        ("❌ <b>Уведомления об отменах</b>", "❌ <b>Bekor qilishlar xabarnomalari</b>"),
-        ("Бот отслеживает новые отмены через Finance API.", "Bot yangi bekor qilishlarni Finance API orqali kuzatadi."),
-        ("🛒 <b>Новая продажа</b>", "🛒 <b>Yangi savdo</b>"),
-
-        # Что требует внимания
-        ("Критичных проблем не видно. Можно посмотреть продажи и прибыль 30 kun uchun.", "Jiddiy muammo ko‘rinmayapti. 30 kunlik savdo va foydani ko‘rishingiz mumkin."),
-        ("Начните с товаров, которые закончились: они не смогут продаваться, пока не пополнятся остатки.", "Avval tugagan tovarlardan boshlang: qoldiq to‘ldirilmaguncha ular sotilmaydi."),
-        ("Сначала проверьте товары, которые скоро закончатся, особенно если они хорошо продаются.", "Avval tez tugaydigan tovarlarni tekshiring, ayniqsa ular yaxshi sotilayotgan bo‘lsa."),
-        ("Проверьте purchasePrice в карточках Uzum: бот берёт себестоимость только из Uzum и не подставляет её вручную.", "Uzum kartalaridagi purchasePrice qiymatini tekshiring: bot tannarxni faqat Uzumdan oladi va qo‘lda almashtirmaydi."),
-        ("Проверьте товары с низкой маржой: возможно, цена или себестоимость указаны невыгодно.", "Past marjali tovarlarni tekshiring: narx yoki tannarx foydasiz bo‘lishi mumkin."),
-        ("Посмотрите товары без продаж: возможно, стоит изменить цену, фото или вывести товар из оборота.", "Sotilmayotgan tovarlarni ko‘ring: narxni, rasmlarni o‘zgartirish yoki tovarni chiqarish kerak bo‘lishi mumkin."),
-        ("Проверьте сегодняшние отмены и товары, по которым они произошли.", "Bugungi bekor qilishlar va ular bo‘lgan tovarlarni tekshiring."),
-        ("Ниже можете сразу открыть нужный раздел", "Quyida kerakli bo‘limni darhol ochishingiz mumkin"),
-        ("Проверяю магазин", "Do‘kon tekshirilmoqda"),
-        ("Скоро закончится", "Tez tugaydi"),
-        ("Закончились", "Tugagan"),
-        ("Без продаж", "Sotuv yo‘q"),
-        ("Без себестоимости", "Tannarx yo‘q"),
-        ("Низкая маржа", "Past marja"),
-        ("Низкая прибыль", "Past foyda"),
-        ("Отмены сегодня", "Bugungi bekor qilishlar"),
-        ("Потерянные", "Yo‘qolganlar"),
-        ("Рекомендация", "Tavsiya"),
-
-        # Excel / выгрузки
-        ("Сводка", "Xulosa"),
-        ("Показатель", "Ko‘rsatkich"),
-        ("Значение", "Qiymat"),
-        ("Дата создания отчёта", "Hisobot yaratilgan sana"),
-        ("Период продаж в деталях", "Savdolar davri batafsil"),
-        ("SKU в остатках", "Qoldiqdagi SKU"),
-        ("SKU заканчиваются", "Tugayotgan SKU"),
-        ("SKU с потерями", "Yo‘qotishli SKU"),
-        ("FBO накладных найдено", "FBO yuk xatlari topildi"),
-        ("Состав накладных загружен", "Yuk xatlari tarkibi yuklandi"),
-        ("Период", "Davr"),
-        ("Позиций", "Pozitsiyalar"),
-        ("Товаров, dona", "Tovarlar, dona"),
-        ("ID заказа/операции", "Buyurtma/operatsiya ID"),
-        ("SKU/код", "SKU/kod"),
-        ("Выведено", "Chiqarilgan"),
-        ("Сырой фрагмент", "Xom parcha"),
-        ("Код продавца", "Sotuvchi kodi"),
-        ("Категория", "Kategoriya"),
-        ("Цена", "Narx"),
-        ("Активно", "Faol"),
-        ("Потеряно", "Yo‘qolgan"),
-        ("Брак", "Yaroqsiz"),
-        ("Ожидает", "Kutilmoqda"),
-        ("Примерная so‘mма", "Taxminiy summa"),
-        ("Номер", "Raqam"),
-        ("Создана", "Yaratilgan"),
-        ("Создан", "Yaratilgan"),
-        ("Окно от", "Oyna boshi"),
-        ("Окно до", "Oyna oxiri"),
-        ("Принята", "Qabul qilingan"),
-        ("По накладной", "Yuk xati bo‘yicha"),
-        ("Закупочная цена", "Xarid narxi"),
-        ("Сумма по накладной", "Yuk xati summasi"),
-
-        # Админка — чтобы в узбекском режиме тоже не было каши, но команды оставляем как есть
-        ("👑 Админ", "👑 Admin"),
-        ("👥 Пользователи", "👥 Foydalanuvchilar"),
-        ("💳 Оплаты", "💳 To‘lovlar"),
-        ("⏳ Скоро заканчиваются", "⏳ Tugayotganlar"),
-        ("⛔ Заблокированные", "⛔ Bloklanganlar"),
-        ("📦 Бэкап базы", "📦 Baza zaxirasi"),
-        ("📢 Рассылка", "📢 Xabar yuborish"),
-        ("⬅️ Главное меню", "⬅️ Asosiy menyu"),
-        ("Чтобы отправить сообщение всем пользователям, напишите", "Barcha foydalanuvchilarga xabar yuborish uchun yozing"),
-        ("Пример", "Masalan"),
-        ("Отправляю резервную копию базы. Храните файл аккуратно — там данные пользователей.", "Baza zaxirasi yuborilmoqda. Faylni ehtiyot saqlang — unda foydalanuvchilar ma’lumotlari bor."),
-    ]
-
-    for old, new in fixes:
-        text = text.replace(old, new)
-
-    # Yakuniy normalizatsiya: eng ko‘p uchraydigan aralashmalar
-    import re
-    text = re.sub(r"(?<=\d)\s*сум\b", " so‘m", text)
-    text = re.sub(r"(?<=\d)\s*шт\.?\b", " dona", text)
-    text = text.replace("so‘mма", "summa")
-    text = text.replace("so‘mмы", "summaning")
-    text = text.replace("Tovarов", "Tovarlar")
-    text = text.replace("Qaytarilganов", "Qaytarilganlar")
-    text = text.replace("Savdo 30 kun uchun", "30 kunlik savdo")
-    text = text.replace("Savdo 7 kun uchun", "7 kunlik savdo")
-    text = text.replace("Savdo bugun uchun", "Bugungi savdo")
-    text = text.replace("Savdo kecha uchun", "Kechagi savdo")
-    text = text.replace("за bugun", "bugun uchun")
-    text = text.replace("за Kecha", "kecha uchun")
-    text = text.replace("за 7 kun", "7 kun uchun")
-    text = text.replace("за 30 kun", "30 kun uchun")
-    text = text.replace(" | 1 oy", " | 1 oy")
-    text = text.replace("soniyaунд", "soniya")
-    text = text.replace("soniyaия", "soniya")
-    text = text.replace("Holat::", "Holat:")
-    text = text.replace("Chegara::", "Chegara:")
-    text = text.replace("Tekshiruv har: ", "Tekshiruv har ")
-    text = text.replace("Tekshiruv har <b>300</b> soniya", "Tekshiruv har <b>300</b> soniyada")
-    text = text.replace("Tekshiruv har <b>1800</b> soniya", "Tekshiruv har <b>1800</b> soniyada")
-    return text
 
 
 # --- FINAL AUDIT LAYER: исправления после полной проверки примеров ---
-_AUDIT_TRANSLATE_RUNTIME_TEXT_TO_UZ = _translate_runtime_text_to_uz_full_check
-
-
-def translate_runtime_text_to_uz(text: str) -> str:
-    if not isinstance(text, str) or not text:
-        return text
-    text = _AUDIT_TRANSLATE_RUNTIME_TEXT_TO_UZ(text)
-    fixes = [
-        ("💎 <b>Obuna Uzum Seller Assistant</b>", "💎 <b>Uzum Seller Assistant obunasi</b>"),
-        ("✅ продажи FBO/FBS bugun uchun, вчера, 7 и 30 kun", "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar"),
-        ("✅ продажи FBO/FBS bugun uchun, kecha, 7 va 30 kun", "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar"),
-        ("продажи FBO/FBS bugun uchun, вчера, 7 и 30 kun", "bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar"),
-        ("Для оплаты administratorga yozing", "To‘lov uchun administratorga yozing"),
-        ("Для оплаты", "To‘lov uchun"),
-        ("Tovarlar продано", "Sotilgan tovarlar"),
-        ("Tovarlar sotildi", "Sotilgan tovarlar"),
-        ("Sotilgan tovarlar:", "Sotilgan tovarlar:"),
-        ("✅ <b>Do‘kon уже подключён</b>", "✅ <b>Do‘kon allaqachon ulangan</b>"),
-        ("Do‘kon уже подключён", "Do‘kon allaqachon ulangan"),
-        ("Savdo bugun uchun", "Bugungi savdo"),
-        ("Savdo kecha uchun", "Kechagi savdo"),
-        ("Savdo 7 kun uchun", "7 kunlik savdo"),
-        ("Savdo 30 kun uchun", "30 kunlik savdo"),
-        ("Продажи bugun uchun", "Bugungi savdo"),
-        ("Продажи kecha uchun", "Kechagi savdo"),
-        ("Продажи 7 kun uchun", "7 kunlik savdo"),
-        ("Продажи 30 kun uchun", "30 kunlik savdo"),
-        ("Sotuvlar bugun uchun", "Bugungi savdo"),
-        ("Sotuvlar kecha uchun", "Kechagi savdo"),
-        ("Sotuvlar 7 kun uchun", "7 kunlik savdo"),
-        ("Sotuvlar 30 kun uchun", "30 kunlik savdo"),
-        ("вчера", "kecha"),
-        ("7 и 30", "7 va 30"),
-        ("и 30", "va 30"),
-        ("уже", "allaqachon"),
-        ("подключён", "ulangan"),
-        ("подключен", "ulangan"),
-        ("продано", "sotilgan"),
-        ("продажи", "savdolar"),
-        ("Продажи", "Savdolar"),
-        ("товары", "tovarlar"),
-        ("Товары", "Tovarlar"),
-        ("остатки", "qoldiqlar"),
-        ("Остатки", "Qoldiqlar"),
-        ("которые заканчиваются", "tugab borayotgan"),
-        ("уведомления", "xabarnomalar"),
-        ("Уведомления", "Xabarnomalar"),
-        ("новых", "yangi"),
-        ("несколькими магазинами", "bir nechta do‘kon"),
-        ("работа с", "ishlash:"),
-        ("потерянные", "yo‘qolgan"),
-        ("Потерянные", "Yo‘qolgan"),
-        ("если Uzum отдаёт их в API", "agar Uzum API’da bersa"),
-        ("для", "uchun"),
-        ("нового пользователя", "yangi foydalanuvchi"),
-    ]
-    for old, new in fixes:
-        text = text.replace(old, new)
-    # Последняя нормализация заголовков и фраз после всех замен
-    text = text.replace("💰 <b>Savdo bugun uchun</b>", "💰 <b>Bugungi savdo</b>")
-    text = text.replace("💰 <b>Savdo kecha uchun</b>", "💰 <b>Kechagi savdo</b>")
-    text = text.replace("💰 <b>Savdo 7 kun uchun</b>", "💰 <b>7 kunlik savdo</b>")
-    text = text.replace("💰 <b>Savdo 30 kun uchun</b>", "💰 <b>30 kunlik savdo</b>")
-    text = text.replace("💰 <b>Bugungi savdo uchun</b>", "💰 <b>Bugungi savdo</b>")
-    text = text.replace("💰 <b>Kechagi savdo uchun</b>", "💰 <b>Kechagi savdo</b>")
-    text = text.replace("savdolar FBO/FBS bugun uchun, kecha, 7 va 30 kun", "bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar")
-    text = text.replace("Tovarlar sotilgan", "Sotilgan tovarlar")
-    return text
 
 
 # --- Надёжный watcher отмен: хранит статусы в БД и проверяет последние 7 дней ---
@@ -33922,18 +33327,39 @@ def _sales_digest_event(
     if isinstance(sold_at, datetime) and sold_at.tzinfo is None:
         sold_at = sold_at.replace(tzinfo=UZT)
     detected = detected_at or _utc_now()
-    payout = max(0.0, float(normalized.get("payout") or 0))
+    quantity_known = _finance_quantity_is_known(item)
+    revenue_known = _finance_revenue_is_known(item, float(normalized.get("qty") or 0))
+    commission_known = normalized.get("commission") is not None
+    logistics_known = normalized.get("logistics") is not None
+    payout_known = normalized.get("payout") is not None
     return {
         "event_key": sale_key(item),
         "identity_key": finance_identity_key(item),
-        "order_id": str(normalized.get("order_id") or "-"),
+        "order_id": _finance_order_id(item),
         "product_title": _sales_digest_product_title(item),
         "sku_title": str(normalized.get("sku") or ""),
         "quantity": max(0.0, float(normalized.get("qty") or 0)),
+        "quantity_known": quantity_known,
         "revenue": max(0.0, float(normalized.get("revenue") or 0)),
-        "commission": max(0.0, float(normalized.get("commission") or 0)),
-        "logistics": max(0.0, float(normalized.get("logistics") or 0)),
-        "payout": payout,
+        "revenue_known": revenue_known,
+        "commission": (
+            max(0.0, float(normalized["commission"]))
+            if commission_known
+            else 0.0
+        ),
+        "logistics": (
+            max(0.0, float(normalized["logistics"]))
+            if logistics_known
+            else 0.0
+        ),
+        "payout": (
+            max(0.0, float(normalized["payout"]))
+            if payout_known
+            else 0.0
+        ),
+        "commission_known": commission_known,
+        "logistics_known": logistics_known,
+        "payout_known": payout_known,
         "sold_at": _dt_to_db(sold_at) if isinstance(sold_at, datetime) else None,
         "detected_at": _dt_to_db(detected) or "",
     }
@@ -33958,9 +33384,11 @@ def enqueue_sales_digest_events(
             """
             INSERT OR IGNORE INTO sales_digest_queue (
                 telegram_id, shop_id, event_key, identity_key, order_id,
-                product_title, sku_title, quantity, revenue, commission,
-                logistics, payout, sold_at, detected_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                product_title, sku_title, quantity, quantity_known,
+                revenue, revenue_known, commission,
+                logistics, payout, commission_known, logistics_known,
+                payout_known, sold_at, detected_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -33972,10 +33400,15 @@ def enqueue_sales_digest_events(
                     event["product_title"],
                     event["sku_title"],
                     event["quantity"],
+                    1 if event["quantity_known"] else 0,
                     event["revenue"],
+                    1 if event["revenue_known"] else 0,
                     event["commission"],
                     event["logistics"],
                     event["payout"],
+                    1 if event["commission_known"] else 0,
+                    1 if event["logistics_known"] else 0,
+                    1 if event["payout_known"] else 0,
                     event["sold_at"],
                     event["detected_at"],
                 )
@@ -34086,6 +33519,12 @@ def _sales_digest_summary_from_events(
         for event in events
         if str(event.get("order_id") or "") not in {"", "-", "—"}
     }
+    orders_complete = all(
+        str(event.get("order_id") or "") not in {"", "-", "—"}
+        for event in events
+    )
+    units_complete = all(bool(event.get("quantity_known")) for event in events)
+    revenue_complete = all(bool(event.get("revenue_known")) for event in events)
     products: dict[str, dict[str, Any]] = {}
     for event in events:
         title = str(event.get("product_title") or "—")
@@ -34097,24 +33536,66 @@ def _sales_digest_summary_from_events(
         product["quantity"] = float(product["quantity"]) + float(event.get("quantity") or 0)
         product["revenue"] = float(product["revenue"]) + float(event.get("revenue") or 0)
     positions = len(events)
-    revenue = sum(float(event.get("revenue") or 0) for event in events)
-    orders = len(order_ids) or positions
+    known_revenue = sum(float(event.get("revenue") or 0) for event in events)
+    orders = len(order_ids) if orders_complete else None
+    commission_complete = all(
+        bool(event.get("commission_known")) for event in events
+    )
+    logistics_complete = all(
+        bool(event.get("logistics_known")) for event in events
+    )
+    payout_complete = all(bool(event.get("payout_known")) for event in events)
     return {
         "shop_id": int(shop_id),
         "positions": positions,
         "orders": orders,
-        "units": sum(float(event.get("quantity") or 0) for event in events),
-        "revenue": revenue,
-        "commission": sum(float(event.get("commission") or 0) for event in events),
-        "logistics": sum(float(event.get("logistics") or 0) for event in events),
-        "payout": sum(float(event.get("payout") or 0) for event in events),
-        "average_check": revenue / max(1, orders),
+        "orders_complete": orders_complete,
+        "units": (
+            sum(float(event.get("quantity") or 0) for event in events)
+            if units_complete
+            else None
+        ),
+        "units_complete": units_complete,
+        "revenue": known_revenue if revenue_complete else None,
+        "revenue_complete": revenue_complete,
+        "commission": (
+            sum(float(event.get("commission") or 0) for event in events)
+            if commission_complete
+            else None
+        ),
+        "logistics": (
+            sum(float(event.get("logistics") or 0) for event in events)
+            if logistics_complete
+            else None
+        ),
+        "payout": (
+            sum(float(event.get("payout") or 0) for event in events)
+            if payout_complete
+            else None
+        ),
+        "commission_complete": commission_complete,
+        "logistics_complete": logistics_complete,
+        "payout_complete": payout_complete,
+        "average_check": (
+            known_revenue / int(orders)
+            if revenue_complete and orders_complete and orders
+            else 0.0
+            if not events and revenue_complete and orders_complete
+            else None
+        ),
         "product_count": len(products),
-        "top_products": sorted(
-            products.values(),
-            key=lambda value: (float(value.get("revenue") or 0), float(value.get("quantity") or 0)),
-            reverse=True,
-        )[:5],
+        "top_products": (
+            sorted(
+                products.values(),
+                key=lambda value: (
+                    float(value.get("revenue") or 0),
+                    float(value.get("quantity") or 0),
+                ),
+                reverse=True,
+            )[:5]
+            if revenue_complete and units_complete
+            else []
+        ),
         "period_start": period_start,
         "period_end": period_end,
     }
@@ -34155,10 +33636,19 @@ def load_sales_digest_summary(
                     THEN order_id END
                 ) AS orders,
                 COALESCE(SUM(quantity), 0) AS units,
+                COALESCE(MIN(quantity_known), 0) AS units_complete,
                 COALESCE(SUM(revenue), 0) AS revenue,
+                COALESCE(MIN(revenue_known), 0) AS revenue_complete,
+                COALESCE(MIN(CASE
+                    WHEN order_id IS NOT NULL
+                     AND order_id NOT IN ('', '-', '—') THEN 1 ELSE 0 END), 1)
+                    AS orders_complete,
                 COALESCE(SUM(commission), 0) AS commission,
                 COALESCE(SUM(logistics), 0) AS logistics,
                 COALESCE(SUM(payout), 0) AS payout,
+                COALESCE(MIN(commission_known), 0) AS commission_complete,
+                COALESCE(MIN(logistics_known), 0) AS logistics_complete,
+                COALESCE(MIN(payout_known), 0) AS payout_complete,
                 COUNT(DISTINCT COALESCE(product_title, ''))
                     AS product_count
             FROM sales_digest_queue
@@ -34181,20 +33671,64 @@ def load_sales_digest_summary(
             params,
         ).fetchall()
     positions = int(totals["positions"] or 0) if totals else 0
-    orders = int(totals["orders"] or 0) if totals else 0
-    revenue = float(totals["revenue"] or 0) if totals else 0.0
+    orders_complete = bool(totals["orders_complete"]) if totals else True
+    orders = int(totals["orders"] or 0) if totals and orders_complete else None
+    units_complete = (
+        bool(totals["units_complete"])
+        if totals and positions > 0
+        else True
+    )
+    revenue_complete = bool(totals["revenue_complete"]) if totals else True
+    known_revenue = float(totals["revenue"] or 0) if totals else 0.0
+    commission_complete = bool(totals["commission_complete"]) if totals else False
+    logistics_complete = bool(totals["logistics_complete"]) if totals else False
+    payout_complete = bool(totals["payout_complete"]) if totals else False
     return {
         "shop_id": int(shop_id),
         "positions": positions,
-        "orders": orders or positions,
-        "units": float(totals["units"] or 0) if totals else 0.0,
-        "revenue": revenue,
-        "commission": float(totals["commission"] or 0) if totals else 0.0,
-        "logistics": float(totals["logistics"] or 0) if totals else 0.0,
-        "payout": float(totals["payout"] or 0) if totals else 0.0,
-        "average_check": revenue / max(1, orders or positions),
+        "orders": orders,
+        "orders_complete": orders_complete,
+        "units": (
+            float(totals["units"] or 0)
+            if totals and units_complete
+            else 0.0
+            if not totals or positions == 0
+            else None
+        ),
+        "units_complete": units_complete,
+        "revenue": known_revenue if revenue_complete else None,
+        "revenue_complete": revenue_complete,
+        "commission": (
+            float(totals["commission"] or 0)
+            if totals and commission_complete
+            else None
+        ),
+        "logistics": (
+            float(totals["logistics"] or 0)
+            if totals and logistics_complete
+            else None
+        ),
+        "payout": (
+            float(totals["payout"] or 0)
+            if totals and payout_complete
+            else None
+        ),
+        "commission_complete": commission_complete,
+        "logistics_complete": logistics_complete,
+        "payout_complete": payout_complete,
+        "average_check": (
+            known_revenue / orders
+            if revenue_complete and orders_complete and orders
+            else 0.0
+            if positions == 0 and revenue_complete and orders_complete
+            else None
+        ),
         "product_count": int(totals["product_count"] or 0) if totals else 0,
-        "top_products": [dict(row) for row in top_rows],
+        "top_products": (
+            [dict(row) for row in top_rows]
+            if revenue_complete and units_complete
+            else []
+        ),
         "period_start": period_start,
         "period_end": period_end,
     }
@@ -34221,23 +33755,60 @@ def build_sales_digest_message(
         lang,
     )
     positions = int(summary.get("positions") or 0)
-    orders = int(summary.get("orders") or positions)
-    units = float(summary.get("units") or 0)
+    orders_complete = bool(
+        summary.get(
+            "orders_complete",
+            summary.get("orders") is not None,
+        )
+    )
+    orders = int(summary.get("orders") or 0) if orders_complete else None
+    revenue_complete = bool(
+        summary.get(
+            "revenue_complete",
+            summary.get("revenue") is not None,
+        )
+    )
     product_count = int(summary.get("product_count") or 0)
-    top_products = list(summary.get("top_products") or [])
+    top_products = (
+        list(summary.get("top_products") or []) if revenue_complete else []
+    )
+    orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
+    orders_text_ru = str(orders) if orders is not None else "временно недоступно"
+    revenue_text_uz = (
+        _format_money(float(summary.get("revenue") or 0))
+        if revenue_complete
+        else "vaqtincha mavjud emas"
+    )
+    revenue_text_ru = (
+        _format_money(float(summary.get("revenue") or 0))
+        if revenue_complete
+        else "временно недоступно"
+    )
+    units_text_uz = _finance_quantity_text(summary, lang="uz")
+    units_text_ru = _finance_quantity_text(summary, lang="ru")
+    average_text_uz = (
+        _format_money(float(summary["average_check"]))
+        if summary.get("average_check") is not None
+        else "vaqtincha mavjud emas"
+    )
+    average_text_ru = (
+        _format_money(float(summary["average_check"]))
+        if summary.get("average_check") is not None
+        else "временно недоступно"
+    )
     if uz:
         lines = [
             "🔥 <b>Savdolar oqimi bo‘yicha hisobot</b>" if burst else "🕐 <b>Soatlik savdo hisoboti</b>",
             f"🏪 Do‘kon: <code>{int(summary.get('shop_id') or 0)}</code>",
             f"🕒 Davr: <b>{period}</b>",
             "",
-            f"🧾 Buyurtmalar: <b>{orders}</b> | Pozitsiyalar: <b>{positions}</b>",
-            f"📦 Sotildi: <b>{units:g} dona</b>",
-            f"💵 Tushum: <b>{_format_money(float(summary.get('revenue') or 0))}</b>",
-            f"🧮 O‘rtacha chek: <b>{_format_money(float(summary.get('average_check') or 0))}</b>",
-            f"🏷 Komissiya: <b>{_format_money(float(summary.get('commission') or 0))}</b>",
-            f"🚚 Logistika: <b>{_format_money(float(summary.get('logistics') or 0))}</b>",
-            f"✅ To‘lovga: <b>{_format_money(float(summary.get('payout') or 0))}</b>",
+            f"🧾 Buyurtmalar: <b>{orders_text_uz}</b> | Pozitsiyalar: <b>{positions}</b>",
+            f"📦 Sotildi: <b>{units_text_uz} dona</b>",
+            f"💵 Tushum: <b>{revenue_text_uz}</b>",
+            f"🧮 O‘rtacha chek: <b>{average_text_uz}</b>",
+            f"🏷 Komissiya: <b>{_finance_metric_text(summary, 'commission', 'commission_complete', lang='uz')}</b>",
+            f"🚚 Logistika: <b>{_finance_metric_text(summary, 'logistics', 'logistics_complete', lang='uz')}</b>",
+            f"✅ To‘lovga: <b>{_finance_metric_text(summary, 'payout', 'payout_complete', lang='uz')}</b>",
         ]
         if top_products:
             lines.extend(["", "🏆 <b>Top tovarlar:</b>"])
@@ -34256,13 +33827,13 @@ def build_sales_digest_message(
         f"🏪 Магазин: <code>{int(summary.get('shop_id') or 0)}</code>",
         f"🕒 Период: <b>{period}</b>",
         "",
-        f"🧾 Заказов: <b>{orders}</b> | Позиций: <b>{positions}</b>",
-        f"📦 Продано: <b>{units:g} шт.</b>",
-        f"💵 Выручка: <b>{_format_money(float(summary.get('revenue') or 0))}</b>",
-        f"🧮 Средний чек: <b>{_format_money(float(summary.get('average_check') or 0))}</b>",
-        f"🏷 Комиссия: <b>{_format_money(float(summary.get('commission') or 0))}</b>",
-        f"🚚 Логистика: <b>{_format_money(float(summary.get('logistics') or 0))}</b>",
-        f"✅ К выплате: <b>{_format_money(float(summary.get('payout') or 0))}</b>",
+        f"🧾 Заказов: <b>{orders_text_ru}</b> | Позиций: <b>{positions}</b>",
+        f"📦 Продано: <b>{units_text_ru} шт.</b>",
+        f"💵 Выручка: <b>{revenue_text_ru}</b>",
+        f"🧮 Средний чек: <b>{average_text_ru}</b>",
+        f"🏷 Комиссия: <b>{_finance_metric_text(summary, 'commission', 'commission_complete', lang='ru')}</b>",
+        f"🚚 Логистика: <b>{_finance_metric_text(summary, 'logistics', 'logistics_complete', lang='ru')}</b>",
+        f"✅ К выплате: <b>{_finance_metric_text(summary, 'payout', 'payout_complete', lang='ru')}</b>",
     ]
     if top_products:
         lines.extend(["", "🏆 <b>Топ товаров:</b>"])
@@ -34487,14 +34058,109 @@ def build_multi_shop_sales_digest_message(
     )
     period = _sales_digest_period_text(period_start, period_end, lang)
     positions = sum(int(summary.get("positions") or 0) for summary in active)
-    orders = sum(int(summary.get("orders") or 0) for summary in active)
-    units = sum(float(summary.get("units") or 0) for summary in active)
-    revenue = sum(float(summary.get("revenue") or 0) for summary in active)
-    commission = sum(float(summary.get("commission") or 0) for summary in active)
-    logistics = sum(float(summary.get("logistics") or 0) for summary in active)
-    payout = sum(float(summary.get("payout") or 0) for summary in active)
+    orders_complete = all(
+        bool(
+            summary.get(
+                "orders_complete",
+                summary.get("orders") is not None,
+            )
+        )
+        for summary in active
+    )
+    orders = (
+        sum(int(summary.get("orders") or 0) for summary in active)
+        if orders_complete
+        else None
+    )
+    units_complete = all(
+        bool(
+            summary.get(
+                "units_complete",
+                summary.get("units") is not None,
+            )
+        )
+        for summary in active
+    )
+    units = (
+        sum(float(summary.get("units") or 0) for summary in active)
+        if units_complete
+        else None
+    )
+    revenue_complete = all(
+        bool(
+            summary.get(
+                "revenue_complete",
+                summary.get("revenue") is not None,
+            )
+        )
+        for summary in active
+    )
+    revenue = (
+        sum(float(summary.get("revenue") or 0) for summary in active)
+        if revenue_complete
+        else None
+    )
+    commission_complete = all(
+        bool(summary.get("commission_complete")) for summary in active
+    )
+    logistics_complete = all(
+        bool(summary.get("logistics_complete")) for summary in active
+    )
+    payout_complete = all(
+        bool(summary.get("payout_complete")) for summary in active
+    )
+    commission = (
+        sum(float(summary["commission"]) for summary in active)
+        if commission_complete
+        else None
+    )
+    logistics = (
+        sum(float(summary["logistics"]) for summary in active)
+        if logistics_complete
+        else None
+    )
+    payout = (
+        sum(float(summary["payout"]) for summary in active)
+        if payout_complete
+        else None
+    )
+    aggregate_finance = {
+        "commission": commission,
+        "logistics": logistics,
+        "payout": payout,
+        "commission_complete": commission_complete,
+        "logistics_complete": logistics_complete,
+        "payout_complete": payout_complete,
+    }
     total_watched = max(len(active), int(watched_shop_count or 0))
     titles = shop_titles or {}
+    orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
+    orders_text_ru = str(orders) if orders is not None else "временно недоступно"
+    revenue_text_uz = (
+        _format_money(float(revenue))
+        if revenue is not None
+        else "vaqtincha mavjud emas"
+    )
+    revenue_text_ru = (
+        _format_money(float(revenue))
+        if revenue is not None
+        else "временно недоступно"
+    )
+    average = (
+        float(revenue) / int(orders)
+        if revenue is not None and orders is not None and orders > 0
+        else None
+    )
+    average_text_uz = (
+        _format_money(average) if average is not None else "vaqtincha mavjud emas"
+    )
+    average_text_ru = (
+        _format_money(average) if average is not None else "временно недоступно"
+    )
+    aggregate_quantity = {
+        "units": units,
+        "units_complete": units_complete,
+    }
 
     if uz:
         lines = [
@@ -34502,13 +34168,13 @@ def build_multi_shop_sales_digest_message(
             f"🏪 Savdo bo‘lgan do‘konlar: <b>{len(active)}</b> / kuzatuvda: <b>{total_watched}</b>",
             f"🕒 Davr: <b>{period}</b>",
             "",
-            f"🧾 Buyurtmalar: <b>{orders}</b> | Pozitsiyalar: <b>{positions}</b>",
-            f"📦 Sotildi: <b>{units:g} dona</b>",
-            f"💵 Jami tushum: <b>{_format_money(revenue)}</b>",
-            f"🧮 O‘rtacha chek: <b>{_format_money(revenue / max(1, orders))}</b>",
-            f"🏷 Komissiya: <b>{_format_money(commission)}</b>",
-            f"🚚 Logistika: <b>{_format_money(logistics)}</b>",
-            f"✅ Jami to‘lovga: <b>{_format_money(payout)}</b>",
+            f"🧾 Buyurtmalar: <b>{orders_text_uz}</b> | Pozitsiyalar: <b>{positions}</b>",
+            f"📦 Sotildi: <b>{_finance_quantity_text(aggregate_quantity, lang='uz')} dona</b>",
+            f"💵 Jami tushum: <b>{revenue_text_uz}</b>",
+            f"🧮 O‘rtacha chek: <b>{average_text_uz}</b>",
+            f"🏷 Komissiya: <b>{_finance_metric_text(aggregate_finance, 'commission', 'commission_complete', lang='uz')}</b>",
+            f"🚚 Logistika: <b>{_finance_metric_text(aggregate_finance, 'logistics', 'logistics_complete', lang='uz')}</b>",
+            f"✅ Jami to‘lovga: <b>{_finance_metric_text(aggregate_finance, 'payout', 'payout_complete', lang='uz')}</b>",
             "",
             "🏪 <b>Do‘konlar bo‘yicha:</b>",
         ]
@@ -34518,13 +34184,13 @@ def build_multi_shop_sales_digest_message(
             f"🏪 Магазинов с продажами: <b>{len(active)}</b> / отслеживается: <b>{total_watched}</b>",
             f"🕒 Период: <b>{period}</b>",
             "",
-            f"🧾 Заказов: <b>{orders}</b> | Позиций: <b>{positions}</b>",
-            f"📦 Продано: <b>{units:g} шт.</b>",
-            f"💵 Общая выручка: <b>{_format_money(revenue)}</b>",
-            f"🧮 Средний чек: <b>{_format_money(revenue / max(1, orders))}</b>",
-            f"🏷 Комиссия: <b>{_format_money(commission)}</b>",
-            f"🚚 Логистика: <b>{_format_money(logistics)}</b>",
-            f"✅ Всего к выплате: <b>{_format_money(payout)}</b>",
+            f"🧾 Заказов: <b>{orders_text_ru}</b> | Позиций: <b>{positions}</b>",
+            f"📦 Продано: <b>{_finance_quantity_text(aggregate_quantity, lang='ru')} шт.</b>",
+            f"💵 Общая выручка: <b>{revenue_text_ru}</b>",
+            f"🧮 Средний чек: <b>{average_text_ru}</b>",
+            f"🏷 Комиссия: <b>{_finance_metric_text(aggregate_finance, 'commission', 'commission_complete', lang='ru')}</b>",
+            f"🚚 Логистика: <b>{_finance_metric_text(aggregate_finance, 'logistics', 'logistics_complete', lang='ru')}</b>",
+            f"✅ Всего к выплате: <b>{_finance_metric_text(aggregate_finance, 'payout', 'payout_complete', lang='ru')}</b>",
             "",
             "🏪 <b>По магазинам:</b>",
         ]
@@ -34537,17 +34203,40 @@ def build_multi_shop_sales_digest_message(
             if title
             else f"<code>{shop_id}</code>"
         )
+        shop_orders_known = bool(
+            summary.get(
+                "orders_complete",
+                summary.get("orders") is not None,
+            )
+        )
+        shop_revenue_known = bool(
+            summary.get(
+                "revenue_complete",
+                summary.get("revenue") is not None,
+            )
+        )
+        shop_orders = (
+            str(int(summary.get("orders") or 0))
+            if shop_orders_known
+            else ("mavjud emas" if uz else "недоступно")
+        )
+        shop_revenue = (
+            _format_money(float(summary.get("revenue") or 0))
+            if shop_revenue_known
+            else ("mavjud emas" if uz else "недоступно")
+        )
+        shop_units = _finance_quantity_text(summary, lang="uz" if uz else "ru")
         if uz:
             lines.append(
-                f"• {label} — <b>{int(summary.get('orders') or 0)}</b> buyurtma, "
-                f"<b>{float(summary.get('units') or 0):g}</b> dona, "
-                f"{_format_money(float(summary.get('revenue') or 0))}"
+                f"• {label} — <b>{shop_orders}</b> buyurtma, "
+                f"<b>{shop_units}</b> dona, "
+                f"{shop_revenue}"
             )
         else:
             lines.append(
-                f"• {label} — <b>{int(summary.get('orders') or 0)}</b> зак., "
-                f"<b>{float(summary.get('units') or 0):g}</b> шт., "
-                f"{_format_money(float(summary.get('revenue') or 0))}"
+                f"• {label} — <b>{shop_orders}</b> зак., "
+                f"<b>{shop_units}</b> шт., "
+                f"{shop_revenue}"
             )
     if len(active) > 20:
         remaining = len(active) - 20
@@ -34673,10 +34362,16 @@ _sales_full_scan_at_by_group: dict[str, float] = {}
 
 
 # --- Операционные уведомления: потери/брак и приёмка FBO ---
-def _loss_watch_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _loss_watch_snapshot(
+    rows: list[dict[str, Any]],
+    *,
+    loss_truth: TruthSnapshot,
+    damage_truth: TruthSnapshot,
+) -> dict[str, dict[str, Any]]:
     snapshot: dict[str, dict[str, Any]] = {}
     for row in rows:
         key = _loss_row_key(row)
+        price_value = _num_from_value(row.get("price"))
         snapshot[key] = {
             "sku_key": key,
             "product_title": str(
@@ -34688,9 +34383,119 @@ def _loss_watch_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]
             "barcode": str(row.get("barcode") or ""),
             "missing_qty": _loss_qty(row, "missing"),
             "defected_qty": _loss_qty(row, "defected"),
-            "price": max(0.0, float(_num_from_value(row.get("price")) or 0)),
+            "price": (
+                max(0.0, float(price_value))
+                if price_value is not None
+                else None
+            ),
+            "price_known": price_value is not None,
+            "missing_source": str(
+                row.get("missing_source") or row.get("data_source") or "unavailable"
+            ),
+            "defected_source": str(
+                row.get("defected_source") or row.get("data_source") or "unavailable"
+            ),
+            "source_endpoint": ",".join(
+                dict.fromkeys(
+                    value
+                    for value in (
+                        loss_truth.source_endpoint,
+                        damage_truth.source_endpoint,
+                    )
+                    if value
+                )
+            ),
+            "source_scope": loss_truth.source_scope,
+            "missing_data_status": loss_truth.status.value,
+            "defected_data_status": damage_truth.status.value,
+            "loss_snapshot_id": loss_truth.snapshot_id,
+            "damage_snapshot_id": damage_truth.snapshot_id,
+            "fetched_at": max(loss_truth.fetched_at, damage_truth.fetched_at),
+            "claim_eligible": bool(row.get("claim_eligible", True)),
+            "confirmed_loss": _loss_row_is_confirmed_exact(row),
         }
     return snapshot
+
+
+def _preserve_loss_watcher_baseline(
+    previous: dict[str, dict[str, Any]],
+    current: dict[str, dict[str, Any]],
+    *,
+    missing_available: bool,
+    defected_available: bool,
+) -> dict[str, dict[str, Any]]:
+    """Preserve unavailable counters only as an internal comparison baseline."""
+
+    result = {key: dict(value) for key, value in current.items()}
+    for key, old in previous.items():
+        item = result.setdefault(key, dict(old))
+        if not missing_available:
+            item["missing_qty"] = max(0, int(old.get("missing_qty") or 0))
+            item["missing_data_status"] = DataStatus.UNAVAILABLE.value
+        if not defected_available:
+            item["defected_qty"] = max(0, int(old.get("defected_qty") or 0))
+            item["defected_data_status"] = DataStatus.UNAVAILABLE.value
+    return result
+
+
+def _loss_notification_event_key(
+    changes: list[dict[str, Any]],
+    *,
+    loss_snapshot_id: str,
+    damage_snapshot_id: str,
+) -> str:
+    payload = [
+        {
+            "sku_key": str(item.get("sku_key") or ""),
+            "missing_qty": int(item.get("missing_qty") or 0),
+            "defected_qty": int(item.get("defected_qty") or 0),
+            "missing_delta": int(item.get("missing_delta") or 0),
+            "defected_delta": int(item.get("defected_delta") or 0),
+        }
+        for item in sorted(changes, key=lambda value: str(value.get("sku_key") or ""))
+    ]
+    canonical = json.dumps(
+        {
+            "loss_snapshot_id": str(loss_snapshot_id),
+            "damage_snapshot_id": str(damage_snapshot_id),
+            "changes": payload,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return "loss-snapshot:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _loss_outbox_payload_is_current(
+    telegram_id: int,
+    shop_id: int,
+    payload: dict[str, Any],
+) -> bool:
+    """Require every queued positive delta to remain in the latest snapshot."""
+
+    changes = payload.get("changes")
+    if not isinstance(changes, list) or not changes:
+        return False
+    current = load_product_loss_snapshot(telegram_id, shop_id)
+    for raw in changes:
+        if not isinstance(raw, dict):
+            return False
+        sku_key = str(raw.get("sku_key") or "")
+        row = current.get(sku_key)
+        if not sku_key or not isinstance(row, dict):
+            return False
+        missing_delta = max(0, int(raw.get("missing_delta") or 0))
+        defected_delta = max(0, int(raw.get("defected_delta") or 0))
+        if missing_delta and int(row.get("missing_qty") or 0) < int(
+            raw.get("missing_qty") or 0
+        ):
+            return False
+        if defected_delta and int(row.get("defected_qty") or 0) < int(
+            raw.get("defected_qty") or 0
+        ):
+            return False
+    return True
 
 
 def calculate_loss_defect_changes(
@@ -34715,13 +34520,21 @@ def calculate_loss_defect_changes(
         visible_defected = defected_delta if notify_defects else 0
         if visible_missing <= 0 and visible_defected <= 0:
             continue
-        price = max(0.0, float(item.get("price") or 0))
+        price = (
+            max(0.0, float(item["price"]))
+            if item.get("price") is not None
+            else None
+        )
         changes.append({
             **item,
             "sku_key": key,
             "missing_delta": visible_missing,
             "defected_delta": visible_defected,
-            "estimated_value": price * (visible_missing + visible_defected),
+            "estimated_value": (
+                price * (visible_missing + visible_defected)
+                if price is not None
+                else None
+            ),
         })
     changes.sort(
         key=lambda item: (
@@ -34742,7 +34555,6 @@ def build_loss_defect_notification(
     shown = changes[:15]
     total_missing = sum(int(item.get("missing_delta") or 0) for item in changes)
     total_defected = sum(int(item.get("defected_delta") or 0) for item in changes)
-    total_value = sum(float(item.get("estimated_value") or 0) for item in changes)
     if normalize_lang(lang) == "uz":
         lines = [
             "🚨 <b>FBO omborida yangi yo‘qotish yoki yaroqsiz tovar</b>",
@@ -34750,8 +34562,6 @@ def build_loss_defect_notification(
             f"🧭 Yangi yo‘qotish: <b>+{total_missing} dona</b>",
             f"🧪 Yangi yaroqsiz: <b>+{total_defected} dona</b>",
         ]
-        if total_value > 0:
-            lines.append(f"💰 Sotuv narxi bo‘yicha baho: <b>{_format_money(total_value)}</b>")
         for index, item in enumerate(shown, start=1):
             product_raw = str(item.get("product_title") or "—")
             sku = _distinct_sku_for_display(
@@ -34787,8 +34597,6 @@ def build_loss_defect_notification(
         f"🧭 Новые потери: <b>+{total_missing} шт.</b>",
         f"🧪 Новый брак: <b>+{total_defected} шт.</b>",
     ]
-    if total_value > 0:
-        lines.append(f"💰 Оценка по цене продажи: <b>{_format_money(total_value)}</b>")
     for index, item in enumerate(shown, start=1):
         product_raw = str(item.get("product_title") or "—")
         sku = _distinct_sku_for_display(
@@ -34817,607 +34625,6 @@ def build_loss_defect_notification(
     return "\n".join(lines)
 
 
-def _fbo_first_value(item: dict[str, Any], paths: tuple[str, ...]) -> tuple[Any, bool]:
-    for path in paths:
-        value = _value_by_path(item, path)
-        if value not in (None, ""):
-            return value, True
-    return None, False
-
-
-def _fbo_invoice_watch_key(invoice: dict[str, Any]) -> str:
-    invoice_id = _invoice_id(invoice)
-    if invoice_id not in (None, ""):
-        return f"id:{invoice_id}"
-    raw = "|".join(
-        str(value or "")
-        for value in (
-            _invoice_number(invoice),
-            _value_by_path(invoice, "dateCreated", "createdAt", "creationDate"),
-            _value_by_path(invoice, "totalToStock", "quantityToStock", "totalQuantity"),
-        )
-    )
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
-
-
-def _fbo_invoice_from_watch_state(
-    state: dict[str, Any],
-) -> dict[str, Any] | None:
-    invoice_id = str(state.get("invoice_id") or "").strip()
-    if not invoice_id:
-        return None
-    invoice: dict[str, Any] = {
-        "id": invoice_id,
-        "invoiceNumber": str(
-            state.get("invoice_number") or invoice_id
-        ),
-        "status": str(state.get("status") or "ACCEPTED"),
-    }
-    planned = max(0.0, float(state.get("planned_qty") or 0))
-    accepted = max(0.0, float(state.get("accepted_qty") or 0))
-    if planned > 0:
-        invoice["totalToStock"] = planned
-    # A stored zero may be the stale value that caused the pending state.
-    # Only restore a positive accepted total as known evidence.
-    if accepted > 0:
-        invoice["totalAccepted"] = accepted
-    return invoice
-
-
-def _fbo_invoice_quantities(invoice: dict[str, Any]) -> tuple[float, float, bool]:
-    planned_value, _ = _fbo_first_value(
-        invoice,
-        ("totalToStock", "quantityToStock", "totalQuantity", "plannedQuantity"),
-    )
-    accepted_value, accepted_known = _fbo_first_value(
-        invoice,
-        ("totalAccepted", "quantityAccepted", "acceptedQuantity"),
-    )
-    return (
-        max(0.0, _num_any(planned_value)),
-        max(0.0, _num_any(accepted_value)),
-        accepted_known,
-    )
-
-
-def fbo_invoice_acceptance_is_terminal(invoice: dict[str, Any]) -> bool:
-    accepted_date = _value_by_path(invoice, "dateAccepted", "acceptedAt", "acceptanceDate")
-    if accepted_date not in (None, ""):
-        return True
-    status = _invoice_status(invoice).strip().upper()
-    if not status or status == "—":
-        return False
-    if any(token in status for token in ("CANCEL", "ОТМЕН", "BEKOR")):
-        return False
-    return any(
-        token in status
-        for token in (
-            "ACCEPTED",
-            "PARTIALLY_ACCEPTED",
-            "COMPLETED",
-            "FINISHED",
-            "CLOSED",
-            "RECEIVED",
-            "ПРИНЯТ",
-            "ЗАВЕРШ",
-            "ПОЛУЧЕН",
-            "QABUL",
-            "YAKUN",
-        )
-    )
-
-
-def _fbo_acceptance_items(products: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for product in products:
-        nested = _value_by_path(product, "skuForInvoiceDtoList", "skuList", "skus")
-        sources: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        if isinstance(nested, list) and nested:
-            for sku in nested:
-                if isinstance(sku, dict):
-                    merged = dict(product)
-                    merged.update(sku)
-                    qty_source = merged if len(nested) == 1 else sku
-                    sources.append((merged, qty_source))
-        else:
-            sources.append((product, product))
-
-        for source, qty_source in sources:
-            planned_value, planned_known = _fbo_first_value(
-                qty_source,
-                ("quantityToStock", "toStock", "quantity", "plannedQuantity", "totalToStock"),
-            )
-            accepted_value, accepted_known = _fbo_first_value(
-                qty_source,
-                ("quantityAccepted", "accepted", "acceptedQuantity", "totalAccepted"),
-            )
-            defected_value, _ = _fbo_first_value(
-                qty_source,
-                (
-                    "quantityDefected",
-                    "defectedQuantity",
-                    "defectiveQuantity",
-                    "damagedQuantity",
-                ),
-            )
-            rejected_value, _ = _fbo_first_value(
-                qty_source,
-                (
-                    "quantityNotAccepted",
-                    "notAcceptedQuantity",
-                    "quantityRejected",
-                    "rejectedQuantity",
-                    "rejectQuantity",
-                ),
-            )
-            missing_value, _ = _fbo_first_value(
-                qty_source,
-                ("quantityMissing", "missingQuantity", "shortageQuantity"),
-            )
-            planned = max(0.0, _num_any(planned_value))
-            accepted = max(0.0, _num_any(accepted_value))
-            defected = max(0.0, _num_any(defected_value))
-            explicit_rejected = max(
-                max(0.0, _num_any(rejected_value)),
-                max(0.0, _num_any(missing_value)),
-                defected,
-            )
-            if not accepted_known and planned_known and explicit_rejected > 0:
-                accepted = max(0.0, planned - explicit_rejected)
-                accepted_known = True
-            difference = max(0.0, planned - accepted) if accepted_known else 0.0
-            not_accepted = max(difference, explicit_rejected)
-            # The merged SKU object may contain its own generic ``title``.
-            # Prefer Uzum's documented product name and only use the parent
-            # product-card title as a compatibility fallback.
-            title = str(
-                _value_by_path(source, "productTitle")
-                or _value_by_path(product, "productTitle", "title", "product.name", "name")
-                or "Без названия"
-            )
-            sku = str(
-                _value_by_path(
-                    source,
-                    "skuId",
-                    "sku.id",
-                    "skuTitle",
-                    "skuName",
-                    "sellerItemCode",
-                    "barcode",
-                )
-                or "—"
-            )
-            barcode = str(_value_by_path(source, "barcode", "sku.barcode") or "")
-            reason_value = _value_by_path(
-                source,
-                "defectReason",
-                "rejectionReason",
-                "rejectReason",
-                "reason",
-                "comment",
-                "status",
-            )
-            reason = _status_text_any(reason_value) if isinstance(reason_value, dict) else str(reason_value or "")
-            if planned <= 0 and accepted <= 0 and not_accepted <= 0:
-                continue
-            rows.append({
-                "title": title,
-                "sku": sku,
-                "barcode": barcode,
-                "planned_qty": planned,
-                "accepted_qty": accepted,
-                "accepted_known": accepted_known,
-                "not_accepted_qty": not_accepted,
-                "explicit_problem_qty": explicit_rejected,
-                "defected_qty": defected,
-                "reason": reason,
-            })
-    rows.sort(
-        key=lambda item: (
-            -float(item.get("not_accepted_qty") or 0),
-            str(item.get("title") or ""),
-        )
-    )
-    return rows
-
-
-def summarize_fbo_acceptance(
-    invoice: dict[str, Any],
-    products: list[dict[str, Any]],
-    *,
-    shop_id: int,
-) -> dict[str, Any]:
-    items = _fbo_acceptance_items(products)
-    invoice_planned, invoice_accepted, invoice_accepted_known = _fbo_invoice_quantities(invoice)
-    product_planned = sum(float(item.get("planned_qty") or 0) for item in items)
-    known_items = [item for item in items if item.get("accepted_known")]
-    product_accepted = sum(float(item.get("accepted_qty") or 0) for item in known_items)
-    product_not_accepted = sum(float(item.get("not_accepted_qty") or 0) for item in items)
-    product_explicit_problem = sum(float(item.get("explicit_problem_qty") or 0) for item in items)
-    product_defected = sum(float(item.get("defected_qty") or 0) for item in items)
-
-    invoice_problem_value, _ = _fbo_first_value(
-        invoice,
-        (
-            "totalNotAccepted",
-            "quantityNotAccepted",
-            "totalRejected",
-            "rejectedQuantity",
-            "totalDefected",
-            "quantityDefected",
-        ),
-    )
-    invoice_problem = max(0.0, _num_any(invoice_problem_value))
-    # Invoice-list totals and invoice-product details are updated by Uzum at
-    # different moments.  Accepted quantity is monotonic, therefore the most
-    # complete observed value must win instead of letting a stale list-level 0
-    # overwrite `quantityAccepted=100` from product details.
-    planned = max(invoice_planned, product_planned)
-    accepted_known = invoice_accepted_known or bool(known_items)
-    accepted = max(
-        invoice_accepted if invoice_accepted_known else 0.0,
-        product_accepted if known_items else 0.0,
-    )
-    if planned > 0:
-        accepted = min(planned, accepted)
-    difference = max(0.0, planned - accepted) if accepted_known else 0.0
-    # A stale per-SKU zero is not explicit evidence of a rejected/defective
-    # item.  Only documented problem counters may override a newer accepted
-    # total.  The aggregate difference is still reported when it is non-zero.
-    not_accepted = max(difference, product_explicit_problem, invoice_problem)
-    zero_without_evidence = bool(
-        planned > 0
-        and accepted_known
-        and accepted <= 0
-        and invoice_problem <= 0
-        and product_explicit_problem <= 0
-        and not any(str(item.get("reason") or "").strip() for item in items)
-    )
-    problem_items = [
-        item
-        for item in items
-        if float(item.get("explicit_problem_qty") or 0) > 0
-        or (
-            not zero_without_evidence
-            and float(item.get("not_accepted_qty") or 0) > 0
-        )
-    ]
-    details_complete = not_accepted <= 0 or bool(problem_items)
-    if not_accepted > 0 and not problem_items:
-        problem_items = [{
-            "title": "Итого по накладной",
-            "sku": "—",
-            "barcode": "",
-            "planned_qty": planned,
-            "accepted_qty": accepted,
-            "accepted_known": accepted_known,
-            "not_accepted_qty": not_accepted,
-            "defected_qty": invoice_problem,
-            "reason": "Uzum API не передал разбивку расхождения по SKU",
-        }]
-
-    outcome = (
-        "unknown"
-        if zero_without_evidence
-        else "discrepancy"
-        if not_accepted > 0
-        else "success"
-        if planned > 0 and accepted_known
-        else "unknown"
-    )
-    acceptance_rate = (accepted / planned * 100.0) if planned > 0 else 0.0
-    return {
-        "shop_id": int(shop_id),
-        "invoice_id": str(_invoice_id(invoice) or ""),
-        "invoice_number": _invoice_number(invoice),
-        "status": _invoice_status(invoice),
-        "accepted_date": _date_text_any(
-            _value_by_path(invoice, "dateAccepted", "acceptedAt", "acceptanceDate")
-        ),
-        "planned_qty": planned,
-        "accepted_qty": accepted,
-        "not_accepted_qty": not_accepted,
-        "defected_qty": product_defected if product_defected > 0 else invoice_problem,
-        "positions": len(items),
-        "items": items,
-        "problem_items": problem_items,
-        "details_complete": details_complete,
-        "zero_without_evidence": zero_without_evidence,
-        "product_reported_not_accepted_qty": product_not_accepted,
-        "acceptance_rate": acceptance_rate,
-        "outcome": outcome,
-    }
-
-
-def build_fbo_acceptance_notification(summary: dict[str, Any], *, lang: str = "ru") -> str:
-    uz = normalize_lang(lang) == "uz"
-    outcome = str(summary.get("outcome") or "unknown")
-    reconciled_after_pending = bool(summary.get("reconciled_after_pending"))
-    shop_id = int(summary.get("shop_id") or 0)
-    number = escape(str(summary.get("invoice_number") or summary.get("invoice_id") or "—"))
-    planned = _fmt_qty(summary.get("planned_qty"))
-    accepted = _fmt_qty(summary.get("accepted_qty"))
-    rejected = _fmt_qty(summary.get("not_accepted_qty"))
-    positions = int(summary.get("positions") or 0)
-    accepted_date = escape(str(summary.get("accepted_date") or "—"))
-    rate = float(summary.get("acceptance_rate") or 0)
-    positions_uz = (
-        f"📦 SKU pozitsiyalari: <b>{positions}</b>\n"
-        if positions > 0
-        else "📦 Tarkib: <b>Uzum API tafsilot bermadi</b>\n"
-    )
-    positions_ru = (
-        f"📦 SKU-позиций: <b>{positions}</b>\n"
-        if positions > 0
-        else "📦 Состав: <b>Uzum API не передал детализацию</b>\n"
-    )
-    followup_uz = (
-        "\n\n🔄 Bu Uzum ma’lumotlari yangilangandan keyingi aniq natija."
-        if reconciled_after_pending
-        else ""
-    )
-    followup_ru = (
-        "\n\n🔄 Это точный итог после обновления данных Uzum."
-        if reconciled_after_pending
-        else ""
-    )
-
-    if uz and outcome == "success":
-        return (
-            "✅ <b>FBO yetkazib berish to‘liq qabul qilindi</b>\n\n"
-            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-            f"📄 Yuk xati: <b>№{number}</b>\n"
-            f"{positions_uz}"
-            f"🚚 Yetkazildi: <b>{planned} dona</b>\n"
-            f"✅ Qabul qilindi: <b>{accepted} dona</b>\n"
-            f"📊 Qabul darajasi: <b>{rate:.1f}%</b>\n"
-            f"🕒 Yakunlandi: {accepted_date}\n\n"
-            "Barcha tovarlar farq va yaroqsiz holatsiz qabul qilindi."
-            + followup_uz
-        )
-    if uz and outcome == "discrepancy":
-        details = "" if summary.get("details_complete") else "\n⚠️ Uzum SKU bo‘yicha to‘liq tafsilotni bermadi."
-        return (
-            "⚠️ <b>FBO qabuli farq bilan yakunlandi</b>\n\n"
-            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-            f"📄 Yuk xati: <b>№{number}</b>\n"
-            f"🚚 Yetkazildi: <b>{planned} dona</b>\n"
-            f"✅ Qabul qilindi: <b>{accepted} dona</b>\n"
-            f"🧪 Qabul qilinmadi / yaroqsiz: <b>{rejected} dona</b>\n"
-            f"📊 Qabul darajasi: <b>{rate:.1f}%</b>\n\n"
-            "📎 Muammoli tovarlar PDF faylda ko‘rsatilgan."
-            + details
-            + followup_uz
-        )
-    if uz:
-        return (
-            "ℹ️ <b>FBO qabuli yakunlandi, natija aniqlashtirilmoqda</b>\n\n"
-            f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-            f"📄 Yuk xati: <b>№{number}</b>\n"
-            f"📌 Status: <b>{escape(str(summary.get('status') or '—'))}</b>\n\n"
-            "Uzum hozircha yakuniy miqdorlarni bermadi. Bot ma’lumotlarni "
-            "har soatda avtomatik tekshiradi va aniq natijani alohida yuboradi.\n\n"
-            "Hech narsa qilish shart emas."
-        )
-
-    if outcome == "success":
-        return (
-            "✅ <b>Поставка FBO принята полностью</b>\n\n"
-            f"🏪 Магазин: <code>{shop_id}</code>\n"
-            f"📄 Накладная: <b>№{number}</b>\n"
-            f"{positions_ru}"
-            f"🚚 Передано: <b>{planned} шт.</b>\n"
-            f"✅ Принято: <b>{accepted} шт.</b>\n"
-            f"📊 Приёмка: <b>{rate:.1f}%</b>\n"
-            f"🕒 Завершено: {accepted_date}\n\n"
-            "Все товары приняты без расхождений и брака."
-            + followup_ru
-        )
-    if outcome == "discrepancy":
-        details = "" if summary.get("details_complete") else "\n⚠️ Uzum не передал полную разбивку расхождения по SKU."
-        return (
-            "⚠️ <b>Приёмка FBO завершена с расхождениями</b>\n\n"
-            f"🏪 Магазин: <code>{shop_id}</code>\n"
-            f"📄 Накладная: <b>№{number}</b>\n"
-            f"🚚 Передано: <b>{planned} шт.</b>\n"
-            f"✅ Принято: <b>{accepted} шт.</b>\n"
-            f"🧪 Не принято / брак: <b>{rejected} шт.</b>\n"
-            f"📊 Приёмка: <b>{rate:.1f}%</b>\n\n"
-            "📎 Список проблемных товаров приложен в PDF."
-            + details
-            + followup_ru
-        )
-    return (
-        "ℹ️ <b>Приёмка FBO завершена, итог уточняется</b>\n\n"
-        f"🏪 Магазин: <code>{shop_id}</code>\n"
-        f"📄 Накладная: <b>№{number}</b>\n"
-        f"📌 Статус: <b>{escape(str(summary.get('status') or '—'))}</b>\n\n"
-        "Uzum пока не передал итоговые количества. Бот будет автоматически "
-        "проверять данные раз в час и отдельно пришлёт точный результат.\n\n"
-        "Ничего делать не нужно."
-    )
-
-
-def _fbo_pdf_font_paths() -> tuple[Path, Path]:
-    return resolve_pdf_font_paths(
-        os.getenv("PDF_FONT_PATH", ""),
-        app_dir=Path(__file__).resolve().parent,
-    )
-
-
-def build_fbo_acceptance_pdf(
-    summary: dict[str, Any],
-    output: str | Path | None = None,
-    *,
-    lang: str = "ru",
-) -> Path:
-    from reportlab.lib import colors
-    from reportlab.lib.enums import TA_CENTER, TA_LEFT
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-
-    regular_path, bold_path = _fbo_pdf_font_paths()
-    if "UzumReport" not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont("UzumReport", str(regular_path)))
-    if "UzumReportBold" not in pdfmetrics.getRegisteredFontNames():
-        pdfmetrics.registerFont(TTFont("UzumReportBold", str(bold_path)))
-
-    if output is None:
-        with tempfile.NamedTemporaryFile(prefix="fbo_acceptance_", suffix=".pdf", delete=False) as tmp:
-            output_path = Path(tmp.name)
-    else:
-        output_path = Path(output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    uz = normalize_lang(lang) == "uz"
-    styles = getSampleStyleSheet()
-    title_style = ParagraphStyle(
-        "FboTitle",
-        parent=styles["Title"],
-        fontName="UzumReportBold",
-        fontSize=18,
-        leading=22,
-        textColor=colors.HexColor("#17365D"),
-        alignment=TA_LEFT,
-        spaceAfter=8,
-    )
-    subtitle_style = ParagraphStyle(
-        "FboSubtitle",
-        parent=styles["BodyText"],
-        fontName="UzumReport",
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor("#52657A"),
-    )
-    cell_style = ParagraphStyle(
-        "FboCell",
-        parent=styles["BodyText"],
-        fontName="UzumReport",
-        fontSize=8,
-        leading=10,
-        alignment=TA_LEFT,
-    )
-    cell_center = ParagraphStyle(
-        "FboCellCenter",
-        parent=cell_style,
-        alignment=TA_CENTER,
-    )
-    header_style = ParagraphStyle(
-        "FboHeader",
-        parent=cell_center,
-        fontName="UzumReportBold",
-        textColor=colors.white,
-    )
-
-    invoice_number = escape(str(summary.get("invoice_number") or summary.get("invoice_id") or "—"))
-    title = "FBO qabulidagi farqlar" if uz else "Расхождения при приёмке FBO"
-    subtitle = (
-        f"Do‘kon {int(summary.get('shop_id') or 0)} | Yuk xati №{invoice_number} | "
-        f"Yaratildi {datetime.now(UZT).strftime('%d.%m.%Y %H:%M')}"
-        if uz
-        else f"Магазин {int(summary.get('shop_id') or 0)} | Накладная №{invoice_number} | "
-        f"Сформировано {datetime.now(UZT).strftime('%d.%m.%Y %H:%M')}"
-    )
-    story: list[Any] = [Paragraph(title, title_style), Paragraph(subtitle, subtitle_style), Spacer(1, 5 * mm)]
-
-    summary_data = [
-        [
-            Paragraph("Yetkazildi" if uz else "Передано", header_style),
-            Paragraph("Qabul qilindi" if uz else "Принято", header_style),
-            Paragraph("Qabul qilinmadi" if uz else "Не принято", header_style),
-            Paragraph("Qabul foizi" if uz else "Процент приёмки", header_style),
-        ],
-        [
-            Paragraph(_fmt_qty(summary.get("planned_qty")), cell_center),
-            Paragraph(_fmt_qty(summary.get("accepted_qty")), cell_center),
-            Paragraph(_fmt_qty(summary.get("not_accepted_qty")), cell_center),
-            Paragraph(f"{float(summary.get('acceptance_rate') or 0):.1f}%", cell_center),
-        ],
-    ]
-    summary_table = Table(summary_data, colWidths=[46 * mm] * 4, repeatRows=1)
-    summary_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#EEF4FA")),
-        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#B7C9DD")),
-        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B7C9DD")),
-        ("TOPPADDING", (0, 0), (-1, -1), 7),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
-    ]))
-    story.extend([summary_table, Spacer(1, 6 * mm)])
-
-    headers = (
-        ("№", "Tovar", "SKU / shtrix", "Yetkazildi", "Qabul", "Qabul qilinmadi", "Yaroqsiz", "Sabab / status")
-        if uz
-        else ("№", "Товар", "SKU / штрихкод", "Передано", "Принято", "Не принято", "Брак", "Причина / статус")
-    )
-    table_data: list[list[Any]] = [[Paragraph(value, header_style) for value in headers]]
-    for index, item in enumerate(list(summary.get("problem_items") or []), start=1):
-        sku_text = str(item.get("sku") or "—")
-        if item.get("barcode") and str(item.get("barcode")) not in sku_text:
-            sku_text += f"\n{item['barcode']}"
-        reason = str(item.get("reason") or ("API sababni ko‘rsatmadi" if uz else "Причина не указана API"))
-        table_data.append([
-            Paragraph(str(index), cell_center),
-            Paragraph(escape(str(item.get("title") or "—")), cell_style),
-            Paragraph(escape(sku_text).replace("\n", "<br/>"), cell_style),
-            Paragraph(_fmt_qty(item.get("planned_qty")), cell_center),
-            Paragraph(_fmt_qty(item.get("accepted_qty")), cell_center),
-            Paragraph(_fmt_qty(item.get("not_accepted_qty")), cell_center),
-            Paragraph(_fmt_qty(item.get("defected_qty")), cell_center),
-            Paragraph(escape(reason), cell_style),
-        ])
-    detail_table = Table(
-        table_data,
-        colWidths=[10 * mm, 62 * mm, 34 * mm, 21 * mm, 21 * mm, 25 * mm, 19 * mm, 55 * mm],
-        repeatRows=1,
-        hAlign="LEFT",
-    )
-    detail_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F4F7FA")]),
-        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#AABBCD")),
-        ("INNERGRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CAD5E1")),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-    ]))
-    story.append(detail_table)
-    if not summary.get("details_complete"):
-        note = (
-            "Eslatma: Uzum API farqni SKU bo‘yicha to‘liq bermadi; umumiy ko‘rsatkich ko‘rsatildi."
-            if uz
-            else "Примечание: Uzum API не передал полную разбивку расхождения по SKU; показан общий итог."
-        )
-        story.extend([Spacer(1, 4 * mm), Paragraph(note, subtitle_style)])
-
-    doc = SimpleDocTemplate(
-        str(output_path),
-        pagesize=landscape(A4),
-        rightMargin=10 * mm,
-        leftMargin=10 * mm,
-        topMargin=10 * mm,
-        bottomMargin=13 * mm,
-        title=title,
-        author="Uzum Seller Assistant",
-    )
-
-    def footer(canvas: Any, document: Any) -> None:
-        canvas.saveState()
-        canvas.setFont("UzumReport", 8)
-        canvas.setFillColor(colors.HexColor("#6B7C8F"))
-        page_text = f"Sahifa {document.page}" if uz else f"Страница {document.page}"
-        canvas.drawRightString(landscape(A4)[0] - 10 * mm, 6 * mm, page_text)
-        canvas.drawString(10 * mm, 6 * mm, "Uzum Seller Assistant")
-        canvas.restoreState()
-
-    doc.build(story, onFirstPage=footer, onLaterPages=footer)
-    return output_path
-
-
 async def check_loss_defect_once() -> None:
     watcher_name = "Loss/defect watcher"
     for group in connected_watch_groups("notify_losses", "notify_defects"):
@@ -35425,104 +34632,155 @@ async def check_loss_defect_once() -> None:
             continue
         shop_id = int(group["shop_id"])
         telegram_ids = [int(value) for value in group["telegram_ids"]]
-        loss_scope_user = next(
-            (
-                value
-                for value in telegram_ids
-                if manager_features_enabled_for_shop(value, shop_id)
-            ),
-            telegram_ids[0] if telegram_ids else None,
-        )
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
             client = _uzum_client_for_group(token, group)
-            rows, unavailable_filters = await _load_all_time_loss_rows(
-                client,
-                shop_id,
-                telegram_id=loss_scope_user,
-                force_refresh=True,
-            )
-            current = _loss_watch_snapshot(rows)
-            scan_status = _loss_report_scan_status(
-                client,
-                shop_id,
-                telegram_id=loss_scope_user,
-            )
-            _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
             continue
 
-        missing_available = bool(scan_status.get("missing_data_available"))
-        defected_available = bool(scan_status.get("defected_data_available"))
-        truncated = bool(scan_status.get("truncated_filters"))
-        if not missing_available and not defected_available:
-            logging.warning(
-                "Loss/defect watcher skipped shop=%s: quantity fields unavailable",
-                shop_id,
-            )
-            continue
-
+        # Manager-cabinet entitlement is user-specific.  Never fetch with one
+        # user's broader scope and reuse those rows for a recipient whose
+        # manual report is API-only.
+        users_by_scope: dict[bool, list[int]] = {False: [], True: []}
         for telegram_id in telegram_ids:
-            previous = load_product_loss_snapshot(telegram_id, shop_id)
-            effective_current = preserve_unavailable_quantities(
-                previous,
-                current,
-                missing_available=missing_available,
-                defected_available=defected_available,
-            )
-            loss_initialized = operational_watcher_initialized(
-                telegram_id, shop_id, "loss_quantity_v2"
-            )
-            defect_initialized = operational_watcher_initialized(
-                telegram_id, shop_id, "defect_quantity_v2"
-            )
+            users_by_scope[
+                cabinet_loss_access_enabled_for_shop(telegram_id, shop_id)
+            ].append(telegram_id)
 
-            all_changes = calculate_loss_defect_changes(
-                previous,
-                effective_current,
-                notify_losses=missing_available and loss_initialized,
-                notify_defects=defected_available and defect_initialized,
-            )
-            changes = calculate_loss_defect_changes(
-                previous,
-                effective_current,
-                notify_losses=(missing_available and loss_initialized and product_setting_enabled(telegram_id, "notify_losses")),
-                notify_defects=(defected_available and defect_initialized and product_setting_enabled(telegram_id, "notify_defects")),
-            )
-            delivered = not changes
-            if changes:
-                try:
-                    await send_bot_message(
-                        telegram_id,
-                        build_loss_defect_notification(
-                            shop_id,
-                            changes,
-                            lang=get_user_language(telegram_id),
-                        ),
-                        reply_markup=main_menu_for_user(telegram_id),
+        for manager_enabled, scope_users in users_by_scope.items():
+            if not scope_users:
+                continue
+            scope_user = scope_users[0]
+            try:
+                rows, unavailable_filters = await _load_all_time_loss_rows(
+                    client,
+                    shop_id,
+                    telegram_id=scope_user,
+                    force_refresh=True,
+                )
+                scan_status = _loss_report_scan_status(
+                    client,
+                    shop_id,
+                    telegram_id=scope_user,
+                )
+                loss_truth = scan_status.get("loss_truth_snapshot")
+                damage_truth = scan_status.get("damage_truth_snapshot")
+                if not isinstance(loss_truth, TruthSnapshot) or not isinstance(
+                    damage_truth, TruthSnapshot
+                ):
+                    raise DataValidationError(
+                        "Loss service did not produce truth snapshots",
+                        endpoint="/v1/product/shop/:shop_id",
+                        shop_id=shop_id,
                     )
-                    delivered = True
+                current = _loss_watch_snapshot(
+                    rows,
+                    loss_truth=loss_truth,
+                    damage_truth=damage_truth,
+                )
+                _watcher_access_resume(watcher_name, group)
+            except Exception as error:
+                await _handle_watcher_api_failure(watcher_name, group, error)
+                continue
+
+            missing_available = loss_truth.status in CONFIRMED_STATUSES
+            defected_available = damage_truth.status in CONFIRMED_STATUSES
+            if not missing_available and not defected_available:
+                logging.warning(
+                    structured_event(
+                        "DATA_VALIDATION_FAILED",
+                        function="check_loss_defect_once",
+                        shop_id=shop_id,
+                        manager_scope=manager_enabled,
+                        loss_status=loss_truth.status.value,
+                        damage_status=damage_truth.status.value,
+                    )
+                )
+                continue
+
+            for telegram_id in scope_users:
+                previous = load_product_loss_snapshot(telegram_id, shop_id)
+                effective_current = _preserve_loss_watcher_baseline(
+                    previous,
+                    current,
+                    missing_available=missing_available,
+                    defected_available=defected_available,
+                )
+                loss_initialized = operational_watcher_initialized(
+                    telegram_id, shop_id, "loss_quantity_v2"
+                )
+                defect_initialized = operational_watcher_initialized(
+                    telegram_id, shop_id, "defect_quantity_v2"
+                )
+
+                all_changes = calculate_loss_defect_changes(
+                    previous,
+                    effective_current,
+                    notify_losses=missing_available and loss_initialized,
+                    notify_defects=defected_available and defect_initialized,
+                )
+                changes = calculate_loss_defect_changes(
+                    previous,
+                    effective_current,
+                    notify_losses=(
+                        missing_available
+                        and loss_initialized
+                        and product_setting_enabled(telegram_id, "notify_losses")
+                    ),
+                    notify_defects=(
+                        defected_available
+                        and defect_initialized
+                        and product_setting_enabled(telegram_id, "notify_defects")
+                    ),
+                )
+                if changes:
+                    event_key = _loss_notification_event_key(
+                        changes,
+                        loss_snapshot_id=loss_truth.snapshot_id,
+                        damage_snapshot_id=damage_truth.snapshot_id,
+                    )
+                    text = build_loss_defect_notification(
+                        shop_id,
+                        changes,
+                        lang=get_user_language(telegram_id),
+                    )
+                    text += (
+                        f"\n\n🔎 Snapshot: <code>{loss_truth.snapshot_id[:16]}</code>"
+                    )
+                    created = _enqueue_notification(
+                        "loss_defect",
+                        telegram_id,
+                        shop_id,
+                        event_key,
+                        {
+                            "text": text,
+                            "loss_snapshot_id": loss_truth.snapshot_id,
+                            "damage_snapshot_id": damage_truth.snapshot_id,
+                            "source_scope": loss_truth.source_scope,
+                            "changes": [
+                                {
+                                    "sku_key": str(item.get("sku_key") or ""),
+                                    "missing_qty": int(item.get("missing_qty") or 0),
+                                    "defected_qty": int(item.get("defected_qty") or 0),
+                                    "missing_delta": int(item.get("missing_delta") or 0),
+                                    "defected_delta": int(item.get("defected_delta") or 0),
+                                }
+                                for item in changes
+                            ],
+                        },
+                    )
                     logging.info(
-                        "Loss/defect notification sent user=%s shop=%s changes=%s",
-                        telegram_id,
-                        shop_id,
-                        len(changes),
+                        structured_event(
+                            "LOSS_DETECTED",
+                            user_id=telegram_id,
+                            shop_id=shop_id,
+                            snapshot_id=loss_truth.snapshot_id,
+                            changes=len(changes),
+                            outbox_created=created,
+                        )
                     )
-                    await asyncio.sleep(0.15)
-                except TelegramForbiddenError:
-                    logging.info(
-                        "Loss/defect watcher delivery paused user=%s shop=%s reason=bot_blocked",
-                        telegram_id,
-                        shop_id,
-                    )
-                except Exception:
-                    logging.exception(
-                        "Loss/defect watcher: delivery failed user=%s shop=%s",
-                        telegram_id,
-                        shop_id,
-                    )
-            if delivered:
+
                 if all_changes:
                     try:
                         record_loss_defect_events(
@@ -35536,11 +34794,14 @@ async def check_loss_defect_once() -> None:
                             telegram_id,
                             shop_id,
                         )
+
+                # The comparison baseline is changed only after every visible
+                # event is durably present in the outbox.
                 save_product_loss_snapshot(
                     telegram_id,
                     shop_id,
                     effective_current,
-                    reset_absent=(not unavailable_filters and not truncated and missing_available and defected_available),
+                    reset_absent=bool(missing_available and defected_available),
                 )
                 if missing_available and not loss_initialized:
                     mark_operational_watcher_initialized(
@@ -35550,6 +34811,8 @@ async def check_loss_defect_once() -> None:
                     mark_operational_watcher_initialized(
                         telegram_id, shop_id, "defect_quantity_v2"
                     )
+
+        await _deliver_pending_notifications()
         await asyncio.sleep(0.5)
 
 
@@ -35659,7 +34922,7 @@ async def check_fbo_acceptance_once() -> None:
             if not initialized:
                 for invoice in invoices:
                     invoice_key = _fbo_invoice_watch_key(invoice)
-                    planned, accepted, _ = _fbo_invoice_quantities(invoice)
+                    planned, accepted, _, _ = _fbo_invoice_quantities(invoice)
                     terminal = fbo_invoice_acceptance_is_terminal(invoice)
                     save_fbo_acceptance_watch_state(
                         telegram_id,
@@ -35694,7 +34957,7 @@ async def check_fbo_acceptance_once() -> None:
                     invoice_key,
                 )
                 terminal = fbo_invoice_acceptance_is_terminal(invoice)
-                planned, accepted, _ = _fbo_invoice_quantities(invoice)
+                planned, accepted, _, _ = _fbo_invoice_quantities(invoice)
                 save_fbo_acceptance_watch_state(
                     telegram_id,
                     shop_id,
@@ -35802,118 +35065,62 @@ async def check_fbo_acceptance_once() -> None:
                         continue
 
                     lang = get_user_language(telegram_id)
-                    try:
-                        await send_bot_message(
-                            telegram_id,
-                            build_fbo_acceptance_notification(summary, lang=lang),
-                            reply_markup=main_menu_for_user(telegram_id),
-                        )
-                        schedule_fbo_acceptance_totals_recheck(
-                            telegram_id,
-                            shop_id,
-                            invoice_key,
-                            notice_delivered=True,
-                        )
-                        pending_totals_notices += 1
-                        await asyncio.sleep(0.2)
-                    except TelegramForbiddenError:
-                        logging.info(
-                            "FBO acceptance delivery paused user=%s shop=%s invoice=%s reason=bot_blocked",
-                            telegram_id,
-                            shop_id,
-                            _invoice_id(invoice),
-                        )
-                    except Exception:
-                        logging.exception(
-                            "FBO acceptance pending-totals delivery failed user=%s shop=%s invoice=%s",
-                            telegram_id,
-                            shop_id,
-                            _invoice_id(invoice),
-                        )
+                    created = _enqueue_notification(
+                        "fbo_pending",
+                        telegram_id,
+                        shop_id,
+                        f"{invoice_key}:pending-totals",
+                        {
+                            "text": build_fbo_acceptance_notification(
+                                summary,
+                                lang=lang,
+                            ),
+                            "invoice_key": invoice_key,
+                        },
+                    )
+                    schedule_fbo_acceptance_totals_recheck(
+                        telegram_id,
+                        shop_id,
+                        invoice_key,
+                        notice_delivered=True,
+                    )
+                    pending_totals_notices += int(created)
                     continue
 
                 summary["reconciled_after_pending"] = bool(
                     state.get("pending_notified_at")
                 )
                 lang = get_user_language(telegram_id)
-                text = build_fbo_acceptance_notification(summary, lang=lang)
-                pdf_path: Path | None = None
-                try:
-                    if summary.get("outcome") == "discrepancy":
-                        try:
-                            pdf_path = await asyncio.to_thread(build_fbo_acceptance_pdf, summary, lang=lang)
-                            validate_pdf_file(pdf_path)
-                            safe_invoice = "".join(
-                                char if char.isalnum() else "_"
-                                for char in str(summary.get("invoice_number") or summary.get("invoice_id") or "invoice")
-                            )[:40]
-                            await send_bot_document(
-                                telegram_id,
-                                FSInputFile(
-                                    str(pdf_path),
-                                    filename=f"fbo_acceptance_{safe_invoice or 'invoice'}.pdf",
-                                ),
-                                caption=text,
-                                reply_markup=main_menu_for_user(telegram_id),
-                            )
-                        except TelegramForbiddenError:
-                            raise
-                        except Exception:
-                            logging.exception(
-                                "FBO acceptance PDF failed; sending text fallback user=%s shop=%s invoice=%s",
-                                telegram_id,
-                                shop_id,
-                                _invoice_id(invoice),
-                            )
-                            fallback_note = (
-                                "\n\n⚠️ PDF yaratilmadi, lekin tafovut saqlandi va tekshirish talab etiladi."
-                                if normalize_lang(lang) == "uz"
-                                else "\n\n⚠️ PDF не сформирован, но расхождение сохранено и требует проверки."
-                            )
-                            await send_bot_message(
-                                telegram_id,
-                                text + fallback_note,
-                                reply_markup=main_menu_for_user(telegram_id),
-                            )
-                    else:
-                        await send_bot_message(
-                            telegram_id,
-                            text,
-                            reply_markup=main_menu_for_user(telegram_id),
-                        )
-                    mark_fbo_acceptance_notified(
-                        telegram_id,
-                        shop_id,
-                        invoice_key,
-                    )
-                    logging.info(
-                        "FBO acceptance notification sent user=%s shop=%s invoice=%s outcome=%s",
-                        telegram_id,
-                        shop_id,
-                        _invoice_id(invoice),
-                        summary.get("outcome"),
-                    )
-                    await asyncio.sleep(0.2)
-                except TelegramForbiddenError:
-                    logging.info(
-                        "FBO acceptance delivery paused user=%s shop=%s invoice=%s reason=bot_blocked",
-                        telegram_id,
-                        shop_id,
-                        _invoice_id(invoice),
-                    )
-                except Exception:
-                    logging.exception(
-                        "FBO acceptance watcher: delivery failed user=%s shop=%s invoice=%s",
-                        telegram_id,
-                        shop_id,
-                        _invoice_id(invoice),
-                    )
-                finally:
-                    if pdf_path is not None:
-                        try:
-                            pdf_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                summary_digest = hashlib.sha256(
+                    json.dumps(
+                        summary,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        default=str,
+                    ).encode("utf-8")
+                ).hexdigest()[:32]
+                _enqueue_notification(
+                    "fbo_acceptance",
+                    telegram_id,
+                    shop_id,
+                    f"{invoice_key}:{summary.get('outcome')}:{summary_digest}",
+                    {"summary": summary, "lang": lang},
+                )
+                # Once the exact event is durable, the watcher state can move
+                # forward; delivery and PDF generation are retried by outbox.
+                mark_fbo_acceptance_notified(
+                    telegram_id,
+                    shop_id,
+                    invoice_key,
+                )
+                logging.info(
+                    "FBO acceptance notification queued user=%s shop=%s invoice=%s outcome=%s",
+                    telegram_id,
+                    shop_id,
+                    _invoice_id(invoice),
+                    summary.get("outcome"),
+                )
             if group_access_failed:
                 break
         if group_access_failed:
@@ -35929,6 +35136,8 @@ async def check_fbo_acceptance_once() -> None:
                 FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS,
             )
         await asyncio.sleep(0.5)
+
+    await _deliver_pending_notifications()
 
 
 async def fbo_acceptance_watch_loop() -> None:
@@ -36158,21 +35367,47 @@ async def _load_return_invoices(
     page_size: int = 20,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for page in range(max(1, int(max_pages))):
+    seen: dict[str, str] = {}
+    bounded_pages = max(1, int(max_pages))
+    evidence = PaginationEvidence(
+        endpoint="/v1/shop/:shop_id/return",
+        shop_id=int(shop_id),
+        page_size=max(1, int(page_size)),
+        max_pages=bounded_pages,
+    )
+    for page in range(bounded_pages):
         data = await client.get_returns(shop_id, page=page, size=page_size)
         items = [row for row in _extract_list_any(data) if isinstance(row, dict)]
+        evidence.observe(data, page=page, records=len(items))
         if not items:
             break
         for item in items:
-            identity = _return_id(item) or hashlib.sha256(
-                json.dumps(item, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-            ).hexdigest()[:24]
-            if identity not in seen:
-                seen.add(identity)
+            canonical = json.dumps(
+                item,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            raw_identity = _return_id(item)
+            identity = f"return:{raw_identity}" if raw_identity else f"hash:{signature}"
+            previous = seen.get(identity)
+            if previous is None:
+                seen[identity] = signature
                 rows.append(item)
+            elif previous != signature:
+                raise DataValidationError(
+                    "Conflicting duplicate seller returns",
+                    endpoint=evidence.endpoint,
+                    shop_id=shop_id,
+                    details={"identity": identity},
+                )
         if len(items) < page_size:
             break
+        if page + 1 >= bounded_pages:
+            evidence.mark_limit()
+    evidence.require_complete()
     return rows
 
 
@@ -36316,7 +35551,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.07.17-r1"
+RELEASE_VERSION = "2026.08.20-r93-confirmed-data-truth"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -36379,8 +35614,8 @@ LOSS_REPORT_FILTERS = tuple(
 _CANCEL_DEEP_SCAN_LAST_ATTEMPT: dict[int, float] = {}
 
 
-def _finance_original_qty(item: dict[str, Any]) -> float:
-    """Quantity from Uzum without inventing 1 when the API explicitly returns 0."""
+def _finance_original_qty_value(item: dict[str, Any]) -> float | None:
+    """Return the explicit Uzum line quantity, preserving absence as ``None``."""
     value = _deep_pick_number(
         item,
         (
@@ -36396,8 +35631,19 @@ def _finance_original_qty(item: dict[str, Any]) -> float:
         ),
     )
     if value is None:
-        return 0.0
+        return None
     return max(0.0, float(value))
+
+
+def _finance_original_qty(item: dict[str, Any]) -> float:
+    """Known quantity subtotal; callers must check quantity completeness."""
+
+    value = _finance_original_qty_value(item)
+    return float(value) if value is not None else 0.0
+
+
+def _finance_quantity_is_known(item: dict[str, Any]) -> bool:
+    return _finance_original_qty_value(item) is not None
 
 
 def _status_upper(status: Any) -> str:
@@ -36529,6 +35775,26 @@ def _finance_explicit_total(item: dict[str, Any]) -> float | None:
     return max(0.0, float(value))
 
 
+def _finance_revenue_is_known(
+    item: dict[str, Any],
+    qty: float | None = None,
+) -> bool:
+    """Return whether Uzum supplied enough data to prove gross revenue.
+
+    A numeric zero is valid only when it was explicitly supplied by Uzum.
+    Historically ``_finance_gross_for_qty`` also returned ``0`` when both the
+    unit price and row total were absent, which made an unavailable amount look
+    like a confirmed zero in Telegram and exported reports.
+    """
+    effective_qty = _finance_qty(item) if qty is None else max(0.0, float(qty))
+    if effective_qty <= 0:
+        return _finance_quantity_is_known(item)
+    return (
+        _finance_unit_price(item) is not None
+        or _finance_explicit_total(item) is not None
+    )
+
+
 def _finance_gross_for_qty(item: dict[str, Any], qty: float) -> float:
     qty = max(0.0, float(qty))
     unit_price = _finance_unit_price(item)
@@ -36556,6 +35822,24 @@ def _finance_revenue(item: dict[str, Any]) -> float:
 def _finance_cancelled_revenue(item: dict[str, Any], cancel_qty: float | None = None) -> float:
     qty = _finance_cancelled_qty(item) if cancel_qty is None else max(0.0, float(cancel_qty))
     return _finance_gross_for_qty(item, qty)
+
+
+def _finance_cancelled_value_summary(
+    rows: list[dict[str, Any]],
+) -> tuple[float | None, bool]:
+    """Return an exact cancellation total or an unavailable result."""
+    total = 0.0
+    complete = True
+    for item in rows:
+        status = _finance_status(item)
+        qty = _finance_cancelled_qty(item, status)
+        if qty <= 0 and not _has_cancel_event_status(status):
+            continue
+        if qty <= 0 or not _finance_revenue_is_known(item, qty):
+            complete = False
+            continue
+        total += _finance_cancelled_revenue(item, qty)
+    return (total if complete else None), complete
 
 
 def _finance_variant_key(item: dict[str, Any]) -> str:
@@ -36665,7 +35949,7 @@ def _sale_match_keys(item: dict[str, Any]) -> set[str]:
     if strong:
         return strong
     title = str(_finance_title(item) or "").strip().lower()
-    return {title} if title else set()
+    return {title} if title and title not in {"-", "—"} else set()
 
 
 def _stock_match_keys(row: dict[str, Any]) -> set[str]:
@@ -36687,57 +35971,39 @@ def _stock_match_keys(row: dict[str, Any]) -> set[str]:
 
 
 def _build_sales_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    active_rows = 0
-    cancelled_rows = 0
-    cancelled_units = 0.0
-    revenue = 0.0
-    units = 0.0
-    statuses: dict[str, int] = {}
-    products: dict[str, dict[str, float | str]] = {}
-
-    for item in rows:
-        status = _finance_status(item)
-        statuses[status] = statuses.get(status, 0) + 1
-        cancelled_qty = _finance_cancelled_qty(item, status)
-        if cancelled_qty > 0 or _has_cancel_event_status(status):
-            cancelled_rows += 1
-            cancelled_units += cancelled_qty
-
-        qty = _finance_qty(item)
-        if qty <= 0 or _is_returned_status(status):
-            continue
-
-        active_rows += 1
-        amount = _finance_gross_revenue(item)
-        revenue += amount
-        units += qty
-
-        title = _finance_product_title(item)
-        product_key = _finance_product_group_key(item, title)
-        if product_key not in products:
-            products[product_key] = {
-                "title": title,
-                "qty": 0.0,
-                "revenue": 0.0,
-            }
-        products[product_key]["qty"] = float(products[product_key]["qty"]) + qty
-        products[product_key]["revenue"] = float(products[product_key]["revenue"]) + amount
-
-    top_products = sorted(
-        products.values(),
-        key=lambda value: float(value.get("revenue") or 0),
-        reverse=True,
-    )[:5]
+    # Every sales surface (instant/hourly notification, Telegram report and
+    # exported report) must use the same status/quantity/revenue reducer.
+    # Keep this compatibility shape as a projection of that reducer instead
+    # of maintaining a second implementation.
+    canonical = _build_noorza_today_stats(rows)
     return {
-        "rows": len(rows),
-        "cancelled": cancelled_rows,
-        "cancelled_units": cancelled_units,
-        "active_rows": active_rows,
-        "revenue": revenue,
-        "units": units,
-        "avg": revenue / max(1, active_rows),
-        "statuses": statuses,
-        "top_products": top_products,
+        "rows": int(canonical.get("source_rows") or 0),
+        "cancelled": int(canonical.get("cancelled") or 0),
+        "cancelled_units": float(canonical.get("cancelled_units") or 0),
+        "cancelled_units_complete": bool(
+            canonical.get("cancelled_units_complete")
+        ),
+        "active_rows": int(canonical.get("rows") or 0),
+        "rows_complete": bool(canonical.get("rows_complete")),
+        "orders": canonical.get("orders"),
+        "orders_complete": bool(canonical.get("orders_complete")),
+        "revenue": (
+            float(canonical.get("revenue") or 0)
+            if canonical.get("revenue_complete")
+            else None
+        ),
+        "revenue_complete": bool(canonical.get("revenue_complete")),
+        "units": float(canonical.get("units") or 0),
+        "units_complete": bool(canonical.get("units_complete")),
+        "avg": (
+            float(canonical.get("revenue") or 0)
+            / max(1, int(canonical.get("rows") or 0))
+            if canonical.get("revenue_complete")
+            and canonical.get("rows_complete")
+            else None
+        ),
+        "statuses": dict(canonical.get("statuses") or {}),
+        "top_products": list(canonical.get("top_products") or []),
     }
 
 
@@ -36753,6 +36019,13 @@ def _build_noorza_today_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     logistics = 0.0
     payout_total = 0.0
     withdrawn = 0.0
+    commission_complete = True
+    logistics_complete = True
+    payout_complete = True
+    withdrawn_complete = True
+    revenue_complete = True
+    orders_complete = True
+    quantity_complete = True
     statuses: dict[str, int] = {}
     order_keys: set[str] = set()
     products: dict[str, dict[str, Any]] = {}
@@ -36760,6 +36033,18 @@ def _build_noorza_today_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
     for item in rows:
         status = _finance_status(item)
         statuses[status] = statuses.get(status, 0) + 1
+
+        if not _finance_quantity_is_known(item):
+            # A Finance row without amount/quantity is malformed for sales
+            # reduction.  Do not let the implicit 0 subtotal certify an empty
+            # period or a zero-value sale.
+            quantity_complete = False
+            orders_complete = False
+            revenue_complete = False
+            commission_complete = False
+            logistics_complete = False
+            payout_complete = False
+            withdrawn_complete = False
 
         cancelled_qty = _finance_cancelled_qty(item, status)
         if cancelled_qty > 0 or _has_cancel_event_status(status):
@@ -36778,20 +36063,47 @@ def _build_noorza_today_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
             continue
 
         active_rows += 1
-        order_keys.add(_finance_order_key_for_stats(item))
+        order_id = _finance_order_id(item)
+        if order_id in {"", "-", "—"}:
+            orders_complete = False
+        else:
+            order_keys.add(order_id)
         units += qty
 
+        row_revenue_known = _finance_revenue_is_known(item, qty)
+        if not row_revenue_known:
+            revenue_complete = False
         gross = _finance_gross_revenue(item)
-        comm = _finance_commission(item)
-        logi = _finance_logistics(item)
+        comm_value = _finance_commission_value(item)
+        logi_value = _finance_logistics_value(item)
+        comm = float(comm_value or 0.0)
+        logi = float(logi_value or 0.0)
+        if comm_value is None:
+            commission_complete = False
+        if logi_value is None:
+            logistics_complete = False
         payout_direct = _finance_payout_direct(item)
-        payout = payout_direct if payout_direct is not None else max(0.0, gross - comm - logi)
+        if payout_direct is not None:
+            payout = max(0.0, float(payout_direct))
+        elif (
+            row_revenue_known
+            and comm_value is not None
+            and logi_value is not None
+        ):
+            payout = max(0.0, gross - comm - logi)
+        else:
+            payout = 0.0
+            payout_complete = False
 
         revenue += gross
         commission += comm
         logistics += logi
         payout_total += max(0.0, payout)
-        withdrawn += _finance_withdrawn(item)
+        withdrawn_value = _finance_withdrawn_value(item)
+        if withdrawn_value is None:
+            withdrawn_complete = False
+        else:
+            withdrawn += withdrawn_value
 
         title = _finance_product_title(item)
         product_key = _finance_product_group_key(item, title)
@@ -36810,38 +36122,87 @@ def _build_noorza_today_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
             product["_variants"].add(variant.casefold())
         product["qty"] = float(product["qty"]) + qty
         product["revenue"] = float(product["revenue"]) + gross
-        product["payout"] = float(product["payout"]) + max(0.0, payout)
+        if payout_direct is None and (
+            comm_value is None or logi_value is None
+        ):
+            product["payout_complete"] = False
+        else:
+            product["payout"] = float(product["payout"]) + max(0.0, payout)
 
-    orders = len(order_keys)
+    revenue_complete = bool(revenue_complete and quantity_complete)
+    commission_complete = bool(commission_complete and quantity_complete)
+    logistics_complete = bool(logistics_complete and quantity_complete)
+    payout_complete = bool(payout_complete and quantity_complete)
+    withdrawn_complete = bool(withdrawn_complete and quantity_complete)
+    orders_complete = bool(orders_complete and quantity_complete)
+    orders = len(order_keys) if orders_complete else None
     product_values = list(products.values())
     for product in product_values:
         variants = product.pop("_variants", set())
         product["variant_count"] = max(1, len(variants))
-    top_products = sorted(
-        product_values,
-        key=lambda value: float(value.get("revenue") or 0),
-        reverse=True,
-    )[:5]
+    top_products = (
+        sorted(
+            product_values,
+            key=lambda value: float(value.get("revenue") or 0),
+            reverse=True,
+        )[:5]
+        if revenue_complete
+        else []
+    )
     return {
         "source_rows": len(rows),
         "rows": active_rows,
         "orders": orders,
+        "orders_complete": orders_complete,
+        "rows_complete": quantity_complete,
         "cancelled": cancelled_rows,
         "cancelled_units": cancelled_units,
         "returned_rows": returned_rows,
         "units": units,
+        "units_complete": quantity_complete,
         "returns": returns,
-        "revenue": revenue,
+        "returns_complete": quantity_complete,
+        "cancelled_units_complete": quantity_complete,
+        "revenue": revenue if revenue_complete else None,
+        "known_revenue": revenue,
+        "revenue_complete": revenue_complete,
         "commission": commission,
         "logistics": logistics,
         "payout_total": payout_total,
         "withdrawn": withdrawn,
-        "left_to_withdraw": max(0.0, payout_total - withdrawn),
-        "average_order": revenue / max(1, orders),
-        "average_unit": revenue / max(1.0, units),
-        "commission_rate": commission / revenue if revenue > 0 else 0.0,
-        "logistics_rate": logistics / revenue if revenue > 0 else 0.0,
-        "cancellation_rate": cancelled_rows / max(1, active_rows + cancelled_rows + returned_rows),
+        "left_to_withdraw": (
+            max(0.0, payout_total - withdrawn)
+            if payout_complete and withdrawn_complete
+            else 0.0
+        ),
+        "commission_complete": commission_complete,
+        "logistics_complete": logistics_complete,
+        "payout_complete": payout_complete,
+        "withdrawn_complete": withdrawn_complete,
+        "left_to_withdraw_complete": payout_complete and withdrawn_complete,
+        "average_order": (
+            revenue / int(orders)
+            if revenue_complete and orders_complete and orders
+            else 0.0
+            if active_rows == 0 and revenue_complete and orders_complete
+            else None
+        ),
+        "average_unit": (
+            revenue / max(1.0, units)
+            if revenue_complete and quantity_complete
+            else None
+        ),
+        "commission_rate": (
+            commission / revenue if revenue > 0 and commission_complete else None
+        ),
+        "logistics_rate": (
+            logistics / revenue if revenue > 0 and logistics_complete else None
+        ),
+        "cancellation_rate": (
+            cancelled_rows / max(1, active_rows + cancelled_rows + returned_rows)
+            if quantity_complete
+            else None
+        ),
         "statuses": statuses,
         "top_products": top_products,
     }
@@ -36870,13 +36231,26 @@ def _build_unit_rows_from_finance(
             _finance_sku_title(item),
         )
 
+        revenue_known = _finance_revenue_is_known(item, qty)
         revenue = _finance_gross_revenue(item)
-        commission = _finance_commission(item)
-        logistics = _finance_logistics(item)
+        commission_value = _finance_commission_value(item)
+        logistics_value = _finance_logistics_value(item)
+        commission = float(commission_value or 0.0)
+        logistics = float(logistics_value or 0.0)
         payout_direct = _finance_payout_direct(item)
-        payout = payout_direct if payout_direct is not None else max(0.0, revenue - commission - logistics)
+        payout = (
+            max(0.0, float(payout_direct))
+            if payout_direct is not None
+            else max(0.0, revenue - commission - logistics)
+            if revenue_known
+            and commission_value is not None
+            and logistics_value is not None
+            else None
+        )
         cost_per_unit, cost_source = _unit_cost_with_source(costs, item)
-        tax_expense = revenue * safe_tax_percent / 100.0
+        tax_expense = (
+            revenue * safe_tax_percent / 100.0 if revenue_known else None
+        )
         scheme = _finance_scheme(item)
 
         entry = groups.setdefault(
@@ -36904,6 +36278,11 @@ def _build_unit_rows_from_finance(
                 "variants": set(),
                 "variant_labels": set(),
                 "missing_variants": set(),
+                "commission_complete": True,
+                "logistics_complete": True,
+                "payout_complete": True,
+                "revenue_complete": True,
+                "tax_complete": True,
                 "profit": None,
             },
         )
@@ -36912,20 +36291,35 @@ def _build_unit_rows_from_finance(
             entry["variant_labels"].add(variant_label)
         entry["qty"] += qty
         entry["revenue"] += revenue
+        if not revenue_known:
+            entry["revenue_complete"] = False
         entry["commission"] += commission
         entry["logistics"] += logistics
-        entry["payout"] += max(0.0, payout)
-        entry["tax_expense"] += tax_expense
+        if commission_value is None:
+            entry["commission_complete"] = False
+        if logistics_value is None:
+            entry["logistics_complete"] = False
+        if payout is None:
+            entry["payout_complete"] = False
+        else:
+            entry["payout"] += payout
+        if tax_expense is None:
+            entry["tax_complete"] = False
+        else:
+            entry["tax_expense"] += tax_expense
         if scheme != "—":
             entry["schemes"].add(scheme)
         if cost_per_unit is not None:
             entry["cost_total"] += float(cost_per_unit) * qty
             entry["known_cost_qty"] += qty
-            entry["known_revenue"] += revenue
-            entry["known_payout"] += max(0.0, payout)
+            if revenue_known:
+                entry["known_revenue"] += revenue
+            if payout is not None:
+                entry["known_payout"] += payout
             entry["known_commission"] += commission
             entry["known_logistics"] += logistics
-            entry["known_tax_expense"] += tax_expense
+            if tax_expense is not None:
+                entry["known_tax_expense"] += tax_expense
             if cost_source:
                 entry["cost_sources"].add(cost_source)
         else:
@@ -36936,19 +36330,63 @@ def _build_unit_rows_from_finance(
         known_qty = float(entry.get("known_cost_qty") or 0)
         known_revenue = float(entry.get("known_revenue") or 0)
         cost_total = float(entry.get("cost_total") or 0)
-        if known_qty > 0:
+        # A documented direct payout (sellerProfit/amountToWithdraw) is
+        # sufficient for product contribution profit. Commission/logistics
+        # can remain unavailable as a breakdown without destroying that fact.
+        payout_complete = bool(entry.get("payout_complete"))
+        finance_breakdown_complete = bool(
+            entry.get("commission_complete") and entry.get("logistics_complete")
+        )
+        revenue_complete = bool(entry.get("revenue_complete"))
+        tax_complete = bool(entry.get("tax_complete"))
+        if known_qty > 0 and payout_complete:
             entry["cost_per_unit"] = cost_total / known_qty
             entry["profit"] = float(entry.get("known_payout") or 0) - cost_total
-            entry["net_profit"] = float(entry["profit"]) - float(entry.get("known_tax_expense") or 0)
-            entry["margin"] = float(entry["profit"]) / known_revenue * 100.0 if known_revenue > 0 else 0.0
-            entry["net_margin"] = float(entry["net_profit"]) / known_revenue * 100.0 if known_revenue > 0 else 0.0
-            entry["roi"] = float(entry["net_profit"]) / cost_total * 100.0 if cost_total > 0 else None
+            entry["net_profit"] = (
+                float(entry["profit"])
+                - float(entry.get("known_tax_expense") or 0)
+                if tax_complete
+                else None
+            )
+            entry["margin"] = (
+                float(entry["profit"]) / known_revenue * 100.0
+                if revenue_complete and known_revenue > 0
+                else None
+            )
+            entry["net_margin"] = (
+                float(entry["net_profit"]) / known_revenue * 100.0
+                if entry.get("net_profit") is not None
+                and revenue_complete
+                and known_revenue > 0
+                else None
+            )
+            entry["roi"] = (
+                float(entry["net_profit"]) / cost_total * 100.0
+                if entry.get("net_profit") is not None and cost_total > 0
+                else None
+            )
         else:
+            entry["profit"] = None
             entry["margin"] = None
             entry["net_profit"] = None
             entry["net_margin"] = None
             entry["roi"] = None
-        entry["cost_complete"] = float(entry.get("missing_cost_qty") or 0) <= 0
+        entry["finance_complete"] = payout_complete
+        entry["finance_breakdown_complete"] = finance_breakdown_complete
+        entry["cost_complete"] = bool(
+            float(entry.get("missing_cost_qty") or 0) <= 0
+            and payout_complete
+        )
+        if not entry.get("commission_complete"):
+            entry["commission"] = None
+        if not entry.get("logistics_complete"):
+            entry["logistics"] = None
+        if not entry.get("payout_complete"):
+            entry["payout"] = None
+        if not entry.get("revenue_complete"):
+            entry["revenue"] = None
+        if not entry.get("tax_complete"):
+            entry["tax_expense"] = None
         variants = set(entry.pop("variants", set()))
         variant_labels = sorted(entry.pop("variant_labels", set()), key=str.casefold)
         missing_variants = set(entry.pop("missing_variants", set()))
@@ -36960,7 +36398,14 @@ def _build_unit_rows_from_finance(
         entry["cost_source"] = ",".join(sources) if sources else None
         schemes = sorted(entry.pop("schemes", set()))
         entry["scheme"] = "/".join(schemes) if schemes else "—"
-    return sorted(groups.values(), key=lambda value: float(value.get("revenue") or 0), reverse=True)
+    return sorted(
+        groups.values(),
+        key=lambda value: (
+            value.get("revenue") is not None,
+            float(value.get("revenue") or 0),
+        ),
+        reverse=True,
+    )
 
 
 def _normalized_finance_piece(
@@ -36976,10 +36421,21 @@ def _normalized_finance_piece(
         _finance_sku_title(item),
     )
     gross_net = _finance_gross_revenue(item)
-    commission = _finance_commission(item)
-    logistics = _finance_logistics(item)
+    revenue_known = _finance_revenue_is_known(item, qty)
+    commission_value = _finance_commission_value(item)
+    logistics_value = _finance_logistics_value(item)
+    commission = float(commission_value or 0.0)
+    logistics = float(logistics_value or 0.0)
     direct = _finance_payout_direct(item)
-    payout_net = direct if direct is not None else max(0.0, gross_net - commission - logistics)
+    payout_net = (
+        max(0.0, float(direct))
+        if direct is not None
+        else max(0.0, gross_net - commission - logistics)
+        if revenue_known
+        and commission_value is not None
+        and logistics_value is not None
+        else None
+    )
 
     # For cancellation/return rows the payout field represents the associated
     # lost payout estimate. It is prorated only for display, without changing
@@ -36987,29 +36443,47 @@ def _normalized_finance_piece(
     ordered = _finance_original_qty(item)
     ratio = min(1.0, qty / ordered) if ordered > 0 else 0.0
     if kind == "sale":
-        piece_commission = commission
-        piece_logistics = logistics
-        piece_payout = max(0.0, payout_net)
-        withdrawn = _finance_withdrawn(item)
+        piece_commission = commission if commission_value is not None else None
+        piece_logistics = logistics if logistics_value is not None else None
+        piece_payout = payout_net
+        withdrawn = _finance_withdrawn_value(item)
     else:
-        piece_commission = commission * ratio
-        piece_logistics = logistics * ratio
-        piece_payout = max(0.0, revenue - piece_commission - piece_logistics)
+        piece_commission = commission * ratio if commission_value is not None else None
+        piece_logistics = logistics * ratio if logistics_value is not None else None
+        piece_payout = (
+            max(0.0, revenue - piece_commission - piece_logistics)
+            if revenue_known
+            and piece_commission is not None
+            and piece_logistics is not None
+            else None
+        )
         withdrawn = 0.0
 
     return {
         "date": _finance_datetime_for_report(item),
         "kind": kind,
         "status": _finance_status(item),
-        "order_id": _finance_order_key_for_stats(item),
+        "order_id": _finance_order_id(item),
         "title": product_title,
         "sku": sku_title,
         "qty": max(0.0, qty),
-        "revenue": max(0.0, revenue),
-        "commission": max(0.0, piece_commission),
-        "logistics": max(0.0, piece_logistics),
-        "payout": max(0.0, piece_payout),
-        "withdrawn": max(0.0, withdrawn),
+        "revenue": max(0.0, revenue) if revenue_known else None,
+        "revenue_known": revenue_known,
+        "commission": (
+            max(0.0, piece_commission) if piece_commission is not None else None
+        ),
+        "logistics": (
+            max(0.0, piece_logistics) if piece_logistics is not None else None
+        ),
+        "payout": max(0.0, piece_payout) if piece_payout is not None else None,
+        "withdrawn": max(0.0, withdrawn) if withdrawn is not None else None,
+        "finance_complete": bool(
+            revenue_known
+            and
+            piece_commission is not None
+            and piece_logistics is not None
+            and piece_payout is not None
+        ),
         "reason": _finance_cancel_reason(item) or str(_deep_pick_value(item, ("returnCause", "comment")) or ""),
         "scheme": _finance_scheme(item),
     }
@@ -37050,9 +36524,26 @@ def _normalize_finance_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 )
             )
         if net_qty <= 0 and cancelled_qty <= 0 and returned_qty <= 0:
-            result.append(
-                _normalized_finance_piece(item, kind="sale", qty=0.0, revenue=0.0)
+            piece = _normalized_finance_piece(
+                item,
+                kind="sale",
+                qty=0.0,
+                revenue=0.0,
             )
+            if not _finance_quantity_is_known(item):
+                piece.update(
+                    {
+                        "qty": None,
+                        "revenue": None,
+                        "revenue_known": False,
+                        "commission": None,
+                        "logistics": None,
+                        "payout": None,
+                        "withdrawn": None,
+                        "finance_complete": False,
+                    }
+                )
+            result.append(piece)
     return result
 
 
@@ -37105,15 +36596,63 @@ def build_new_sale_message(
     )
     sku = escape(sku_raw)
     qty = _finance_qty(item)
+    quantity_known = _finance_quantity_is_known(item)
     unit_price = _finance_unit_price(item)
+    revenue_known = _finance_revenue_is_known(item, qty)
     total = _finance_gross_revenue(item)
-    if unit_price is None and qty > 0:
+    if unit_price is None and qty > 0 and revenue_known:
         unit_price = total / qty
 
-    commission = _finance_commission(item)
-    logistics = _finance_logistics(item)
+    commission_value = _finance_commission_value(item)
+    logistics_value = _finance_logistics_value(item)
+    commission = float(commission_value or 0.0)
+    logistics = float(logistics_value or 0.0)
     payout_direct = _finance_payout_direct(item)
-    payout = payout_direct if payout_direct is not None else max(0.0, total - commission - logistics)
+    payout = (
+        max(0.0, float(payout_direct))
+        if quantity_known and payout_direct is not None
+        else max(0.0, total - commission - logistics)
+        if revenue_known
+        and commission_value is not None
+        and logistics_value is not None
+        else None
+    )
+    unit_price_text_ru = (
+        _format_money(float(unit_price))
+        if unit_price is not None
+        else "временно недоступно"
+    )
+    total_text_ru = (
+        _format_money(total) if revenue_known else "временно недоступно"
+    )
+    unit_price_text_uz = (
+        _format_money(float(unit_price))
+        if unit_price is not None
+        else "vaqtincha mavjud emas"
+    )
+    total_text_uz = (
+        _format_money(total) if revenue_known else "vaqtincha mavjud emas"
+    )
+    commission_text_ru = (
+        _format_money(commission) if commission_value is not None else "временно недоступно"
+    )
+    logistics_text_ru = (
+        _format_money(logistics) if logistics_value is not None else "временно недоступно"
+    )
+    payout_text_ru = (
+        _format_money(float(payout)) if payout is not None else "временно недоступно"
+    )
+    commission_text_uz = (
+        _format_money(commission) if commission_value is not None else "vaqtincha mavjud emas"
+    )
+    logistics_text_uz = (
+        _format_money(logistics) if logistics_value is not None else "vaqtincha mavjud emas"
+    )
+    payout_text_uz = (
+        _format_money(float(payout)) if payout is not None else "vaqtincha mavjud emas"
+    )
+    quantity_text_ru = f"{qty:g}" if quantity_known else "временно недоступно"
+    quantity_text_uz = f"{qty:g}" if quantity_known else "vaqtincha mavjud emas"
 
     if lang == "uz":
         shop_line = f"🏪 Do‘kon: <code>{shop_id}</code>\n" if shop_id is not None else ""
@@ -37123,12 +36662,12 @@ def build_new_sale_message(
             + shop_line
             + f"📦 Tovar: <b>{title}</b>\n"
             + sku_line
-            + f"🔢 Soni: <b>{qty:g} dona</b>\n\n"
-            + f"💵 Dona narxi: <b>{_format_money(float(unit_price or 0))}</b>\n"
-            + f"💰 Jami: <b>{_format_money(total)}</b>\n"
-            + f"🏷 Komissiya: <b>{_format_money(commission)}</b>\n"
-            + f"🚚 Logistika: <b>{_format_money(logistics)}</b>\n"
-            + f"✅ To‘lovga: <b>{_format_money(float(payout))}</b>\n\n"
+            + f"🔢 Soni: <b>{quantity_text_uz} dona</b>\n\n"
+            + f"💵 Dona narxi: <b>{unit_price_text_uz}</b>\n"
+            + f"💰 Jami: <b>{total_text_uz}</b>\n"
+            + f"🏷 Komissiya: <b>{commission_text_uz}</b>\n"
+            + f"🚚 Logistika: <b>{logistics_text_uz}</b>\n"
+            + f"✅ To‘lovga: <b>{payout_text_uz}</b>\n\n"
             + f"🆔 Buyurtma: <code>{escape(_finance_order_id(item))}</code>\n"
             + f"📌 Status: <code>{escape(_finance_status(item))}</code>\n"
             + f"🕒 Sana: {escape(_format_finance_date(_finance_date_value(item)))}"
@@ -37141,12 +36680,12 @@ def build_new_sale_message(
         + shop_line
         + f"📦 Товар: <b>{title}</b>\n"
         + sku_line
-        + f"🔢 Кол-во: <b>{qty:g} шт.</b>\n\n"
-        + f"💵 Цена за 1 шт.: <b>{_format_money(float(unit_price or 0))}</b>\n"
-        + f"💰 Сумма: <b>{_format_money(total)}</b>\n"
-        + f"🏷 Комиссия: <b>{_format_money(commission)}</b>\n"
-        + f"🚚 Логистика: <b>{_format_money(logistics)}</b>\n"
-        + f"✅ К выплате: <b>{_format_money(float(payout))}</b>\n\n"
+        + f"🔢 Кол-во: <b>{quantity_text_ru} шт.</b>\n\n"
+        + f"💵 Цена за 1 шт.: <b>{unit_price_text_ru}</b>\n"
+        + f"💰 Сумма: <b>{total_text_ru}</b>\n"
+        + f"🏷 Комиссия: <b>{commission_text_ru}</b>\n"
+        + f"🚚 Логистика: <b>{logistics_text_ru}</b>\n"
+        + f"✅ К выплате: <b>{payout_text_ru}</b>\n\n"
         + f"🆔 Заказ: <code>{escape(_finance_order_id(item))}</code>\n"
         + f"📌 Статус: <code>{escape(_finance_status(item))}</code>\n"
         + f"🕒 Дата: {escape(_format_finance_date(_finance_date_value(item)))}"
@@ -37221,6 +36760,7 @@ def build_cancel_message(
     sku = escape(sku_raw)
     qty = _finance_cancelled_qty(item) if cancel_qty is None else max(0.0, float(cancel_qty))
     unit_price = _finance_unit_price(item)
+    revenue_known = _finance_revenue_is_known(item, qty)
     total = _finance_gross_for_qty(item, qty)
     status = escape(_finance_status(item))
     order_id = escape(_finance_order_id(item))
@@ -37229,6 +36769,22 @@ def build_cancel_message(
     reason = escape(_format_cancel_reason(item, lang=lang))
     qty_text_uz = f"<b>{qty:g} dona</b>" if qty > 0 else "<b>Uzum aniq sonni bermadi</b>"
     qty_text_ru = f"<b>{qty:g} шт.</b>" if qty > 0 else "<b>Uzum не передал точное количество</b>"
+    total_text_uz = (
+        _format_money(total) if revenue_known else "vaqtincha mavjud emas"
+    )
+    total_text_ru = (
+        _format_money(total) if revenue_known else "временно недоступно"
+    )
+    unit_price_text_uz = (
+        _format_money(float(unit_price))
+        if unit_price is not None
+        else "vaqtincha mavjud emas"
+    )
+    unit_price_text_ru = (
+        _format_money(float(unit_price))
+        if unit_price is not None
+        else "временно недоступно"
+    )
 
     if lang == "uz":
         shop_line = f"🏪 Do‘kon: <code>{shop_id}</code>\n" if shop_id is not None else ""
@@ -37241,8 +36797,8 @@ def build_cancel_message(
             + f"🔢 Bekor qilindi: {qty_text_uz}\n"
             + f"🚚 Sxema: <b>{scheme}</b>\n"
             + f"💬 Sabab: <b>{reason}</b>\n\n"
-            + f"💵 Dona narxi: <b>{_format_money(float(unit_price or 0))}</b>\n"
-            + f"💰 Bekor qilingan summa: <b>{_format_money(total)}</b>\n"
+            + f"💵 Dona narxi: <b>{unit_price_text_uz}</b>\n"
+            + f"💰 Bekor qilingan summa: <b>{total_text_uz}</b>\n"
             + f"🆔 Buyurtma: <code>{order_id}</code>\n"
             + f"📌 Status: <code>{status}</code>\n"
             + f"🕒 Sana: {date_text}"
@@ -37258,8 +36814,8 @@ def build_cancel_message(
         + f"🔢 Отменено: {qty_text_ru}\n"
         + f"🚚 Схема: <b>{scheme}</b>\n"
         + f"💬 Причина: <b>{reason}</b>\n\n"
-        + f"💵 Цена за 1 шт.: <b>{_format_money(float(unit_price or 0))}</b>\n"
-        + f"💰 Сумма отмены: <b>{_format_money(total)}</b>\n"
+        + f"💵 Цена за 1 шт.: <b>{unit_price_text_ru}</b>\n"
+        + f"💰 Сумма отмены: <b>{total_text_ru}</b>\n"
         + f"🆔 Заказ: <code>{order_id}</code>\n"
         + f"📌 Статус: <code>{status}</code>\n"
         + f"🕒 Дата: {date_text}"
@@ -37426,6 +36982,11 @@ def _save_finance_watch_rows(
     now_text = _dt_to_db(_utc_now()) or ""
     values: list[tuple[Any, ...]] = []
     for item in rows:
+        # Do not advance the watcher baseline past a malformed Finance row.
+        # If Uzum later supplies its quantity, the repaired row must still be
+        # eligible for a real sale notification.
+        if not _finance_quantity_is_known(item):
+            continue
         values.append(
             (
                 int(telegram_id),
@@ -37438,6 +36999,8 @@ def _save_finance_watch_rows(
                 now_text,
             )
         )
+    if not values:
+        return
     with db.connect() as conn:
         conn.executemany(
             """
@@ -37558,9 +37121,24 @@ async def send_critical_client_message(
         return bool(queued)
 
 
-def _pending_notifications(limit: int) -> list[dict[str, Any]]:
-    now_text = _dt_to_db(_utc_now()) or ""
+def _claim_pending_notifications(limit: int) -> list[dict[str, Any]]:
+    """Atomically lease outbox rows across every running bot process."""
+
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    stale_before = _dt_to_db(now - timedelta(minutes=5)) or ""
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A process can die after claiming but before sending.  Releasing only
+        # an old claim avoids concurrent sends while keeping the queue live.
+        conn.execute(
+            """
+            UPDATE notification_outbox
+            SET status = 'pending', updated_at = ?
+            WHERE status = 'processing' AND updated_at < ?
+            """,
+            (now_text, stale_before),
+        )
         rows = conn.execute(
             """
             SELECT *
@@ -37574,7 +37152,38 @@ def _pending_notifications(limit: int) -> list[dict[str, Any]]:
             """,
             (now_text, max(1, int(limit))),
         ).fetchall()
-    return [dict(row) for row in rows]
+        claimed: list[dict[str, Any]] = []
+        for row in rows:
+            cursor = conn.execute(
+                """
+                UPDATE notification_outbox
+                SET status = 'processing', updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now_text, int(row["id"])),
+            )
+            if cursor.rowcount:
+                claimed.append(dict(row))
+        conn.commit()
+    return claimed
+
+
+def _defer_notification_claim(notification_id: int, *, seconds: int = 3600) -> None:
+    now = _utc_now()
+    with db.connect() as conn:
+        conn.execute(
+            """
+            UPDATE notification_outbox
+            SET status = 'pending', next_attempt_at = ?, updated_at = ?
+            WHERE id = ? AND status = 'processing'
+            """,
+            (
+                _dt_to_db(now + timedelta(seconds=max(30, int(seconds)))),
+                _dt_to_db(now) or "",
+                int(notification_id),
+            ),
+        )
+        conn.commit()
 
 
 def _mark_notification_sent(notification_id: int) -> None:
@@ -37626,20 +37235,28 @@ def _mark_notification_failed(
     return status
 
 
-
 def _sale_digest_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
     stats = _build_sales_stats(items)
-    order_ids = {
-        _finance_order_key_for_stats(item)
-        for item in items
-        if _finance_order_key_for_stats(item) not in {"", "-", "—"}
-    }
+    orders_complete = bool(stats.get("orders_complete"))
+    revenue_complete = bool(stats.get("revenue_complete"))
+    units_complete = bool(stats.get("units_complete"))
+    rows_complete = bool(stats.get("rows_complete"))
     return {
-        "rows": int(stats.get("active_rows") or 0),
-        "orders": len(order_ids),
-        "units": float(stats.get("units") or 0),
-        "revenue": float(stats.get("revenue") or 0),
-        "top_products": list(stats.get("top_products") or [])[:5],
+        "rows": int(stats.get("active_rows") or 0) if rows_complete else None,
+        "rows_complete": rows_complete,
+        "orders": stats.get("orders") if orders_complete else None,
+        "orders_complete": orders_complete,
+        "units": float(stats.get("units") or 0) if units_complete else None,
+        "units_complete": units_complete,
+        "revenue": (
+            float(stats.get("revenue") or 0) if revenue_complete else None
+        ),
+        "revenue_complete": revenue_complete,
+        "top_products": (
+            list(stats.get("top_products") or [])[:5]
+            if revenue_complete
+            else []
+        ),
     }
 
 
@@ -37649,21 +37266,55 @@ def build_sale_digest_message(
     shop_id: int,
     lang: str = "ru",
 ) -> str:
-    rows = int(summary.get("rows") or 0)
-    orders = int(summary.get("orders") or 0)
-    units = float(summary.get("units") or 0)
-    revenue = float(summary.get("revenue") or 0)
-    products = list(summary.get("top_products") or [])
+    rows_complete = bool(
+        summary.get("rows_complete", summary.get("rows") is not None)
+    )
+    rows = int(summary.get("rows") or 0) if rows_complete else None
+    orders_complete = bool(
+        summary.get(
+            "orders_complete",
+            summary.get("orders") is not None,
+        )
+    )
+    orders = int(summary.get("orders") or 0) if orders_complete else None
+    revenue_complete = bool(
+        summary.get(
+            "revenue_complete",
+            summary.get("revenue") is not None,
+        )
+    )
+    revenue = (
+        float(summary.get("revenue") or 0) if revenue_complete else None
+    )
+    products = (
+        list(summary.get("top_products") or []) if revenue_complete else []
+    )
+    orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
+    orders_text_ru = str(orders) if orders is not None else "временно недоступно"
+    revenue_text_uz = (
+        _format_money(float(revenue))
+        if revenue is not None
+        else "vaqtincha mavjud emas"
+    )
+    revenue_text_ru = (
+        _format_money(float(revenue))
+        if revenue is not None
+        else "временно недоступно"
+    )
+    rows_text_uz = str(rows) if rows is not None else "vaqtincha mavjud emas"
+    rows_text_ru = str(rows) if rows is not None else "временно недоступно"
+    units_text_uz = _finance_quantity_text(summary, lang="uz")
+    units_text_ru = _finance_quantity_text(summary, lang="ru")
 
     if normalize_lang(lang) == "uz":
         lines = [
             "📈 <b>Yangi savdolar — umumiy xabar</b>",
             f"🏪 Do‘kon: <code>{shop_id}</code>",
             "",
-            f"🧾 Yangi pozitsiyalar: <b>{rows}</b>",
-            f"🛍 Buyurtmalar: <b>{orders}</b>",
-            f"📦 Sotilgan: <b>{units:g} dona</b>",
-            f"💰 Tushum: <b>{_format_money(revenue)}</b>",
+            f"🧾 Yangi pozitsiyalar: <b>{rows_text_uz}</b>",
+            f"🛍 Buyurtmalar: <b>{orders_text_uz}</b>",
+            f"📦 Sotilgan: <b>{units_text_uz} dona</b>",
+            f"💰 Tushum: <b>{revenue_text_uz}</b>",
         ]
         if products:
             lines.append("\n🏆 <b>Top tovarlar:</b>")
@@ -37680,10 +37331,10 @@ def build_sale_digest_message(
         "📈 <b>Новые продажи — сводное уведомление</b>",
         f"🏪 Магазин: <code>{shop_id}</code>",
         "",
-        f"🧾 Новых позиций: <b>{rows}</b>",
-        f"🛍 Заказов: <b>{orders}</b>",
-        f"📦 Продано: <b>{units:g} шт.</b>",
-        f"💰 Выручка: <b>{_format_money(revenue)}</b>",
+        f"🧾 Новых позиций: <b>{rows_text_ru}</b>",
+        f"🛍 Заказов: <b>{orders_text_ru}</b>",
+        f"📦 Продано: <b>{units_text_ru} шт.</b>",
+        f"💰 Выручка: <b>{revenue_text_ru}</b>",
     ]
     if products:
         lines.append("\n🏆 <b>Топ товаров:</b>")
@@ -37729,17 +37380,21 @@ def build_fbs_order_notification(
             120,
         )
     )
-    quantity = clean_num(
-        _num_from_value(
-            pick(
-                item,
-                "quantity",
-                "amount",
-                "count",
-                default=1,
-            )
+    quantity_value = _num_from_value(
+        pick(
+            item,
+            "quantity",
+            "amount",
+            "count",
+            default=None,
         )
-        or 0
+    )
+    quantity = clean_num(quantity_value) if quantity_value is not None else None
+    quantity_text_uz = (
+        str(quantity) if quantity is not None else "vaqtincha mavjud emas"
+    )
+    quantity_text_ru = (
+        str(quantity) if quantity is not None else "временно недоступно"
     )
     if normalize_lang(lang) == "uz":
         return (
@@ -37747,7 +37402,7 @@ def build_fbs_order_notification(
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
             f"🆔 Buyurtma: <code>{order_id}</code>\n"
             f"📦 Tovar: <b>{title}</b>\n"
-            f"🔢 Soni: <b>{quantity}</b>\n\n"
+            f"🔢 Soni: <b>{quantity_text_uz}</b>\n\n"
             "Tafsilotlar: <b>📍 Bugun → Buyurtmalar</b>."
         )
     return (
@@ -37755,7 +37410,7 @@ def build_fbs_order_notification(
         f"🏪 Магазин: <code>{shop_id}</code>\n"
         f"🆔 Заказ: <code>{order_id}</code>\n"
         f"📦 Товар: <b>{title}</b>\n"
-        f"🔢 Количество: <b>{quantity}</b>\n\n"
+        f"🔢 Количество: <b>{quantity_text_ru}</b>\n\n"
         "Подробности: <b>📍 Сегодня → Заказы</b>."
     )
 
@@ -37806,7 +37461,7 @@ async def _enrich_cancel_item_from_fbs(
 
 
 async def _deliver_pending_notifications() -> None:
-    rows = _pending_notifications(SALE_NOTIFICATION_BATCH_LIMIT)
+    rows = _claim_pending_notifications(SALE_NOTIFICATION_BATCH_LIMIT)
     for row in rows:
         notification_id = int(row["id"])
         try:
@@ -37815,6 +37470,7 @@ async def _deliver_pending_notifications() -> None:
             shop_id = int(row["shop_id"])
             event_type = str(row["event_type"])
             if not telegram_delivery_allowed(telegram_id):
+                _defer_notification_claim(notification_id)
                 continue
             required_feature = None if event_type in {
                 "access_issue",
@@ -37837,6 +37493,63 @@ async def _deliver_pending_notifications() -> None:
                     telegram_id,
                     shop_id,
                 )
+                continue
+
+            if event_type == "fbo_acceptance":
+                summary = payload.get("summary")
+                if not isinstance(summary, dict):
+                    raise ValueError("Outbox FBO payload has no summary")
+                lang = normalize_lang(str(payload.get("lang") or "ru"))
+                text = build_fbo_acceptance_notification(summary, lang=lang)
+                pdf_path: Path | None = None
+                try:
+                    if summary.get("outcome") == "discrepancy":
+                        pdf_path = await asyncio.to_thread(
+                            build_fbo_acceptance_pdf,
+                            summary,
+                            lang=lang,
+                        )
+                        validate_pdf_file(pdf_path)
+                        safe_invoice = "".join(
+                            char if char.isalnum() else "_"
+                            for char in str(
+                                summary.get("invoice_number")
+                                or summary.get("invoice_id")
+                                or "invoice"
+                            )
+                        )[:40]
+                        await send_bot_document(
+                            telegram_id,
+                            FSInputFile(
+                                str(pdf_path),
+                                filename=(
+                                    f"fbo_acceptance_{safe_invoice or 'invoice'}.pdf"
+                                ),
+                            ),
+                            caption=text,
+                            reply_markup=main_menu_for_user(telegram_id),
+                        )
+                    else:
+                        await send_bot_message(
+                            telegram_id,
+                            text,
+                            reply_markup=main_menu_for_user(telegram_id),
+                        )
+                finally:
+                    if pdf_path is not None:
+                        try:
+                            pdf_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                _mark_notification_sent(notification_id)
+                logging.info(
+                    "Notification sent type=%s user=%s shop=%s key=%s",
+                    event_type,
+                    telegram_id,
+                    shop_id,
+                    row.get("event_key"),
+                )
+                await asyncio.sleep(0.12)
                 continue
 
             if event_type == "sale_digest":
@@ -37870,6 +37583,37 @@ async def _deliver_pending_notifications() -> None:
                     raise ValueError("Outbox reminder payload has no text")
                 if len(text) > 4000:
                     raise ValueError("Outbox reminder text is too long")
+            elif event_type == "loss_defect":
+                if not _loss_outbox_payload_is_current(
+                    telegram_id,
+                    shop_id,
+                    payload,
+                ):
+                    _mark_notification_sent(notification_id)
+                    logging.warning(
+                        structured_event(
+                            "DATA_RECONCILIATION_FAILED",
+                            function="_deliver_pending_notifications",
+                            kind="loss_defect",
+                            user_id=telegram_id,
+                            shop_id=shop_id,
+                            event_key=str(row.get("event_key") or ""),
+                            action="stale_notification_suppressed",
+                        )
+                    )
+                    continue
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError("Outbox loss payload has no valid text")
+            elif event_type in {
+                "stock_low",
+                "stock_zero",
+                "stock_change",
+                "fbo_pending",
+            }:
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError("Outbox text payload has no valid text")
             else:
                 item = payload.get("item")
                 if not isinstance(item, dict):
@@ -37959,104 +37703,27 @@ async def _load_finance_watch_pages(
     known_identities: set[str],
     baseline: bool,
 ) -> list[dict[str, Any]]:
+    """Load a complete lookback snapshot before changing watcher state.
+
+    ``known_identities`` and ``baseline`` are retained in the public signature
+    for compatibility.  Older releases stopped after two pages containing
+    known rows, even though the endpoint request did not specify a documented
+    sort order.  That shortcut could hide a new row on a later page.
+    """
+
+    del known_identities, baseline
     now = _utc_now()
     date_from_ms = int((now - timedelta(days=SALE_WATCH_LOOKBACK_DAYS)).timestamp() * 1000)
     date_to_ms = int(now.timestamp() * 1000)
-    max_pages = SALE_WATCH_BASELINE_PAGES if baseline else SALE_WATCH_MAX_PAGES
-    successful_attempts = 0
-    first_error: Exception | None = None
-    range_mismatch_seen = False
-
-    for date_mode in ("compatibility", "milliseconds"):
-        result: list[dict[str, Any]] = []
-        seen_rows: set[str] = set()
-        consecutive_known_pages = 0
-        range_mismatch = False
-        try:
-            for page in range(max_pages):
-                data = await _finance_orders_request(
-                    client,
-                    shop_id,
-                    date_from_ms=date_from_ms,
-                    date_to_ms=date_to_ms,
-                    date_mode=date_mode,
-                    page=page,
-                    size=SALE_WATCH_PAGE_SIZE,
-                )
-                items = _deep_items(data)
-                if not items:
-                    break
-                if _finance_rows_outside_requested_window(
-                    items,
-                    date_from_ms,
-                    date_to_ms,
-                ):
-                    range_mismatch = True
-                    logging.warning(
-                        "Finance watcher timestamp mode rejected shop=%s mode=%s: rows outside requested range",
-                        shop_id,
-                        date_mode,
-                    )
-                    break
-
-                page_ids: list[str] = []
-                for item in items:
-                    identity = finance_identity_key(item)
-                    signature = (
-                        f"{identity}|{_finance_status(item)}|"
-                        f"{_finance_cancelled_qty(item)}|{_finance_return_qty(item)}"
-                    )
-                    if signature in seen_rows:
-                        continue
-                    seen_rows.add(signature)
-                    page_ids.append(identity)
-                    result.append(item)
-
-                if known_identities and page_ids and all(
-                    value in known_identities for value in page_ids
-                ):
-                    consecutive_known_pages += 1
-                else:
-                    consecutive_known_pages = 0
-
-                if len(items) < SALE_WATCH_PAGE_SIZE:
-                    break
-                if not baseline and consecutive_known_pages >= 2:
-                    break
-                await asyncio.sleep(0.04)
-        except Exception as error:
-            if _uzum_access_error_kind(error) or _is_uzum_rate_limit_error(error):
-                raise
-            first_error = first_error or error
-            logging.info(
-                "Finance watcher timestamp attempt failed shop=%s mode=%s: %s",
-                shop_id,
-                date_mode,
-                error,
-            )
-            continue
-
-        if range_mismatch:
-            range_mismatch_seen = True
-            continue
-        successful_attempts += 1
-        if result:
-            if len(result) >= max_pages * SALE_WATCH_PAGE_SIZE:
-                logging.warning(
-                    "Finance watcher reached safety limit shop=%s rows=%s pages=%s",
-                    shop_id,
-                    len(result),
-                    max_pages,
-                )
-            return result
-
-    if successful_attempts == 0 and first_error is not None:
-        raise first_error
-    if successful_attempts == 0 and range_mismatch_seen:
-        raise RuntimeError("Finance watcher received rows outside the requested period")
-    if successful_attempts < 2 and first_error is not None and "400" not in str(first_error):
-        raise first_error
-    return []
+    rows, _, _ = await _load_finance_range_flexible(
+        client,
+        shop_id,
+        date_from_ms,
+        date_to_ms,
+        max_pages=SALE_WATCH_MAX_PAGES,
+        page_size=SALE_WATCH_PAGE_SIZE,
+    )
+    return rows
 
 
 async def _load_cancel_status_rows(
@@ -38121,6 +37788,7 @@ async def _load_cancel_status_rows(
             source_info,
         )
     except Exception as exc:
+        _CANCEL_DEEP_SCAN_LAST_ATTEMPT.pop(int(shop_id), None)
         if _is_uzum_rate_limit_error(exc):
             logging.warning(
                 "Cancel deep scan postponed by Uzum rate limit shop=%s pages=%s; "
@@ -38135,7 +37803,7 @@ async def _load_cancel_status_rows(
                 pages_loaded,
                 exc,
             )
-        return []
+        raise
 
     logging.info(
         "Cancel deep scan completed shop=%s pages=%s cancellation_rows=%s next_in=%ss",
@@ -38145,8 +37813,6 @@ async def _load_cancel_status_rows(
         CANCEL_WATCH_DEEP_SCAN_INTERVAL_SECONDS,
     )
     return rows
-
-
 
 
 def _minimal_stock_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -38168,6 +37834,34 @@ def _minimal_stock_snapshot(rows: list[dict[str, Any]]) -> dict[str, dict[str, A
             ),
         }
     return result
+
+
+def _stock_notification_event_key(
+    watch_type: str,
+    snapshot: dict[str, dict[str, Any]],
+    event_keys: Iterable[str],
+    *,
+    threshold: int | None = None,
+) -> str:
+    keys = sorted({str(key) for key in event_keys})
+    payload = {
+        "watch_type": str(watch_type),
+        "threshold": threshold,
+        "events": {
+            key: snapshot.get(key)
+            for key in keys
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    return f"{watch_type}:{digest}"
 
 
 def _load_stock_watch_snapshot(
@@ -38292,7 +37986,6 @@ async def check_low_stock_once() -> None:
                     if row:
                         event_rows.append(row)
 
-            delivered = True
             if event_rows:
                 lines = [
                     format_sku_stock_line(row, mode="all", lang=lang)
@@ -38328,26 +38021,27 @@ async def check_low_stock_once() -> None:
                     if lang == "uz"
                     else "\n\nВсе позиции: <b>📦 Склад → 📦 Все остатки</b>"
                 )
-                try:
-                    await send_bot_message(
-                        telegram_id,
-                        text,
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except TelegramForbiddenError:
-                    delivered = False
-                    logging.info(
-                        "Low stock delivery paused user=%s shop=%s reason=bot_blocked",
-                        telegram_id,
-                        shop_id,
-                    )
-                except Exception:
-                    delivered = False
-                    logging.exception("Low stock watcher send failed user=%s shop=%s", telegram_id, shop_id)
-            if delivered:
-                _save_stock_watch_snapshot(telegram_id, shop_id, "low", current)
-                _low_stock_watch_initialized.add(telegram_id)
+                event_keys = [stock_row_key(row) for row in event_rows]
+                _enqueue_notification(
+                    "stock_low",
+                    telegram_id,
+                    shop_id,
+                    _stock_notification_event_key(
+                        "low",
+                        current,
+                        event_keys,
+                        threshold=threshold,
+                    ),
+                    {"text": text, "stock_keys": event_keys},
+                )
+            # Move the baseline only after the exact message is durable.  A
+            # second process sees the same unique event key and cannot create
+            # another client notification.
+            _save_stock_watch_snapshot(telegram_id, shop_id, "low", current)
+            _low_stock_watch_initialized.add(telegram_id)
         await asyncio.sleep(0.2)
+
+    await _deliver_pending_notifications()
 
 
 async def check_out_of_stock_once() -> None:
@@ -38398,7 +38092,6 @@ async def check_out_of_stock_once() -> None:
                     if row:
                         event_rows.append(row)
 
-            delivered = True
             if event_rows:
                 lines = [
                     format_sku_stock_line(row, mode="all", lang=lang)
@@ -38434,26 +38127,23 @@ async def check_out_of_stock_once() -> None:
                     if lang == "uz"
                     else "\n\nОстатки: <b>📦 Склад → 📦 Все остатки</b>"
                 )
-                try:
-                    await send_bot_message(
-                        telegram_id,
-                        text,
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except TelegramForbiddenError:
-                    delivered = False
-                    logging.info(
-                        "Out-of-stock delivery paused user=%s shop=%s reason=bot_blocked",
-                        telegram_id,
-                        shop_id,
-                    )
-                except Exception:
-                    delivered = False
-                    logging.exception("Out-of-stock watcher send failed user=%s shop=%s", telegram_id, shop_id)
-            if delivered:
-                _save_stock_watch_snapshot(telegram_id, shop_id, "zero", current)
-                _out_of_stock_watch_initialized.add(telegram_id)
+                event_keys = [stock_row_key(row) for row in event_rows]
+                _enqueue_notification(
+                    "stock_zero",
+                    telegram_id,
+                    shop_id,
+                    _stock_notification_event_key(
+                        "zero",
+                        current,
+                        event_keys,
+                    ),
+                    {"text": text, "stock_keys": event_keys},
+                )
+            _save_stock_watch_snapshot(telegram_id, shop_id, "zero", current)
+            _out_of_stock_watch_initialized.add(telegram_id)
         await asyncio.sleep(0.2)
+
+    await _deliver_pending_notifications()
 
 
 async def check_stock_change_once() -> None:
@@ -38508,7 +38198,6 @@ async def check_stock_change_once() -> None:
                     }
                     decreased.append((key, before_display, after_display))
 
-            delivered = True
             if decreased:
                 lines = [
                     _format_stock_change_line(
@@ -38547,25 +38236,22 @@ async def check_stock_change_once() -> None:
                     if lang == "uz"
                     else "\n\nПроверить: <b>📦 Склад → 📦 Все остатки</b>"
                 )
-                try:
-                    await send_bot_message(
-                        telegram_id,
-                        text,
-                        reply_markup=main_menu_for_user(telegram_id),
-                    )
-                except TelegramForbiddenError:
-                    delivered = False
-                    logging.info(
-                        "Stock change delivery paused user=%s shop=%s reason=bot_blocked",
-                        telegram_id,
-                        shop_id,
-                    )
-                except Exception:
-                    delivered = False
-                    logging.exception("Stock change watcher send failed user=%s shop=%s", telegram_id, shop_id)
-            if delivered:
-                _save_stock_watch_snapshot(telegram_id, shop_id, "change", current)
+                event_keys = [key for key, _, _ in decreased]
+                _enqueue_notification(
+                    "stock_change",
+                    telegram_id,
+                    shop_id,
+                    _stock_notification_event_key(
+                        "change",
+                        current,
+                        event_keys,
+                    ),
+                    {"text": text, "stock_keys": event_keys},
+                )
+            _save_stock_watch_snapshot(telegram_id, shop_id, "change", current)
         await asyncio.sleep(0.2)
+
+    await _deliver_pending_notifications()
 
 
 _LOSS_REPORT_CACHE: dict[str, tuple[float, list[dict[str, Any]], list[str]]] = {}
@@ -38598,6 +38284,201 @@ def _loss_report_scan_status(
         )
         or {}
     )
+
+
+def _loss_row_is_confirmed_exact(row: dict[str, Any]) -> bool:
+    source = str(row.get("missing_source") or row.get("data_source") or "")
+    if source in {"seller_openapi", "manager_cabinet", "mixed"}:
+        return _loss_qty(row, "missing") > 0
+    if source == "historical_fbo_reconciliation":
+        return bool(
+            _loss_qty(row, "missing") > 0
+            and row.get("reconciliation_complete")
+            and row.get("claim_eligible")
+            and row.get("confirmed_loss") is not False
+        )
+    return False
+
+
+def _loss_truth_source_endpoint(
+    rows: list[dict[str, Any]],
+    *,
+    kind: str,
+) -> str:
+    sources = {
+        str(
+            row.get("missing_source" if kind == "loss" else "defected_source")
+            or row.get("data_source")
+            or ""
+        )
+        for row in rows
+    }
+    endpoints: list[str] = []
+    if sources & {"seller_openapi", "mixed"}:
+        endpoints.append("/v1/product/shop/:shop_id")
+    if sources & {"manager_cabinet", "mixed"}:
+        endpoints.append("/seller/shop/:shop_id/product/getProducts")
+    if "historical_fbo_reconciliation" in sources:
+        endpoints.extend(
+            (
+                "/v1/shop/:shop_id/invoice",
+                "/v1/shop/:shop_id/return",
+                "/v2/fbs/orders",
+                "/v1/finance/orders",
+            )
+        )
+    return ",".join(dict.fromkeys(endpoints)) or "/v1/product/shop/:shop_id"
+
+
+def _build_loss_truth_snapshot(
+    rows: list[dict[str, Any]],
+    *,
+    scan_status: dict[str, Any],
+    shop_id: int,
+    telegram_id: int | None,
+    unavailable_filters: list[str],
+    kind: str,
+) -> TruthSnapshot:
+    quantity_key = "missing" if kind == "loss" else "defected"
+    relevant = [row for row in rows if _loss_qty(row, quantity_key) > 0]
+    normalized: list[dict[str, Any]] = []
+    for row in relevant:
+        normalized.append(
+            {
+                "sku_key": _loss_row_key(row),
+                "shop_id": int(shop_id),
+                "product_id": row.get("product_id"),
+                "product_title": str(row.get("product_title") or "—"),
+                "sku_title": str(row.get("sku_full_title") or row.get("sku_title") or ""),
+                "sku_id": str(row.get("sku_id") or row.get("seller_item_code") or ""),
+                "barcode": str(row.get("barcode") or ""),
+                "quantity": _loss_qty(row, quantity_key),
+                "price": (
+                    max(0.0, float(_num_from_value(row.get("price")) or 0.0))
+                    if _num_from_value(row.get("price")) is not None
+                    else None
+                ),
+                "source": str(
+                    row.get(
+                        "missing_source" if kind == "loss" else "defected_source"
+                    )
+                    or row.get("data_source")
+                    or "unavailable"
+                ),
+                "source_status": str(row.get("status") or row.get("product_status") or ""),
+                "confirmed_loss": (
+                    _loss_row_is_confirmed_exact(row) if kind == "loss" else True
+                ),
+                "claim_eligible": bool(row.get("claim_eligible", True)),
+            }
+        )
+
+    reasons: list[str] = []
+    if unavailable_filters:
+        reasons.append("unavailable_filters:" + ",".join(sorted(set(unavailable_filters))))
+    if scan_status.get("truncated_filters"):
+        reasons.append(
+            "truncated_filters:"
+            + ",".join(str(value) for value in scan_status["truncated_filters"])
+        )
+    if int(scan_status.get("quantity_conflicts") or 0) > 0:
+        reasons.append("quantity_conflicts")
+
+    successful_filters = int(scan_status.get("successful_filters") or 0)
+    total_filters = int(scan_status.get("total_filters") or 0)
+    seller_rows = int(scan_status.get("sku_rows_scanned") or 0)
+    cabinet_rows = int(scan_status.get("cabinet_sku_rows_scanned") or 0)
+    if kind == "loss":
+        seller_field_rows = int(scan_status.get("seller_missing_field_rows") or 0)
+        cabinet_field_rows = int(scan_status.get("cabinet_missing_field_rows") or 0)
+        authoritative_history = bool(
+            scan_status.get("history_authoritative")
+            and scan_status.get("history_scope_complete")
+        )
+        direct_scope_complete = bool(
+            (seller_rows > 0 and seller_field_rows == seller_rows)
+            or (cabinet_rows > 0 and cabinet_field_rows == cabinet_rows)
+            or (
+                seller_rows == 0
+                and successful_filters == total_filters
+                and total_filters > 0
+            )
+        )
+        rows_confirmed = all(
+            bool(item.get("confirmed_loss")) and bool(item.get("claim_eligible"))
+            for item in normalized
+        )
+        quantity_available = bool(scan_status.get("missing_data_available"))
+        scope_complete = bool(
+            authoritative_history
+            or scan_status.get("history_zero_authoritative")
+            or direct_scope_complete
+        )
+    else:
+        seller_field_rows = int(scan_status.get("seller_defected_field_rows") or 0)
+        rows_confirmed = True
+        quantity_available = bool(scan_status.get("defected_data_available"))
+        scope_complete = bool(
+            (seller_rows > 0 and seller_field_rows == seller_rows)
+            or (
+                seller_rows == 0
+                and successful_filters == total_filters
+                and total_filters > 0
+            )
+        )
+
+    if not quantity_available and normalized:
+        reasons.append("quantity_source_unavailable")
+    if not scope_complete:
+        reasons.append("scope_not_proven_complete")
+    if not rows_confirmed:
+        reasons.append("non_confirmed_rows")
+
+    exact = bool(
+        not reasons
+        and scope_complete
+        and rows_confirmed
+        and (quantity_available or not normalized)
+    )
+    if exact:
+        data_status = (
+            DataStatus.SUCCESS_WITH_DATA if normalized else DataStatus.SUCCESS_EMPTY
+        )
+    elif normalized or unavailable_filters or scan_status.get("truncated_filters"):
+        data_status = DataStatus.INCOMPLETE
+    else:
+        data_status = DataStatus.UNAVAILABLE
+
+    snapshot = TruthSnapshot.build(
+        kind=kind,
+        shop_id=shop_id,
+        status=data_status,
+        rows=normalized,
+        source_endpoint=_loss_truth_source_endpoint(rows, kind=kind),
+        source_scope=(
+            f"manager={1 if cabinet_loss_access_enabled_for_shop(telegram_id, shop_id) else 0}"
+        ),
+        fetched_at=integrity_utc_now_text(),
+        notes=reasons,
+    )
+    logging.info(
+        structured_event(
+            "DATA_NORMALIZED",
+            function="loss_truth_snapshot",
+            kind=kind,
+            shop_id=int(shop_id),
+            snapshot_id=snapshot.snapshot_id,
+            data_status=snapshot.status.value,
+            normalized_records=len(snapshot.rows),
+            displayed_quantity=(
+                snapshot.total("quantity")
+                if snapshot.status in CONFIRMED_STATUSES
+                else None
+            ),
+            reasons=reasons,
+        )
+    )
+    return snapshot
 
 
 async def _load_all_time_loss_rows(
@@ -38651,8 +38532,6 @@ async def _load_all_time_loss_rows(
                 product_filter=product_filter,
             )
             successful_filters += 1
-            if len(products) >= pages_per_filter * 100:
-                scan_status["truncated_filters"].append(product_filter)
             logging.info(
                 "Loss report scan shop=%s source=seller_openapi filter=%s "
                 "products=%s max_pages=%s",
@@ -38707,10 +38586,6 @@ async def _load_all_time_loss_rows(
                         page_size=100,
                         product_filter=cabinet_filter,
                     )
-                    if len(products) >= pages_per_filter * 100:
-                        scan_status["truncated_filters"].append(
-                            f"CABINET_{cabinet_filter}"
-                        )
                     logging.info(
                         "Loss report scan shop=%s source=manager_cabinet filter=%s "
                         "products=%s max_pages=%s",
@@ -38774,6 +38649,9 @@ async def _load_all_time_loss_rows(
         else None,
     )
     rows = list(merged.values())
+    scan_status["successful_filters"] = int(successful_filters)
+    scan_status["total_filters"] = int(len(filters))
+    scan_status["unavailable_filters"] = list(unavailable_filters)
     finalize_loss_scan(
         rows,
         scan_status=scan_status,
@@ -38782,6 +38660,22 @@ async def _load_all_time_loss_rows(
         unavailable_filters=unavailable_filters,
         force_refresh=force_refresh,
         quantity=_loss_qty,
+    )
+    scan_status["loss_truth_snapshot"] = _build_loss_truth_snapshot(
+        rows,
+        scan_status=scan_status,
+        shop_id=shop_id,
+        telegram_id=telegram_id,
+        unavailable_filters=unavailable_filters,
+        kind="loss",
+    )
+    scan_status["damage_truth_snapshot"] = _build_loss_truth_snapshot(
+        rows,
+        scan_status=scan_status,
+        shop_id=shop_id,
+        telegram_id=telegram_id,
+        unavailable_filters=unavailable_filters,
+        kind="damage",
     )
     _LOSS_REPORT_STATUS[cache_key] = scan_status
     if not unavailable_filters and (rows or scan_status.get("history_authoritative")):
@@ -38889,7 +38783,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.14-r65-documented-fbo-loss-ledger"
+PREMIUM_RELEASE_VERSION = "2026.08.20-r93-confirmed-data-truth"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 from html import escape as xml_escape
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
 from openpyxl.formatting.rule import CellIsRule
@@ -31,6 +32,7 @@ GREEN = "4F4F4F"
 RED = "4F4F4F"
 WHITE = "FFFFFF"
 GRID = Side(style="thin", color="D9E2EA")
+UZT = ZoneInfo("Asia/Tashkent")
 
 
 def _num(value: Any) -> float | None:
@@ -791,7 +793,11 @@ def build_stock_products_pdf(
     path = _resolve_output(output, "sellerpro_stock_products_", ".pdf")
     regular, bold = _pdf_fonts()
     uz = str(lang or "ru").lower() == "uz"
-    created = generated_at if isinstance(generated_at, datetime) else datetime.now()
+    created = (
+        generated_at
+        if isinstance(generated_at, datetime)
+        else datetime.now(UZT)
+    )
     created_label = created.strftime("%d.%m.%Y %H:%M")
 
     titles = {
@@ -1937,11 +1943,11 @@ def build_claim_pdf(
         else "Повреждение"
     )
     headers = (
-        ["Tovar nomi", "Shtrix-kod", "Sabab", "Qoplama", "Soni", "Jami"]
+        ["Tovar nomi", "SKU / shtrix-kod", "Sabab", "Qoplama", "Soni", "Jami"]
         if uz
         else [
             "Название товара",
-            "Штрих-код",
+            "SKU / штрих-код",
             "Причина",
             "Возмещение",
             "Кол-во",
@@ -1966,7 +1972,20 @@ def build_claim_pdf(
         table_data.append(
             [
                 Paragraph(xml_escape(_clean(item.get("title")) or "—"), small),
-                Paragraph(xml_escape(_identifier(item.get("barcode")) or "—"), small_center),
+                Paragraph(
+                    xml_escape(
+                        " / ".join(
+                            value
+                            for value in (
+                                _identifier(item.get("sku") or item.get("sku_id")),
+                                _identifier(item.get("barcode")),
+                            )
+                            if value
+                        )
+                        or "—"
+                    ),
+                    small_center,
+                ),
                 Paragraph(reason, small_center),
                 Paragraph(_money(compensation), small_center),
                 Paragraph(str(quantity), small_center),
@@ -2370,26 +2389,65 @@ def _group_daily_products(products: Iterable[dict[str, Any]]) -> list[dict[str, 
                 "title": title,
                 "qty": 0.0,
                 "revenue": 0.0,
+                "revenue_complete": True,
                 "payout": 0.0,
+                "payout_complete": True,
                 "cost_total": 0.0,
+                "cost_complete": True,
                 "tax_expense": 0.0,
+                "tax_complete": True,
                 "net_profit": 0.0,
-                "profit_known": False,
+                "profit_known": True,
             },
         )
         row["qty"] += float(_num(item.get("qty")) or 0)
-        row["revenue"] += float(_num(item.get("revenue")) or 0)
-        row["payout"] += float(_num(item.get("payout")) or 0)
+        revenue = _num(item.get("revenue"))
+        if revenue is None or not bool(
+            item.get("revenue_complete", item.get("revenue") is not None)
+        ):
+            row["revenue_complete"] = False
+        else:
+            row["revenue"] += revenue
+        if item.get("payout") is None or not bool(
+            item.get("payout_complete", True)
+        ):
+            row["payout_complete"] = False
+        else:
+            row["payout"] += float(_num(item.get("payout")) or 0)
         cost = _num(item.get("cost_total"))
-        if cost is not None:
+        if (
+            cost is None
+            or float(_num(item.get("missing_cost_qty")) or 0) > 0
+        ):
+            row["cost_complete"] = False
+        else:
             row["cost_total"] += cost
-        row["tax_expense"] += float(_num(item.get("tax_expense")) or 0)
+        tax = _num(item.get("tax_expense"))
+        if tax is None or not bool(
+            item.get("tax_complete", item.get("tax_expense") is not None)
+        ):
+            row["tax_complete"] = False
+        else:
+            row["tax_expense"] += tax
         profit = _num(item.get("net_profit"))
         if profit is not None:
             row["net_profit"] += profit
-            row["profit_known"] = True
+        else:
+            row["profit_known"] = False
+    values = list(grouped.values())
+    for row in values:
+        if not row.get("payout_complete"):
+            row["payout"] = None
+        if not row.get("revenue_complete"):
+            row["revenue"] = None
+        if not row.get("cost_complete"):
+            row["cost_total"] = None
+        if not row.get("profit_known"):
+            row["net_profit"] = None
+        if not row.get("tax_complete"):
+            row["tax_expense"] = None
     return sorted(
-        grouped.values(),
+        values,
         key=lambda item: float(item.get("revenue") or 0),
         reverse=True,
     )
@@ -2413,6 +2471,73 @@ def build_daily_finance_workbook(
     report_date = _date_label(payload.get("date"))
     shop_label = _clean(payload.get("shop_label") or payload.get("shop_id") or "—")
     complete = bool(payload.get("complete"))
+    finance_data_available = bool(
+        payload.get(
+            "finance_data_available",
+            complete or bool(accepted) or bool(products),
+        )
+    )
+    if not finance_data_available:
+        products = []
+    payout_value = (
+        _num(business.get("calculation_payout"))
+        if finance_data_available
+        else None
+    )
+    cost_value = (
+        _num(business.get("cost_total"))
+        if finance_data_available
+        else None
+    )
+    tax_value = (
+        _num(business.get("tax_expense"))
+        if finance_data_available
+        else None
+    )
+    uzum_expense_value = (
+        float(business["uzum_expense_deductions"])
+        - float(business["uzum_expense_refunds"])
+        if finance_data_available
+        and business.get("uzum_expense_deductions") is not None
+        and business.get("uzum_expense_refunds") is not None
+        else None
+    )
+    external_expense_value = (
+        _num(business.get("external_expense_total"))
+        if finance_data_available
+        else None
+    )
+    result_components = (
+        payout_value,
+        cost_value,
+        tax_value,
+        uzum_expense_value,
+        external_expense_value,
+    )
+    calculated_result = (
+        float(payout_value)
+        - float(cost_value)
+        - float(tax_value)
+        - float(uzum_expense_value)
+        - float(external_expense_value)
+        if all(value is not None for value in result_components)
+        else None
+    )
+    declared_result = _num(business.get("net_profit"))
+    declared_result_matches = bool(
+        declared_result is None
+        or calculated_result is None
+        or abs(float(declared_result) - float(calculated_result)) <= 0.01
+    )
+    result_available = bool(
+        finance_data_available
+        and all(value is not None for value in result_components)
+        and declared_result_matches
+        and business.get(
+            "result_available",
+            declared_result is not None or complete,
+        )
+    )
 
     header_fill = PatternFill("solid", fgColor="5B6065")
     total_fill = PatternFill("solid", fgColor="E7E7E7")
@@ -2459,57 +2584,84 @@ def build_daily_finance_workbook(
     summary_rows = [
         (
             "Qabul qilingan buyurtmalar" if uz else "Принято заказов",
-            int(accepted.get("orders") or 0),
+            int(accepted.get("orders") or 0)
+            if finance_data_available
+            and bool(
+                accepted.get(
+                    "orders_complete",
+                    accepted.get("orders") is not None,
+                )
+            )
+            else None,
             "Foyda hisobiga kiradi" if uz else "Входит в расчёт прибыли",
         ),
         (
             "Sotilgan birliklar" if uz else "Продано, шт.",
-            float(accepted.get("units") or 0),
+            float(accepted.get("units") or 0)
+            if finance_data_available
+            else None,
             "Bekor va qaytarishsiz" if uz else "Без отмен и возвратов",
         ),
         (
             "Tushum" if uz else "Выручка",
-            float(business.get("calculation_revenue") or 0),
+            _num(business.get("calculation_revenue"))
+            if finance_data_available
+            else None,
             "Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов",
         ),
         (
             "To‘lovga" if uz else "К выплате",
-            float(business.get("calculation_payout") or 0),
+            payout_value,
             "Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum",
         ),
         (
             "Tannarx" if uz else "Себестоимость",
-            float(business.get("cost_total") or 0),
+            cost_value,
             "Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice",
         ),
         (
             "Soliq" if uz else "Налог",
-            float(business.get("tax_expense") or 0),
+            tax_value,
             f"{float(business.get('tax_percent') or 0):.2f}%"
         ),
         (
             "Uzum xarajatlari" if uz else "Расходы Uzum",
-            float(business.get("uzum_expense_deductions") or 0)
-            - float(business.get("uzum_expense_refunds") or 0),
+            uzum_expense_value,
             "Xarajat qaytarishlari hisobga olingan"
             if uz
             else "С учётом возвратов расходов",
         ),
         (
             "Tashqi xarajatlar" if uz else "Внешние расходы",
-            float(business.get("external_expense_total") or 0),
+            external_expense_value,
             "Sozlamalardan" if uz else "Из настроек",
         ),
         (
             "Berilgan buyurtmalar" if uz else "Выдано заказов",
-            int(issued.get("orders") or 0),
+            int(issued.get("orders") or 0)
+            if finance_data_available
+            and bool(
+                issued.get(
+                    "orders_complete",
+                    issued.get("orders") is not None,
+                )
+            )
+            else None,
             "Ma’lumot uchun, foydaga ikkinchi marta kirmaydi"
             if uz
             else "Справочно, повторно в прибыль не входит",
         ),
         (
             "Bekor buyurtmalar" if uz else "Отменено заказов",
-            int(payload.get("cancellations") or 0),
+            int(payload.get("cancellations") or 0)
+            if finance_data_available
+            and bool(
+                payload.get(
+                    "cancellations_complete",
+                    payload.get("cancellations") is not None,
+                )
+            )
+            else None,
             "Alohida tekshirish kerak" if uz else "Нужно проверить отдельно",
         ),
     ]
@@ -2520,11 +2672,17 @@ def build_daily_finance_workbook(
         result_row,
         1,
         "Sof foyda" if uz and complete else
+        "Ma’lumot vaqtincha mavjud emas" if uz and not result_available else
         "Ma’lum ma’lumotlar bo‘yicha natija" if uz else
         "Чистая прибыль" if complete else
+        "Данные временно недоступны" if not result_available else
         "Результат по известным данным",
     )
-    ws.cell(result_row, 2, "=B7-B8-B9-B10-B11")
+    ws.cell(
+        result_row,
+        2,
+        "=B7-B8-B9-B10-B11" if result_available else None,
+    )
     ws.cell(
         result_row,
         3,
@@ -2571,32 +2729,58 @@ def build_daily_finance_workbook(
             [
                 item.get("title"),
                 float(item.get("qty") or 0),
-                float(item.get("revenue") or 0),
-                float(item.get("payout") or 0),
-                float(item.get("cost_total") or 0)
-                if item.get("profit_known")
-                else None,
-                float(item.get("tax_expense") or 0),
-                float(item.get("net_profit") or 0)
-                if item.get("profit_known")
-                else None,
+                _num(item.get("revenue")),
+                _num(item.get("payout")),
+                _num(item.get("cost_total")),
+                _num(item.get("tax_expense")),
+                _num(item.get("net_profit")),
             ]
         )
     if not products:
-        ws.append([
-            "Savdo yo‘q" if uz else "Нет продаж",
-            0,
-            0,
-            0,
-            None,
-            0,
-            None,
-        ])
+        ws.append(
+            [
+                "Savdo yo‘q" if uz else "Нет продаж",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+            if finance_data_available
+            else [
+                "Ma’lumot vaqtincha mavjud emas"
+                if uz
+                else "Данные временно недоступны",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ]
+        )
     total_row = ws.max_row + 1
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
-    for column in range(2, 8):
-        letter = get_column_letter(column)
-        ws.cell(total_row, column, f"=SUM({letter}2:{letter}{total_row - 1})")
+    fields = {
+        2: "qty",
+        3: "revenue",
+        4: "payout",
+        5: "cost_total",
+        6: "tax_expense",
+        7: "net_profit",
+    }
+    for column, field in fields.items():
+        values = [item.get(field) for item in products]
+        ws.cell(
+            total_row,
+            column,
+            sum(float(value or 0) for value in values)
+            if products and all(value is not None for value in values)
+            else 0.0
+            if not products and finance_data_available
+            else None,
+        )
     style_rows(ws, 2, total_row)
     for row_number in range(2, total_row + 1):
         for column in range(3, 8):
@@ -2653,6 +2837,21 @@ def build_daily_finance_pdf(
     report_date = _date_label(payload.get("date"))
     shop_label = _clean(payload.get("shop_label") or payload.get("shop_id") or "—")
     complete = bool(payload.get("complete"))
+    finance_data_available = bool(
+        payload.get(
+            "finance_data_available",
+            complete or bool(accepted) or bool(products),
+        )
+    )
+    if not finance_data_available:
+        products = []
+    result_available = bool(
+        finance_data_available
+        and business.get(
+            "result_available",
+            business.get("net_profit") is not None,
+        )
+    )
     doc = SimpleDocTemplate(
         str(path),
         pagesize=landscape(A4),
@@ -2725,9 +2924,11 @@ def build_daily_finance_pdf(
 
     result_label = (
         "Sof foyda" if uz and complete else
-        "Ma’lum ma’lumotlar bo‘yicha natija" if uz else
+        "Tasdiqlangan natija" if uz and result_available else
+        "Ma’lumot vaqtincha mavjud emas" if uz else
         "Чистая прибыль" if complete else
-        "Результат по известным данным"
+        "Подтверждённый результат" if result_available else
+        "Данные временно недоступны"
     )
     story: list[Any] = [
         Paragraph(
@@ -2752,32 +2953,75 @@ def build_daily_finance_pdf(
         ],
         [
             paragraph("Buyurtmalar" if uz else "Заказы"),
-            paragraph(int(accepted.get("orders") or 0), right),
+            paragraph(
+                int(accepted.get("orders") or 0)
+                if finance_data_available
+                and bool(
+                    accepted.get(
+                        "orders_complete",
+                        accepted.get("orders") is not None,
+                    )
+                )
+                else "—",
+                right,
+            ),
             paragraph("Qabul qilingan" if uz else "Приняты за день"),
         ],
         [
             paragraph("Sotildi" if uz else "Продано"),
-            paragraph(_qty(accepted.get("units")), right),
+            paragraph(
+                _qty(accepted.get("units"))
+                if finance_data_available
+                else "—",
+                right,
+            ),
             paragraph("Bekor va qaytarishsiz" if uz else "Без отмен и возвратов"),
         ],
         [
             paragraph("Tushum" if uz else "Выручка"),
-            paragraph(_money(business.get("calculation_revenue")), right),
+            paragraph(
+                _money(accepted.get("revenue"))
+                if finance_data_available
+                and bool(
+                    accepted.get(
+                        "revenue_complete",
+                        accepted.get("revenue") is not None,
+                    )
+                )
+                else "—",
+                right,
+            ),
             paragraph("Xarajatlarni ayrishdan oldin" if uz else "До вычета расходов"),
         ],
         [
             paragraph("To‘lovga" if uz else "К выплате"),
-            paragraph(_money(business.get("calculation_payout")), right),
+            paragraph(
+                _money(accepted.get("payout_total"))
+                if finance_data_available and accepted.get("payout_complete")
+                else "—",
+                right,
+            ),
             paragraph("Uzum ushlanmalaridan keyin" if uz else "После удержаний Uzum"),
         ],
         [
             paragraph("Tannarx" if uz else "Себестоимость"),
-            paragraph(_money(business.get("cost_total")), right),
+            paragraph(
+                _money(business.get("cost_total"))
+                if result_available
+                else "—",
+                right,
+            ),
             paragraph("Faqat Uzum purchasePrice" if uz else "Только Uzum purchasePrice"),
         ],
         [
             paragraph(result_label, bold_value=True),
-            paragraph(_money(business.get("net_profit")), right, bold_value=True),
+            paragraph(
+                _money(business.get("net_profit"))
+                if result_available
+                else "—",
+                right,
+                bold_value=True,
+            ),
             paragraph(
                 "Barcha ma’lumotlar to‘liq" if uz and complete else
                 "Ma’lumot yetishmaydi" if uz else
@@ -2827,7 +3071,12 @@ def build_daily_finance_pdf(
     if len(product_rows) == 1:
         product_rows.append(
             [
-                paragraph("Savdo yo‘q" if uz else "Продаж нет"),
+                paragraph(
+                    "Savdo yo‘q" if uz and finance_data_available else
+                    "Продаж нет" if finance_data_available else
+                    "Ma’lumot vaqtincha mavjud emas" if uz else
+                    "Данные временно недоступны"
+                ),
                 *[paragraph("—", center) for _ in range(5)],
             ]
         )

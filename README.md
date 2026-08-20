@@ -1,8 +1,38 @@
-# Seller.pro.uz r44
+# Seller.pro.uz R93
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
 control for multiple shops.
+
+## R93 confirmed-data contract
+
+R93 changes the client-visible data boundary from “best effort” to
+“fail closed”:
+
+- every marketplace result is classified as confirmed data, confirmed empty,
+  incomplete, unavailable or stale; an API failure is never converted to a
+  successful zero;
+- paginated product, Finance, FBO, FBS/DBS and return reads must prove that all
+  pages were loaded before their rows may update a snapshot or a report;
+- loss alerts and loss reports use the same scoped `TruthSnapshot`; an
+  invoice-only lower bound remains an administrator diagnostic and is not
+  presented as a confirmed client loss;
+- sales notifications, hourly digests, Telegram reports, Excel and PDF use the
+  same normalized Finance rows and preserve unknown quantity, commission,
+  logistics, payout and purchase cost as unavailable;
+- loss, stock and FBO events enter a durable, leased outbox before a comparison
+  baseline advances, preventing concurrent worker processes from sending the
+  same event;
+- multi-shop financial totals are hidden when any included shop is incomplete;
+  confirmed revenue may still be shown independently;
+- fresh-source reconciliation tests prove `2 + 3 = 5` loss units across the
+  alert, report, Excel and PDF, and `100000 + 200000 + 300000 = 600000` sales
+  across the hourly/Telegram/Excel/PDF surfaces.
+
+The implementation and local QA are complete, but this source snapshot has
+not been deployed or reconciled against the current live data of shop 41000.
+Production trust therefore still requires the post-deploy verification in
+`BOT_HOST_UPDATE_R93.md`.
 
 ## Client experience
 
@@ -21,7 +51,7 @@ also nested inside **☰ Ещё** and is never shown to regular clients.
 Core client flows work through buttons. Slash commands remain supported only
 as compatibility shortcuts and for operational administration.
 
-## r44 reliable lost-goods source
+## r44 reliable lost-goods source (historical)
 
 - a deprecated `quantityMissing = 0` value no longer proves that a shop has no
   lost goods and is never cached as an authoritative zero;
@@ -161,7 +191,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R43.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R93.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

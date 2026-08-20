@@ -984,7 +984,7 @@ print("ok")
             else:
                 main.db.get_default_shop_id = original_default_shop
             main.get_user_language = original_language
-        self.assertIn("Прибыль по известным данным", text)
+        self.assertIn("📈 Прибыль:", text)
         self.assertIn("40 000", text)
         sales_more_labels = {
             button.text
