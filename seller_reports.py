@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-"""R74 seller reports facade.
+"""R93 seller reports facade.
 
 Keep the existing reporting implementation intact while presenting lost goods
 in one small seller-facing worksheet. Technical FBO reconciliation stays in
 admin diagnostics and is not duplicated into the client workbook.
+
+R93 adds one truth boundary: a verified R92 lower bound is visibly labelled as
+a minimum and is never presented with the same wording as an exact loss count.
 """
 
 from pathlib import Path
@@ -25,6 +28,9 @@ for _name in dir(_legacy):
     globals()[_name] = getattr(_legacy, _name)
 
 
+LOWER_BOUND_SOURCE = "historical_fbo_verified_lower_bound"
+
+
 def build_daily_finance_workbook(*args: Any, **kwargs: Any) -> Path:
     """Compatibility forwarder retained as an explicit report entry point."""
 
@@ -37,6 +43,17 @@ def build_daily_finance_pdf(*args: Any, **kwargs: Any) -> Path:
     return _legacy.build_daily_finance_pdf(*args, **kwargs)
 
 
+def _is_lower_bound_row(item: Any) -> bool:
+    return bool(
+        isinstance(item, dict)
+        and (
+            item.get("verified_lower_bound") is True
+            or str(item.get("missing_source") or item.get("data_source") or "")
+            == LOWER_BOUND_SOURCE
+        )
+    )
+
+
 def build_compensation_workbook(
     rows: list[dict[str, Any]],
     output: str | Path | None = None,
@@ -44,11 +61,12 @@ def build_compensation_workbook(
     kind: str,
     lang: str = "ru",
 ) -> Path:
-    """Create a minimal one-sheet lost-goods workbook.
+    """Create a minimal seller-facing lost-goods workbook.
 
-    Damage reports keep their existing layout. A loss report intentionally
-    contains only the fields a seller needs to identify the item and understand
-    the quantity/compensation. No technical FBO ledger is added to this file.
+    Damage reports keep their existing layout. Exact loss reports remain the
+    existing six-column format. If at least one row is an R92 verified lower
+    bound, the workbook gains a visible warning and a row-level status column
+    so the minimum cannot be mistaken for an exact quantity.
     """
 
     normalized_kind = str(kind).strip().lower()
@@ -60,6 +78,7 @@ def build_compensation_workbook(
             lang=lang,
         )
 
+    has_lower_bound = any(_is_lower_bound_row(item) for item in rows)
     safe_rows = _legacy.excel_safe_data(rows)
     path = _legacy._resolve_output(output, "sellerpro_loss_", ".xlsx")
     uz = str(lang or "ru").lower().startswith("uz")
@@ -70,34 +89,81 @@ def build_compensation_workbook(
         ws = wb.create_sheet()
     ws.title = "Yo‘qolgan tovarlar" if uz else "Потерянные товары"
 
-    headers = (
-        [
-            "Tovar nomi",
-            "Variant / SKU",
-            "Shtrix-kod",
-            "Yo‘qolgan, dona",
-            "1 dona uchun qoplama",
-            "Jami",
-        ]
-        if uz
-        else [
-            "Название товара",
-            "Вариант / SKU",
-            "Штрих-код",
-            "Потеряно, шт.",
-            "Возмещение за 1 шт.",
-            "Сумма",
-        ]
-    )
-    widths = [58, 30, 22, 16, 23, 22]
+    if has_lower_bound:
+        headers = (
+            [
+                "Tovar nomi",
+                "Variant / SKU",
+                "Shtrix-kod",
+                "Miqdor, dona",
+                "1 dona uchun qoplama",
+                "Jami",
+                "Ma’lumot holati",
+            ]
+            if uz
+            else [
+                "Название товара",
+                "Вариант / SKU",
+                "Штрих-код",
+                "Количество, шт.",
+                "Возмещение за 1 шт.",
+                "Сумма",
+                "Статус данных",
+            ]
+        )
+        widths = [52, 27, 21, 16, 22, 21, 30]
+    else:
+        headers = (
+            [
+                "Tovar nomi",
+                "Variant / SKU",
+                "Shtrix-kod",
+                "Yo‘qolgan, dona",
+                "1 dona uchun qoplama",
+                "Jami",
+            ]
+            if uz
+            else [
+                "Название товара",
+                "Вариант / SKU",
+                "Штрих-код",
+                "Потеряно, шт.",
+                "Возмещение за 1 шт.",
+                "Сумма",
+            ]
+        )
+        widths = [58, 30, 22, 16, 23, 22]
 
     header_fill = _legacy.PatternFill("solid", fgColor="5B6065")
+    warning_fill = _legacy.PatternFill("solid", fgColor="FFF2CC")
     total_fill = _legacy.PatternFill("solid", fgColor="EDEDED")
     edge = _legacy.Side(style="thin", color="D9D9D9")
     border = _legacy.Border(left=edge, right=edge, top=edge, bottom=edge)
 
+    if has_lower_bound:
+        warning = (
+            "⚠ Tasdiqlangan minimal yo‘qotish ko‘rsatilgan. Ayrim eski FBO "
+            "qabul satrlari SKU bilan bog‘lanmagan, shuning uchun haqiqiy "
+            "miqdor yuqoriroq bo‘lishi mumkin. Nol tasdiqlanmagan."
+            if uz
+            else "⚠ Показан подтверждённый минимум потерь. Часть старых строк "
+            "FBO-приёмки не сопоставлена с SKU, поэтому фактическое количество "
+            "может быть выше. Нулевой результат в этом режиме не подтверждается."
+        )
+        ws.cell(1, 1, warning)
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
+        warning_cell = ws.cell(1, 1)
+        warning_cell.font = _legacy.Font(name="Arial", size=9, bold=True)
+        warning_cell.fill = warning_fill
+        warning_cell.alignment = _legacy.Alignment(vertical="center", wrap_text=True)
+        warning_cell.border = border
+        ws.row_dimensions[1].height = 44
+        header_row = 2
+    else:
+        header_row = 1
+
     for column, label in enumerate(headers, start=1):
-        cell = ws.cell(1, column, label)
+        cell = ws.cell(header_row, column, label)
         cell.font = _legacy.Font(
             name="Arial",
             size=10,
@@ -111,7 +177,7 @@ def build_compensation_workbook(
             wrap_text=True,
         )
         cell.border = border
-    ws.row_dimensions[1].height = 30
+    ws.row_dimensions[header_row].height = 30
 
     total_quantity = 0
     known_total = 0.0
@@ -128,42 +194,52 @@ def build_compensation_workbook(
         if total is not None:
             known_total += total
 
-        ws.append(
-            [
-                item.get("title") or "—",
-                item.get("sku")
-                or _legacy._identifier(item.get("sku_id"))
-                or "—",
-                _legacy._identifier(item.get("barcode")) or "—",
-                quantity,
-                compensation,
-                total,
-            ]
-        )
+        values: list[Any] = [
+            item.get("title") or "—",
+            item.get("sku")
+            or _legacy._identifier(item.get("sku_id"))
+            or "—",
+            _legacy._identifier(item.get("barcode")) or "—",
+            quantity,
+            compensation,
+            total,
+        ]
+        if has_lower_bound:
+            values.append(
+                (
+                    "Tasdiqlangan minimum"
+                    if uz
+                    else "Подтверждённый минимум"
+                )
+                if _is_lower_bound_row(item)
+                else ("Tasdiqlangan" if uz else "Подтверждено")
+            )
+        ws.append(values)
         data_rows += 1
         row_number = ws.max_row
         for column, cell in enumerate(ws[row_number], start=1):
             cell.font = _legacy.Font(name="Arial", size=9)
             cell.border = border
             cell.alignment = _legacy.Alignment(
-                horizontal=("left" if column in {1, 2} else "center"),
+                horizontal=("left" if column in {1, 2, 7} else "center"),
                 vertical="center",
                 wrap_text=True,
             )
         ws.row_dimensions[row_number].height = 32
 
     if data_rows == 0:
-        ws.append(
-            [
-                "Ma’lumot yo‘q" if uz else "Нет данных",
-                None,
-                None,
-                0,
-                None,
-                None,
-            ]
-        )
-        for cell in ws[2]:
+        empty_values: list[Any] = [
+            "Ma’lumot yo‘q" if uz else "Нет данных",
+            None,
+            None,
+            0,
+            None,
+            None,
+        ]
+        if has_lower_bound:
+            empty_values.append("—")
+        ws.append(empty_values)
+        for cell in ws[ws.max_row]:
             cell.font = _legacy.Font(name="Arial", size=9)
             cell.border = border
             cell.alignment = _legacy.Alignment(
@@ -171,7 +247,8 @@ def build_compensation_workbook(
                 wrap_text=True,
             )
 
-    total_row = ws.max_row + 1
+    data_last_row = ws.max_row
+    total_row = data_last_row + 1
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
     ws.cell(total_row, 4, total_quantity)
     ws.cell(total_row, 6, known_total)
@@ -184,15 +261,15 @@ def build_compensation_workbook(
     # IDs must stay text so Excel never turns long barcodes into scientific
     # notation or strips leading zeroes.
     for column in (2, 3):
-        for cell in ws[_legacy.get_column_letter(column)][1 : total_row - 1]:
-            cell.number_format = "@"
+        for row_number in range(header_row + 1, data_last_row + 1):
+            ws.cell(row_number, column).number_format = "@"
 
     for column in (5, 6):
-        for cell in ws[_legacy.get_column_letter(column)][1:]:
-            cell.number_format = '#,##0;[Red]-#,##0;–'
+        for row_number in range(header_row + 1, total_row + 1):
+            ws.cell(row_number, column).number_format = '#,##0;[Red]-#,##0;–'
 
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:F{max(1, total_row - 1)}"
+    ws.freeze_panes = f"A{header_row + 1}"
+    ws.auto_filter.ref = f"A{header_row}:{_legacy.get_column_letter(len(headers))}{data_last_row}"
     ws.sheet_view.showGridLines = False
     for index, width in enumerate(widths, start=1):
         ws.column_dimensions[_legacy.get_column_letter(index)].width = width
@@ -201,7 +278,7 @@ def build_compensation_workbook(
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
-    ws.print_title_rows = "1:1"
+    ws.print_title_rows = f"{header_row}:{header_row}"
     ws.oddFooter.center.text = "Seller.pro.uz"
     ws.oddFooter.right.text = "Стр. &P / &N"
 
