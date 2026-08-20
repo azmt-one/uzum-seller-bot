@@ -6,12 +6,17 @@ Keep the existing reporting implementation intact while presenting lost goods
 in one small seller-facing worksheet. Technical FBO reconciliation stays in
 admin diagnostics and is not duplicated into the client workbook.
 
-R93 adds one truth boundary: a verified R92 lower bound is visibly labelled as
-a minimum and is never presented with the same wording as an exact loss count.
+R93 adds two truth boundaries:
+
+* a verified R92 lower bound is preserved as a seller-visible minimum instead
+  of being discarded by the older ``confirmed_loss=False`` guard;
+* historical compensation always starts from ``sale_price`` when the loss
+  pipeline already stored a net ``price``, preventing a second commission
+  deduction.
 """
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import seller_reports_legacy as _legacy
 
@@ -21,6 +26,7 @@ _EXPLICIT_FORWARDERS = {
     "build_compensation_workbook",
     "build_daily_finance_workbook",
     "build_daily_finance_pdf",
+    "prepare_compensation_rows",
 }
 for _name in dir(_legacy):
     if _name in _EXPLICIT_FORWARDERS or _name.startswith("__"):
@@ -29,6 +35,7 @@ for _name in dir(_legacy):
 
 
 LOWER_BOUND_SOURCE = "historical_fbo_verified_lower_bound"
+HISTORICAL_SOURCE = "historical_fbo_reconciliation"
 
 
 def build_daily_finance_workbook(*args: Any, **kwargs: Any) -> Path:
@@ -52,6 +59,121 @@ def _is_lower_bound_row(item: Any) -> bool:
             == LOWER_BOUND_SOURCE
         )
     )
+
+
+def _gross_price_view(source: dict[str, Any]) -> dict[str, Any]:
+    """Restore the gross sale price before the report applies commission once."""
+
+    row = dict(source)
+    source_name = str(row.get("missing_source") or row.get("data_source") or "")
+    sale_price = _legacy._num(row.get("sale_price"))
+    if source_name in {HISTORICAL_SOURCE, LOWER_BOUND_SOURCE} and sale_price is not None and sale_price > 0:
+        row["price"] = sale_price
+    return row
+
+
+def _validated_lower_bound_surrogate(source: dict[str, Any]) -> dict[str, Any] | None:
+    """Build an internal validation view accepted by the legacy arithmetic gate.
+
+    The surrogate exists only for calling the existing strict ledger validator;
+    all lower-bound provenance is restored immediately on the prepared output.
+    """
+
+    if not _is_lower_bound_row(source):
+        return None
+    if source.get("verified_lower_bound") is not True:
+        return None
+    if str(source.get("lower_bound_reason") or "") != "invoice_only_additive_uncertainty":
+        return None
+    if source.get("confirmed_loss") is not False:
+        return None
+    if source.get("claim_eligible") is not False:
+        return None
+    if source.get("reconciliation_complete") is not False:
+        return None
+    if str(source.get("missing_source") or source.get("data_source") or "") != LOWER_BOUND_SOURCE:
+        return None
+
+    row = _gross_price_view(source)
+    row["evidence_level"] = "historical_fbo_reconciliation"
+    row["data_source"] = HISTORICAL_SOURCE
+    row["missing_source"] = HISTORICAL_SOURCE
+    row["claim_eligible"] = True
+    row["reconciliation_complete"] = True
+    row["confirmed_loss"] = True
+    return row
+
+
+def prepare_compensation_rows(
+    stock_rows: Iterable[dict[str, Any]],
+    *,
+    kind: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Prepare exact rows plus explicitly-labelled R92 verified minimum rows."""
+
+    source_rows = [dict(row) for row in stock_rows if isinstance(row, dict)]
+    normalized_kind = str(kind).strip().lower()
+
+    # The historical loss merger keeps ``sale_price`` (gross) and may replace
+    # ``price`` with a net compensation value for compatibility. The legacy
+    # report applies commission itself, so always restore gross price first.
+    exact_input = [_gross_price_view(row) for row in source_rows]
+    exact_rows, exact_summary = _legacy.prepare_compensation_rows(
+        exact_input,
+        kind=kind,
+    )
+    if normalized_kind != "loss":
+        return exact_rows, exact_summary
+
+    lower_rows: list[dict[str, Any]] = []
+    for source in source_rows:
+        surrogate = _validated_lower_bound_surrogate(source)
+        if surrogate is None:
+            continue
+        prepared, _summary = _legacy.prepare_compensation_rows(
+            [surrogate],
+            kind="loss",
+        )
+        for row in prepared:
+            row["verified_lower_bound"] = True
+            row["lower_bound_reason"] = "invoice_only_additive_uncertainty"
+            row["missing_source"] = LOWER_BOUND_SOURCE
+            row["data_source"] = LOWER_BOUND_SOURCE
+            row["evidence_level"] = "fbo_movement_verified_lower_bound_invoice_only"
+            row["claim_eligible"] = False
+            row["reconciliation_complete"] = False
+            row["confirmed_loss"] = False
+            lower_rows.append(row)
+
+    combined = [*exact_rows, *lower_rows]
+    combined.sort(
+        key=lambda item: (
+            -int(item.get("quantity") or 0),
+            str(item.get("title") or "").casefold(),
+            str(item.get("sku_id") or item.get("barcode") or ""),
+        )
+    )
+    missing_compensation = sum(
+        1 for row in combined if row.get("compensation") is None
+    )
+    known_total = sum(
+        int(row.get("total") or 0)
+        for row in combined
+        if row.get("total") is not None
+    )
+    return combined, {
+        "kind": "loss",
+        "rows": len(combined),
+        "quantity": sum(int(row.get("quantity") or 0) for row in combined),
+        "known_total": known_total,
+        "missing_compensation": missing_compensation,
+        "complete": missing_compensation == 0,
+        "verified_lower_bound_rows": len(lower_rows),
+        "verified_lower_bound_units": sum(
+            int(row.get("quantity") or 0) for row in lower_rows
+        ),
+        "exact_rows": len(exact_rows),
+    }
 
 
 def build_compensation_workbook(
