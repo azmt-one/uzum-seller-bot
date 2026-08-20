@@ -21,6 +21,12 @@ def _gross(row):
     return row.get("gross")
 
 
+class _ApiError(RuntimeError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
 class R93FinanceIdentityProbeTests(unittest.TestCase):
     def test_exact_page_duplicate_is_not_a_payload_collision(self) -> None:
         row = {
@@ -91,6 +97,55 @@ class R93FinanceIdentityProbeTests(unittest.TestCase):
         self.assertTrue(probe._strong_identity("order:1|sale:3|sku:2"))
         self.assertFalse(probe._strong_identity("order:1"))
         self.assertFalse(probe._strong_identity("sku:2"))
+
+
+class R93FinanceRawProbeTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _runtime(request):
+        return {
+            "_today_range_ms": lambda: (1_000, 2_000),
+            "_finance_orders_request_extra": request,
+            "_deep_items": lambda payload: payload.get("items", []),
+            "_finance_rows_outside_requested_window": lambda rows, start, end: False,
+        }
+
+    async def test_access_error_is_not_converted_to_empty_rows(self) -> None:
+        async def request(*args, **kwargs):
+            raise _ApiError(401)
+
+        with self.assertRaises(_ApiError):
+            await probe._load_raw_finance_today(self._runtime(request), object(), 41000)
+
+    async def test_server_error_is_not_converted_to_empty_rows(self) -> None:
+        async def request(*args, **kwargs):
+            raise _ApiError(503)
+
+        with self.assertRaises(_ApiError):
+            await probe._load_raw_finance_today(self._runtime(request), object(), 41000)
+
+    async def test_http_400_mode_can_fall_back_to_other_timestamp_mode(self) -> None:
+        calls = []
+
+        async def request(*args, **kwargs):
+            mode = kwargs["date_mode"]
+            calls.append(mode)
+            if mode == "compatibility":
+                raise _ApiError(400)
+            return {"items": []}
+
+        result = await probe._load_raw_finance_today(
+            self._runtime(request),
+            object(),
+            41000,
+        )
+        self.assertEqual(calls, ["compatibility", "milliseconds"])
+        self.assertEqual(result["mode"], "milliseconds")
+        self.assertEqual(result["rows"], [])
+        self.assertTrue(result["complete"])
+        self.assertEqual(
+            result["errors"],
+            ["compatibility:_ApiError:400"],
+        )
 
 
 if __name__ == "__main__":
