@@ -2,18 +2,20 @@ from __future__ import annotations
 
 """R93 cross-cutting data-truth boundaries.
 
-This release does not alter the R89 loss formula.  It fixes three confirmed
-integrity boundaries around it and around ordinary seller reports:
+This release does not alter the R89 loss formula. It fixes confirmed integrity
+boundaries around it and around ordinary seller reports:
 
 * shop identity is no longer guessed from seller/organisation/arbitrary nested
   ids;
 * management report grouping uses stable product/SKU identity instead of title
   alone, and rows without a stable identity are never merged by title;
 * R92 verified lower bounds are explicitly labelled as minimums in normal
-  client-facing source notes.
+  client-facing source notes;
+* historical commission uses the same fraction-vs-percent convention as the
+  loss ledger before the client report applies the commission exactly once.
 
 The module is installed from the existing loss-history release chain because
-that chain is already the project's late startup compatibility boundary.  The
+that chain is already the project's late startup compatibility boundary. The
 actual identity parser lives in ``app.shop_identity`` and is domain-neutral.
 """
 
@@ -26,6 +28,7 @@ import db as _db
 import formatters as _formatters
 import loss_monitoring as _loss_monitoring
 import seller_pdf_report as _seller_pdf_report
+import seller_reports as _seller_reports
 import uzum_cabinet as _uzum_cabinet
 from app.shop_identity import (
     extract_shop_id as _strict_extract_shop_id,
@@ -35,6 +38,7 @@ from app.shop_identity import (
 
 POLICY_VERSION = 93
 LOWER_BOUND_SOURCE = "historical_fbo_verified_lower_bound"
+HISTORICAL_SOURCE = "historical_fbo_reconciliation"
 LOGGER = logging.getLogger("data_truth.r93")
 
 _INSTALLED = False
@@ -42,6 +46,7 @@ _ORIGINAL_SAVE_CONNECTION = _db.Database.save_connection
 _ORIGINAL_GROUP_PRODUCTS = _seller_pdf_report._group_products
 _ORIGINAL_GROUP_STOCK = _seller_pdf_report._group_stock
 _ORIGINAL_STOCK_SOURCE_NOTE = _loss_monitoring.stock_balance_source_note
+_ORIGINAL_REPORT_GROSS_PRICE_VIEW = getattr(_seller_reports, "_gross_price_view", None)
 
 
 def strict_extract_shop_id(shop: Any) -> int | None:
@@ -279,6 +284,28 @@ def group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def report_gross_price_view(source: dict[str, Any]) -> dict[str, Any]:
+    """Normalize gross price and commission to the legacy report's percent unit.
+
+    The historical loss ledger deliberately accepts both API conventions:
+    ``0.10`` means ten percent, while ``10`` also means ten percent. The older
+    report layer accepts percentages only. Converting the fractional form here
+    keeps the report mathematically identical to the ledger and prevents a
+    10% commission from becoming 0.1% after the double-deduction fix.
+    """
+
+    if callable(_ORIGINAL_REPORT_GROSS_PRICE_VIEW):
+        row = _ORIGINAL_REPORT_GROSS_PRICE_VIEW(source)
+    else:  # pragma: no cover - compatibility with an older facade
+        row = dict(source)
+    source_name = str(row.get("missing_source") or row.get("data_source") or "")
+    if source_name in {HISTORICAL_SOURCE, LOWER_BOUND_SOURCE}:
+        raw_commission = _seller_reports._legacy._num(row.get("commission"))
+        if raw_commission is not None and 0 < raw_commission <= 1:
+            row["commission"] = raw_commission * 100.0
+    return row
+
+
 def stock_balance_source_note(lang: str, missing_source: Any) -> str:
     if str(missing_source or "") == LOWER_BOUND_SOURCE:
         uz = str(lang or "").strip().lower().startswith("uz")
@@ -313,9 +340,10 @@ def install() -> None:
     _uzum_cabinet.UzumCabinetClient._shop_scope = staticmethod(cabinet_shop_scope)
     _seller_pdf_report._group_products = group_products
     _seller_pdf_report._group_stock = group_stock
+    _seller_reports._gross_price_view = report_gross_price_view
     _loss_monitoring.stock_balance_source_note = stock_balance_source_note
 
-    # main.py historically imports several helpers directly.  Update those
+    # main.py historically imports several helpers directly. Update those
     # already-bound compatibility names without touching unrelated globals.
     for module_name in ("__main__", "main"):
         _patch_module_binding(module_name, "extract_shop_id", strict_extract_shop_id)
@@ -324,7 +352,8 @@ def install() -> None:
     _INSTALLED = True
     LOGGER.info(
         "DATA_TRUTH_R93_LOADED: strict_shop_id=True seller_org_id_as_shop=False "
-        "stable_report_grouping=True title_fallback_merge=False lower_bound_label=True"
+        "stable_report_grouping=True title_fallback_merge=False "
+        "fractional_commission_normalized=True lower_bound_label=True"
     )
 
 
@@ -336,6 +365,7 @@ __all__ = [
     "group_products",
     "group_stock",
     "install",
+    "report_gross_price_view",
     "save_connection",
     "stable_report_identity",
     "stock_balance_source_note",
