@@ -7,6 +7,10 @@ import loss_history
 from loss_monitoring import new_loss_scan_status
 
 
+class Http400Error(RuntimeError):
+    status = 400
+
+
 class ManagerHistoryClient:
     base_url = "https://api-seller.uzum.uz/api"
     history_source_kind = "manager_cabinet"
@@ -14,10 +18,22 @@ class ManagerHistoryClient:
     access_token = "qa-manager-token"
 
     def __init__(self) -> None:
-        self.fbs_calls: list[dict[str, object]] = []
+        self.fbs_paths: list[str] = []
 
-    async def request(self, *args, **kwargs):
-        raise AssertionError("high-level history methods must be used")
+    async def request(self, method, path, payload=None, **kwargs):
+        del payload, kwargs
+        if str(method).upper() == "GET" and str(path).startswith(
+            "/seller/fbs/v2/orders?"
+        ):
+            self.fbs_paths.append(str(path))
+            return {
+                "payload": {
+                    "orders": [],
+                    "totalPages": 0,
+                    "totalElements": 0,
+                }
+            }
+        raise AssertionError("unexpected low-level manager request")
 
     async def get_seller_invoices(self, shop_id, *, page=0, size=200, **kwargs):
         del size, kwargs
@@ -73,14 +89,10 @@ class ManagerHistoryClient:
         return {"payload": {"returnItems": []}}
 
     async def get_fbs_orders(self, shop_id, **kwargs):
-        self.fbs_calls.append({"shop_id": int(shop_id), **kwargs})
-        return {
-            "payload": {
-                "orders": [],
-                "totalPages": 0,
-                "totalElements": 0,
-            }
-        }
+        del shop_id, kwargs
+        raise AssertionError(
+            "manager loss history must not call the shared FBS helper"
+        )
 
     async def get_finance_orders(self, **kwargs):
         del kwargs
@@ -91,6 +103,25 @@ class ManagerHistoryClient:
         }
 
 
+class ShopIdFallbackManagerHistoryClient(ManagerHistoryClient):
+    async def request(self, method, path, payload=None, **kwargs):
+        del payload, kwargs
+        if str(method).upper() == "GET" and str(path).startswith(
+            "/seller/fbs/v2/orders?"
+        ):
+            self.fbs_paths.append(str(path))
+            if "shopIds=" in str(path):
+                raise Http400Error("shopIds rejected")
+            return {
+                "payload": {
+                    "orders": [],
+                    "totalPages": 0,
+                    "totalElements": 0,
+                }
+            }
+        raise AssertionError("unexpected low-level manager request")
+
+
 class FailingFinanceManagerHistoryClient(ManagerHistoryClient):
     async def get_finance_orders(self, **kwargs):
         del kwargs
@@ -98,18 +129,26 @@ class FailingFinanceManagerHistoryClient(ManagerHistoryClient):
 
 
 class MissingStatusManagerHistoryClient(ManagerHistoryClient):
-    async def get_fbs_orders(self, shop_id, **kwargs):
-        self.fbs_calls.append({"shop_id": int(shop_id), **kwargs})
-        return {
-            "payload": {
-                "orders": [{"id": 321}],
-                "totalPages": 1,
-                "totalElements": 1,
+    async def request(self, method, path, payload=None, **kwargs):
+        del payload, kwargs
+        if str(method).upper() == "GET" and str(path).startswith(
+            "/seller/fbs/v2/orders?"
+        ):
+            self.fbs_paths.append(str(path))
+            return {
+                "payload": {
+                    "orders": [{"id": 321}],
+                    "totalPages": 1,
+                    "totalElements": 1,
+                }
             }
-        }
+        raise AssertionError("unexpected low-level manager request")
 
 
 class ManagerLossHistoryR94Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        loss_history.clear_history_cache()
+
     @staticmethod
     def _products() -> list[dict[str, object]]:
         return [
@@ -162,11 +201,18 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
             "manager_cabinet_invoice_products",
         )
         self.assertEqual(status["history_fbs_status_scope"], ["ALL"])
-        self.assertEqual(status["history_fbs_source_mode"], "manager_unfiltered")
-        self.assertEqual(len(client.fbs_calls), 1)
-        self.assertEqual(client.fbs_calls[0]["status"], "")
-        self.assertIsNone(client.fbs_calls[0]["statuses"])
-        self.assertIsNone(client.fbs_calls[0]["scheme"])
+        self.assertEqual(
+            status["history_fbs_source_mode"],
+            "manager_minimal_shop_ids",
+        )
+        self.assertEqual(len(client.fbs_paths), 1)
+        self.assertIn("page=0", client.fbs_paths[0])
+        self.assertIn("size=50", client.fbs_paths[0])
+        self.assertIn("shopIds=99999", client.fbs_paths[0])
+        self.assertNotIn("places=", client.fbs_paths[0])
+        self.assertNotIn("statuses=", client.fbs_paths[0])
+        self.assertNotIn("scheme=", client.fbs_paths[0])
+        self.assertNotIn("sortBy=", client.fbs_paths[0])
         self.assertEqual(len(merged), 1)
         row = next(iter(merged.values()))
         self.assertEqual(row["missing"], 5)
@@ -177,6 +223,37 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
             row["missing_source"],
             "historical_fbo_reconciliation",
         )
+
+    def test_manager_fbs_probe_falls_back_to_singular_shop_id(self) -> None:
+        client = ShopIdFallbackManagerHistoryClient()
+        merged: dict[str, dict[str, object]] = {}
+        status = new_loss_scan_status()
+
+        remaining = asyncio.run(
+            loss_history.merge_historical_fbo_report(
+                client,
+                99999,
+                self._products(),
+                status,
+                merged,
+                lambda row: f"sku:{row.get('sku_id')}",
+                successful_filters=1,
+                total_filters=1,
+                unavailable_filters=[],
+                cabinet_client=None,
+            )
+        )
+
+        self.assertEqual(remaining, [])
+        self.assertTrue(status["history_authoritative"])
+        self.assertEqual(
+            status["history_fbs_source_mode"],
+            "manager_minimal_shop_id",
+        )
+        self.assertEqual(len(client.fbs_paths), 2)
+        self.assertIn("shopIds=99999", client.fbs_paths[0])
+        self.assertIn("shopId=99999", client.fbs_paths[1])
+        self.assertNotIn("shopIds=", client.fbs_paths[1])
 
     def test_manager_history_preserves_exact_auxiliary_source_failure(self) -> None:
         client = FailingFinanceManagerHistoryClient()
