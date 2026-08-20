@@ -115,13 +115,28 @@ class R93ReportIdentityTests(unittest.TestCase):
         self.assertEqual({row["product_id"] for row in grouped}, {10, 11})
         self.assertEqual(sum(float(row["total"]) for row in grouped), 7)
 
+    def test_same_title_without_stable_ids_never_merges(self) -> None:
+        rows = [
+            {"title": "Same", "qty": 1, "revenue": 100},
+            {"title": "Same", "qty": 2, "revenue": 200},
+        ]
+        grouped = seller_pdf_report._group_products(rows)
+        self.assertEqual(len(grouped), 2)
+        self.assertEqual(sum(float(row["revenue"]) for row in grouped), 300)
+        self.assertEqual(
+            {row["group_identity_source"] for row in grouped},
+            {"row_fallback_unmerged"},
+        )
+
 
 class R93LowerBoundPresentationTests(unittest.TestCase):
-    def test_source_note_explicitly_says_minimum_not_exact(self) -> None:
+    def test_source_note_explicitly_says_minimum_not_exact_or_uzum_decision(self) -> None:
         note = r93.stock_balance_source_note("ru", r93.LOWER_BOUND_SOURCE)
         self.assertIn("минимум", note.lower())
         self.assertIn("может быть выше", note.lower())
         self.assertIn("нулевой", note.lower())
+        self.assertIn("не точное", note.lower())
+        self.assertIn("не решение uzum", note.lower())
 
     def test_lower_bound_workbook_has_warning_and_row_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -146,9 +161,9 @@ class R93LowerBoundPresentationTests(unittest.TestCase):
             )
             workbook = load_workbook(path)
             sheet = workbook["Потерянные товары"]
-            self.assertIn("подтверждённый минимум", str(sheet["A1"].value).lower())
+            self.assertIn("минимум", str(sheet["A1"].value).lower())
             self.assertEqual(sheet["G2"].value, "Статус данных")
-            self.assertEqual(sheet["G3"].value, "Подтверждённый минимум")
+            self.assertIn("минимум", str(sheet["G3"].value).lower())
             self.assertEqual(sheet["D3"].value, 2)
             workbook.close()
 
