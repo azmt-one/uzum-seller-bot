@@ -137,26 +137,43 @@ class R93CostIdentityTests(unittest.TestCase):
                 "sku_id": 77001,
                 "product_id": 10,
                 "product_title": "Product",
+                "sku_title": "Blue / XL",
                 "purchase_price": 50_000,
             }
         )
         self.assertEqual(record["sku_key"], "77001")
+        self.assertEqual(record["aliases"], ["77001"])
+        self.assertEqual(record["sku_title"], "")
         self.assertEqual(record["purchase_price"], 50_000)
         self.assertTrue(record["identity_complete"])
         self.assertEqual(record["identity_reason"], "stable_sku_alias")
+
+    def test_mutable_sku_title_alone_never_authorizes_cost_attribution(self) -> None:
+        record = uzum_finance.stock_record(
+            {
+                "product_title": "Same product",
+                "sku_title": "Blue / XL",
+                "purchase_price": 65_000,
+            }
+        )
+        self.assertEqual(record["aliases"], [])
+        self.assertEqual(record["sku_title"], "")
+        self.assertIsNone(record["purchase_price"])
+        self.assertFalse(record["identity_complete"])
+        self.assertTrue(str(record["sku_key"]).startswith("unresolved:"))
 
     def test_unidentified_same_title_rows_never_share_attributed_cost(self) -> None:
         records = uzum_finance.build_stock_records(
             [
                 {
                     "product_title": "Same title",
-                    "sku_title": "",
+                    "sku_title": "Blue",
                     "purchase_price": 40_000,
                     "raw": {"sourceRow": "A"},
                 },
                 {
                     "product_title": "Same title",
-                    "sku_title": "",
+                    "sku_title": "Blue",
                     "purchase_price": 70_000,
                     "raw": {"sourceRow": "B"},
                 },
@@ -166,6 +183,7 @@ class R93CostIdentityTests(unittest.TestCase):
         self.assertEqual(len({row["sku_key"] for row in records}), 2)
         self.assertTrue(all(row["purchase_price"] is None for row in records))
         self.assertTrue(all(row["identity_complete"] is False for row in records))
+        self.assertTrue(all(row["aliases"] == [] for row in records))
         self.assertTrue(
             all(row["identity_reason"] == "stable_sku_alias_missing" for row in records)
         )
@@ -173,6 +191,7 @@ class R93CostIdentityTests(unittest.TestCase):
     def test_duplicate_unidentified_rows_still_cannot_restore_cost(self) -> None:
         source = {
             "product_title": "Same title",
+            "sku_title": "Blue",
             "purchase_price": 55_000,
             "raw": {"sourceRow": "same"},
         }
@@ -180,6 +199,7 @@ class R93CostIdentityTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertIsNone(records[0]["purchase_price"])
         self.assertFalse(records[0]["identity_complete"])
+        self.assertEqual(records[0]["aliases"], [])
 
 
 class R93LowerBoundPresentationTests(unittest.TestCase):
