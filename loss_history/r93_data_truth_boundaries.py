@@ -9,6 +9,8 @@ boundaries around it and around ordinary seller reports:
   ids;
 * management report grouping uses stable product/SKU identity instead of title
   alone, and rows without a stable identity are never merged by title;
+* cost records without a stable SKU alias are isolated and excluded from cost
+  attribution instead of being merged by localized titles;
 * R92 verified lower bounds are explicitly labelled as minimums in normal
   client-facing source notes;
 * historical commission uses the same fraction-vs-percent convention as the
@@ -19,6 +21,8 @@ that chain is already the project's late startup compatibility boundary. The
 actual identity parser lives in ``app.shop_identity`` and is domain-neutral.
 """
 
+import hashlib
+import json
 import logging
 import sys
 from collections.abc import Iterable, Mapping
@@ -30,6 +34,7 @@ import loss_monitoring as _loss_monitoring
 import seller_pdf_report as _seller_pdf_report
 import seller_reports as _seller_reports
 import uzum_cabinet as _uzum_cabinet
+import uzum_finance as _uzum_finance
 from app.shop_identity import (
     extract_shop_id as _strict_extract_shop_id,
     resolve_shop_identity,
@@ -47,6 +52,7 @@ _ORIGINAL_GROUP_PRODUCTS = _seller_pdf_report._group_products
 _ORIGINAL_GROUP_STOCK = _seller_pdf_report._group_stock
 _ORIGINAL_STOCK_SOURCE_NOTE = _loss_monitoring.stock_balance_source_note
 _ORIGINAL_REPORT_GROSS_PRICE_VIEW = getattr(_seller_reports, "_gross_price_view", None)
+_ORIGINAL_FINANCE_STOCK_RECORD = _uzum_finance.stock_record
 
 
 def strict_extract_shop_id(shop: Any) -> int | None:
@@ -284,6 +290,50 @@ def group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def finance_stock_record(row: dict[str, Any]) -> dict[str, Any]:
+    """Keep cost attribution fail-closed when no stable SKU alias exists.
+
+    The legacy fallback hashes product/SKU titles. Titles are localized,
+    mutable and non-unique, so two different SKUs can collapse onto one cost
+    record. Such rows stay visible for diagnostics but their purchase price is
+    withheld from profit calculation until a stable SKU/barcode/article alias
+    is available.
+    """
+
+    record = _ORIGINAL_FINANCE_STOCK_RECORD(row)
+    aliases = [str(value).strip() for value in (record.get("aliases") or []) if str(value).strip()]
+    if aliases:
+        record["identity_complete"] = True
+        record["identity_reason"] = "stable_sku_alias"
+        return record
+
+    raw = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+    fingerprint_source = {
+        "product_id": row.get("product_id"),
+        "sku_id": row.get("sku_id"),
+        "barcode": row.get("barcode"),
+        "seller_item_code": row.get("seller_item_code"),
+        "sku_full_title": row.get("sku_full_title"),
+        "sku_title": row.get("sku_title"),
+        "product_title": row.get("product_title"),
+        "raw": raw,
+    }
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            fingerprint_source,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()[:24]
+    record["sku_key"] = f"unresolved:{fingerprint}"
+    record["purchase_price"] = None
+    record["identity_complete"] = False
+    record["identity_reason"] = "stable_sku_alias_missing"
+    return record
+
+
 def report_gross_price_view(source: dict[str, Any]) -> dict[str, Any]:
     """Normalize gross price and commission to the legacy report's percent unit.
 
@@ -341,6 +391,7 @@ def install() -> None:
     _seller_pdf_report._group_products = group_products
     _seller_pdf_report._group_stock = group_stock
     _seller_reports._gross_price_view = report_gross_price_view
+    _uzum_finance.stock_record = finance_stock_record
     _loss_monitoring.stock_balance_source_note = stock_balance_source_note
 
     # main.py historically imports several helpers directly. Update those
@@ -353,7 +404,8 @@ def install() -> None:
     LOGGER.info(
         "DATA_TRUTH_R93_LOADED: strict_shop_id=True seller_org_id_as_shop=False "
         "stable_report_grouping=True title_fallback_merge=False "
-        "fractional_commission_normalized=True lower_bound_label=True"
+        "unidentified_cost_attribution=False fractional_commission_normalized=True "
+        "lower_bound_label=True"
     )
 
 
@@ -361,6 +413,7 @@ __all__ = [
     "LOWER_BOUND_SOURCE",
     "POLICY_VERSION",
     "cabinet_shop_scope",
+    "finance_stock_record",
     "format_shop_line",
     "group_products",
     "group_stock",
