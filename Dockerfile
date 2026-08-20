@@ -23,9 +23,10 @@ RUN python -m pip install --no-cache-dir --require-hashes \
     && python -m pip check
 
 COPY --chown=sellerpro:sellerpro main.py db.py formatters.py loss_history.py loss_monitoring.py review_auto_reply.py /app/
-COPY --chown=sellerpro:sellerpro seller_pdf_report.py seller_reports.py /app/
+COPY --chown=sellerpro:sellerpro admin_loss_diagnostics.py seller_pdf_report.py seller_reports.py seller_reports_legacy.py /app/
 COPY --chown=sellerpro:sellerpro subscription_automation.py /app/
 COPY --chown=sellerpro:sellerpro uzum_cabinet.py uzum_client.py uzum_finance.py uzum_reviews.py /app/
+COPY --chown=sellerpro:sellerpro loss_history /app/loss_history
 COPY --chown=sellerpro:sellerpro app /app/app
 
 USER 10001:10001
