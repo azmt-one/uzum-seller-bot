@@ -9,6 +9,8 @@ boundaries around it and around ordinary seller reports:
   ids;
 * management report grouping uses stable product/SKU identity instead of title
   alone, and rows without a stable identity are never merged by title;
+* cost records use only stable SKU/barcode/article aliases; localized SKU titles
+  are presentation data and can never select a purchase price;
 * cost records without a stable SKU alias are isolated and excluded from cost
   attribution instead of being merged by localized titles;
 * R92 verified lower bounds are explicitly labelled as minimums in normal
@@ -290,19 +292,41 @@ def group_stock(stock: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def finance_stock_record(row: dict[str, Any]) -> dict[str, Any]:
-    """Keep cost attribution fail-closed when no stable SKU alias exists.
+def _stable_cost_aliases(row: Mapping[str, Any]) -> list[str]:
+    """Return only identifiers that are safe to use for cost attribution."""
 
-    The legacy fallback hashes product/SKU titles. Titles are localized,
-    mutable and non-unique, so two different SKUs can collapse onto one cost
-    record. Such rows stay visible for diagnostics but their purchase price is
-    withheld from profit calculation until a stable SKU/barcode/article alias
-    is available.
+    raw = row.get("raw") if isinstance(row.get("raw"), Mapping) else {}
+    candidates = (
+        row.get("sku_id") or raw.get("skuId") or raw.get("id"),
+        row.get("seller_item_code") or raw.get("sellerItemCode") or raw.get("article"),
+        row.get("barcode") or raw.get("barcode"),
+    )
+    aliases: list[str] = []
+    for value in candidates:
+        key = _uzum_finance.normalize_key(value)
+        if key and key not in {"-", "—"} and key not in aliases:
+            aliases.append(key)
+    return aliases
+
+
+def finance_stock_record(row: dict[str, Any]) -> dict[str, Any]:
+    """Keep purchase-price attribution on stable identifiers only.
+
+    The legacy record included ``sku_title`` in matching aliases and used a
+    title hash when no alias existed. Both paths are unsafe because titles are
+    localized, mutable and non-unique. R93 keeps the title only in the original
+    product payload; the persisted finance matching record never exposes it as
+    an alias. Unknown identity means unknown cost coverage, not guessed cost.
     """
 
     record = _ORIGINAL_FINANCE_STOCK_RECORD(row)
-    aliases = [str(value).strip() for value in (record.get("aliases") or []) if str(value).strip()]
-    if aliases:
+    stable_aliases = _stable_cost_aliases(row)
+    # main.get_unit_cost_map historically adds the persisted sku_title as a
+    # matching alias. Blank it here so a mutable title can never select a cost.
+    record["sku_title"] = ""
+    record["aliases"] = list(stable_aliases)
+    if stable_aliases:
+        record["sku_key"] = stable_aliases[0]
         record["identity_complete"] = True
         record["identity_reason"] = "stable_sku_alias"
         return record
@@ -404,8 +428,8 @@ def install() -> None:
     LOGGER.info(
         "DATA_TRUTH_R93_LOADED: strict_shop_id=True seller_org_id_as_shop=False "
         "stable_report_grouping=True title_fallback_merge=False "
-        "unidentified_cost_attribution=False fractional_commission_normalized=True "
-        "lower_bound_label=True"
+        "cost_title_matching=False unidentified_cost_attribution=False "
+        "fractional_commission_normalized=True lower_bound_label=True"
     )
 
 
