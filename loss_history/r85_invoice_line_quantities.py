@@ -38,9 +38,9 @@ units can only increase those gaps. R92 publishes those rows explicitly as a
 verified minimum, while keeping exact/zero authority disabled. Any unmapped
 return/FBS/reverse movement still blocks publication.
 
-R93 does not change the loss formula. It hardens three integration boundaries:
-strict Shop ID routing, stable-ID report grouping, and explicit client labelling
-for R92 lower-bound results.
+R93 does not change the loss formula. It hardens data-truth boundaries around
+Shop ID routing, stable-ID report/cost grouping, explicit lower-bound labelling,
+and cross-process notification delivery.
 """
 
 from collections.abc import Mapping
@@ -134,6 +134,7 @@ from . import r90_production_truth as _r90_production_truth  # noqa: E402
 from . import r91_unmapped_identity_evidence as _r91_unmapped_identity_evidence  # noqa: E402
 from . import r92_invoice_only_lower_bound as _r92_invoice_only_lower_bound  # noqa: E402
 from . import r93_data_truth_boundaries as _r93_data_truth_boundaries  # noqa: E402
+from . import r93_outbox_claim as _r93_outbox_claim  # noqa: E402
 
 _r86_quantity_recovery.install()
 _r87_live_quantity_evidence.install()
@@ -143,6 +144,7 @@ _r90_production_truth.install()
 _r91_unmapped_identity_evidence.install()
 _r92_invoice_only_lower_bound.install()
 _r93_data_truth_boundaries.install()
+_r93_outbox_claim.install()
 
 
 __all__ = [
