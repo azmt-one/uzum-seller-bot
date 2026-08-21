@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import unittest
+
+import admin_loss_diagnostics as diagnostics
+
+
+class R97AdminRegistryDiagnosticTests(unittest.TestCase):
+    def test_admin_text_exposes_registry_blockers_without_changing_verdict(self) -> None:
+        status = {
+            "missing_source": "unavailable",
+            "missing_data_available": False,
+            "history_r97_registry_mode": "shadow_only_no_publication",
+            "history_r97_registry_shadow_ok": True,
+            "history_r97_registry_exact_ready": False,
+            "history_r97_registry_scan_state": "DATA_INCOMPLETE",
+            "history_r97_registry_events": 123,
+            "history_r97_registry_known_skus": 45,
+            "history_r97_registry_confirmed_skus": 0,
+            "history_r97_registry_confirmed_units": 0,
+            "history_r97_registry_source_status": {
+                "fbo_supplies": True,
+                "sales": True,
+                "returns": True,
+                "defects_writeoffs": False,
+                "compensations": False,
+                "stock": True,
+            },
+            "history_r97_registry_block_reason": (
+                "SOURCE_INCOMPLETE:compensations,defects_writeoffs"
+            ),
+            "history_r97_source_profile": {
+                "finance": {
+                    "field_paths": [
+                        "id",
+                        "operationType",
+                        "finance",
+                        "finance.compensation",
+                        "finance.compensation.quantity",
+                    ],
+                    "enum_counts": {
+                        "operationType": {"COMPENSATION": 3},
+                        "status": {"COMPLETED": 5},
+                    },
+                },
+                "returns": {
+                    "field_paths": ["id", "type", "items", "items.skuId"],
+                    "enum_counts": {"type": {"RETURN": 2}},
+                },
+            },
+        }
+        text = diagnostics.build_admin_loss_diagnostic_text(
+            shop_id=41000,
+            shop_title="ZAKAZ.UZ",
+            owner_id=1,
+            owner_label="QA",
+            lost_skus=0,
+            lost_units=0,
+            merged_rows=0,
+            status=status,
+            unavailable_filters=[],
+            elapsed_seconds=1.0,
+        )
+
+        self.assertIn("Точный реестр потерь недоступен", text)
+        self.assertIn("R97 strict loss registry (shadow)", text)
+        self.assertIn("123 events", text)
+        self.assertIn("45 SKU", text)
+        self.assertIn("writeoffs=missing", text)
+        self.assertIn("compensations=missing", text)
+        self.assertIn("SOURCE_INCOMPLETE:compensations,defects_writeoffs", text)
+        self.assertIn("Market Plus: diagnostic comparison only", text)
+        self.assertIn("R97 source contract probe", text)
+        self.assertIn("finance.compensation.quantity", text)
+        self.assertIn("operationType=COMPENSATION", text)
+        self.assertIn("items.skuId", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

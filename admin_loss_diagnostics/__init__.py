@@ -1,21 +1,22 @@
 from __future__ import annotations
 
-"""R96 manager-loss diagnostic router.
+"""R97 manager-loss diagnostic router with strict-registry shadow audit.
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-This wrapper changes only one dependency in manager mode: historical loss
-reconciliation uses the documented Uzum Dashboard FBS-v2 contract from R96.
+R96 still changes only the manager FBS history transport. R97 additionally
+installs a read-only shadow reconciliation after the R89/R93 truth guards are
+fully loaded.
 
-R95's LEFT_OUT_REPORT interception is deliberately removed. A live Uzum file
-proved that LEFT_OUT_REPORT is an inventory/stock report, not a lost-goods
-register, so it must never be presented as exact loss data.
+The shadow writes diagnostics only. It cannot change client loss rows,
+notifications, reports or the shared Uzum cabinet client.
 """
 
 import asyncio
 import importlib.util
 import logging
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from loss_history.r96_manager_fbs_contract import (
     install_manager_fbs_contract,
     merge_manager_historical_fbo_report,
 )
+from loss_history.r97_registry_shadow import install_registry_shadow
 
 
 _LEGACY_NAME = "_sellerpro_admin_loss_diagnostics_legacy_r96"
@@ -42,11 +44,122 @@ for _name in dir(_legacy):
 
 _ORIGINAL_RUN = _legacy._run
 _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
+_ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
-# Safe to install at import time: this patches only r79's manager auxiliary
-# loader. The shared cabinet client and ordinary order watcher are untouched.
+# Safe to install at import time: R96 patches only the manager auxiliary FBS
+# loader. R97 wraps only the already-installed loss reconciler and records
+# shadow status fields without changing the production result.
 install_manager_fbs_contract()
+install_registry_shadow()
+
+
+def _registry_source_summary(status: Mapping[str, Any]) -> str:
+    sources = status.get("history_r97_registry_source_status")
+    if not isinstance(sources, Mapping):
+        return "none"
+    labels = (
+        ("fbo_supplies", "FBO"),
+        ("sales", "sales"),
+        ("returns", "returns"),
+        ("defects_writeoffs", "writeoffs"),
+        ("compensations", "compensations"),
+        ("stock", "stock"),
+    )
+    return ", ".join(
+        f"{label}={'ok' if bool(sources.get(key)) else 'missing'}"
+        for key, label in labels
+    )
+
+
+def _profile_paths(status: Mapping[str, Any], source: str) -> str:
+    profile = status.get("history_r97_source_profile")
+    if not isinstance(profile, Mapping):
+        return "none"
+    source_profile = profile.get(source)
+    if not isinstance(source_profile, Mapping):
+        return "none"
+    paths = source_profile.get("field_paths")
+    if not isinstance(paths, (list, tuple)):
+        return "none"
+    safe_paths = [
+        str(value).strip()
+        for value in paths
+        if str(value).strip()
+    ][:18]
+    return ", ".join(safe_paths) or "none"
+
+
+def _profile_enums(status: Mapping[str, Any], source: str) -> str:
+    profile = status.get("history_r97_source_profile")
+    if not isinstance(profile, Mapping):
+        return "none"
+    source_profile = profile.get(source)
+    if not isinstance(source_profile, Mapping):
+        return "none"
+    enums = source_profile.get("enum_counts")
+    if not isinstance(enums, Mapping):
+        return "none"
+    chunks: list[str] = []
+    for field in sorted(enums):
+        values = enums.get(field)
+        if not isinstance(values, Mapping):
+            continue
+        rendered = "/".join(str(value) for value in list(values)[:8])
+        if rendered:
+            chunks.append(f"{field}={rendered}")
+    return ", ".join(chunks[:8]) or "none"
+
+
+def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
+    """Append secret-free R97 shadow evidence without changing the verdict."""
+
+    text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
+    status = kwargs.get("status")
+    if not isinstance(status, Mapping):
+        return text
+    if not status.get("history_r97_registry_mode"):
+        return text
+
+    exact_ready = bool(status.get("history_r97_registry_exact_ready"))
+    shadow_ok = bool(status.get("history_r97_registry_shadow_ok"))
+    block = _safe_text(
+        status.get("history_r97_registry_block_reason") or "none",
+        limit=260,
+    )
+    state = _safe_text(
+        status.get("history_r97_registry_scan_state") or "unknown",
+        limit=80,
+    )
+    finance_paths = _safe_text(_profile_paths(status, "finance"), limit=900)
+    finance_enums = _safe_text(_profile_enums(status, "finance"), limit=500)
+    return_paths = _safe_text(_profile_paths(status, "returns"), limit=700)
+    lines = [
+        "",
+        "<b>R97 strict loss registry (shadow):</b>",
+        f"• Shadow execution: {_yes_no(shadow_ok)}",
+        f"• Exact registry ready: {_yes_no(exact_ready)}",
+        f"• Registry state: <code>{state}</code>",
+        (
+            "• Normalized evidence: "
+            f"{_integer(status.get('history_r97_registry_events'))} events · "
+            f"{_integer(status.get('history_r97_registry_known_skus'))} SKU"
+        ),
+        (
+            "• Exact confirmed by R97: "
+            f"{_integer(status.get('history_r97_registry_confirmed_skus'))} SKU · "
+            f"{_integer(status.get('history_r97_registry_confirmed_units'))} units"
+        ),
+        f"• Primary sources: <code>{_safe_text(_registry_source_summary(status), limit=300)}</code>",
+        f"• Block reason: <code>{block}</code>",
+        "• Market Plus: diagnostic comparison only; cannot confirm losses.",
+        "",
+        "<b>R97 source contract probe (safe field names only):</b>",
+        f"• Finance paths: <code>{finance_paths}</code>",
+        f"• Finance enums: <code>{finance_enums}</code>",
+        f"• Return paths: <code>{return_paths}</code>",
+    ]
+    return text + "\n" + "\n".join(lines)
 
 
 def _sync_legacy_overrides() -> None:
@@ -137,15 +250,16 @@ def _schedule(
 
 def register_admin_loss_diagnostics(runtime: Any) -> None:
     install_manager_fbs_contract()
+    install_registry_shadow()
     # Legacy decorators resolve these globals at call time. Redirect only the
     # scheduler/run hook; every handler, permission check and UI stays legacy.
     _legacy._schedule = _schedule
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R96_LOADED: manager_left_out_report=False "
-        "manager_fbs_sdk_contract=True shared_cabinet_unchanged=True "
-        "seller_hybrid_unchanged=True"
+        "LOSS_DIAGNOSTICS_R97_LOADED: manager_left_out_report=False "
+        "manager_fbs_sdk_contract=True registry_shadow=True registry_public=False "
+        "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
     )
 
 
