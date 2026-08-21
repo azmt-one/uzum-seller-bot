@@ -21,7 +21,6 @@ order watchers, seller/hybrid history and R75 arithmetic remain unchanged.
 
 import logging
 from collections.abc import Iterator
-from typing import Any
 
 from . import r75_flow_reconciliation as _r75
 from . import r96_manager_fbs_contract as _r96
@@ -30,15 +29,24 @@ from . import r98_dbs_status_scope as _r98
 POLICY_VERSION = 99
 SOURCE_MODE = "manager_fbo_only_completed_non_fbo_sales_plus_reverse_detail"
 ACCOUNTING_LIST_STATUSES = ("COMPLETED",)
+DOCUMENTED_VALIDATION_STATUSES = (
+    "CREATED",
+    "PACKING",
+    "PENDING_DELIVERY",
+    "DELIVERING",
+    "DELIVERED",
+    "ACCEPTED_AT_DP",
+    "DELIVERED_TO_CUSTOMER_DELIVERY_POINT",
+    "COMPLETED",
+    "CANCELED",
+    "PENDING_CANCELLATION",
+    "RETURNED",
+)
+_DOCUMENTED_VALIDATION_SET = frozenset(DOCUMENTED_VALIDATION_STATUSES)
 LOGGER = logging.getLogger("loss_history.r99")
 
 _INSTALLED = False
 _LOGGED = False
-
-# Capture the documented validation universe before narrowing the iterable used
-# by R96's auxiliary list loader.
-_FULL_DOCUMENTED_STATUSES = tuple(_r96.DOCUMENTED_FBS_STATUSES)
-_FULL_DOCUMENTED_SET = frozenset(_FULL_DOCUMENTED_STATUSES)
 
 
 class _AccountingStatusScope(tuple[str, ...]):
@@ -48,7 +56,7 @@ class _AccountingStatusScope(tuple[str, ...]):
         return super().__new__(cls, ACCOUNTING_LIST_STATUSES)
 
     def __contains__(self, value: object) -> bool:
-        return str(value).strip().upper() in _FULL_DOCUMENTED_SET
+        return str(value).strip().upper() in _DOCUMENTED_VALIDATION_SET
 
     def __iter__(self) -> Iterator[str]:
         return super().__iter__()
@@ -106,6 +114,7 @@ def accounting_scopes() -> tuple[tuple[str, str], ...]:
 
 __all__ = [
     "ACCOUNTING_LIST_STATUSES",
+    "DOCUMENTED_VALIDATION_STATUSES",
     "POLICY_VERSION",
     "SOURCE_MODE",
     "accounting_scopes",
