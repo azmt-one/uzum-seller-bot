@@ -16,7 +16,7 @@ from typing import Any
 from app.loss_evidence_adapter import adapt_r75_history
 from app.loss_source_profile import profile_loss_sources
 from . import r75_flow_reconciliation as _r75
-from .r99_fbo_only_order_scope import install_fbo_only_order_scope
+from .r100_conservative_dbs_independent import install_conservative_dbs_independent
 
 POLICY_VERSION = 97
 MODE = "shadow_only_no_publication"
@@ -171,10 +171,11 @@ def reconcile_flow(
 
 def install_registry_shadow() -> None:
     global _INSTALLED, _ORIGINAL_RECONCILE_FLOW
-    # R99 keeps warehouse-loss discovery FBO-only: bulk FBS/DBS list scans are
-    # limited to COMPLETED sales, while R98 resolves only current reverse
-    # movements that can otherwise contaminate the FBO balance.
-    install_fbo_only_order_scope()
+    # R100 keeps the manager warehouse-loss path independent of DBS list API.
+    # Only FBS completed sales are bulk-scanned; unresolved DBS sales are
+    # conservatively left inside total sold, so positive gaps remain lower
+    # bounds and zero can never become authoritative.
+    install_conservative_dbs_independent()
     if _INSTALLED:
         return
     _ORIGINAL_RECONCILE_FLOW = _r75.reconcile_flow
