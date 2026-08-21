@@ -16,7 +16,7 @@ from typing import Any
 from app.loss_evidence_adapter import adapt_r75_history
 from app.loss_source_profile import profile_loss_sources
 from . import r75_flow_reconciliation as _r75
-from .r98_dbs_status_scope import install_dbs_status_scope
+from .r99_fbo_only_order_scope import install_fbo_only_order_scope
 
 POLICY_VERSION = 97
 MODE = "shadow_only_no_publication"
@@ -171,9 +171,10 @@ def reconcile_flow(
 
 def install_registry_shadow() -> None:
     global _INSTALLED, _ORIGINAL_RECONCILE_FLOW
-    # R98 is manager-loss-only and must be installed before the historical
-    # auxiliary loader can reach the strict-registry shadow.
-    install_dbs_status_scope()
+    # R99 keeps warehouse-loss discovery FBO-only: bulk FBS/DBS list scans are
+    # limited to COMPLETED sales, while R98 resolves only current reverse
+    # movements that can otherwise contaminate the FBO balance.
+    install_fbo_only_order_scope()
     if _INSTALLED:
         return
     _ORIGINAL_RECONCILE_FLOW = _r75.reconcile_flow
