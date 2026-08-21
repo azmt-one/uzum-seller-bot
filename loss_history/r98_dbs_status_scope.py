@@ -9,18 +9,19 @@ fallback contract.
 
 Silently treating that rejected filter as an authoritative empty set would be
 unsafe: R75 keeps FBS/DBS order ids so finance cancellation/return rows are not
-mistaken for FBO reverse movements.  R98 therefore does two things, only in the
-manager loss-history proxy:
+mistaken for FBO reverse movements. R98 therefore suppresses only that proven
+invalid list scope and reconstructs any relevant missing scheme evidence from
+recent finance rows plus the documented single-order endpoint
+``/seller/fbs/order/{id}``.
 
-* the known-unsupported list scope is represented as contract-unavailable
-  instead of issuing the request that always fails;
-* recent finance reverse rows whose scheme is not already known are resolved
-  from explicit finance scheme fields or the documented single-order endpoint
-  ``/seller/fbs/order/{id}`` before the auxiliary snapshot may remain complete.
+A finance row that explicitly says FBO is enough to classify it outside the
+FBS/DBS namespace. Explicit FBS/DBS still requires single-order detail so R75
+gets the real order status and item quantities; a synthetic scheme-only row
+could otherwise undercount completed FBS/DBS sales. Any unresolved or
+contradictory evidence marks the auxiliary snapshot incomplete.
 
-If any relevant order cannot be classified, the snapshot is marked incomplete
-and the public loss truth stays fail-closed.  Shared ``UzumCabinetClient``, order
-watchers and seller/hybrid loss paths are not modified.
+Shared ``UzumCabinetClient``, order watchers, seller/hybrid loss paths and the
+R75 reconciliation formula are not modified.
 """
 
 import asyncio
@@ -56,7 +57,10 @@ def _normalized_scope(
 
 
 def is_unsupported_scope(scheme: str, status: str) -> bool:
-    return (str(scheme).strip().upper(), str(status).strip().upper()) in UNSUPPORTED_SCOPES
+    return (
+        str(scheme).strip().upper(),
+        str(status).strip().upper(),
+    ) in UNSUPPORTED_SCOPES
 
 
 async def get_fbs_orders(
@@ -82,9 +86,9 @@ async def get_fbs_orders(
         statuses=statuses,
     )
     if (normalized_scheme, normalized_status) in UNSUPPORTED_SCOPES:
-        # The synthetic empty page is not itself treated as proof of completeness.
-        # ``load_manager_auxiliary_snapshot`` below resolves every relevant
-        # finance reverse order before allowing ``snapshot.complete`` to stay true.
+        # This is only a transport placeholder. The wrapper below independently
+        # closes the relevant reverse-movement scheme evidence before allowing
+        # the snapshot to remain complete.
         return {
             "payload": {
                 "orders": [],
@@ -151,8 +155,9 @@ def _single_order_payload(legacy: Any, payload: Any) -> dict[str, Any] | None:
         if isinstance(current.get("payload"), Mapping):
             current = current["payload"]
             continue
-        if isinstance(current.get("data"), Mapping) and not _identifier(
-            legacy, current, "id", "orderId"
+        if (
+            isinstance(current.get("data"), Mapping)
+            and not _identifier(legacy, current, "id", "orderId")
         ):
             current = current["data"]
             continue
@@ -168,10 +173,11 @@ def _reverse_candidate_order_ids(
     legacy: Any,
     finance_orders: Any,
     known_fbs_ids: set[str],
-) -> tuple[set[str], dict[str, str]]:
+) -> dict[str, str]:
+    """Return relevant unknown order ids mapped to explicit scheme if present."""
+
     cutoff = time.time() - int(r75.BUYER_REVERSE_GRACE_DAYS) * 86_400
-    unresolved: set[str] = set()
-    explicit: dict[str, str] = {}
+    candidates: dict[str, str] = {}
     for raw in finance_orders or ():
         if not isinstance(raw, Mapping):
             continue
@@ -188,12 +194,16 @@ def _reverse_candidate_order_ids(
         )
         if int(reverse_units or 0) <= 0:
             continue
-        scheme = _explicit_finance_scheme(legacy, raw)
-        if scheme:
-            explicit[order_id] = scheme
+        explicit = _explicit_finance_scheme(legacy, raw)
+        previous = candidates.get(order_id)
+        # Contradictory explicit schemes must never be silently collapsed.
+        if previous and explicit and previous != explicit:
+            candidates[order_id] = "CONFLICT"
+        elif explicit:
+            candidates[order_id] = explicit
         else:
-            unresolved.add(order_id)
-    return unresolved, explicit
+            candidates.setdefault(order_id, "")
+    return candidates
 
 
 async def _read_single_fbs_order(
@@ -215,8 +225,10 @@ async def _read_single_fbs_order(
         )
     except Exception as error:  # noqa: BLE001 - evidence resolution is fail-closed
         status = int(getattr(error, "status", 0) or 0)
-        # The endpoint is specifically an FBS/DBS order detail endpoint. A real
-        # 404 therefore proves the finance order is outside that namespace.
+        # For an order with no prior scheme evidence, a 404 on the dedicated
+        # FBS/DBS detail namespace is evidence that it is outside that namespace.
+        # If finance explicitly said FBS/DBS, the caller treats the same 404 as
+        # a contradiction and therefore unresolved.
         if status == 404:
             return "not_fbs_dbs", None
         return f"error:{type(error).__name__}:{status}", None
@@ -232,7 +244,7 @@ async def _resolve_reverse_schemes(
     finance_orders: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     known_ids = _known_fbs_order_ids(legacy, fbs_orders)
-    candidates, explicit = _reverse_candidate_order_ids(
+    candidates = _reverse_candidate_order_ids(
         r75,
         legacy,
         finance_orders,
@@ -240,59 +252,91 @@ async def _resolve_reverse_schemes(
     )
 
     appended = list(fbs_orders)
-    resolved_explicit = 0
+    explicit_fbo = 0
+    expected_fbs_dbs = 0
     resolved_detail = 0
     confirmed_non_fbs = 0
     unresolved = 0
     detail_errors: dict[str, int] = {}
 
-    for order_id, scheme in explicit.items():
-        if scheme in {"FBS", "DBS"}:
-            appended.append(
-                {
-                    "id": order_id,
-                    "scheme": scheme,
-                    "status": "R98_FINANCE_SCHEME_ONLY",
-                    "_r98_scheme_resolution": "finance_explicit",
-                }
+    to_probe: list[tuple[str, str]] = []
+    for order_id, expected_scheme in sorted(candidates.items()):
+        if expected_scheme == "FBO":
+            explicit_fbo += 1
+            continue
+        if expected_scheme == "CONFLICT":
+            unresolved += 1
+            detail_errors["finance_scheme_conflict"] = (
+                detail_errors.get("finance_scheme_conflict", 0) + 1
             )
-            known_ids.add(order_id)
-        resolved_explicit += 1
+            continue
+        if expected_scheme in {"FBS", "DBS"}:
+            expected_fbs_dbs += 1
+        to_probe.append((order_id, expected_scheme))
 
-    to_probe = sorted(order_id for order_id in candidates if order_id not in explicit)
     semaphore = asyncio.Semaphore(REVERSE_RESOLUTION_CONCURRENCY)
 
-    async def probe(order_id: str) -> tuple[str, str, dict[str, Any] | None]:
+    async def probe(
+        order_id: str,
+        expected_scheme: str,
+    ) -> tuple[str, str, str, dict[str, Any] | None]:
         async with semaphore:
             outcome, payload = await _read_single_fbs_order(
                 client,
                 int(shop_id),
                 order_id,
             )
-        return order_id, outcome, payload
+        return order_id, expected_scheme, outcome, payload
 
-    results = await asyncio.gather(*(probe(order_id) for order_id in to_probe))
-    for order_id, outcome, payload in results:
+    results = await asyncio.gather(
+        *(probe(order_id, expected) for order_id, expected in to_probe)
+    )
+    for order_id, expected_scheme, outcome, payload in results:
         if outcome == "not_fbs_dbs":
-            confirmed_non_fbs += 1
+            if expected_scheme in {"FBS", "DBS"}:
+                unresolved += 1
+                detail_errors["finance_detail_scheme_contradiction"] = (
+                    detail_errors.get(
+                        "finance_detail_scheme_contradiction", 0
+                    )
+                    + 1
+                )
+            else:
+                confirmed_non_fbs += 1
             continue
         if outcome != "ok" or payload is None:
             unresolved += 1
             detail_errors[outcome] = detail_errors.get(outcome, 0) + 1
             continue
+
         order = _single_order_payload(legacy, payload)
         if not isinstance(order, Mapping):
             unresolved += 1
-            detail_errors["invalid_payload"] = detail_errors.get("invalid_payload", 0) + 1
+            detail_errors["invalid_payload"] = (
+                detail_errors.get("invalid_payload", 0) + 1
+            )
             continue
+
         scheme = legacy._status_code(legacy._first(order, "scheme"))
-        resolved_id = _identifier(legacy, order, "id", "orderId") or order_id
-        if scheme not in {"FBS", "DBS"} or resolved_id != order_id:
+        resolved_id = (
+            _identifier(legacy, order, "id", "orderId") or order_id
+        )
+        if resolved_id != order_id or scheme not in {"FBS", "DBS"}:
             unresolved += 1
             detail_errors["identity_or_scheme_mismatch"] = (
                 detail_errors.get("identity_or_scheme_mismatch", 0) + 1
             )
             continue
+        if expected_scheme in {"FBS", "DBS"} and scheme != expected_scheme:
+            unresolved += 1
+            detail_errors["finance_detail_scheme_contradiction"] = (
+                detail_errors.get(
+                    "finance_detail_scheme_contradiction", 0
+                )
+                + 1
+            )
+            continue
+
         copied = dict(order)
         copied.setdefault("id", order_id)
         copied["scheme"] = scheme
@@ -302,8 +346,9 @@ async def _resolve_reverse_schemes(
         resolved_detail += 1
 
     return appended, {
-        "history_r98_reverse_candidates": len(explicit) + len(to_probe),
-        "history_r98_reverse_explicit_scheme": int(resolved_explicit),
+        "history_r98_reverse_candidates": len(candidates),
+        "history_r98_reverse_explicit_fbo": int(explicit_fbo),
+        "history_r98_reverse_expected_fbs_dbs": int(expected_fbs_dbs),
         "history_r98_reverse_detail_resolved": int(resolved_detail),
         "history_r98_reverse_confirmed_non_fbs": int(confirmed_non_fbs),
         "history_r98_reverse_unresolved": int(unresolved),
@@ -341,11 +386,15 @@ async def load_manager_auxiliary_snapshot(
             "history_fbs_contract_version": POLICY_VERSION,
             "history_fbs_scope_policy": SOURCE_MODE,
             "history_fbs_contract_unsupported_scopes": [
-                f"{scheme}:{state}" for scheme, state in sorted(UNSUPPORTED_SCOPES)
+                f"{scheme}:{state}"
+                for scheme, state in sorted(UNSUPPORTED_SCOPES)
             ],
             "history_fbs_contract_unsupported_count": len(UNSUPPORTED_SCOPES),
             "history_r98_reverse_resolution_complete": unresolved == 0,
             **resolution,
+            # Reuse the existing completeness signal consumed by R97. This
+            # never claims pagination actually truncated; the explicit R98
+            # fields above retain the precise reason.
             "history_aux_truncated": not complete,
         }
     )
@@ -357,9 +406,8 @@ async def load_manager_auxiliary_snapshot(
     )
 
     # R97's loader may have cached the pre-resolution snapshot because the
-    # synthetic unsupported scope itself no longer raises. Replace that cache
-    # only with the resolved complete snapshot; otherwise evict it so a later
-    # run cannot reuse incomplete evidence as complete.
+    # transport placeholder itself no longer raises. Replace that cache only
+    # with a resolved complete snapshot; otherwise evict it.
     proxy = _r96.ManagerLossFbsClient(client)
     key = r75._cache_key(legacy, proxy, int(shop_id))
     if complete:
@@ -382,9 +430,11 @@ def install_dbs_status_scope() -> None:
     if not _LOGGED:
         LOGGER.info(
             "LOSS_RECONCILIATION_R98_DBS_SCOPE_LOADED: unsupported=%s "
-            "finance_reverse_resolution=True public=False shared_cabinet_unchanged=True",
+            "finance_reverse_resolution=True public=False "
+            "shared_cabinet_unchanged=True",
             ",".join(
-                f"{scheme}:{status}" for scheme, status in sorted(UNSUPPORTED_SCOPES)
+                f"{scheme}:{status}"
+                for scheme, status in sorted(UNSUPPORTED_SCOPES)
             ),
         )
         _LOGGED = True
@@ -394,7 +444,8 @@ def installed() -> bool:
     return bool(
         _INSTALLED
         and _r96.ManagerLossFbsClient.get_fbs_orders is get_fbs_orders
-        and _r96.load_manager_auxiliary_snapshot is load_manager_auxiliary_snapshot
+        and _r96.load_manager_auxiliary_snapshot
+        is load_manager_auxiliary_snapshot
         and _r96.manager_fbs_hook_active()
     )
 
