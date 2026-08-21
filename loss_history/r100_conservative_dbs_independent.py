@@ -1,47 +1,57 @@
 from __future__ import annotations
 
-"""R100 conservative FBO loss path independent of DBS list availability.
+"""R100 strict FBO-only manager loss scope.
 
-DBS is seller-delivered and cannot itself be an Uzum warehouse loss source.
-The manager loss pipeline previously made the whole FBO ledger depend on
-``DBS:COMPLETED`` only to refine product-level sold quantities.  On shops where
-that list scope returns HTTP 400, the reconciler never reached the FBO ledger.
+Warehouse loss is an FBO custody problem. FBS and DBS are outside Uzum FBO
+warehouse custody and therefore must not be queried or used as loss evidence.
 
-R100 removes DBS from mandatory bulk order scans.  It keeps only
-``FBS:COMPLETED`` as a non-FBO sales correction and deliberately treats any
-unresolved DBS sales as if they were FBO sales.  That can only increase the
-accounted sold quantity and therefore *decrease* the calculated missing amount.
-A positive gap remains a mathematically safe lower bound; zero is never
-accepted as authoritative under this policy.
+R100 removes both FBS and DBS from manager-loss bulk order scans and bypasses
+R98 single-order FBS/DBS resolution entirely. Known FBS/DBS finance rows are
+also excluded before the movement ledger is built.
 
-R98 still resolves current reverse movements from Finance plus single-order
-detail when needed.  Shared cabinet code, order watchers, seller/hybrid paths
-and the R75 arithmetic are unchanged.
+The product-level ``quantitySold`` counter is aggregate in the current manager
+product payload. Without querying non-FBO orders, R100 cannot split that counter
+exactly. It deliberately leaves the aggregate sold counter untouched. This is
+conservative for loss discovery: non-FBO sales can only increase accounted
+outbound units and therefore reduce the calculated missing amount; they cannot
+manufacture a positive FBO loss. Any positive row is consequently a lower bound
+and an empty result is never authoritative under this policy.
+
+Finance reverse rows with an explicit FBS/DBS scheme are ignored. Rows with an
+explicit FBO scheme are retained. Rows without a scheme are retained only as a
+conservative safety subtraction: this may hide a real FBO loss, but cannot
+create a false positive. No FBS/DBS endpoint is called to classify them.
+
+Shared cabinet code, order watchers, seller/hybrid paths and the R75 arithmetic
+remain unchanged.
 """
 
-from collections.abc import Iterator
+import logging
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any
-import logging
 
 from . import r75_flow_reconciliation as _r75
 from . import r96_manager_fbs_contract as _r96
-from . import r98_dbs_status_scope as _r98
 from . import r99_fbo_only_order_scope as _r99
 
 POLICY_VERSION = 100
-SOURCE_MODE = "manager_fbo_conservative_lower_bound_no_dbs_bulk_dependency"
-BULK_SCHEMES = ("FBS",)
+SOURCE_MODE = "manager_strict_fbo_only_no_fbs_dbs_order_dependency"
+BULK_SCHEMES: tuple[str, ...] = ()
 VALID_SCHEMES = frozenset({"FBS", "DBS"})
+NON_FBO_SCHEMES = frozenset({"FBS", "DBS"})
 LOGGER = logging.getLogger("loss_history.r100")
 
-_ORIGINAL_LOAD_MANAGER_AUXILIARY_SNAPSHOT = _r98.load_manager_auxiliary_snapshot
+# Capture the R96 loader itself, not the R98 wrapper. With an empty iterable
+# DOCUMENTED_SCHEMES it loads returns + finance only and performs zero FBS/DBS
+# order-list requests.
+_ORIGINAL_LOAD_MANAGER_AUXILIARY_SNAPSHOT = _r96.load_manager_auxiliary_snapshot
 _INSTALLED = False
 _LOGGED = False
 
 
-class _BulkSchemeScope:
-    """Iterate only FBS for bulk accounting while validating FBS/DBS point calls."""
+class _NoBulkSchemeScope:
+    """Validate documented scheme names while yielding no bulk order scopes."""
 
     def __contains__(self, value: object) -> bool:
         return str(value).strip().upper() in VALID_SCHEMES
@@ -50,7 +60,49 @@ class _BulkSchemeScope:
         return iter(BULK_SCHEMES)
 
     def __len__(self) -> int:
-        return len(BULK_SCHEMES)
+        return 0
+
+
+def _finance_scheme(legacy: Any, row: Mapping[str, Any]) -> str:
+    for name in (
+        "scheme",
+        "fulfillmentScheme",
+        "fulfilmentScheme",
+        "fulfillmentType",
+        "fulfilmentType",
+        "deliveryScheme",
+        "logisticsScheme",
+    ):
+        value = legacy._status_code(legacy._first(row, name))
+        if value in {"FBO", "FBS", "DBS"}:
+            return value
+    return ""
+
+
+def _fbo_safe_finance_rows(
+    legacy: Any,
+    rows: Any,
+) -> tuple[tuple[dict[str, Any], ...], int, int, int]:
+    kept: list[dict[str, Any]] = []
+    explicit_fbo = 0
+    ignored_non_fbo = 0
+    unknown_scheme = 0
+    for raw in rows or ():
+        if not isinstance(raw, Mapping):
+            continue
+        row = dict(raw)
+        scheme = _finance_scheme(legacy, row)
+        if scheme in NON_FBO_SCHEMES:
+            ignored_non_fbo += 1
+            continue
+        if scheme == "FBO":
+            explicit_fbo += 1
+        else:
+            # Unknown scheme remains only as a conservative reverse subtraction.
+            # We never query FBS/DBS endpoints to classify it.
+            unknown_scheme += 1
+        kept.append(row)
+    return tuple(kept), explicit_fbo, ignored_non_fbo, unknown_scheme
 
 
 async def load_manager_auxiliary_snapshot(
@@ -59,14 +111,7 @@ async def load_manager_auxiliary_snapshot(
     client: Any,
     shop_id: int,
 ) -> tuple[Any, bool]:
-    """Load manager auxiliary data without a mandatory DBS list scan.
-
-    The returned snapshot is intentionally incomplete even when every queried
-    source succeeds.  R80 will still reconcile and recover positive SKU gaps,
-    but cannot authorize an all-clear.  Because omitted DBS completed sales are
-    conservatively counted inside ``quantitySold`` as though they were FBO,
-    any positive gap is a lower bound, never an overstatement.
-    """
+    """Load FBO-relevant auxiliary data with zero FBS/DBS order requests."""
 
     snapshot, cache_hit = await _ORIGINAL_LOAD_MANAGER_AUXILIARY_SNAPSHOT(
         r75,
@@ -74,21 +119,38 @@ async def load_manager_auxiliary_snapshot(
         client,
         int(shop_id),
     )
+    finance_rows, explicit_fbo, ignored_non_fbo, unknown_scheme = (
+        _fbo_safe_finance_rows(legacy, snapshot.finance_orders)
+    )
     status = dict(snapshot.status or {})
     status.update(
         {
             "history_non_fbo_sales_policy_version": POLICY_VERSION,
             "history_non_fbo_sales_policy": SOURCE_MODE,
-            "history_non_fbo_bulk_schemes": list(BULK_SCHEMES),
+            "history_fbo_only_loss_scope": True,
+            "history_non_fbo_bulk_schemes": [],
+            "history_fbs_bulk_required": False,
             "history_dbs_bulk_required": False,
-            "history_dbs_sales_exact": False,
+            "history_fbs_dbs_order_requests": 0,
+            "history_fbs_dbs_single_order_resolution": False,
+            "history_non_fbo_sales_exact": False,
             "history_conservative_sales_lower_bound": True,
+            "history_quantity_sold_scope": "aggregate_conservative_outbound_upper_bound",
+            "history_finance_explicit_fbo_rows": int(explicit_fbo),
+            "history_finance_non_fbo_ignored_rows": int(ignored_non_fbo),
+            "history_finance_unknown_scheme_rows": int(unknown_scheme),
+            "history_finance_unknown_scheme_policy": "conservative_reverse_subtraction_only",
             "history_zero_authoritative": False,
             "history_aux_truncated": True,
+            "history_fbs_pages": 0,
+            "history_fbs_orders": 0,
+            "history_fbs_source_mode": "disabled_for_fbo_loss",
         }
     )
     downgraded = replace(
         snapshot,
+        fbs_orders=(),
+        finance_orders=finance_rows,
         complete=False,
         status=status,
     )
@@ -99,27 +161,27 @@ async def load_manager_auxiliary_snapshot(
     r75._AUX_CACHE.pop(key, None)
 
     LOGGER.info(
-        "LOSS_R100_CONSERVATIVE_DBS_INDEPENDENT shop=%s bulk_schemes=%s "
-        "fbs_orders=%s finance_rows=%s returns=%s lower_bound=True "
-        "zero_authoritative=False",
+        "LOSS_R100_STRICT_FBO_ONLY shop=%s fbs_dbs_order_requests=0 "
+        "finance_fbo=%s finance_non_fbo_ignored=%s finance_unknown=%s "
+        "returns=%s lower_bound=True zero_authoritative=False",
         int(shop_id),
-        ",".join(BULK_SCHEMES),
-        len(getattr(downgraded, "fbs_orders", ()) or ()),
-        len(getattr(downgraded, "finance_orders", ()) or ()),
+        int(explicit_fbo),
+        int(ignored_non_fbo),
+        int(unknown_scheme),
         len(getattr(downgraded, "returns", ()) or ()),
     )
     return downgraded, bool(cache_hit)
 
 
 def install_conservative_dbs_independent() -> None:
-    """Install the manager-only conservative lower-bound policy."""
+    """Install strict manager-loss FBO-only policy without changing shared APIs."""
 
     global _INSTALLED, _LOGGED
-    _r99.install_fbo_only_order_scope()
 
-    # R96 builds bulk source scopes by iterating DOCUMENTED_SCHEMES, but its
-    # point-call validator also uses membership against the same object.
-    _r96.DOCUMENTED_SCHEMES = _BulkSchemeScope()
+    # Keep R99's documented-status validation hardening, then remove every
+    # non-FBO bulk scheme from this manager-loss route.
+    _r99.install_fbo_only_order_scope()
+    _r96.DOCUMENTED_SCHEMES = _NoBulkSchemeScope()
     _r96.load_manager_auxiliary_snapshot = load_manager_auxiliary_snapshot
     _r96.POLICY_VERSION = POLICY_VERSION
     _r96.SOURCE_MODE = SOURCE_MODE
@@ -129,8 +191,8 @@ def install_conservative_dbs_independent() -> None:
     _INSTALLED = True
     if not _LOGGED:
         LOGGER.info(
-            "LOSS_RECONCILIATION_R100_LOADED: bulk_schemes=FBS "
-            "bulk_statuses=COMPLETED dbs_bulk_required=False "
+            "LOSS_RECONCILIATION_R100_LOADED: scope=FBO_ONLY "
+            "bulk_schemes=none fbs=False dbs=False single_order_non_fbo=False "
             "positive_lower_bound=True zero_authoritative=False "
             "shared_cabinet_unchanged=True"
         )
