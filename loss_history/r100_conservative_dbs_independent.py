@@ -1,31 +1,36 @@
 from __future__ import annotations
 
-"""R100 strict FBO-only manager loss scope.
+"""R101 strict FBO-only policy for every historical loss route.
 
 Warehouse loss is an FBO custody problem. FBS and DBS are outside Uzum FBO
 warehouse custody and therefore must not be queried or used as loss evidence.
 
-R100 installs a manager-loss-only auxiliary loader that reads seller returns and
-finance movement data but performs zero FBS/DBS order-list requests and zero
-FBS/DBS single-order resolution requests. Known FBS/DBS finance rows are also
-removed before the FBO movement ledger is built.
+R100 originally installed the FBO-only auxiliary loader only for manager loss
+diagnostics. Live production logs proved that the background loss watcher still
+reached R75's legacy Seller auxiliary loader and scanned FBS/DBS statuses. R101
+closes that second route as well: both Seller and manager historical loss scans
+use the same returns + finance auxiliary loader and perform zero FBS/DBS order
+list requests and zero FBS/DBS single-order resolution requests.
 
-The product-level ``quantitySold`` counter is aggregate in the current manager
-product payload. Without querying non-FBO orders, R100 cannot split that counter
-exactly. It deliberately leaves the aggregate sold counter untouched. This is
-conservative for loss discovery: non-FBO sales can only increase accounted
-outbound units and therefore reduce the calculated missing amount; they cannot
-manufacture a positive FBO loss. Any positive row is consequently a lower bound
-and an empty result is never authoritative under this policy.
+Known FBS/DBS finance rows are removed before the FBO movement ledger. Finance
+rows with no explicit scheme are retained only as a conservative reverse
+subtraction. They can hide a real loss but cannot create a false positive and
+are never treated as positive FBO loss evidence.
 
-Finance reverse rows with an explicit FBS/DBS scheme are ignored. Rows with an
-explicit FBO scheme are retained. Rows without a scheme are retained only as a
-conservative safety subtraction: this may hide a real FBO loss, but cannot
-create a false positive. No FBS/DBS endpoint is called to classify them.
+The product-level ``quantitySold`` counter is aggregate in the current product
+payload. Without querying non-FBO orders, it cannot be split exactly. R101
+therefore leaves it untouched as a conservative outbound upper bound. Non-FBO
+sales can only increase accounted outbound units and reduce calculated missing;
+they cannot manufacture a positive FBO loss. Positive rows are lower bounds.
 
-The R100 hook is installed only in R79's manager-history route. Shared cabinet
-code, order watchers, seller/hybrid paths, R96's documented scheme validation
-and the R75 arithmetic remain unchanged.
+R101 also fails closed on empty historical results. If history was attempted but
+no positive evidence exists and an authoritative zero was not proven, the
+history route returns ``HISTORY_INCOMPLETE``. This prevents downstream truth
+normalization from turning an unavailable reconciliation into SUCCESS_EMPTY=0.
+
+Only loss-history module hooks are changed. Shared Uzum clients, FBS/DBS order
+watchers, sales notifications, reviews, slots, subscriptions and other bot
+features remain untouched.
 """
 
 import asyncio
@@ -36,12 +41,15 @@ from typing import Any
 from . import r75_flow_reconciliation as _r75
 from . import r79_hybrid_invoice_source as _r79
 
-POLICY_VERSION = 100
-SOURCE_MODE = "manager_strict_fbo_only_no_fbs_dbs_order_dependency"
+POLICY_VERSION = 101
+SOURCE_MODE = "strict_fbo_only_all_loss_routes_no_fbs_dbs_order_dependency"
 BULK_SCHEMES: tuple[str, ...] = ()
 NON_FBO_SCHEMES = frozenset({"FBS", "DBS"})
-LOGGER = logging.getLogger("loss_history.r100")
+HISTORY_INCOMPLETE_FILTER = "HISTORY_INCOMPLETE"
+LOGGER = logging.getLogger("loss_history.r101")
 
+_ORIGINAL_R75_LOAD_AUXILIARY_SNAPSHOT = _r75.load_auxiliary_snapshot
+_ORIGINAL_R79_MERGE_FLOW_REPORT = _r79.merge_flow_report
 _INSTALLED = False
 _LOGGED = False
 
@@ -81,8 +89,9 @@ def _fbo_safe_finance_rows(
         if scheme == "FBO":
             explicit_fbo += 1
         else:
-            # Unknown scheme remains only as a conservative reverse subtraction.
-            # We never query FBS/DBS endpoints to classify it.
+            # Unknown scheme is not FBO evidence. It is retained only as a
+            # conservative reverse subtraction so an unknown non-FBO movement
+            # cannot manufacture a positive warehouse-loss candidate.
             unknown_scheme += 1
         kept.append(row)
     return tuple(kept), explicit_fbo, ignored_non_fbo, unknown_scheme
@@ -94,7 +103,7 @@ async def load_manager_auxiliary_snapshot(
     client: Any,
     shop_id: int,
 ) -> tuple[Any, bool]:
-    """Load manager returns/finance with zero FBS/DBS order API calls."""
+    """Load loss auxiliary data with zero FBS/DBS order API calls."""
 
     async def load_return_pages() -> tuple[list[dict[str, Any]], bool, int]:
         return await legacy._load_pages(
@@ -145,8 +154,8 @@ async def load_manager_auxiliary_snapshot(
         returns=tuple(return_details),
         fbs_orders=(),
         finance_orders=finance_rows,
-        # Exact authority is intentionally disabled because quantitySold is an
-        # aggregate counter and non-FBO orders are never queried in R100.
+        # Exact zero authority is intentionally disabled because quantitySold
+        # is aggregate and R101 never queries non-FBO orders to split it.
         complete=False,
         status={
             "history_return_pages": int(return_pages),
@@ -157,6 +166,7 @@ async def load_manager_auxiliary_snapshot(
             "history_non_fbo_sales_policy_version": POLICY_VERSION,
             "history_non_fbo_sales_policy": SOURCE_MODE,
             "history_fbo_only_loss_scope": True,
+            "history_fbo_only_all_loss_routes": True,
             "history_non_fbo_bulk_schemes": [],
             "history_fbs_bulk_required": False,
             "history_dbs_bulk_required": False,
@@ -179,7 +189,7 @@ async def load_manager_auxiliary_snapshot(
         },
     )
     LOGGER.info(
-        "LOSS_R100_STRICT_FBO_ONLY shop=%s fbs_dbs_order_requests=0 "
+        "LOSS_R101_STRICT_FBO_ONLY shop=%s fbs_dbs_order_requests=0 "
         "finance_fbo=%s finance_non_fbo_ignored=%s finance_unknown=%s "
         "returns=%s source_truncated=%s lower_bound=True zero_authoritative=False",
         int(shop_id),
@@ -192,19 +202,79 @@ async def load_manager_auxiliary_snapshot(
     return snapshot, False
 
 
+async def load_seller_auxiliary_snapshot(
+    legacy: Any,
+    client: Any,
+    shop_id: int,
+) -> tuple[Any, bool]:
+    """R75-compatible Seller loss loader using the same FBO-only policy."""
+
+    return await load_manager_auxiliary_snapshot(
+        _r75,
+        legacy,
+        client,
+        int(shop_id),
+    )
+
+
+def _zero_not_proven(scan_status: Mapping[str, Any]) -> bool:
+    if not bool(scan_status.get("history_attempted")):
+        return False
+    positive_available = bool(
+        scan_status.get("missing_data_available")
+        or int(scan_status.get("history_candidate_rows") or 0) > 0
+        or int(scan_status.get("history_candidate_units") or 0) > 0
+    )
+    authoritative_zero = bool(
+        scan_status.get("history_authoritative")
+        and scan_status.get("history_zero_authoritative")
+    )
+    return bool(not positive_available and not authoritative_zero)
+
+
+async def merge_flow_report(*args: Any, **kwargs: Any) -> list[str]:
+    """Fail closed when historical FBO reconciliation cannot prove an empty set."""
+
+    remaining = await _ORIGINAL_R79_MERGE_FLOW_REPORT(*args, **kwargs)
+    scan_status: dict[str, Any] | None = None
+    if len(args) > 11 and isinstance(args[11], dict):
+        scan_status = args[11]
+    elif isinstance(kwargs.get("scan_status"), dict):
+        scan_status = kwargs["scan_status"]
+
+    result = [str(value) for value in (remaining or [])]
+    if scan_status is not None and _zero_not_proven(scan_status):
+        if HISTORY_INCOMPLETE_FILTER not in result:
+            result.append(HISTORY_INCOMPLETE_FILTER)
+        scan_status["history_incomplete_blocks_zero"] = True
+        scan_status["history_zero_authoritative"] = False
+        scan_status["history_r101_fail_closed"] = True
+        LOGGER.warning(
+            "LOSS_R101_ZERO_BLOCKED shop=%s history_error=%s candidates=%s units=%s",
+            int(args[9] if len(args) > 9 else kwargs.get("shop_id") or 0),
+            str(scan_status.get("history_error") or "unavailable"),
+            int(scan_status.get("history_candidate_rows") or 0),
+            int(scan_status.get("history_candidate_units") or 0),
+        )
+    return result
+
+
 def install_conservative_dbs_independent() -> None:
-    """Install the strict FBO-only loader only in manager historical losses."""
+    """Install strict FBO-only hooks across every historical loss route."""
 
     global _INSTALLED, _LOGGED
     _r79._load_manager_auxiliary_snapshot = load_manager_auxiliary_snapshot
+    _r75.load_auxiliary_snapshot = load_seller_auxiliary_snapshot
+    _r79.merge_flow_report = merge_flow_report
     _r75.clear_cache()
     _INSTALLED = True
     if not _LOGGED:
         LOGGER.info(
-            "LOSS_RECONCILIATION_R100_LOADED: scope=FBO_ONLY "
+            "LOSS_RECONCILIATION_R101_LOADED: scope=FBO_ONLY all_loss_routes=True "
             "bulk_schemes=none fbs=False dbs=False single_order_non_fbo=False "
-            "positive_lower_bound=True zero_authoritative=False "
-            "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
+            "false_zero_block=True positive_lower_bound=True zero_authoritative=False "
+            "shared_clients_unchanged=True order_watch_unchanged=True "
+            "sales_watch_unchanged=True"
         )
         _LOGGED = True
 
@@ -214,6 +284,8 @@ def installed() -> bool:
         _INSTALLED
         and _r79._load_manager_auxiliary_snapshot
         is load_manager_auxiliary_snapshot
+        and _r75.load_auxiliary_snapshot is load_seller_auxiliary_snapshot
+        and _r79.merge_flow_report is merge_flow_report
     )
 
 
@@ -230,7 +302,7 @@ async def merge_manager_historical_fbo_report(
     unavailable_filters: Any,
     cabinet_client: Any | None = None,
 ) -> list[str]:
-    """Run manager history through the strict FBO-only R100 auxiliary hook."""
+    """Run manager history through the strict FBO-only R101 hooks."""
 
     del cabinet_client
     install_conservative_dbs_independent()
@@ -242,6 +314,7 @@ async def merge_manager_historical_fbo_report(
             "history_manager_loss_contract": SOURCE_MODE,
             "history_manager_fbs_hook_active": hook_active,
             "history_manager_fbo_only": True,
+            "history_fbo_only_all_loss_routes": True,
         }
     )
     if not hook_active:  # pragma: no cover
@@ -273,15 +346,19 @@ async def merge_manager_historical_fbo_report(
     scan_status["history_manager_loss_contract"] = SOURCE_MODE
     scan_status["history_manager_fbs_hook_active"] = installed()
     scan_status["history_manager_fbo_only"] = True
+    scan_status["history_fbo_only_all_loss_routes"] = True
     return list(remaining)
 
 
 __all__ = [
     "BULK_SCHEMES",
+    "HISTORY_INCOMPLETE_FILTER",
     "POLICY_VERSION",
     "SOURCE_MODE",
     "install_conservative_dbs_independent",
     "installed",
     "load_manager_auxiliary_snapshot",
+    "load_seller_auxiliary_snapshot",
+    "merge_flow_report",
     "merge_manager_historical_fbo_report",
 ]
