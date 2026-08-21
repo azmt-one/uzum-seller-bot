@@ -22,8 +22,8 @@ from typing import Any
 
 from aiogram.types import Message
 
-from loss_history.r96_manager_fbs_contract import (
-    install_manager_fbs_contract,
+from loss_history.r100_conservative_dbs_independent import (
+    install_conservative_dbs_independent,
     merge_manager_historical_fbo_report,
 )
 from loss_history.r97_registry_shadow import install_registry_shadow
@@ -47,7 +47,7 @@ _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 _ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
-install_manager_fbs_contract()
+install_conservative_dbs_independent()
 install_registry_shadow()
 
 
@@ -142,10 +142,12 @@ def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
         return []
     hook_active = bool(status.get("history_manager_fbs_hook_active"))
     contract = _safe_text(
-        status.get("history_manager_fbs_contract") or "unavailable",
+        status.get("history_manager_loss_contract")
+        or status.get("history_manager_fbs_contract")
+        or "unavailable",
         limit=260,
     )
-    if status.get("history_fbo_only_loss_scope"):
+    if status.get("history_manager_fbo_only") or status.get("history_fbo_only_loss_scope"):
         lines = [
             "",
             "<b>R100 manager runtime route:</b>",
@@ -314,7 +316,7 @@ def _schedule(
 
 
 def register_admin_loss_diagnostics(runtime: Any) -> None:
-    install_manager_fbs_contract()
+    install_conservative_dbs_independent()
     install_registry_shadow()
     _legacy._schedule = _schedule
     _legacy._run = _run
