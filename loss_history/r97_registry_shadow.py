@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.loss_evidence_adapter import adapt_r75_history
+from app.loss_source_profile import profile_loss_sources
 from . import r75_flow_reconciliation as _r75
 
 POLICY_VERSION = 97
@@ -103,6 +104,14 @@ def reconcile_flow(
         )
         registry = adapted.reconcile()
         complete, complete_reason = adapted.source_completeness.check()
+        source_profile = profile_loss_sources(
+            finance_orders=(row for row in finance_orders if isinstance(row, Mapping)),
+            returns=(row for row in returns if isinstance(row, Mapping)),
+            fbs_orders=(row for row in fbs_orders if isinstance(row, Mapping)),
+            invoice_wrappers=(
+                row for row in invoice_wrappers if isinstance(row, Mapping)
+            ),
+        )
         status.update(
             history_r97_registry_shadow_ok=True,
             history_r97_registry_scan_state=registry.scan_state.value,
@@ -129,10 +138,11 @@ def reconcile_flow(
                 adapted.source_completeness.pagination_complete
             ),
             history_r97_registry_adapter_diagnostics=dict(adapted.diagnostics),
+            history_r97_source_profile=source_profile,
         )
         LOGGER.info(
             "LOSS_R97_SHADOW shop=%s state=%s events=%s skus=%s exact_ready=%s "
-            "block=%s production_rows=%s",
+            "block=%s production_rows=%s finance_rows=%s return_rows=%s",
             int(kwargs.get("shop_id") or 0),
             registry.scan_state.value,
             len(adapted.events),
@@ -140,6 +150,8 @@ def reconcile_flow(
             bool(complete),
             complete_reason or "none",
             len(result.rows),
+            int(source_profile.get("finance", {}).get("rows", 0)),
+            int(source_profile.get("returns", {}).get("rows", 0)),
         )
     except Exception as error:  # noqa: BLE001 - shadow must never break production
         status.update(
