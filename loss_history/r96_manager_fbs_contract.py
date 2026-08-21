@@ -1,18 +1,20 @@
 from __future__ import annotations
 
-"""R97 manager-only FBS contract for historical loss reconciliation.
+"""R98 manager-only FBS contract for historical loss reconciliation.
 
 The public Plaza SDK models ``/seller/fbs/v2/orders`` with required ``scheme``
-and ``statuses`` and an optional single ``places`` value.  Live Uzum cabinet
-runs have also proven that a no-place request can return HTTP 400.  The loss
+and ``statuses`` and an optional single ``places`` value. Live Uzum cabinet
+runs have also proven that a no-place request can return HTTP 400. The loss
 path therefore uses a conservative contract ladder:
 
 1. try the documented ``scheme + status`` request without ``places``;
 2. only on HTTP 400, scan ``places=STOCK`` and ``places=DROP_OFF`` separately;
-3. require both place scans to succeed and deduplicate by stable order id.
+3. require both place scans to succeed and deduplicate by stable order id;
+4. if a single-place contract is rejected, still probe the other documented
+   single place on HTTP 400, then fail closed with an exact safe error class.
 
 No broad/unfiltered request and no comma-joined ``STOCK,DROP_OFF`` value is ever
-sent.  This module does not modify ``UzumCabinetClient``; the behavior is scoped
+sent. This module does not modify ``UzumCabinetClient``; the behavior is scoped
 to manager historical loss reconciliation only.
 """
 
@@ -23,8 +25,8 @@ from urllib.parse import urlencode
 
 from . import r79_hybrid_invoice_source as _r79
 
-POLICY_VERSION = 97
-SOURCE_MODE = "manager_fbs_v2_scheme_status_single_place_fallback"
+POLICY_VERSION = 98
+SOURCE_MODE = "manager_fbs_v2_scheme_status_single_place_fallback_r98"
 NO_PLACE_MODE = "manager_fbs_v2_scheme_status_no_places"
 SINGLE_PLACE_MODE = "manager_fbs_v2_scheme_status_stock_dropoff_split"
 
@@ -48,11 +50,34 @@ PLACE_FALLBACK_ORDER = ("STOCK", "DROP_OFF")
 _INSTALLED = False
 
 
+class _ManagerFbsPlaceRejected(RuntimeError):
+    status = 400
+
+
+class ManagerFbsStockRejected(_ManagerFbsPlaceRejected):
+    pass
+
+
+class ManagerFbsDropoffRejected(_ManagerFbsPlaceRejected):
+    pass
+
+
+class ManagerFbsBothPlacesRejected(_ManagerFbsPlaceRejected):
+    pass
+
+
 def _error_status(error: BaseException) -> int:
     try:
         return int(getattr(error, "status", 0) or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _safe_error_code(error: BaseException) -> str:
+    value = str(getattr(error, "code", "") or "").strip()
+    if not value:
+        return "none"
+    return "".join(ch for ch in value[:80] if ch.isalnum() or ch in "_-.:/") or "none"
 
 
 def _single_status(
@@ -177,8 +202,6 @@ def _deduplicate_place_rows(
             by_id[order_id] = row
             continue
         if existing != row:
-            # A single order appearing with materially different payloads in two
-            # place scopes cannot be safely collapsed for quantity accounting.
             raise ValueError("manager_fbs_duplicate_order_conflict")
     return list(by_id.values())
 
@@ -191,7 +214,7 @@ async def _load_manager_fbs_scope(
     scheme: str,
     status: str,
 ) -> tuple[list[dict[str, Any]], bool, int, str]:
-    """Load one scheme/status scope, falling back only after a live 400."""
+    """Load one scheme/status scope and fail closed with precise place evidence."""
 
     async def load_pages(place: str | None) -> tuple[list[dict[str, Any]], bool, int]:
         return await legacy._load_pages(
@@ -214,21 +237,50 @@ async def _load_manager_fbs_scope(
         if _error_status(error) != 400:
             raise
         legacy.LOGGER.warning(
-            "R97 manager FBS no-place contract rejected shop=%s scheme=%s "
-            "status=%s; retrying single places",
+            "R98 manager FBS no-place rejected shop=%s scheme=%s status=%s "
+            "http=400 code=%s; probing single places",
             int(shop_id),
             scheme,
             status,
+            _safe_error_code(error),
         )
 
     place_rows: list[Mapping[str, Any]] = []
     truncated = False
     pages = 0
+    rejected: dict[str, BaseException] = {}
     for place in PLACE_FALLBACK_ORDER:
-        rows, place_truncated, place_pages = await load_pages(place)
+        try:
+            rows, place_truncated, place_pages = await load_pages(place)
+        except Exception as error:  # noqa: BLE001 - exact contract evidence
+            if _error_status(error) != 400:
+                raise
+            rejected[place] = error
+            legacy.LOGGER.warning(
+                "R98 manager FBS single-place rejected shop=%s scheme=%s "
+                "status=%s place=%s http=400 code=%s",
+                int(shop_id),
+                scheme,
+                status,
+                place,
+                _safe_error_code(error),
+            )
+            continue
         place_rows.extend(rows)
         truncated = truncated or bool(place_truncated)
         pages += int(place_pages)
+
+    if rejected:
+        detail = (
+            f"shop={int(shop_id)} scheme={scheme} status={status} "
+            f"rejected={','.join(rejected)}"
+        )
+        if set(rejected) == set(PLACE_FALLBACK_ORDER):
+            raise ManagerFbsBothPlacesRejected(detail)
+        if "STOCK" in rejected:
+            raise ManagerFbsStockRejected(detail)
+        raise ManagerFbsDropoffRejected(detail)
+
     return (
         _deduplicate_place_rows(legacy, place_rows),
         bool(truncated),
@@ -448,6 +500,9 @@ __all__ = [
     "DOCUMENTED_FBS_STATUSES",
     "DOCUMENTED_PLACES",
     "DOCUMENTED_SCHEMES",
+    "ManagerFbsBothPlacesRejected",
+    "ManagerFbsDropoffRejected",
+    "ManagerFbsStockRejected",
     "ManagerLossFbsClient",
     "NO_PLACE_MODE",
     "PLACE_FALLBACK_ORDER",
