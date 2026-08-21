@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-"""R100 manager-loss diagnostic router with strict FBO-only loss scope.
+"""R101 manager-loss diagnostic router with strict FBO-only loss scope.
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-The manager-only path changes only historical loss-source transport. R97 keeps
-its read-only strict-registry shadow, while R100 makes manager loss discovery
-strictly FBO-only.
+R97 keeps its read-only strict-registry shadow, while R101 installs the shared
+FBO-only history policy used by both manager diagnostics and background loss
+monitoring.
 
 The shadow writes diagnostics only. It cannot change client loss rows,
 notifications, reports or the shared Uzum cabinet client.
@@ -108,12 +108,12 @@ def _profile_enums(status: Mapping[str, Any], source: str) -> str:
     return ", ".join(chunks[:8]) or "none"
 
 
-def _r100_scope_lines(status: Mapping[str, Any]) -> list[str]:
+def _r101_scope_lines(status: Mapping[str, Any]) -> list[str]:
     if not status.get("history_fbo_only_loss_scope"):
         return []
     return [
         "",
-        "<b>R100 — FBO-only контур потерь:</b>",
+        "<b>R101 — FBO-only контур потерь:</b>",
         "• FBS/DBS: <b>не запрашиваются и не участвуют в поиске потерь</b>.",
         (
             "• Запросов к FBS/DBS order API: "
@@ -132,7 +132,7 @@ def _r100_scope_lines(status: Mapping[str, Any]) -> list[str]:
             "верхний предел исходящих единиц: это может уменьшить найденную "
             "потерю, но не может создать ложную потерю."
         ),
-        "• Нулевой результат в этом режиме не считается точным all-clear.",
+        "• Неполная проверка не может быть показана как 0 потерь.",
     ]
 
 
@@ -150,7 +150,7 @@ def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
     if status.get("history_manager_fbo_only") or status.get("history_fbo_only_loss_scope"):
         lines = [
             "",
-            "<b>R100 manager runtime route:</b>",
+            "<b>R101 manager runtime route:</b>",
             f"• Loss contract: <code>v{version}</code>",
             f"• Historical hook active: {_yes_no(hook_active)}",
             f"• Contract mode: <code>{contract}</code>",
@@ -172,14 +172,14 @@ def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
 
 
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
-    """Append secret-free R100/R97 evidence without changing the verdict."""
+    """Append secret-free R101/R97 evidence without changing the verdict."""
 
     text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
     status = kwargs.get("status")
     if not isinstance(status, Mapping):
         return text
 
-    scope_lines = _r100_scope_lines(status)
+    scope_lines = _r101_scope_lines(status)
     if scope_lines:
         text += "\n" + "\n".join(scope_lines)
 
@@ -322,9 +322,10 @@ def register_admin_loss_diagnostics(runtime: Any) -> None:
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R100_LOADED: fbo_only=True fbs=False dbs=False "
-        "registry_shadow=True registry_public=False shared_cabinet_unchanged=True "
-        "seller_hybrid_unchanged=True"
+        "LOSS_DIAGNOSTICS_R101_LOADED: fbo_only=True all_loss_routes=True "
+        "fbs=False dbs=False false_zero_block=True registry_shadow=True "
+        "registry_public=False shared_cabinet_unchanged=True "
+        "order_watch_unchanged=True sales_watch_unchanged=True"
     )
 
 
