@@ -111,13 +111,42 @@ def _profile_enums(status: Mapping[str, Any], source: str) -> str:
     return ", ".join(chunks[:8]) or "none"
 
 
+def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
+    version = _integer(status.get("history_manager_contract_version"))
+    if version <= 0:
+        return []
+    hook_active = bool(status.get("history_manager_fbs_hook_active"))
+    contract = _safe_text(
+        status.get("history_manager_fbs_contract") or "unavailable",
+        limit=260,
+    )
+    lines = [
+        "",
+        "<b>R97 manager runtime route:</b>",
+        f"• Manager FBS contract: <code>v{version}</code>",
+        f"• R96 hook active: {_yes_no(hook_active)}",
+        f"• Contract mode: <code>{contract}</code>",
+    ]
+    if not status.get("history_r97_registry_mode"):
+        lines.append(
+            "• R97 strict registry: <code>not reached</code> — source loading "
+            "stopped before reconciliation."
+        )
+    return lines
+
+
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
-    """Append secret-free R97 shadow evidence without changing the verdict."""
+    """Append secret-free runtime/R97 evidence without changing the verdict."""
 
     text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
     status = kwargs.get("status")
     if not isinstance(status, Mapping):
         return text
+
+    runtime_lines = _manager_runtime_lines(status)
+    if runtime_lines:
+        text += "\n" + "\n".join(runtime_lines)
+
     if not status.get("history_r97_registry_mode"):
         return text
 
