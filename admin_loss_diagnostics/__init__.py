@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-"""R97 manager-loss diagnostic router with strict-registry shadow audit.
+"""R100 manager-loss diagnostic router with authoritative observation capture.
 
-The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
-implementation of the command, workbook, permissions, locks and audit trail.
-The manager-only path changes only historical loss-source transport. R97 also
-installs a read-only strict-registry shadow after the existing R89/R93 truth
-guards are fully loaded.
+The legacy admin diagnostic remains the single implementation of permissions,
+locks, workbook output and the deep historical probe.  Before that probe starts,
+R100 persists direct Uzum ``quantityMissing`` observations from the already
+loaded manager-cabinet product snapshot.  This preserves an observed loss even
+if a later deep-history source fails or a future replenishment clears today's
+stock signal.
 
-The shadow writes diagnostics only. It cannot change client loss rows,
-notifications, reports or the shared Uzum cabinet client.
+Only direct Uzum observations are persisted. Calculated R75/R89 gaps never enter
+the observation store. The R97 strict registry remains shadow-only.
 """
 
 import asyncio
@@ -22,6 +23,10 @@ from typing import Any
 
 from aiogram.types import Message
 
+from app.loss_observation_store import (
+    LossObservationStore,
+    observations_from_products,
+)
 from loss_history.r96_manager_fbs_contract import (
     install_manager_fbs_contract,
     merge_manager_historical_fbo_report,
@@ -45,6 +50,7 @@ for _name in dir(_legacy):
 _ORIGINAL_RUN = _legacy._run
 _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 _ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
+_ORIGINAL_MANAGER_HISTORY_MERGE = merge_manager_historical_fbo_report
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
 install_manager_fbs_contract()
@@ -132,13 +138,39 @@ def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _observation_lines(status: Mapping[str, Any]) -> list[str]:
+    if not status.get("history_r100_observation_attempted"):
+        return []
+    ok = bool(status.get("history_r100_observation_ok"))
+    return [
+        "",
+        "<b>R100 — журнал официальных quantityMissing:</b>",
+        f"• Сохранение снимка: {_yes_no(ok)}",
+        (
+            "• Прямых наблюдений: "
+            f"<b>{_integer(status.get('history_r100_observations'))}</b> · "
+            f"новых эпизодов: <b>{_integer(status.get('history_r100_opened'))}</b> · "
+            f"закрыто нулём Uzum: <b>{_integer(status.get('history_r100_closed'))}</b>."
+        ),
+        (
+            "• Конфликтов прямого quantityMissing: "
+            f"<b>{_integer(status.get('history_r100_conflicts'))}</b>."
+        ),
+        "• Расчётные FBO-разрывы в этот журнал не записываются.",
+    ]
+
+
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
-    """Append secret-free runtime/R97 evidence without changing the verdict."""
+    """Append secret-free runtime/R97/R100 evidence without changing verdict."""
 
     text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
     status = kwargs.get("status")
     if not isinstance(status, Mapping):
         return text
+
+    observation_lines = _observation_lines(status)
+    if observation_lines:
+        text += "\n" + "\n".join(observation_lines)
 
     runtime_lines = _manager_runtime_lines(status)
     if runtime_lines:
@@ -188,6 +220,93 @@ def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
     return text + "\n" + "\n".join(lines)
 
 
+def _record_direct_missing_observations(
+    *,
+    shop_id: int,
+    products: Any,
+    scan_status: dict[str, Any],
+) -> None:
+    """Persist manager-cabinet quantityMissing before historical I/O starts."""
+
+    scan_status["history_r100_observation_attempted"] = True
+    try:
+        observations = observations_from_products(
+            list(products),
+            source="manager_cabinet",
+            language="ru",
+        )
+        metrics = LossObservationStore().record_scan(
+            int(shop_id),
+            observations,
+        )
+        scan_status.update(
+            {
+                "history_r100_observation_ok": True,
+                "history_r100_observations": int(metrics.get("observations") or 0),
+                "history_r100_opened": int(metrics.get("opened") or 0),
+                "history_r100_updated": int(metrics.get("updated") or 0),
+                "history_r100_unchanged": int(metrics.get("unchanged") or 0),
+                "history_r100_closed": int(metrics.get("closed") or 0),
+                "history_r100_conflicts": int(metrics.get("conflicts") or 0),
+            }
+        )
+        LOGGER.info(
+            "LOSS_R100_OBSERVATIONS shop=%s observations=%s opened=%s "
+            "updated=%s unchanged=%s closed=%s conflicts=%s",
+            int(shop_id),
+            int(metrics.get("observations") or 0),
+            int(metrics.get("opened") or 0),
+            int(metrics.get("updated") or 0),
+            int(metrics.get("unchanged") or 0),
+            int(metrics.get("closed") or 0),
+            int(metrics.get("conflicts") or 0),
+        )
+    except Exception as error:  # noqa: BLE001 - observation failure must not forge data
+        scan_status.update(
+            {
+                "history_r100_observation_ok": False,
+                "history_r100_observation_error": type(error).__name__,
+            }
+        )
+        LOGGER.exception(
+            "LOSS_R100_OBSERVATIONS_FAILED shop=%s error_type=%s",
+            int(shop_id),
+            type(error).__name__,
+        )
+
+
+async def _merge_manager_history_with_observation(
+    client: Any,
+    shop_id: int,
+    products: Any,
+    scan_status: dict[str, Any],
+    merged: dict[Any, Any],
+    row_key: Any,
+    *,
+    successful_filters: int,
+    total_filters: int,
+    unavailable_filters: Any,
+    cabinet_client: Any | None = None,
+) -> list[str]:
+    _record_direct_missing_observations(
+        shop_id=int(shop_id),
+        products=products,
+        scan_status=scan_status,
+    )
+    return await _ORIGINAL_MANAGER_HISTORY_MERGE(
+        client,
+        int(shop_id),
+        products,
+        scan_status,
+        merged,
+        row_key,
+        successful_filters=int(successful_filters),
+        total_filters=int(total_filters),
+        unavailable_filters=unavailable_filters,
+        cabinet_client=cabinet_client,
+    )
+
+
 def _sync_legacy_overrides() -> None:
     """Preserve runtime policy wrappers and tests that patch package symbols."""
 
@@ -232,7 +351,7 @@ async def _run(
 
     manager_runtime = dict(runtime)
     manager_runtime["merge_historical_fbo_report"] = (
-        merge_manager_historical_fbo_report
+        _merge_manager_history_with_observation
     )
     await _ORIGINAL_RUN(
         manager_runtime,
@@ -279,9 +398,10 @@ def register_admin_loss_diagnostics(runtime: Any) -> None:
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R97_LOADED: manager_left_out_report=False "
-        "manager_fbs_contract_ladder=True registry_shadow=True registry_public=False "
-        "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
+        "LOSS_DIAGNOSTICS_R100_LOADED: direct_quantity_missing_persistence=True "
+        "manager_history_can_fail_after_observation=True registry_shadow=True "
+        "registry_public=False shared_cabinet_unchanged=True "
+        "seller_hybrid_unchanged=True"
     )
 
 
