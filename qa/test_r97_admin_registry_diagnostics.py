@@ -29,6 +29,25 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
             "history_r97_registry_block_reason": (
                 "SOURCE_INCOMPLETE:compensations,defects_writeoffs"
             ),
+            "history_r97_source_profile": {
+                "finance": {
+                    "field_paths": [
+                        "id",
+                        "operationType",
+                        "finance",
+                        "finance.compensation",
+                        "finance.compensation.quantity",
+                    ],
+                    "enum_counts": {
+                        "operationType": {"COMPENSATION": 3},
+                        "status": {"COMPLETED": 5},
+                    },
+                },
+                "returns": {
+                    "field_paths": ["id", "type", "items", "items.skuId"],
+                    "enum_counts": {"type": {"RETURN": 2}},
+                },
+            },
         }
         text = diagnostics.build_admin_loss_diagnostic_text(
             shop_id=41000,
@@ -51,6 +70,10 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
         self.assertIn("compensations=missing", text)
         self.assertIn("SOURCE_INCOMPLETE:compensations,defects_writeoffs", text)
         self.assertIn("Market Plus: diagnostic comparison only", text)
+        self.assertIn("R97 source contract probe", text)
+        self.assertIn("finance.compensation.quantity", text)
+        self.assertIn("operationType=COMPENSATION", text)
+        self.assertIn("items.skuId", text)
 
 
 if __name__ == "__main__":
