@@ -171,10 +171,10 @@ def reconcile_flow(
 
 def install_registry_shadow() -> None:
     global _INSTALLED, _ORIGINAL_RECONCILE_FLOW
-    # R100 keeps the manager warehouse-loss path independent of DBS list API.
-    # Only FBS completed sales are bulk-scanned; unresolved DBS sales are
-    # conservatively left inside total sold, so positive gaps remain lower
-    # bounds and zero can never become authoritative.
+    # R100 is strict FBO-only for manager loss discovery: FBS/DBS bulk scans
+    # and FBS/DBS single-order resolution are disabled. Aggregate quantitySold
+    # is left untouched only as a conservative outbound upper bound, so it can
+    # hide a loss but cannot create a false positive. Exact zero stays blocked.
     install_conservative_dbs_independent()
     if _INSTALLED:
         return
