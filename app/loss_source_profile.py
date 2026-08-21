@@ -2,10 +2,11 @@ from __future__ import annotations
 
 """Secret-free structural profiling for R97 loss source discovery.
 
-The profiler intentionally records no arbitrary values.  It keeps only bounded
-field-name signatures and values from a small allow-list of enum-like business
-fields.  This is enough to establish real DTO contracts from admin diagnostics
-without logging tokens, prices, customer data or free-form text.
+The profiler intentionally records no arbitrary values. It keeps only bounded
+field-name signatures, nested field paths and values from a small allow-list of
+enum-like business fields. This is enough to establish real DTO contracts from
+admin diagnostics without logging tokens, prices, customer data or free-form
+text.
 """
 
 from collections import Counter
@@ -41,6 +42,9 @@ _SENSITIVE_KEY_PARTS = (
 )
 _MAX_SIGNATURES = 6
 _MAX_ENUM_VALUES = 12
+_MAX_FIELD_PATHS = 40
+_MAX_DEPTH = 4
+_MAX_COLLECTION_ITEMS = 6
 
 
 def _safe_key(value: Any) -> str:
@@ -65,14 +69,51 @@ def _enum_text(value: Any) -> str:
     text = str(value).strip().upper()
     if not text or len(text) > 80:
         return ""
-    # Enum diagnostics are restricted to conservative identifier characters.
     if not all(char.isalnum() or char in "_-.:/ " for char in text):
         return ""
     return text
 
 
+def _collect_field_paths(
+    value: Any,
+    *,
+    prefix: str = "",
+    depth: int = 0,
+    output: Counter[str],
+) -> None:
+    """Collect bounded structural paths without recording business values."""
+
+    if depth >= _MAX_DEPTH:
+        return
+    if isinstance(value, Mapping):
+        for raw_key, nested in value.items():
+            key = _safe_key(raw_key)
+            if not key:
+                continue
+            path = f"{prefix}.{key}" if prefix else key
+            output[path] += 1
+            if isinstance(nested, (Mapping, list, tuple)):
+                _collect_field_paths(
+                    nested,
+                    prefix=path,
+                    depth=depth + 1,
+                    output=output,
+                )
+        return
+    if isinstance(value, (list, tuple)):
+        for nested in list(value)[:_MAX_COLLECTION_ITEMS]:
+            if isinstance(nested, (Mapping, list, tuple)):
+                _collect_field_paths(
+                    nested,
+                    prefix=prefix,
+                    depth=depth + 1,
+                    output=output,
+                )
+
+
 def _profile_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     signatures: Counter[str] = Counter()
+    field_paths: Counter[str] = Counter()
     enums: dict[str, Counter[str]] = {field: Counter() for field in _ENUM_FIELDS}
     count = 0
     for raw in rows:
@@ -86,6 +127,7 @@ def _profile_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         )
         if keys:
             signatures[",".join(keys[:40])] += 1
+        _collect_field_paths(raw, output=field_paths)
         for field in _ENUM_FIELDS:
             value = raw.get(field)
             normalized = _enum_text(value)
@@ -107,6 +149,9 @@ def _profile_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return {
         "rows": int(count),
         "field_signatures": signature_rows,
+        "field_paths": [
+            path for path, _rows_count in field_paths.most_common(_MAX_FIELD_PATHS)
+        ],
         "enum_counts": enum_rows,
     }
 
