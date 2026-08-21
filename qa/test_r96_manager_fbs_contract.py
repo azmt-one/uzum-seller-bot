@@ -113,6 +113,18 @@ class ManagerFbsContractTests(unittest.IsolatedAsyncioTestCase):
         proxy = r96.ManagerLossFbsClient(FakeManagerCabinet())
         self.assertEqual(proxy.history_fbs_statuses, r96.DOCUMENTED_FBS_STATUSES)
 
+    def test_install_repairs_a_clobbered_runtime_hook(self) -> None:
+        r96._r79._load_manager_auxiliary_snapshot = object()
+        self.assertFalse(r96.manager_fbs_hook_active())
+
+        r96.install_manager_fbs_contract()
+
+        self.assertTrue(r96.manager_fbs_hook_active())
+        self.assertIs(
+            r96._r79._load_manager_auxiliary_snapshot,
+            r96.load_manager_auxiliary_snapshot,
+        )
+
 
 class ManagerDiagnosticRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_manager_route_only_overrides_history_merge_dependency(self) -> None:
@@ -183,6 +195,71 @@ class ManagerDiagnosticRoutingTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(observed, [runtime])
+
+    async def test_manager_merge_reasserts_hook_and_sets_markers_before_source_read(self) -> None:
+        scan_status: dict[str, object] = {}
+        observed: dict[str, object] = {}
+        r96._r79._load_manager_auxiliary_snapshot = object()
+
+        async def fake_merge_flow(*args, **kwargs):
+            del args, kwargs
+            observed["hook_active"] = r96.manager_fbs_hook_active()
+            observed["contract_version"] = scan_status.get(
+                "history_manager_contract_version"
+            )
+            observed["contract"] = scan_status.get("history_manager_fbs_contract")
+            return []
+
+        with patch.object(
+            r96._r79,
+            "merge_flow_report",
+            new=fake_merge_flow,
+        ):
+            result = await r96.merge_manager_historical_fbo_report(
+                object(),
+                41000,
+                [],
+                scan_status,
+                {},
+                lambda row: str(row),
+                successful_filters=2,
+                total_filters=2,
+                unavailable_filters=[],
+            )
+
+        self.assertEqual(result, [])
+        self.assertTrue(observed["hook_active"])
+        self.assertEqual(observed["contract_version"], r96.POLICY_VERSION)
+        self.assertEqual(observed["contract"], r96.SOURCE_MODE)
+        self.assertTrue(scan_status["history_manager_fbs_hook_active"])
+
+    async def test_manager_markers_survive_a_source_failure(self) -> None:
+        scan_status: dict[str, object] = {}
+
+        with patch.object(
+            r96._r79,
+            "merge_flow_report",
+            new=AsyncMock(side_effect=RuntimeError("source failed")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "source failed"):
+                await r96.merge_manager_historical_fbo_report(
+                    object(),
+                    41000,
+                    [],
+                    scan_status,
+                    {},
+                    lambda row: str(row),
+                    successful_filters=2,
+                    total_filters=2,
+                    unavailable_filters=[],
+                )
+
+        self.assertEqual(
+            scan_status["history_manager_contract_version"],
+            r96.POLICY_VERSION,
+        )
+        self.assertEqual(scan_status["history_manager_fbs_contract"], r96.SOURCE_MODE)
+        self.assertTrue(scan_status["history_manager_fbs_hook_active"])
 
     def test_left_out_report_is_not_a_loss_source_anymore(self) -> None:
         source = diagnostics.__file__
