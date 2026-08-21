@@ -72,6 +72,45 @@ def _registry_source_summary(status: Mapping[str, Any]) -> str:
     )
 
 
+def _profile_paths(status: Mapping[str, Any], source: str) -> str:
+    profile = status.get("history_r97_source_profile")
+    if not isinstance(profile, Mapping):
+        return "none"
+    source_profile = profile.get(source)
+    if not isinstance(source_profile, Mapping):
+        return "none"
+    paths = source_profile.get("field_paths")
+    if not isinstance(paths, (list, tuple)):
+        return "none"
+    safe_paths = [
+        str(value).strip()
+        for value in paths
+        if str(value).strip()
+    ][:18]
+    return ", ".join(safe_paths) or "none"
+
+
+def _profile_enums(status: Mapping[str, Any], source: str) -> str:
+    profile = status.get("history_r97_source_profile")
+    if not isinstance(profile, Mapping):
+        return "none"
+    source_profile = profile.get(source)
+    if not isinstance(source_profile, Mapping):
+        return "none"
+    enums = source_profile.get("enum_counts")
+    if not isinstance(enums, Mapping):
+        return "none"
+    chunks: list[str] = []
+    for field in sorted(enums):
+        values = enums.get(field)
+        if not isinstance(values, Mapping):
+            continue
+        rendered = "/".join(str(value) for value in list(values)[:8])
+        if rendered:
+            chunks.append(f"{field}={rendered}")
+    return ", ".join(chunks[:8]) or "none"
+
+
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
     """Append secret-free R97 shadow evidence without changing the verdict."""
 
@@ -92,6 +131,9 @@ def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
         status.get("history_r97_registry_scan_state") or "unknown",
         limit=80,
     )
+    finance_paths = _safe_text(_profile_paths(status, "finance"), limit=900)
+    finance_enums = _safe_text(_profile_enums(status, "finance"), limit=500)
+    return_paths = _safe_text(_profile_paths(status, "returns"), limit=700)
     lines = [
         "",
         "<b>R97 strict loss registry (shadow):</b>",
@@ -111,6 +153,11 @@ def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
         f"• Primary sources: <code>{_safe_text(_registry_source_summary(status), limit=300)}</code>",
         f"• Block reason: <code>{block}</code>",
         "• Market Plus: diagnostic comparison only; cannot confirm losses.",
+        "",
+        "<b>R97 source contract probe (safe field names only):</b>",
+        f"• Finance paths: <code>{finance_paths}</code>",
+        f"• Finance enums: <code>{finance_enums}</code>",
+        f"• Return paths: <code>{return_paths}</code>",
     ]
     return text + "\n" + "\n".join(lines)
 
