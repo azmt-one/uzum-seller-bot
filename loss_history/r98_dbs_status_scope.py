@@ -404,6 +404,23 @@ async def load_manager_auxiliary_snapshot(
         complete=complete,
         status=status,
     )
+    LOGGER.info(
+        "LOSS_R98_DBS_SCOPE shop=%s unsupported=%s reverse_candidates=%s "
+        "explicit_fbo=%s expected_fbs_dbs=%s detail_resolved=%s "
+        "confirmed_non_fbs=%s unresolved=%s complete=%s cache_hit=%s",
+        int(shop_id),
+        ",".join(
+            f"{scheme}:{state}" for scheme, state in sorted(UNSUPPORTED_SCOPES)
+        ),
+        int(resolution.get("history_r98_reverse_candidates") or 0),
+        int(resolution.get("history_r98_reverse_explicit_fbo") or 0),
+        int(resolution.get("history_r98_reverse_expected_fbs_dbs") or 0),
+        int(resolution.get("history_r98_reverse_detail_resolved") or 0),
+        int(resolution.get("history_r98_reverse_confirmed_non_fbs") or 0),
+        int(resolution.get("history_r98_reverse_unresolved") or 0),
+        bool(complete),
+        bool(cache_hit),
+    )
 
     # R97's loader may have cached the pre-resolution snapshot because the
     # transport placeholder itself no longer raises. Replace that cache only
