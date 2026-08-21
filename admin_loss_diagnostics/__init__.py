@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-"""R96 manager-loss diagnostic router.
+"""R97 manager-loss diagnostic router with strict-registry shadow audit.
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-This wrapper changes only one dependency in manager mode: historical loss
-reconciliation uses the documented Uzum Dashboard FBS-v2 contract from R96.
+R96 still changes only the manager FBS history transport. R97 additionally
+installs a read-only shadow reconciliation after the R89/R93 truth guards are
+fully loaded.
 
-R95's LEFT_OUT_REPORT interception is deliberately removed. A live Uzum file
-proved that LEFT_OUT_REPORT is an inventory/stock report, not a lost-goods
-register, so it must never be presented as exact loss data.
+The shadow writes diagnostics only. It cannot change client loss rows,
+notifications, reports or the shared Uzum cabinet client.
 """
 
 import asyncio
@@ -25,6 +25,7 @@ from loss_history.r96_manager_fbs_contract import (
     install_manager_fbs_contract,
     merge_manager_historical_fbo_report,
 )
+from loss_history.r97_registry_shadow import install_registry_shadow
 
 
 _LEGACY_NAME = "_sellerpro_admin_loss_diagnostics_legacy_r96"
@@ -44,9 +45,11 @@ _ORIGINAL_RUN = _legacy._run
 _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
-# Safe to install at import time: this patches only r79's manager auxiliary
-# loader. The shared cabinet client and ordinary order watcher are untouched.
+# Safe to install at import time: R96 patches only the manager auxiliary FBS
+# loader. R97 wraps only the already-installed loss reconciler and records
+# shadow status fields without changing the production result.
 install_manager_fbs_contract()
+install_registry_shadow()
 
 
 def _sync_legacy_overrides() -> None:
@@ -137,15 +140,16 @@ def _schedule(
 
 def register_admin_loss_diagnostics(runtime: Any) -> None:
     install_manager_fbs_contract()
+    install_registry_shadow()
     # Legacy decorators resolve these globals at call time. Redirect only the
     # scheduler/run hook; every handler, permission check and UI stays legacy.
     _legacy._schedule = _schedule
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R96_LOADED: manager_left_out_report=False "
-        "manager_fbs_sdk_contract=True shared_cabinet_unchanged=True "
-        "seller_hybrid_unchanged=True"
+        "LOSS_DIAGNOSTICS_R97_LOADED: manager_left_out_report=False "
+        "manager_fbs_sdk_contract=True registry_shadow=True registry_public=False "
+        "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
     )
 
 
