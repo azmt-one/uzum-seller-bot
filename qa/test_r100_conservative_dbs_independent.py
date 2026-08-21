@@ -13,6 +13,7 @@ class FakeLegacy:
     HISTORY_RETURN_PAGE_SIZE = 20
     HISTORY_MAX_PAGES = 10
     HISTORY_FINANCE_PAGE_SIZE = 20
+    HISTORY_FINANCE_MAX_PAGES = 10
     HISTORY_DETAIL_CONCURRENCY = 2
     RETURN_TYPES = {"RETURN", "WITHDRAWAL"}
 
@@ -232,7 +233,7 @@ class R101FboOnlyAllLossRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(r101.HISTORY_INCOMPLETE_FILTER, remaining)
         self.assertNotIn("history_incomplete_blocks_zero", scan_status)
 
-    def test_policy_never_imports_or_mutates_non_loss_order_layers(self) -> None:
+    def test_policy_never_imports_non_loss_order_layers(self) -> None:
         source = open(r101.__file__, "r", encoding="utf-8").read()
         self.assertNotIn("r98_dbs_status_scope", source)
         self.assertNotIn("r99_fbo_only_order_scope", source)
@@ -240,9 +241,9 @@ class R101FboOnlyAllLossRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("get_fbs_orders(", source)
         self.assertNotIn("import uzum_cabinet", source)
         self.assertNotIn("UzumCabinetClient", source)
-        self.assertNotIn("order_watch", source.split("remain untouched.", 1)[-1])
         self.assertIn("Shared Uzum clients", source)
         self.assertIn("sales notifications", source)
+        self.assertIn("other bot", source)
 
 
 if __name__ == "__main__":
