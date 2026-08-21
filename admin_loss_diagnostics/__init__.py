@@ -16,6 +16,7 @@ import asyncio
 import importlib.util
 import logging
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,7 @@ for _name in dir(_legacy):
 
 _ORIGINAL_RUN = _legacy._run
 _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
+_ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
 # Safe to install at import time: R96 patches only the manager auxiliary FBS
@@ -50,6 +52,67 @@ LOGGER = logging.getLogger("admin_loss_diagnostics")
 # shadow status fields without changing the production result.
 install_manager_fbs_contract()
 install_registry_shadow()
+
+
+def _registry_source_summary(status: Mapping[str, Any]) -> str:
+    sources = status.get("history_r97_registry_source_status")
+    if not isinstance(sources, Mapping):
+        return "none"
+    labels = (
+        ("fbo_supplies", "FBO"),
+        ("sales", "sales"),
+        ("returns", "returns"),
+        ("defects_writeoffs", "writeoffs"),
+        ("compensations", "compensations"),
+        ("stock", "stock"),
+    )
+    return ", ".join(
+        f"{label}={'ok' if bool(sources.get(key)) else 'missing'}"
+        for key, label in labels
+    )
+
+
+def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
+    """Append secret-free R97 shadow evidence without changing the verdict."""
+
+    text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
+    status = kwargs.get("status")
+    if not isinstance(status, Mapping):
+        return text
+    if not status.get("history_r97_registry_mode"):
+        return text
+
+    exact_ready = bool(status.get("history_r97_registry_exact_ready"))
+    shadow_ok = bool(status.get("history_r97_registry_shadow_ok"))
+    block = _safe_text(
+        status.get("history_r97_registry_block_reason") or "none",
+        limit=260,
+    )
+    state = _safe_text(
+        status.get("history_r97_registry_scan_state") or "unknown",
+        limit=80,
+    )
+    lines = [
+        "",
+        "<b>R97 strict loss registry (shadow):</b>",
+        f"• Shadow execution: {_yes_no(shadow_ok)}",
+        f"• Exact registry ready: {_yes_no(exact_ready)}",
+        f"• Registry state: <code>{state}</code>",
+        (
+            "• Normalized evidence: "
+            f"{_integer(status.get('history_r97_registry_events'))} events · "
+            f"{_integer(status.get('history_r97_registry_known_skus'))} SKU"
+        ),
+        (
+            "• Exact confirmed by R97: "
+            f"{_integer(status.get('history_r97_registry_confirmed_skus'))} SKU · "
+            f"{_integer(status.get('history_r97_registry_confirmed_units'))} units"
+        ),
+        f"• Primary sources: <code>{_safe_text(_registry_source_summary(status), limit=300)}</code>",
+        f"• Block reason: <code>{block}</code>",
+        "• Market Plus: diagnostic comparison only; cannot confirm losses.",
+    ]
+    return text + "\n" + "\n".join(lines)
 
 
 def _sync_legacy_overrides() -> None:
