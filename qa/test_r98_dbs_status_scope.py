@@ -34,7 +34,13 @@ class FakeManagerCabinet:
             if value is None:
                 raise FakeCabinetError(404)
             return value
-        return {"payload": {"orders": [], "totalElements": 0, "totalPages": 0}}
+        return {
+            "payload": {
+                "orders": [],
+                "totalElements": 0,
+                "totalPages": 0,
+            }
+        }
 
 
 class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
@@ -77,7 +83,11 @@ class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
         cabinet = FakeManagerCabinet()
         proxy = r96.ManagerLossFbsClient(cabinet)
 
-        await proxy.get_fbs_orders(41000, scheme="DBS", status="CANCELED")
+        await proxy.get_fbs_orders(
+            41000,
+            scheme="DBS",
+            status="CANCELED",
+        )
 
         self.assertEqual(len(cabinet.calls), 1)
         query = parse_qs(urlsplit(cabinet.calls[0]).query)
@@ -117,10 +127,13 @@ class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["history_r98_reverse_unresolved"], 0)
         self.assertEqual(rows[0]["id"], 9001)
         self.assertEqual(rows[0]["scheme"], "DBS")
-        self.assertEqual(rows[0]["_r98_scheme_resolution"], "single_order_detail")
+        self.assertEqual(
+            rows[0]["_r98_scheme_resolution"],
+            "single_order_detail",
+        )
         self.assertEqual(cabinet.calls, ["/seller/fbs/order/9001"])
 
-    async def test_404_from_single_order_confirms_not_fbs_or_dbs(self) -> None:
+    async def test_404_without_explicit_scheme_confirms_outside_fbs_dbs(self) -> None:
         cabinet = FakeManagerCabinet()
         finance = [
             {
@@ -141,7 +154,10 @@ class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(rows, [])
-        self.assertEqual(status["history_r98_reverse_confirmed_non_fbs"], 1)
+        self.assertEqual(
+            status["history_r98_reverse_confirmed_non_fbs"],
+            1,
+        )
         self.assertEqual(status["history_r98_reverse_unresolved"], 0)
 
     async def test_non_404_single_order_failure_stays_fail_closed(self) -> None:
@@ -172,12 +188,12 @@ class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
             {"error:FakeCabinetError:500": 1},
         )
 
-    async def test_explicit_finance_dbs_scheme_needs_no_detail_request(self) -> None:
+    async def test_explicit_finance_fbo_scheme_needs_no_detail_request(self) -> None:
         cabinet = FakeManagerCabinet()
         finance = [
             {
                 "orderId": 9004,
-                "scheme": "DBS",
+                "scheme": "FBO",
                 "status": "CANCELED",
                 "amount": 1,
                 "cancelled": 1,
@@ -194,10 +210,148 @@ class R98DbsStatusScopeTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(cabinet.calls, [])
-        self.assertEqual(status["history_r98_reverse_explicit_scheme"], 1)
+        self.assertEqual(status["history_r98_reverse_explicit_fbo"], 1)
         self.assertEqual(status["history_r98_reverse_unresolved"], 0)
-        self.assertEqual(rows[0]["id"], "9004")
-        self.assertEqual(rows[0]["scheme"], "DBS")
+        self.assertEqual(rows, [])
+
+    async def test_explicit_finance_dbs_still_requires_real_order_detail(self) -> None:
+        cabinet = FakeManagerCabinet()
+        cabinet.single_orders[9005] = {
+            "payload": {
+                "id": 9005,
+                "scheme": "DBS",
+                "status": "PENDING_CANCELLATION",
+                "orderItems": [],
+            }
+        }
+        finance = [
+            {
+                "orderId": 9005,
+                "scheme": "DBS",
+                "status": "CANCELED",
+                "amount": 1,
+                "cancelled": 1,
+            }
+        ]
+
+        rows, status = await r98._resolve_reverse_schemes(
+            loss_history_root._r75_flow_reconciliation,
+            loss_history_root._legacy,
+            cabinet,
+            41000,
+            [],
+            finance,
+        )
+
+        self.assertEqual(
+            status["history_r98_reverse_expected_fbs_dbs"],
+            1,
+        )
+        self.assertEqual(status["history_r98_reverse_detail_resolved"], 1)
+        self.assertEqual(status["history_r98_reverse_unresolved"], 0)
+        self.assertEqual(cabinet.calls, ["/seller/fbs/order/9005"])
+        self.assertEqual(rows[0]["id"], 9005)
+        self.assertEqual(rows[0]["status"], "PENDING_CANCELLATION")
+
+    async def test_explicit_dbs_plus_404_is_contradiction_and_fail_closed(self) -> None:
+        cabinet = FakeManagerCabinet()
+        finance = [
+            {
+                "orderId": 9006,
+                "scheme": "DBS",
+                "status": "CANCELED",
+                "amount": 1,
+                "cancelled": 1,
+            }
+        ]
+
+        rows, status = await r98._resolve_reverse_schemes(
+            loss_history_root._r75_flow_reconciliation,
+            loss_history_root._legacy,
+            cabinet,
+            41000,
+            [],
+            finance,
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(status["history_r98_reverse_unresolved"], 1)
+        self.assertEqual(
+            status["history_r98_reverse_detail_errors"],
+            {"finance_detail_scheme_contradiction": 1},
+        )
+
+    async def test_detail_scheme_must_match_explicit_finance_scheme(self) -> None:
+        cabinet = FakeManagerCabinet()
+        cabinet.single_orders[9007] = {
+            "payload": {
+                "id": 9007,
+                "scheme": "FBS",
+                "status": "PENDING_CANCELLATION",
+                "orderItems": [],
+            }
+        }
+        finance = [
+            {
+                "orderId": 9007,
+                "scheme": "DBS",
+                "status": "CANCELED",
+                "amount": 1,
+                "cancelled": 1,
+            }
+        ]
+
+        rows, status = await r98._resolve_reverse_schemes(
+            loss_history_root._r75_flow_reconciliation,
+            loss_history_root._legacy,
+            cabinet,
+            41000,
+            [],
+            finance,
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(status["history_r98_reverse_unresolved"], 1)
+        self.assertEqual(
+            status["history_r98_reverse_detail_errors"],
+            {"finance_detail_scheme_contradiction": 1},
+        )
+
+    async def test_conflicting_finance_scheme_rows_fail_closed(self) -> None:
+        cabinet = FakeManagerCabinet()
+        finance = [
+            {
+                "orderId": 9008,
+                "scheme": "DBS",
+                "status": "CANCELED",
+                "amount": 1,
+                "cancelled": 1,
+            },
+            {
+                "orderId": 9008,
+                "scheme": "FBS",
+                "status": "CANCELED",
+                "amount": 1,
+                "cancelled": 1,
+            },
+        ]
+
+        rows, status = await r98._resolve_reverse_schemes(
+            loss_history_root._r75_flow_reconciliation,
+            loss_history_root._legacy,
+            cabinet,
+            41000,
+            [],
+            finance,
+        )
+
+        self.assertEqual(rows, [])
+        self.assertEqual(cabinet.calls, [])
+        self.assertEqual(status["history_r98_reverse_unresolved"], 1)
+        self.assertEqual(
+            status["history_r98_reverse_detail_errors"],
+            {"finance_scheme_conflict": 1},
+        )
 
     def test_installation_reasserts_manager_hook_and_policy(self) -> None:
         r98.install_dbs_status_scope()
