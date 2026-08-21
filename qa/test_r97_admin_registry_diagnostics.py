@@ -80,9 +80,9 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
             "missing_source": "unavailable",
             "missing_data_available": False,
             "history_error": "r80_source:fbs:FBS:CREATED:CabinetApiError:400",
-            "history_manager_contract_version": 96,
+            "history_manager_contract_version": 97,
             "history_manager_fbs_contract": (
-                "manager_sdk_fbs_v2_required_scheme_status_no_compound_places"
+                "manager_fbs_v2_scheme_status_single_place_fallback"
             ),
             "history_manager_fbs_hook_active": True,
         }
@@ -100,8 +100,9 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
         )
 
         self.assertIn("R97 manager runtime route", text)
-        self.assertIn("Manager FBS contract: <code>v96</code>", text)
-        self.assertIn("R96 hook active: ✅ да", text)
+        self.assertIn("Manager FBS contract: <code>v97</code>", text)
+        self.assertIn("Manager FBS hook active: ✅ да", text)
+        self.assertIn("single_place_fallback", text)
         self.assertIn("not reached", text)
         self.assertNotIn("R97 strict loss registry (shadow)", text)
 
