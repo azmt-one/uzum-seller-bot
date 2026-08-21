@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, patch
 
 import admin_loss_diagnostics as diagnostics
+import loss_history as loss_history_root
 from loss_history import r96_manager_fbs_contract as r96
 
 
@@ -31,6 +32,39 @@ class FakeManagerCabinet:
             (method, path, payload, audit_shop_id, accept_language)
         )
         return {"payload": {"orders": [], "totalElements": 0, "totalPages": 0}}
+
+
+class FakeCabinet400(RuntimeError):
+    status = 400
+
+
+class FakeCabinet500(RuntimeError):
+    status = 500
+
+
+class PlaceFallbackCabinet(FakeManagerCabinet):
+    async def request(self, method, path, payload=None, **kwargs):
+        self.calls.append(
+            (
+                method,
+                path,
+                payload,
+                kwargs.get("audit_shop_id"),
+                kwargs.get("accept_language"),
+            )
+        )
+        query = parse_qs(urlsplit(path).query)
+        place = query.get("places", [""])[0]
+        if not place:
+            raise FakeCabinet400("no-place rejected")
+        order_id = 101 if place == "STOCK" else 202
+        return {
+            "payload": {
+                "orders": [{"id": order_id}],
+                "totalElements": 1,
+                "totalPages": 1,
+            }
+        }
 
 
 class ManagerFbsContractTests(unittest.IsolatedAsyncioTestCase):
@@ -92,6 +126,54 @@ class ManagerFbsContractTests(unittest.IsolatedAsyncioTestCase):
             await proxy.get_fbs_orders(41000, status="COMPLETED", scheme=None)
         with self.assertRaisesRegex(ValueError, "status_not_documented"):
             await proxy.get_fbs_orders(41000, status="MADE_UP", scheme="FBS")
+
+    async def test_no_place_400_falls_back_to_two_single_place_scans(self) -> None:
+        cabinet = PlaceFallbackCabinet()
+        proxy = r96.ManagerLossFbsClient(cabinet)
+
+        rows, truncated, pages, mode = await r96._load_manager_fbs_scope(
+            loss_history_root._legacy,
+            proxy,
+            41000,
+            scheme="FBS",
+            status="CREATED",
+        )
+
+        self.assertFalse(truncated)
+        self.assertEqual(pages, 2)
+        self.assertEqual(mode, r96.SINGLE_PLACE_MODE)
+        self.assertEqual({row["id"] for row in rows}, {101, 202})
+        places = [
+            parse_qs(urlsplit(call[1]).query).get("places", [""])[0]
+            for call in cabinet.calls
+        ]
+        self.assertEqual(places, ["", "STOCK", "DROP_OFF"])
+        self.assertTrue(all(value != "STOCK,DROP_OFF" for value in places))
+
+    async def test_non_400_does_not_trigger_contract_guessing(self) -> None:
+        class FailingCabinet(FakeManagerCabinet):
+            async def request(self, *args, **kwargs):
+                del args, kwargs
+                raise FakeCabinet500("server failure")
+
+        with self.assertRaises(FakeCabinet500):
+            await r96._load_manager_fbs_scope(
+                loss_history_root._legacy,
+                r96.ManagerLossFbsClient(FailingCabinet()),
+                41000,
+                scheme="FBS",
+                status="CREATED",
+            )
+
+    def test_duplicate_place_order_conflict_fails_closed(self) -> None:
+        with self.assertRaisesRegex(ValueError, "duplicate_order_conflict"):
+            r96._deduplicate_place_rows(
+                loss_history_root._legacy,
+                [
+                    {"id": 7, "status": "CREATED", "amount": 1},
+                    {"id": 7, "status": "CREATED", "amount": 2},
+                ],
+            )
 
     def test_full_documented_status_scope_is_used(self) -> None:
         self.assertEqual(
