@@ -176,13 +176,24 @@ async def load_manager_auxiliary_snapshot(
 
 
 def install_manager_fbs_contract() -> None:
-    """Patch only the manager auxiliary hook used by historical loss scans."""
+    """Idempotently enforce the loss-only manager auxiliary hook.
+
+    R96 used to return early after the first install.  The loss stack is built
+    from several late monkey-patch policy layers, so a later import/reload can
+    replace the hook while ``_INSTALLED`` remains true.  Reassigning the same
+    function is harmless and guarantees that every manager diagnostic enters
+    the documented FBS-v2 transport instead of the legacy broad-contract probe.
+    """
 
     global _INSTALLED
-    if _INSTALLED:
-        return
     _r79._load_manager_auxiliary_snapshot = load_manager_auxiliary_snapshot
     _INSTALLED = True
+
+
+def manager_fbs_hook_active() -> bool:
+    """Return whether R79 currently points at the R96 manager loader."""
+
+    return _r79._load_manager_auxiliary_snapshot is load_manager_auxiliary_snapshot
 
 
 async def merge_manager_historical_fbo_report(
@@ -207,7 +218,20 @@ async def merge_manager_historical_fbo_report(
     """
 
     del cabinet_client
+    # Reassert on every invocation. This is deliberately stronger than a
+    # one-time import hook because the reconciliation stack installs multiple
+    # wrappers and BotHost can reuse a long-lived interpreter between actions.
     install_manager_fbs_contract()
+    hook_active = manager_fbs_hook_active()
+    scan_status.update(
+        {
+            "history_manager_contract_version": POLICY_VERSION,
+            "history_manager_fbs_contract": SOURCE_MODE,
+            "history_manager_fbs_hook_active": hook_active,
+        }
+    )
+    if not hook_active:  # pragma: no cover - assignment above is deterministic
+        raise RuntimeError("manager_fbs_hook_not_active")
 
     # Import lazily to avoid a package-initialization cycle.
     import loss_history as root
@@ -231,8 +255,11 @@ async def merge_manager_historical_fbo_report(
         total_filters=int(total_filters),
         unavailable_filters=list(unavailable_filters),
     )
+    # Preserve the route markers even if an outer policy wrapper mutates other
+    # history status fields after the core reconciliation returns.
     scan_status["history_manager_contract_version"] = POLICY_VERSION
     scan_status["history_manager_fbs_contract"] = SOURCE_MODE
+    scan_status["history_manager_fbs_hook_active"] = manager_fbs_hook_active()
     return list(remaining)
 
 
@@ -245,5 +272,6 @@ __all__ = [
     "SOURCE_MODE",
     "install_manager_fbs_contract",
     "load_manager_auxiliary_snapshot",
+    "manager_fbs_hook_active",
     "merge_manager_historical_fbo_report",
 ]
