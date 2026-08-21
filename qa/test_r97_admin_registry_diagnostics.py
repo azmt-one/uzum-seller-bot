@@ -106,6 +106,46 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
         self.assertIn("not reached", text)
         self.assertNotIn("R97 strict loss registry (shadow)", text)
 
+    def test_r100_text_states_that_fbs_and_dbs_are_not_used_for_losses(self) -> None:
+        status = {
+            "missing_source": "historical_fbo_reconciliation",
+            "missing_data_available": False,
+            "history_fbo_only_loss_scope": True,
+            "history_manager_fbo_only": True,
+            "history_manager_contract_version": 100,
+            "history_manager_loss_contract": (
+                "manager_strict_fbo_only_no_fbs_dbs_order_dependency"
+            ),
+            "history_manager_fbs_hook_active": True,
+            "history_fbs_dbs_order_requests": 0,
+            "history_finance_non_fbo_ignored_rows": 3,
+            "history_finance_explicit_fbo_rows": 5,
+            "history_finance_unknown_scheme_rows": 2,
+        }
+        text = diagnostics.build_admin_loss_diagnostic_text(
+            shop_id=41000,
+            shop_title="ZAKAZ.UZ",
+            owner_id=1,
+            owner_label="QA",
+            lost_skus=1,
+            lost_units=1,
+            merged_rows=1,
+            status=status,
+            unavailable_filters=[],
+            elapsed_seconds=1.0,
+        )
+
+        self.assertIn("R100 — FBO-only контур потерь", text)
+        self.assertIn("FBS/DBS: <b>не запрашиваются", text)
+        self.assertIn("FBS/DBS order API: <b>0</b>", text)
+        self.assertIn("FBS/DBS строки исключены: <b>3</b>", text)
+        self.assertIn("подтверждённые FBO: <b>5</b>", text)
+        self.assertIn("без указанной схемы: <b>2</b>", text)
+        self.assertIn("R100 manager runtime route", text)
+        self.assertIn("Loss contract: <code>v100</code>", text)
+        self.assertIn("manager_strict_fbo_only", text)
+        self.assertNotIn("Manager FBS contract: <code>v100</code>", text)
+
 
 if __name__ == "__main__":
     unittest.main()

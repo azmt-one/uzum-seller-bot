@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-"""R97 manager-loss diagnostic router with strict-registry shadow audit.
+"""R100 manager-loss diagnostic router with strict FBO-only loss scope.
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-The manager-only path changes only historical loss-source transport. R97 also
-installs a read-only strict-registry shadow after the existing R89/R93 truth
-guards are fully loaded.
+The manager-only path changes only historical loss-source transport. R97 keeps
+its read-only strict-registry shadow, while R100 makes manager loss discovery
+strictly FBO-only.
 
 The shadow writes diagnostics only. It cannot change client loss rows,
 notifications, reports or the shared Uzum cabinet client.
@@ -22,8 +22,8 @@ from typing import Any
 
 from aiogram.types import Message
 
-from loss_history.r96_manager_fbs_contract import (
-    install_manager_fbs_contract,
+from loss_history.r100_conservative_dbs_independent import (
+    install_conservative_dbs_independent,
     merge_manager_historical_fbo_report,
 )
 from loss_history.r97_registry_shadow import install_registry_shadow
@@ -47,7 +47,7 @@ _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 _ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
-install_manager_fbs_contract()
+install_conservative_dbs_independent()
 install_registry_shadow()
 
 
@@ -108,22 +108,61 @@ def _profile_enums(status: Mapping[str, Any], source: str) -> str:
     return ", ".join(chunks[:8]) or "none"
 
 
+def _r100_scope_lines(status: Mapping[str, Any]) -> list[str]:
+    if not status.get("history_fbo_only_loss_scope"):
+        return []
+    return [
+        "",
+        "<b>R100 — FBO-only контур потерь:</b>",
+        "• FBS/DBS: <b>не запрашиваются и не участвуют в поиске потерь</b>.",
+        (
+            "• Запросов к FBS/DBS order API: "
+            f"<b>{_integer(status.get('history_fbs_dbs_order_requests'))}</b>."
+        ),
+        (
+            "• Finance: подтверждённые FBS/DBS строки исключены: "
+            f"<b>{_integer(status.get('history_finance_non_fbo_ignored_rows'))}</b> · "
+            "подтверждённые FBO: "
+            f"<b>{_integer(status.get('history_finance_explicit_fbo_rows'))}</b> · "
+            "без указанной схемы: "
+            f"<b>{_integer(status.get('history_finance_unknown_scheme_rows'))}</b>."
+        ),
+        (
+            "• <code>quantitySold</code> используется только как консервативный "
+            "верхний предел исходящих единиц: это может уменьшить найденную "
+            "потерю, но не может создать ложную потерю."
+        ),
+        "• Нулевой результат в этом режиме не считается точным all-clear.",
+    ]
+
+
 def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
     version = _integer(status.get("history_manager_contract_version"))
     if version <= 0:
         return []
     hook_active = bool(status.get("history_manager_fbs_hook_active"))
     contract = _safe_text(
-        status.get("history_manager_fbs_contract") or "unavailable",
+        status.get("history_manager_loss_contract")
+        or status.get("history_manager_fbs_contract")
+        or "unavailable",
         limit=260,
     )
-    lines = [
-        "",
-        "<b>R97 manager runtime route:</b>",
-        f"• Manager FBS contract: <code>v{version}</code>",
-        f"• Manager FBS hook active: {_yes_no(hook_active)}",
-        f"• Contract mode: <code>{contract}</code>",
-    ]
+    if status.get("history_manager_fbo_only") or status.get("history_fbo_only_loss_scope"):
+        lines = [
+            "",
+            "<b>R100 manager runtime route:</b>",
+            f"• Loss contract: <code>v{version}</code>",
+            f"• Historical hook active: {_yes_no(hook_active)}",
+            f"• Contract mode: <code>{contract}</code>",
+        ]
+    else:
+        lines = [
+            "",
+            "<b>R97 manager runtime route:</b>",
+            f"• Manager FBS contract: <code>v{version}</code>",
+            f"• Manager FBS hook active: {_yes_no(hook_active)}",
+            f"• Contract mode: <code>{contract}</code>",
+        ]
     if not status.get("history_r97_registry_mode"):
         lines.append(
             "• R97 strict registry: <code>not reached</code> — source loading "
@@ -133,12 +172,16 @@ def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
 
 
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
-    """Append secret-free runtime/R97 evidence without changing the verdict."""
+    """Append secret-free R100/R97 evidence without changing the verdict."""
 
     text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
     status = kwargs.get("status")
     if not isinstance(status, Mapping):
         return text
+
+    scope_lines = _r100_scope_lines(status)
+    if scope_lines:
+        text += "\n" + "\n".join(scope_lines)
 
     runtime_lines = _manager_runtime_lines(status)
     if runtime_lines:
@@ -273,15 +316,15 @@ def _schedule(
 
 
 def register_admin_loss_diagnostics(runtime: Any) -> None:
-    install_manager_fbs_contract()
+    install_conservative_dbs_independent()
     install_registry_shadow()
     _legacy._schedule = _schedule
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R97_LOADED: manager_left_out_report=False "
-        "manager_fbs_contract_ladder=True registry_shadow=True registry_public=False "
-        "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
+        "LOSS_DIAGNOSTICS_R100_LOADED: fbo_only=True fbs=False dbs=False "
+        "registry_shadow=True registry_public=False shared_cabinet_unchanged=True "
+        "seller_hybrid_unchanged=True"
     )
 
 
