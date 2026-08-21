@@ -13,7 +13,6 @@ its historical maximum. Closing means only that the current Uzum signal cleared;
 it is not treated as proof of compensation.
 """
 
-import json
 import os
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -170,15 +169,17 @@ class LossObservationStore:
         timestamp = _text(observed_at) or _now_iso()
 
         by_key: dict[str, MissingObservation] = {}
-        conflicts = 0
+        conflicted_keys: set[str] = set()
         for raw in observations:
             obs = raw.normalized()
+            if obs.sku_key in conflicted_keys:
+                continue
             previous = by_key.get(obs.sku_key)
             if previous is None:
                 by_key[obs.sku_key] = obs
                 continue
             if previous.quantity != obs.quantity:
-                conflicts += 1
+                conflicted_keys.add(obs.sku_key)
                 by_key.pop(obs.sku_key, None)
                 continue
             # Prefer manager-cabinet metadata when the quantity agrees.
@@ -192,7 +193,7 @@ class LossObservationStore:
             "unchanged": 0,
             "closed": 0,
             "zero_without_episode": 0,
-            "conflicts": conflicts,
+            "conflicts": len(conflicted_keys),
         }
         if not by_key:
             return metrics
