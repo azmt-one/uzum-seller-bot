@@ -1,33 +1,33 @@
 from __future__ import annotations
 
-"""R96 exact manager FBS contract for loss reconciliation only.
+"""R97 manager-only FBS contract for historical loss reconciliation.
 
-The authenticated Uzum Dashboard contract for ``/seller/fbs/v2/orders``
-requires ``scheme`` and ``statuses``.  ``places`` is optional and represents
-one place value (``STOCK`` or ``DROP_OFF``); it must not be synthesized as the
-comma-separated value ``STOCK,DROP_OFF``.
+The public Plaza SDK models ``/seller/fbs/v2/orders`` with required ``scheme``
+and ``statuses`` and an optional single ``places`` value.  Live Uzum cabinet
+runs have also proven that a no-place request can return HTTP 400.  The loss
+path therefore uses a conservative contract ladder:
 
-Older loss-only experiments either inherited that invalid compound ``places``
-value from the shared cabinet helper or removed the required scheme/status
-filters.  Both shapes are rejected by the live cabinet with HTTP 400.
+1. try the documented ``scheme + status`` request without ``places``;
+2. only on HTTP 400, scan ``places=STOCK`` and ``places=DROP_OFF`` separately;
+3. require both place scans to succeed and deduplicate by stable order id.
 
-This module deliberately does not modify ``UzumCabinetClient``.  It wraps a
-manager client only while the historical loss reconciler loads FBS/DBS orders,
-so order watching and every unrelated bot feature keep their existing code.
+No broad/unfiltered request and no comma-joined ``STOCK,DROP_OFF`` value is ever
+sent.  This module does not modify ``UzumCabinetClient``; the behavior is scoped
+to manager historical loss reconciliation only.
 """
 
-from collections.abc import Sequence
-from dataclasses import replace
+import asyncio
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
 from . import r79_hybrid_invoice_source as _r79
 
-POLICY_VERSION = 96
-SOURCE_MODE = "manager_sdk_fbs_v2_required_scheme_status_no_compound_places"
+POLICY_VERSION = 97
+SOURCE_MODE = "manager_fbs_v2_scheme_status_single_place_fallback"
+NO_PLACE_MODE = "manager_fbs_v2_scheme_status_no_places"
+SINGLE_PLACE_MODE = "manager_fbs_v2_scheme_status_stock_dropoff_split"
 
-# Public Uzum Dashboard SDK status set. Keep the tuple explicit so a manager
-# session cannot silently use the smaller legacy watcher subset.
 DOCUMENTED_FBS_STATUSES = (
     "CREATED",
     "PACKING",
@@ -43,8 +43,16 @@ DOCUMENTED_FBS_STATUSES = (
 )
 DOCUMENTED_SCHEMES = {"FBS", "DBS"}
 DOCUMENTED_PLACES = {"STOCK", "DROP_OFF"}
+PLACE_FALLBACK_ORDER = ("STOCK", "DROP_OFF")
 
 _INSTALLED = False
+
+
+def _error_status(error: BaseException) -> int:
+    try:
+        return int(getattr(error, "status", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _single_status(
@@ -89,7 +97,7 @@ def _single_place(value: str | Sequence[str] | None) -> str | None:
 
 
 class ManagerLossFbsClient:
-    """Loss-only proxy that applies the documented Dashboard FBS-v2 contract."""
+    """Loss-only proxy for one exact Dashboard FBS-v2 request shape."""
 
     history_source_kind = "manager_cabinet"
     history_fbs_statuses = DOCUMENTED_FBS_STATUSES
@@ -120,9 +128,6 @@ class ManagerLossFbsClient:
             raise ValueError("manager_fbs_scheme_required")
         resolved_status = _single_status(status=status, statuses=statuses)
         resolved_place = _single_place(places)
-        # dateFrom/dateTo are not part of the public Dashboard v2 list contract.
-        # The loss loader never supplies them; fail closed rather than inventing
-        # an unsupported query shape if a future caller does.
         if date_from is not None or date_to is not None:
             raise ValueError("manager_fbs_date_filter_not_documented")
 
@@ -149,40 +154,239 @@ class ManagerLossFbsClient:
         )
 
 
+def _order_id(legacy: Any, row: Mapping[str, Any]) -> str:
+    return legacy._identifier(
+        legacy._first(row, "id", "orderId", "customerOrderId")
+    )
+
+
+def _deduplicate_place_rows(
+    legacy: Any,
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduplicate place scans without ever double-counting an order."""
+
+    by_id: dict[str, dict[str, Any]] = {}
+    for raw in rows:
+        row = dict(raw)
+        order_id = _order_id(legacy, row)
+        if not order_id:
+            raise ValueError("manager_fbs_order_id_missing")
+        existing = by_id.get(order_id)
+        if existing is None:
+            by_id[order_id] = row
+            continue
+        if existing != row:
+            # A single order appearing with materially different payloads in two
+            # place scopes cannot be safely collapsed for quantity accounting.
+            raise ValueError("manager_fbs_duplicate_order_conflict")
+    return list(by_id.values())
+
+
+async def _load_manager_fbs_scope(
+    legacy: Any,
+    proxy: ManagerLossFbsClient,
+    shop_id: int,
+    *,
+    scheme: str,
+    status: str,
+) -> tuple[list[dict[str, Any]], bool, int, str]:
+    """Load one scheme/status scope, falling back only after a live 400."""
+
+    async def load_pages(place: str | None) -> tuple[list[dict[str, Any]], bool, int]:
+        return await legacy._load_pages(
+            lambda *, page, size: proxy.get_fbs_orders(
+                int(shop_id),
+                page=page,
+                size=size,
+                scheme=scheme,
+                status=status,
+                places=place,
+            ),
+            page_size=int(legacy.HISTORY_FBS_PAGE_SIZE),
+            max_pages=int(legacy.HISTORY_FBS_MAX_PAGES),
+        )
+
+    try:
+        rows, truncated, pages = await load_pages(None)
+        return rows, bool(truncated), int(pages), NO_PLACE_MODE
+    except Exception as error:  # noqa: BLE001 - external contract fallback
+        if _error_status(error) != 400:
+            raise
+        legacy.LOGGER.warning(
+            "R97 manager FBS no-place contract rejected shop=%s scheme=%s "
+            "status=%s; retrying single places",
+            int(shop_id),
+            scheme,
+            status,
+        )
+
+    place_rows: list[Mapping[str, Any]] = []
+    truncated = False
+    pages = 0
+    for place in PLACE_FALLBACK_ORDER:
+        rows, place_truncated, place_pages = await load_pages(place)
+        place_rows.extend(rows)
+        truncated = truncated or bool(place_truncated)
+        pages += int(place_pages)
+    return (
+        _deduplicate_place_rows(legacy, place_rows),
+        bool(truncated),
+        int(pages),
+        SINGLE_PLACE_MODE,
+    )
+
+
 async def load_manager_auxiliary_snapshot(
     r75: Any,
     legacy: Any,
     client: Any,
     shop_id: int,
 ) -> tuple[Any, bool]:
-    """Reuse the existing R75 loader with only its FBS transport replaced."""
+    """Load manager returns/FBS/finance with an exact, fail-closed FBS ladder."""
 
     proxy = ManagerLossFbsClient(client)
-    snapshot, cache_hit = await r75.load_auxiliary_snapshot(
-        legacy,
-        proxy,
-        int(shop_id),
-    )
-    status = dict(getattr(snapshot, "status", {}) or {})
-    status.update(
-        {
-            "history_fbs_source_mode": SOURCE_MODE,
-            "history_fbs_status_scope": list(DOCUMENTED_FBS_STATUSES),
-            "history_fbs_compound_places": False,
-            "history_fbs_contract_version": POLICY_VERSION,
-        }
-    )
-    return replace(snapshot, status=status), bool(cache_hit)
+    key = r75._cache_key(legacy, proxy, int(shop_id))
+    cached = r75._cache_get(key)
+    if cached is not None:
+        return cached, True
+    lock = r75._AUX_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached = r75._cache_get(key)
+        if cached is not None:
+            return cached, True
+
+        async def load_return_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            return await legacy._load_pages(
+                lambda *, page, size: proxy.get_seller_returns(
+                    int(shop_id), page=page, size=size
+                ),
+                page_size=int(legacy.HISTORY_RETURN_PAGE_SIZE),
+                max_pages=int(legacy.HISTORY_MAX_PAGES),
+            )
+
+        async def load_finance_pages() -> tuple[list[dict[str, Any]], bool, int]:
+            return await legacy._load_pages(
+                lambda *, page, size: proxy.get_finance_orders(
+                    shop_id=int(shop_id), page=page, size=size, group=False
+                ),
+                page_size=int(legacy.HISTORY_FINANCE_PAGE_SIZE),
+                max_pages=int(legacy.HISTORY_FINANCE_MAX_PAGES),
+            )
+
+        selected_modes: dict[tuple[str, str], str] = {}
+
+        async def load_fbs_source(
+            scheme: str,
+            status: str,
+        ) -> tuple[list[dict[str, Any]], bool, int]:
+            rows, truncated, pages, mode = await _load_manager_fbs_scope(
+                legacy,
+                proxy,
+                int(shop_id),
+                scheme=scheme,
+                status=status,
+            )
+            selected_modes[(scheme, status)] = mode
+            return rows, truncated, pages
+
+        fbs_sources = [
+            (scheme, status)
+            for scheme in sorted(DOCUMENTED_SCHEMES)
+            for status in DOCUMENTED_FBS_STATUSES
+        ]
+        loaded = await asyncio.gather(
+            legacy._load_source("returns", load_return_pages),
+            *(
+                legacy._load_source(
+                    f"fbs:{scheme}:{status}",
+                    lambda scheme=scheme, status=status: load_fbs_source(
+                        scheme, status
+                    ),
+                )
+                for scheme, status in fbs_sources
+            ),
+            legacy._load_source("finance", load_finance_pages),
+        )
+        return_headers, returns_truncated, return_pages = loaded[0]
+        fbs_results = loaded[1 : 1 + len(fbs_sources)]
+        finance, finance_truncated, finance_pages = loaded[-1]
+
+        fbs_orders: list[dict[str, Any]] = []
+        fbs_truncated = False
+        fbs_pages = 0
+        for (scheme, status), result in zip(fbs_sources, fbs_results, strict=True):
+            rows, truncated, pages = result
+            for raw in rows:
+                row = dict(raw)
+                row.setdefault("scheme", scheme)
+                row.setdefault("status", status)
+                fbs_orders.append(row)
+            fbs_truncated = fbs_truncated or bool(truncated)
+            fbs_pages += int(pages)
+
+        active_return_headers = [
+            dict(row)
+            for row in return_headers
+            if isinstance(row, Mapping)
+            and not legacy._is_canceled(row)
+            and legacy._status_code(legacy._first(row, "type", "returnType"))
+            in legacy.RETURN_TYPES
+        ]
+        semaphore = asyncio.Semaphore(int(legacy.HISTORY_DETAIL_CONCURRENCY))
+        return_details, detail_requests = await legacy._load_details(
+            active_return_headers,
+            lambda return_id: proxy.get_return(int(shop_id), int(return_id)),
+            id_names=("id", "returnId"),
+            semaphore=semaphore,
+        )
+
+        complete = not (
+            returns_truncated or fbs_truncated or finance_truncated
+        )
+        fallback_scopes = sum(
+            1 for value in selected_modes.values() if value == SINGLE_PLACE_MODE
+        )
+        source_mode = SINGLE_PLACE_MODE if fallback_scopes else NO_PLACE_MODE
+        snapshot = r75.AuxiliarySnapshot(
+            returns=tuple(return_details),
+            fbs_orders=tuple(fbs_orders),
+            finance_orders=tuple(finance),
+            complete=bool(complete),
+            status={
+                "history_return_pages": int(return_pages),
+                "history_return_detail_requests": int(detail_requests),
+                "history_returns": len(return_headers),
+                "history_fbs_pages": int(fbs_pages),
+                "history_fbs_orders": len(fbs_orders),
+                "history_fbs_status_scope": list(DOCUMENTED_FBS_STATUSES),
+                "history_fbs_source_mode": source_mode,
+                "history_fbs_place_fallback_scopes": int(fallback_scopes),
+                "history_fbs_places": (
+                    list(PLACE_FALLBACK_ORDER) if fallback_scopes else []
+                ),
+                "history_fbs_compound_places": False,
+                "history_fbs_contract_version": POLICY_VERSION,
+                "history_finance_pages": int(finance_pages),
+                "history_finance_orders": len(finance),
+                "history_aux_truncated": not complete,
+            },
+        )
+        if snapshot.complete:
+            r75._cache_put(key, snapshot)
+        return snapshot, False
 
 
 def install_manager_fbs_contract() -> None:
-    """Patch only the manager auxiliary hook used by historical loss scans."""
+    """Idempotently enforce the loss-only manager auxiliary hook."""
 
     global _INSTALLED
-    if _INSTALLED:
-        return
     _r79._load_manager_auxiliary_snapshot = load_manager_auxiliary_snapshot
     _INSTALLED = True
+
+
+def manager_fbs_hook_active() -> bool:
+    return _r79._load_manager_auxiliary_snapshot is load_manager_auxiliary_snapshot
 
 
 async def merge_manager_historical_fbo_report(
@@ -198,18 +402,21 @@ async def merge_manager_historical_fbo_report(
     unavailable_filters: Any,
     cabinet_client: Any | None = None,
 ) -> list[str]:
-    """Run the live movement pipeline directly for manager diagnostics.
-
-    This intentionally bypasses the old control-reference selector in the
-    package facade. Current R90/R92/R93 wrappers, when installed, still wrap
-    ``r79.merge_flow_report`` and therefore keep their fail-closed publication
-    policy. Market Plus remains QA evidence, never a production data source.
-    """
+    """Run the live movement pipeline directly for manager diagnostics."""
 
     del cabinet_client
     install_manager_fbs_contract()
+    hook_active = manager_fbs_hook_active()
+    scan_status.update(
+        {
+            "history_manager_contract_version": POLICY_VERSION,
+            "history_manager_fbs_contract": SOURCE_MODE,
+            "history_manager_fbs_hook_active": hook_active,
+        }
+    )
+    if not hook_active:  # pragma: no cover
+        raise RuntimeError("manager_fbs_hook_not_active")
 
-    # Import lazily to avoid a package-initialization cycle.
     import loss_history as root
 
     remaining = await _r79.merge_flow_report(
@@ -233,6 +440,7 @@ async def merge_manager_historical_fbo_report(
     )
     scan_status["history_manager_contract_version"] = POLICY_VERSION
     scan_status["history_manager_fbs_contract"] = SOURCE_MODE
+    scan_status["history_manager_fbs_hook_active"] = manager_fbs_hook_active()
     return list(remaining)
 
 
@@ -241,9 +449,14 @@ __all__ = [
     "DOCUMENTED_PLACES",
     "DOCUMENTED_SCHEMES",
     "ManagerLossFbsClient",
+    "NO_PLACE_MODE",
+    "PLACE_FALLBACK_ORDER",
     "POLICY_VERSION",
+    "SINGLE_PLACE_MODE",
     "SOURCE_MODE",
+    "_load_manager_fbs_scope",
     "install_manager_fbs_contract",
     "load_manager_auxiliary_snapshot",
+    "manager_fbs_hook_active",
     "merge_manager_historical_fbo_report",
 ]

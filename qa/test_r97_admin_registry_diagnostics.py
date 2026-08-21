@@ -75,6 +75,37 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
         self.assertIn("operationType=COMPENSATION", text)
         self.assertIn("items.skuId", text)
 
+    def test_manager_route_is_visible_even_when_shadow_was_not_reached(self) -> None:
+        status = {
+            "missing_source": "unavailable",
+            "missing_data_available": False,
+            "history_error": "r80_source:fbs:FBS:CREATED:CabinetApiError:400",
+            "history_manager_contract_version": 97,
+            "history_manager_fbs_contract": (
+                "manager_fbs_v2_scheme_status_single_place_fallback"
+            ),
+            "history_manager_fbs_hook_active": True,
+        }
+        text = diagnostics.build_admin_loss_diagnostic_text(
+            shop_id=41000,
+            shop_title="ZAKAZ.UZ",
+            owner_id=1,
+            owner_label="QA",
+            lost_skus=0,
+            lost_units=0,
+            merged_rows=0,
+            status=status,
+            unavailable_filters=["MANAGER_HISTORY_INCOMPLETE"],
+            elapsed_seconds=1.0,
+        )
+
+        self.assertIn("R97 manager runtime route", text)
+        self.assertIn("Manager FBS contract: <code>v97</code>", text)
+        self.assertIn("Manager FBS hook active: ✅ да", text)
+        self.assertIn("single_place_fallback", text)
+        self.assertIn("not reached", text)
+        self.assertNotIn("R97 strict loss registry (shadow)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

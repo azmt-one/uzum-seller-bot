@@ -4,9 +4,9 @@ from __future__ import annotations
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-R96 still changes only the manager FBS history transport. R97 additionally
-installs a read-only shadow reconciliation after the R89/R93 truth guards are
-fully loaded.
+The manager-only path changes only historical loss-source transport. R97 also
+installs a read-only strict-registry shadow after the existing R89/R93 truth
+guards are fully loaded.
 
 The shadow writes diagnostics only. It cannot change client loss rows,
 notifications, reports or the shared Uzum cabinet client.
@@ -47,9 +47,6 @@ _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 _ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text
 LOGGER = logging.getLogger("admin_loss_diagnostics")
 
-# Safe to install at import time: R96 patches only the manager auxiliary FBS
-# loader. R97 wraps only the already-installed loss reconciler and records
-# shadow status fields without changing the production result.
 install_manager_fbs_contract()
 install_registry_shadow()
 
@@ -111,13 +108,42 @@ def _profile_enums(status: Mapping[str, Any], source: str) -> str:
     return ", ".join(chunks[:8]) or "none"
 
 
+def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
+    version = _integer(status.get("history_manager_contract_version"))
+    if version <= 0:
+        return []
+    hook_active = bool(status.get("history_manager_fbs_hook_active"))
+    contract = _safe_text(
+        status.get("history_manager_fbs_contract") or "unavailable",
+        limit=260,
+    )
+    lines = [
+        "",
+        "<b>R97 manager runtime route:</b>",
+        f"• Manager FBS contract: <code>v{version}</code>",
+        f"• Manager FBS hook active: {_yes_no(hook_active)}",
+        f"• Contract mode: <code>{contract}</code>",
+    ]
+    if not status.get("history_r97_registry_mode"):
+        lines.append(
+            "• R97 strict registry: <code>not reached</code> — source loading "
+            "stopped before reconciliation."
+        )
+    return lines
+
+
 def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
-    """Append secret-free R97 shadow evidence without changing the verdict."""
+    """Append secret-free runtime/R97 evidence without changing the verdict."""
 
     text = _ORIGINAL_BUILD_TEXT(*args, **kwargs)
     status = kwargs.get("status")
     if not isinstance(status, Mapping):
         return text
+
+    runtime_lines = _manager_runtime_lines(status)
+    if runtime_lines:
+        text += "\n" + "\n".join(runtime_lines)
+
     if not status.get("history_r97_registry_mode"):
         return text
 
@@ -227,8 +253,6 @@ def _schedule(
     requested_owner_id: int | None = None,
     source_mode: str = _SOURCE_MODE_HYBRID,
 ) -> None:
-    """Keep the legacy background-task ownership and priority semantics."""
-
     normalized_mode = _source_mode(source_mode)
     task = asyncio.create_task(
         _run(
@@ -251,14 +275,12 @@ def _schedule(
 def register_admin_loss_diagnostics(runtime: Any) -> None:
     install_manager_fbs_contract()
     install_registry_shadow()
-    # Legacy decorators resolve these globals at call time. Redirect only the
-    # scheduler/run hook; every handler, permission check and UI stays legacy.
     _legacy._schedule = _schedule
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
     LOGGER.info(
         "LOSS_DIAGNOSTICS_R97_LOADED: manager_left_out_report=False "
-        "manager_fbs_sdk_contract=True registry_shadow=True registry_public=False "
+        "manager_fbs_contract_ladder=True registry_shadow=True registry_public=False "
         "shared_cabinet_unchanged=True seller_hybrid_unchanged=True"
     )
 
