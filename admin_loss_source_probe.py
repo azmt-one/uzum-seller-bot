@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Admin-only command registration for R102-R105 historical source probes."""
+"""Admin-only command registration for R102-R106 historical source probes."""
 
 import asyncio
 import logging
@@ -14,6 +14,10 @@ from aiogram.types import Message
 from app.fbo_cancel_reason_probe import (
     probe_fbo_cancel_reasons,
     render_fbo_cancel_reason_probe,
+)
+from app.finance_expense_probe import (
+    probe_finance_expenses,
+    render_finance_expenses,
 )
 from app.left_out_report_reader import (
     inspect_ready_left_out_reports,
@@ -277,6 +281,46 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         )
         await answer(message, render_fbo_cancel_reason_probe(result))
 
+    @dispatcher.message(Command("loss_source_expense_probe"))
+    async def loss_source_expense_probe_command(message: Message) -> None:
+        resolved = await _resolve_context(runtime, message, command_name="loss_source_expense_probe")
+        if resolved is None:
+            return
+        answer, cabinet, _actor_id, shop_id, owner_id = resolved
+        await answer(
+            message,
+            "💳 Проверяю manager finance/expenses на складские списания, недостачи "
+            "и компенсации. FBS/DBS order API не вызывается; клиентский реестр "
+            "не меняется.",
+        )
+        try:
+            result = await probe_finance_expenses(cabinet, shop_id)
+        except Exception as error:
+            LOGGER.exception(
+                "LOSS_EXPENSE_PROBE_R106_FAILED shop=%s error_type=%s",
+                shop_id,
+                type(error).__name__,
+            )
+            await answer(
+                message,
+                "❌ Finance expenses проверить не удалось. "
+                f"Тип ошибки: <code>{type(error).__name__}</code>. "
+                "Клиентский реестр потерь не изменён.",
+            )
+            return
+        LOGGER.info(
+            "LOSS_EXPENSE_PROBE_R106 shop=%s owner=%s rows=%s explicit_fbo=%s "
+            "unknown_scheme=%s ignored_non_fbo=%s fbs_dbs_order_requests=0 "
+            "client_state_changed=False",
+            shop_id,
+            owner_id,
+            int(result.get("total_rows") or 0),
+            int(result.get("explicit_fbo_rows") or 0),
+            int(result.get("unknown_scheme_rows") or 0),
+            int(result.get("ignored_non_fbo_rows") or 0),
+        )
+        await answer(message, render_finance_expenses(result))
+
     LOGGER.info(
         "LOSS_SOURCE_PROBE_R102_LOADED: admin_only=True read_only=True "
         "left_out_reports=True fbo_returns=True finance=True fbs=False dbs=False"
@@ -294,6 +338,11 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         "LOSS_CANCEL_REASON_R105_LOADED: admin_only=True finance_only=True "
         "fbs_dbs_order_requests=0 explicit_fbo_required=True "
         "unknown_scheme_unproven=True client_state_changed=False"
+    )
+    LOGGER.info(
+        "LOSS_EXPENSE_PROBE_R106_LOADED: admin_only=True finance_expenses=True "
+        "fbs_dbs_order_requests=0 explicit_fbo_required=True "
+        "free_text_exposed=False client_state_changed=False"
     )
 
 
