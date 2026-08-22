@@ -16,6 +16,7 @@ from app.openapi_fbo_cancel_candidates import (
     collect_fbo_cancel_candidates,
     render_fbo_cancel_candidates,
 )
+from uzum_client import UzumApiError
 
 LOGGER = logging.getLogger("admin_openapi_fbo_cancel_candidates")
 _REGISTERED: set[int] = set()
@@ -23,11 +24,74 @@ LOOKBACK_DAYS = 365
 WINDOW_DAYS = 30
 
 
+def _safe_http_status(error: BaseException | None) -> int | None:
+    """Extract only an HTTP status; never expose an exception body or secret."""
+
+    current: BaseException | None = error
+    seen: set[int] = set()
+    for _ in range(3):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        raw = getattr(current, "status", None)
+        try:
+            status = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            status = 0
+        if 100 <= status <= 599:
+            return status
+        current = getattr(current, "__cause__", None) or getattr(
+            current, "__context__", None
+        )
+    return None
+
+
+def _safe_failure_verdict(source_mode: str, status: int | None) -> str:
+    if source_mode != "manager_session":
+        if status in {401, 403}:
+            return "Seller API авторизация отклонена Uzum."
+        if status == 429:
+            return "Uzum временно ограничил частоту запросов."
+        if status is not None and status >= 500:
+            return "Uzum временно вернул серверную ошибку."
+        return "Причина доступа не доказана по одному типу исключения."
+
+    if status in {401, 403}:
+        return (
+            "Manager Bearer отклонён Seller OpenAPI. Этот способ авторизации "
+            "для /v1/finance/orders считаем закрытым."
+        )
+    if status == 404:
+        return (
+            "Seller OpenAPI endpoint не найден по этому маршруту. Это ошибка "
+            "маршрута/контракта, а не доказанный отказ manager-авторизации."
+        )
+    if status in {400, 422}:
+        return (
+            "Seller OpenAPI отклонил параметры/контракт запроса. Manager-доступ "
+            "ещё нельзя считать закрытым."
+        )
+    if status == 429:
+        return (
+            "Uzum ограничил частоту запросов. Это временная ошибка; manager-доступ "
+            "не считаем закрытым."
+        )
+    if status is not None and status >= 500:
+        return (
+            "Uzum вернул серверную ошибку. Это временный сбой; manager-доступ "
+            "не считаем закрытым."
+        )
+    return (
+        "HTTP-статус не удалось безопасно определить. По одному типу исключения "
+        "manager-доступ не закрываем."
+    )
+
+
 class _ManagerSellerOpenApiProxy:
     """Expose the tiny client surface expected by the production finance loader.
 
-    Authentication remains inside ``UzumCabinetClient``.  The manager access token
-    is never copied, logged or surfaced.  Only Seller OpenAPI ``/v1/finance/orders``
+    Authentication remains inside ``UzumCabinetClient``. The manager access token
+    is never copied, logged or surfaced. Only Seller OpenAPI ``/v1/finance/orders``
     GET requests are allowed through this adapter.
     """
 
@@ -35,7 +99,7 @@ class _ManagerSellerOpenApiProxy:
         self._cabinet = cabinet
         self._shop_id = int(shop_id)
         # The production request scheduler only needs a stable non-secret token
-        # bucket.  Never expose the real manager Authorization header here.
+        # bucket. Never expose the real manager Authorization header here.
         self.headers = {"Authorization": f"ManagerProxy:{int(owner_id)}"}
 
     async def _request(self, method: str, path: str, *args: Any, **kwargs: Any) -> Any:
@@ -46,12 +110,20 @@ class _ManagerSellerOpenApiProxy:
         if not raw_path.startswith("/v1/finance/orders"):
             raise RuntimeError("manager_openapi_proxy_endpoint_not_allowed")
         mapped_path = "/seller-openapi" + raw_path
-        return await self._cabinet.request(
-            "GET",
-            mapped_path,
-            audit_shop_id=self._shop_id,
-            accept_language="ru",
-        )
+        try:
+            return await self._cabinet.request(
+                "GET",
+                mapped_path,
+                audit_shop_id=self._shop_id,
+                accept_language="ru",
+            )
+        except Exception as error:
+            # Normalize only the numeric status into the same safe error type used
+            # by Seller OpenAPI. Never forward cabinet response bodies/messages.
+            status = _safe_http_status(error)
+            if status is not None:
+                raise UzumApiError(status) from None
+            raise
 
 
 async def _load_openapi_history(
@@ -60,10 +132,10 @@ async def _load_openapi_history(
     client: Any,
     owner_id: int,
     shop_id: int,
-) -> tuple[list[dict[str, Any]], bool, int, str | None]:
+) -> tuple[list[dict[str, Any]], bool, int, str | None, int | None]:
     loader = runtime.get("_load_finance_range_flexible")
     if not callable(loader):
-        return [], False, 0, "runtime_loader_unavailable"
+        return [], False, 0, "runtime_loader_unavailable", None
 
     now = datetime.now(timezone.utc)
     limit = now - timedelta(days=LOOKBACK_DAYS)
@@ -72,6 +144,7 @@ async def _load_openapi_history(
     windows = 0
     complete = True
     first_error: str | None = None
+    first_error_status: int | None = None
     consecutive_errors = 0
 
     while end > limit:
@@ -93,23 +166,27 @@ async def _load_openapi_history(
         except Exception as error:
             complete = False
             consecutive_errors += 1
+            status = _safe_http_status(error)
             if first_error is None:
                 first_error = type(error).__name__
+                first_error_status = status
             LOGGER.warning(
-                "LOSS_FBO_CANCEL_OPENAPI_WINDOW_FAILED shop=%s owner=%s error_type=%s",
+                "LOSS_FBO_CANCEL_OPENAPI_WINDOW_FAILED shop=%s owner=%s "
+                "error_type=%s http_status=%s",
                 shop_id,
                 owner_id,
                 type(error).__name__,
+                status if status is not None else "unknown",
             )
             # Fail closed instead of hammering an invalid/inaccessible credential
-            # through all 13 windows.  A transient single-window failure may still
+            # through all 13 windows. A transient single-window failure may still
             # allow a partial diagnostic from the next window.
             if consecutive_errors >= 2 and not rows:
                 break
         end = start - timedelta(milliseconds=1)
         await asyncio.sleep(0.03)
 
-    return rows, complete, windows, first_error
+    return rows, complete, windows, first_error, first_error_status
 
 
 def register_admin_openapi_fbo_cancel_candidates(
@@ -144,7 +221,8 @@ def register_admin_openapi_fbo_cancel_candidates(
                 client = get_client(int(owner_id))
             except Exception as error:
                 LOGGER.warning(
-                    "LOSS_FBO_CANCEL_PERSONAL_CLIENT_UNAVAILABLE shop=%s owner=%s error_type=%s fallback=manager_session",
+                    "LOSS_FBO_CANCEL_PERSONAL_CLIENT_UNAVAILABLE shop=%s owner=%s "
+                    "error_type=%s fallback=manager_session",
                     shop_id,
                     owner_id,
                     type(error).__name__,
@@ -169,27 +247,24 @@ def register_admin_openapi_fbo_cancel_candidates(
             + "только scheme=FBO, сильный SKU, отменённое количество и причины отсутствия товара. FBS/DBS order API не вызывается.",
         )
 
-        rows, complete, windows, error_type = await _load_openapi_history(
+        rows, complete, windows, error_type, error_status = await _load_openapi_history(
             runtime,
             client=client,
             owner_id=int(owner_id),
             shop_id=int(shop_id),
         )
         if not complete and not rows:
-            if source_mode == "manager_session":
-                await answer(
-                    message,
-                    "❌ Manager-сессия не смогла доказанно прочитать Seller OpenAPI /v1/finance/orders. "
-                    f"Тип первой ошибки: <code>{error_type or 'unknown'}</code>. "
-                    "Это означает, что manager Bearer не подходит для этого OpenAPI-контура либо Uzum отклонил запрос; нулевой результат не сформирован.",
-                )
-            else:
-                await answer(
-                    message,
-                    "❌ Seller OpenAPI history не удалось доказанно загрузить. "
-                    f"Тип первой ошибки: <code>{error_type or 'unknown'}</code>. "
-                    "Нулевой результат не сформирован.",
-                )
+            status_text = str(error_status) if error_status is not None else "unknown"
+            verdict = _safe_failure_verdict(source_mode, error_status)
+            await answer(
+                message,
+                "❌ Seller OpenAPI history не удалось доказанно загрузить.\n"
+                f"• Источник: <code>{source_mode}</code>\n"
+                f"• Тип первой ошибки: <code>{error_type or 'unknown'}</code>\n"
+                f"• HTTP status: <code>{status_text}</code>\n"
+                f"• Вывод: {verdict}\n\n"
+                "Нулевой результат не сформирован. Тело ответа, токены и URL-параметры не выводятся.",
+            )
             return
 
         scheme_fn = runtime.get("_finance_scheme")
@@ -215,12 +290,15 @@ def register_admin_openapi_fbo_cancel_candidates(
                 "windows": windows,
                 "history_complete": complete,
                 "history_error_type": error_type,
+                "history_error_status": error_status,
                 "source_mode": source_mode,
             }
         )
 
         LOGGER.info(
-            "LOSS_FBO_CANCEL_OPENAPI_R108 shop=%s owner=%s source=%s rows=%s fbo=%s cancelled_fbo=%s matched=%s units=%s complete=%s fbs_dbs_order_requests=0 client_state_changed=False",
+            "LOSS_FBO_CANCEL_OPENAPI_R108 shop=%s owner=%s source=%s rows=%s "
+            "fbo=%s cancelled_fbo=%s matched=%s units=%s complete=%s "
+            "fbs_dbs_order_requests=0 client_state_changed=False",
             shop_id,
             owner_id,
             source_mode,
@@ -249,7 +327,10 @@ def register_admin_openapi_fbo_cancel_candidates(
         await answer(message, prefix + text)
 
     LOGGER.info(
-        "LOSS_FBO_CANCEL_OPENAPI_R108_LOADED: admin_only=True seller_openapi=True manager_session_fallback=True explicit_fbo_required=True strong_sku_required=True cancelled_qty_required=True shortage_reason_required=True fbs_dbs_order_requests=0 confirmed_losses=0"
+        "LOSS_FBO_CANCEL_OPENAPI_R108_LOADED: admin_only=True seller_openapi=True "
+        "manager_session_fallback=True safe_http_status=True explicit_fbo_required=True "
+        "strong_sku_required=True cancelled_qty_required=True shortage_reason_required=True "
+        "fbs_dbs_order_requests=0 confirmed_losses=0"
     )
 
 
