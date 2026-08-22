@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Admin-only command registration for R102/R103 historical source probes."""
+"""Admin-only command registration for R102/R103/R104 historical source probes."""
 
 import asyncio
 import logging
@@ -11,6 +11,10 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from app.left_out_report_reader import (
+    inspect_ready_left_out_reports,
+    render_left_out_structure,
+)
 from app.loss_report_link_probe import (
     probe_left_out_file_metadata,
     render_left_out_file_metadata,
@@ -203,6 +207,50 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         )
         await answer(message, render_left_out_file_metadata(result))
 
+    @dispatcher.message(Command("loss_source_report_read"))
+    async def loss_source_report_read_command(message: Message) -> None:
+        resolved = await _resolve_context(
+            runtime,
+            message,
+            command_name="loss_source_report_read",
+        )
+        if resolved is None:
+            return
+        answer, cabinet, _actor_id, shop_id, owner_id = resolved
+
+        await answer(
+            message,
+            "📦 Читаю структуру готовых LEFT_OUT XLSX только с подтверждённого "
+            "хранилища Uzum. Manager Authorization/Cookie в файловый запрос не "
+            "передаются; строки товаров и signed URL не выводятся.",
+        )
+        try:
+            result = await inspect_ready_left_out_reports(cabinet, shop_id)
+        except Exception as error:  # external file source must fail closed
+            LOGGER.exception(
+                "LOSS_REPORT_READ_R104_FAILED shop=%s error_type=%s",
+                shop_id,
+                type(error).__name__,
+            )
+            await answer(
+                message,
+                "❌ LEFT_OUT XLSX не удалось безопасно прочитать. "
+                f"Тип ошибки: <code>{type(error).__name__}</code>. "
+                "Клиентский реестр потерь не изменён.",
+            )
+            return
+
+        LOGGER.info(
+            "LOSS_REPORT_READ_R104 shop=%s owner=%s ready=%s downloaded=%s "
+            "host_allowlisted=True auth_forwarded=False redirects=False "
+            "row_values_exposed=False fbs_dbs_requests=0 client_state_changed=False",
+            shop_id,
+            owner_id,
+            int(result.get("ready_reports") or 0),
+            int(result.get("downloaded_reports") or 0),
+        )
+        await answer(message, render_left_out_structure(result))
+
     LOGGER.info(
         "LOSS_SOURCE_PROBE_R102_LOADED: admin_only=True read_only=True "
         "left_out_reports=True fbo_returns=True finance=True fbs=False dbs=False"
@@ -210,6 +258,11 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
     LOGGER.info(
         "LOSS_REPORT_HOST_R103_LOADED: admin_only=True read_only=True "
         "downloads=0 signed_links_exposed=False"
+    )
+    LOGGER.info(
+        "LOSS_REPORT_READ_R104_LOADED: admin_only=True structural_only=True "
+        "allowed_host=um-seller-docs-prod.storage.yandexcloud.net "
+        "auth_forwarded=False redirects=False client_state_changed=False"
     )
 
 
