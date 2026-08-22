@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+from app.openapi_fbo_cancel_candidates import (
+    collect_fbo_cancel_candidates,
+    render_fbo_cancel_candidates,
+    strong_sku,
+)
+
+
+def _scheme(row):
+    return str(row.get("scheme") or "—")
+
+
+def _reason(row):
+    return str(row.get("cancelReason") or "")
+
+
+def _qty(row):
+    return float(row.get("cancelledAmount") or 0)
+
+
+def test_r108_requires_explicit_fbo_strong_sku_qty_and_shortage_reason():
+    rows = [
+        {
+            "scheme": "FBO",
+            "skuId": 3819206,
+            "cancelledAmount": 2,
+            "cancelReason": "Товара не оказалось в заказе",
+        },
+        {
+            "scheme": "FBS",
+            "skuId": 111,
+            "cancelledAmount": 5,
+            "cancelReason": "Недостача",
+        },
+        {
+            "scheme": "DBS",
+            "skuId": 222,
+            "cancelledAmount": 7,
+            "cancelReason": "Товар отсутствует",
+        },
+        {
+            "skuId": 333,
+            "cancelledAmount": 3,
+            "cancelReason": "Недостача",
+        },
+        {
+            "scheme": "FBO",
+            "skuTitle": "Title is not a strong SKU",
+            "cancelledAmount": 4,
+            "cancelReason": "Недостача",
+        },
+        {
+            "scheme": "FBO",
+            "skuId": 444,
+            "cancelledAmount": 0,
+            "cancelReason": "Недостача",
+        },
+        {
+            "scheme": "FBO",
+            "skuId": 555,
+            "cancelledAmount": 1,
+            "cancelReason": "Покупатель передумал",
+        },
+    ]
+
+    result = collect_fbo_cancel_candidates(
+        rows,
+        scheme_fn=_scheme,
+        reason_fn=_reason,
+        cancelled_qty_fn=_qty,
+    )
+
+    assert result["scanned_rows"] == 7
+    assert result["ignored_non_fbo_rows"] == 2
+    assert result["unknown_scheme_rows"] == 1
+    assert result["explicit_fbo_rows"] == 4
+    assert result["fbo_cancelled_rows"] == 3
+    assert result["missing_strong_sku_rows"] == 1
+    assert result["matched_rows"] == 1
+    assert result["matched_units"] == 2
+    assert result["candidates"] == [
+        {
+            "sku": "3819206",
+            "reason": "Товара не оказалось в заказе",
+            "quantity": 2.0,
+        }
+    ]
+    assert result["confirmed_losses"] == 0
+    assert result["client_loss_state_changed"] is False
+    assert result["fbs_dbs_order_requests"] == 0
+
+
+def test_r108_aggregates_same_sku_reason_without_promoting_to_confirmed_loss():
+    rows = [
+        {
+            "scheme": "FBO",
+            "sellerSku": "SKU-A",
+            "cancelledAmount": 1,
+            "cancelReason": "Недостача на складе",
+        },
+        {
+            "scheme": "FBO",
+            "sellerSku": "SKU-A",
+            "cancelledAmount": 2,
+            "cancelReason": "Недостача",
+        },
+    ]
+    result = collect_fbo_cancel_candidates(
+        rows,
+        scheme_fn=_scheme,
+        reason_fn=_reason,
+        cancelled_qty_fn=_qty,
+    )
+    assert result["matched_rows"] == 2
+    assert result["matched_units"] == 3
+    assert result["candidates"][0]["sku"] == "SKU-A"
+    assert result["candidates"][0]["quantity"] == 3
+    assert result["confirmed_losses"] == 0
+
+
+def test_r108_strong_sku_never_falls_back_to_title():
+    assert strong_sku({"skuTitle": "NOORZA black L"}) == ""
+    assert strong_sku({"payload": {"barcode": "4781234567890"}}) == "4781234567890"
+
+
+def test_r108_empty_result_explicitly_does_not_mean_zero_losses():
+    result = collect_fbo_cancel_candidates(
+        [],
+        scheme_fn=_scheme,
+        reason_fn=_reason,
+        cancelled_qty_fn=_qty,
+    )
+    rendered = render_fbo_cancel_candidates(result)
+    assert "не означает «0 потерь»" in rendered
+    assert "подтверждённый" not in rendered.casefold() or result["confirmed_losses"] == 0
