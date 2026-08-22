@@ -26,17 +26,13 @@ WINDOW_DAYS = 30
 async def _load_openapi_history(
     runtime: Mapping[str, Any],
     *,
+    client: Any,
     owner_id: int,
     shop_id: int,
 ) -> tuple[list[dict[str, Any]], bool, int, str | None]:
-    get_client = runtime.get("get_uzum_for_user")
     loader = runtime.get("_load_finance_range_flexible")
-    if not callable(get_client) or not callable(loader):
+    if not callable(loader):
         return [], False, 0, "runtime_loader_unavailable"
-
-    client = get_client(int(owner_id))
-    if client is None:
-        return [], False, 0, "personal_api_missing"
 
     now = datetime.now(timezone.utc)
     limit = now - timedelta(days=LOOKBACK_DAYS)
@@ -45,6 +41,7 @@ async def _load_openapi_history(
     windows = 0
     complete = True
     first_error: str | None = None
+    consecutive_errors = 0
 
     while end > limit:
         start = max(limit, end - timedelta(days=WINDOW_DAYS))
@@ -61,8 +58,10 @@ async def _load_openapi_history(
             rows.extend(
                 dict(item) for item in (batch or []) if isinstance(item, Mapping)
             )
+            consecutive_errors = 0
         except Exception as error:
             complete = False
+            consecutive_errors += 1
             if first_error is None:
                 first_error = type(error).__name__
             LOGGER.warning(
@@ -71,6 +70,11 @@ async def _load_openapi_history(
                 owner_id,
                 type(error).__name__,
             )
+            # Fail closed instead of hammering an invalid/inaccessible token
+            # through all 13 windows. A transient single-window failure may still
+            # allow a partial diagnostic from the next window.
+            if consecutive_errors >= 2 and not rows:
+                break
         end = start - timedelta(milliseconds=1)
         await asyncio.sleep(0.03)
 
@@ -102,7 +106,29 @@ def register_admin_openapi_fbo_cancel_candidates(
         answer, _cabinet, _actor_id, shop_id, owner_id = resolved
 
         get_client = runtime.get("get_uzum_for_user")
-        if not callable(get_client) or get_client(int(owner_id)) is None:
+        if not callable(get_client):
+            await answer(
+                message,
+                "❌ Seller OpenAPI client недоступен в runtime. Нулевой результат не сформирован.",
+            )
+            return
+        try:
+            client = get_client(int(owner_id))
+        except Exception as error:
+            LOGGER.exception(
+                "LOSS_FBO_CANCEL_OPENAPI_CLIENT_FAILED shop=%s owner=%s error_type=%s",
+                shop_id,
+                owner_id,
+                type(error).__name__,
+            )
+            await answer(
+                message,
+                "❌ Персональный Seller API-токен не удалось прочитать. "
+                f"Тип ошибки: <code>{type(error).__name__}</code>. "
+                "Нулевой результат не сформирован.",
+            )
+            return
+        if client is None:
             await answer(
                 message,
                 "❌ Для этого подключения нет персонального Seller API-токена Uzum. "
@@ -120,6 +146,7 @@ def register_admin_openapi_fbo_cancel_candidates(
 
         rows, complete, windows, error_type = await _load_openapi_history(
             runtime,
+            client=client,
             owner_id=int(owner_id),
             shop_id=int(shop_id),
         )
