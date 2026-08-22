@@ -11,7 +11,7 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
-from admin_warehouse_expenses_probe import register_admin_warehouse_expenses_probe
+from app.admin_warehouse_expenses_probe import register_admin_warehouse_expenses_probe
 from app.fbo_cancel_reason_probe import (
     probe_fbo_cancel_reasons,
     render_fbo_cancel_reason_probe,
