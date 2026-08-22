@@ -77,6 +77,12 @@ FBO_COUNTER_DIAGNOSTIC_FIELDS = (
     "source_filters",
 )
 
+HISTORICAL_FBO_CANDIDATE_FORMULA_VERSION = 111
+HISTORICAL_FBO_CANDIDATE_FORMULA = (
+    "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
+    "sellerReturns-currentBuyerReverse-compensated"
+)
+
 
 @dataclass(frozen=True)
 class LossQuantityObservation:
@@ -693,6 +699,210 @@ def stock_balance_candidate_rows(
             }
         )
         result.append(row)
+    result.sort(
+        key=lambda item: (
+            -int(item.get("gap") or 0),
+            str(item.get("product_title") or "").casefold(),
+            str(item.get("sku_id") or item.get("barcode") or ""),
+        )
+    )
+    return result
+
+
+def _candidate_identity_values(source: Mapping[str, Any]) -> tuple[str, ...]:
+    values: list[str] = []
+    for field in ("sku_key", "sku_id", "barcode", "seller_item_code"):
+        value = source.get(field)
+        if value in (None, "", "-") or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text and text not in values:
+            values.append(text)
+    return tuple(values)
+
+
+def historical_fbo_candidate_rows(
+    status: Mapping[str, Any],
+    source_rows: Iterable[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return verified R111 movement gaps as investigation-only rows.
+
+    The function deliberately replays the arithmetic from the preserved SKU
+    diagnostics instead of trusting a displayed counter or a precomputed total.
+    It fails closed unless the accepted-custody formula, result layer and every
+    positive row all match the R111 contract.  Returned rows are never claim or
+    notification evidence.
+    """
+
+    if not isinstance(status, Mapping):
+        return []
+    if (
+        int(status.get("history_truth_layers_version") or 0) < 111
+        or str(status.get("history_truth_result_layer") or "") != "movement_gap"
+        or not bool(status.get("history_model_supported"))
+        or not bool(status.get("history_movement_available"))
+        or int(status.get("history_formula_version") or 0)
+        < HISTORICAL_FBO_CANDIDATE_FORMULA_VERSION
+        or str(status.get("history_flow_custody_basis") or "")
+        != "quantityAccepted"
+        or str(status.get("history_flow_formula") or "")
+        != HISTORICAL_FBO_CANDIDATE_FORMULA
+    ):
+        return []
+
+    expected_rows = int(status.get("history_movement_candidate_rows") or 0)
+    expected_units = int(status.get("history_movement_candidate_units") or 0)
+    if expected_rows <= 0 or expected_units <= 0:
+        return []
+    diagnostics = status.get("history_sku_diagnostics")
+    if not isinstance(diagnostics, (list, tuple)):
+        return []
+
+    catalog: dict[str, Mapping[str, Any]] = {}
+    for source in source_rows:
+        if not isinstance(source, Mapping):
+            continue
+        for identity in _candidate_identity_values(source):
+            catalog.setdefault(identity, source)
+
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    invalid_positive_row = False
+    for raw in diagnostics:
+        if not isinstance(raw, Mapping):
+            continue
+        gap, gap_present = _nonnegative_integer_field(
+            raw,
+            ("calculated_missing",),
+        )
+        if not gap_present or gap is None:
+            if str(raw.get("reason") or "") == "gap":
+                invalid_positive_row = True
+            continue
+        if gap <= 0:
+            continue
+
+        required_names = (
+            "invoice_accepted",
+            "total_sold",
+            "fbs_dbs_sold",
+            "fbo_sold",
+            "current_stock",
+            "seller_returns",
+            "buyer_reverse_in_transit",
+            "compensated",
+            "accounted",
+        )
+        values: dict[str, int] = {}
+        valid = bool(
+            raw.get("complete") is True
+            and str(raw.get("reason") or "") == "gap"
+            and str(raw.get("custody_basis") or "") == "quantityAccepted"
+        )
+        for name in required_names:
+            value, present = _nonnegative_integer_field(raw, (name,))
+            if not present or value is None:
+                valid = False
+                break
+            values[name] = value
+        if valid:
+            accepted = values["invoice_accepted"]
+            fbo_sold = values["fbo_sold"]
+            accounted = values["accounted"]
+            component_total = sum(
+                values[name]
+                for name in (
+                    "fbo_sold",
+                    "current_stock",
+                    "seller_returns",
+                    "buyer_reverse_in_transit",
+                    "compensated",
+                )
+            )
+            valid = bool(
+                accepted > 0
+                and values["total_sold"] - values["fbs_dbs_sold"] == fbo_sold
+                and component_total == accounted
+                and accepted >= accounted
+                and accepted - accounted == gap
+            )
+        if not valid:
+            invalid_positive_row = True
+            continue
+
+        identities = _candidate_identity_values(raw)
+        key = identities[0] if identities else ""
+        if not key or key in seen:
+            invalid_positive_row = True
+            continue
+        seen.add(key)
+        enriched: Mapping[str, Any] = {}
+        for identity in identities:
+            if identity in catalog:
+                enriched = catalog[identity]
+                break
+
+        def field(name: str) -> Any:
+            value = raw.get(name)
+            return enriched.get(name) if value in (None, "", "-") else value
+
+        accepted = values["invoice_accepted"]
+        accounted = values["accounted"]
+        result.append(
+            {
+                "sku_key": key,
+                "product_id": field("product_id"),
+                "product_title": field("product_title"),
+                "sku_title": field("sku_title"),
+                "sku_full_title": field("sku_full_title"),
+                "sku_id": field("sku_id"),
+                "barcode": field("barcode"),
+                "seller_item_code": field("seller_item_code"),
+                "price": field("price"),
+                "commission": field("commission"),
+                "created": accepted,
+                "accepted": accepted,
+                "total_sold": values["total_sold"],
+                "fbs_dbs_sold": values["fbs_dbs_sold"],
+                "fbo_sold": values["fbo_sold"],
+                "current_stock": values["current_stock"],
+                "seller_returns": values["seller_returns"],
+                "buyer_reverse_in_transit": values[
+                    "buyer_reverse_in_transit"
+                ],
+                "compensated": values["compensated"],
+                "accounted": accounted,
+                "missing": gap,
+                "gap": gap,
+                "confirmed_loss": False,
+                "claim_eligible": False,
+                "reconciliation_complete": False,
+                "candidate_notification_eligible": False,
+                "evidence_level": "calculated_fbo_movement_gap",
+                "data_source": "historical_fbo_reconciliation",
+                "missing_source": "historical_fbo_reconciliation",
+                "custody_basis": "quantityAccepted",
+                "formula_version": HISTORICAL_FBO_CANDIDATE_FORMULA_VERSION,
+                "formula": HISTORICAL_FBO_CANDIDATE_FORMULA,
+            }
+        )
+
+    actual_units = sum(int(row.get("gap") or 0) for row in result)
+    if (
+        invalid_positive_row
+        or len(result) != expected_rows
+        or actual_units != expected_units
+    ):
+        LOGGER.warning(
+            "Historical FBO candidate projection rejected: expected=%s/%s "
+            "actual=%s/%s invalid_positive=%s",
+            expected_rows,
+            expected_units,
+            len(result),
+            actual_units,
+            invalid_positive_row,
+        )
+        return []
     result.sort(
         key=lambda item: (
             -int(item.get("gap") or 0),
