@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 from datetime import datetime, timezone
 
@@ -57,20 +58,22 @@ async def _no_sleep(_seconds: float) -> None:
     return None
 
 
-async def test_r107_reuses_ready_warehouse_report_and_detects_contract() -> None:
+def test_r107_reuses_ready_warehouse_report_and_detects_contract() -> None:
     cabinet = ReadyCabinet()
 
     async def downloader(url: str) -> bytes:
         assert url.startswith("https://um-seller-docs-prod.storage.yandexcloud.net/")
         return _xlsx()
 
-    result = await inspect_warehouse_expenses_report(
-        cabinet,
-        41000,
-        downloader=downloader,
-        sleep_fn=_no_sleep,
-        poll_attempts=1,
-        now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+    result = asyncio.run(
+        inspect_warehouse_expenses_report(
+            cabinet,
+            41000,
+            downloader=downloader,
+            sleep_fn=_no_sleep,
+            poll_attempts=1,
+            now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+        )
     )
 
     assert result["created_request"] is False
@@ -112,19 +115,21 @@ class CreateThenReadyCabinet:
         raise AssertionError((method, path, payload))
 
 
-async def test_r107_creates_only_warehouse_expenses_export_then_reads_structure() -> None:
+def test_r107_creates_only_warehouse_expenses_export_then_reads_structure() -> None:
     cabinet = CreateThenReadyCabinet()
 
     async def downloader(_url: str) -> bytes:
         return _xlsx()
 
-    result = await inspect_warehouse_expenses_report(
-        cabinet,
-        41000,
-        downloader=downloader,
-        sleep_fn=_no_sleep,
-        poll_attempts=1,
-        now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+    result = asyncio.run(
+        inspect_warehouse_expenses_report(
+            cabinet,
+            41000,
+            downloader=downloader,
+            sleep_fn=_no_sleep,
+            poll_attempts=1,
+            now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+        )
     )
 
     assert result["created_request"] is True
@@ -151,19 +156,21 @@ class WrongSourceCabinet:
         raise AssertionError(method)
 
 
-async def test_r107_does_not_treat_non_warehouse_report_as_ready() -> None:
+def test_r107_does_not_treat_non_warehouse_report_as_ready() -> None:
     cabinet = WrongSourceCabinet()
 
     async def downloader(_url: str) -> bytes:
         raise AssertionError("wrong-source report must not be downloaded")
 
-    result = await inspect_warehouse_expenses_report(
-        cabinet,
-        41000,
-        downloader=downloader,
-        sleep_fn=_no_sleep,
-        poll_attempts=1,
-        now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+    result = asyncio.run(
+        inspect_warehouse_expenses_report(
+            cabinet,
+            41000,
+            downloader=downloader,
+            sleep_fn=_no_sleep,
+            poll_attempts=1,
+            now=datetime(2026, 8, 22, 8, 0, tzinfo=timezone.utc),
+        )
     )
 
     assert result["created_request"] is True
