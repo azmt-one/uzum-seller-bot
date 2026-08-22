@@ -46,6 +46,9 @@ _REASON_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "item missing",
             "product missing",
             "missing item",
+            "not_found_on_warehouse",
+            "not_found_in_warehouse",
+            "out_of_stock",
         ),
     ),
 )
