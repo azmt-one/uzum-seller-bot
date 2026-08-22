@@ -13,6 +13,7 @@ free-form text, customer data and auth material are never surfaced.
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from html import escape
 from typing import Any
 from urllib.parse import urlencode
 
@@ -23,8 +24,9 @@ REPORT_JOB_TYPES = frozenset({"LEFT_OUT_REPORT", "LEFT_OUT_REPORT_2024"})
 REPORT_REQUEST_PATH = "/seller/documents/requests"
 MAX_REPORT_ROWS = 100
 MAX_RETURN_ROWS = 200
-MAX_RETURN_DETAILS = 40
+MAX_RETURN_DETAILS = 12
 MAX_FINANCE_ROWS = 1000
+NON_FBO_SCHEMES = frozenset({"FBS", "DBS"})
 
 _SENSITIVE_KEY_PARTS = (
     "token",
@@ -117,7 +119,49 @@ def _finance_rows(payload: Any) -> list[dict[str, Any]]:
     )
 
 
-def _report_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _explicit_scheme(row: Mapping[str, Any]) -> str:
+    for key in (
+        "scheme",
+        "orderScheme",
+        "deliveryScheme",
+        "fulfillmentScheme",
+        "fulfilmentScheme",
+    ):
+        value = _enum(row.get(key))
+        if value:
+            return value
+    return ""
+
+
+def _return_scope(row: Mapping[str, Any]) -> str:
+    return _enum(row.get("returnType") or row.get("type") or row.get("scheme"))
+
+
+def _fbo_safe_returns(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    kept: list[dict[str, Any]] = []
+    ignored = 0
+    for raw in rows:
+        scope = _return_scope(raw)
+        if scope in NON_FBO_SCHEMES:
+            ignored += 1
+            continue
+        kept.append(dict(raw))
+    return kept, ignored
+
+
+def _fbo_safe_finance(rows: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    kept: list[dict[str, Any]] = []
+    ignored = 0
+    for raw in rows:
+        scheme = _explicit_scheme(raw)
+        if scheme in NON_FBO_SCHEMES:
+            ignored += 1
+            continue
+        kept.append(dict(raw))
+    return kept, ignored
+
+
+def _report_summary(rows: Sequence[Mapping[str, Any]], *, query_errors: int = 0) -> dict[str, Any]:
     jobs: Counter[str] = Counter()
     statuses: Counter[str] = Counter()
     result_ready: Counter[str] = Counter()
@@ -155,6 +199,7 @@ def _report_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "ready_result_counts": dict(result_ready),
         "field_names": [key for key, _ in field_names.most_common(30)],
         "param_fields": [key for key, _ in params_fields.most_common(20)],
+        "query_errors": int(query_errors),
         "signed_links_exposed": False,
     }
 
@@ -173,6 +218,41 @@ def _return_id(row: Mapping[str, Any]) -> int | None:
     return None
 
 
+async def _load_report_requests(cabinet: Any, shop_id: int) -> tuple[list[dict[str, Any]], int]:
+    """Read current and legacy LEFT_OUT filters independently and fail partially."""
+
+    rows: list[dict[str, Any]] = []
+    query_errors = 0
+    seen_ids: set[str] = set()
+    for job_type in ("LEFT_OUT_REPORT", "LEFT_OUT_REPORT_2024"):
+        query = urlencode(
+            {
+                "jobFilter": job_type,
+                "shopIds": str(int(shop_id)),
+                "page": 0,
+                "size": MAX_REPORT_ROWS,
+            }
+        )
+        try:
+            payload = await cabinet.request(
+                "GET",
+                f"{REPORT_REQUEST_PATH}?{query}",
+                audit_shop_id=int(shop_id),
+                accept_language="ru",
+            )
+        except Exception:
+            query_errors += 1
+            continue
+        for row in _report_rows(payload):
+            identity = _text(row.get("requestId") or row.get("id"), limit=80)
+            if identity and identity in seen_ids:
+                continue
+            if identity:
+                seen_ids.add(identity)
+            rows.append(row)
+    return rows, query_errors
+
+
 async def probe_existing_historical_sources(
     cabinet: Any,
     shop_id: int,
@@ -183,21 +263,7 @@ async def probe_existing_historical_sources(
     if normalized_shop <= 0:
         raise ValueError("shop_id must be positive")
 
-    report_query = urlencode(
-        {
-            "jobFilter": "LEFT_OUT_REPORT,LEFT_OUT_REPORT_2024",
-            "shopIds": str(normalized_shop),
-            "page": 0,
-            "size": MAX_REPORT_ROWS,
-        }
-    )
-    report_payload = await cabinet.request(
-        "GET",
-        f"{REPORT_REQUEST_PATH}?{report_query}",
-        audit_shop_id=normalized_shop,
-        accept_language="ru",
-    )
-    reports = _report_rows(report_payload)
+    reports, report_query_errors = await _load_report_requests(cabinet, normalized_shop)
 
     return_payload = await cabinet.get_seller_returns(
         normalized_shop,
@@ -205,7 +271,8 @@ async def probe_existing_historical_sources(
         size=MAX_RETURN_ROWS,
         language="ru",
     )
-    return_headers = _return_rows(return_payload)
+    all_return_headers = _return_rows(return_payload)
+    return_headers, ignored_non_fbo_returns = _fbo_safe_returns(all_return_headers)
 
     detailed_returns: list[dict[str, Any]] = []
     detail_errors = 0
@@ -230,11 +297,14 @@ async def probe_existing_historical_sources(
         size=MAX_FINANCE_ROWS,
         group=False,
     )
-    finance = _finance_rows(finance_payload)
+    all_finance = _finance_rows(finance_payload)
+    finance, ignored_non_fbo_finance = _fbo_safe_finance(all_finance)
 
+    # Profile headers so returnType/type enums remain visible. Details are fetched
+    # only to prove that the endpoint is usable and to discover failures safely.
     profile = profile_loss_sources(
         finance_orders=finance,
-        returns=detailed_returns or return_headers,
+        returns=return_headers,
         fbs_orders=(),
         invoice_wrappers=(),
     )
@@ -245,24 +315,37 @@ async def probe_existing_historical_sources(
         "fbo_only": True,
         "fbs_dbs_requests": 0,
         "read_only": True,
-        "reports": _report_summary(reports),
+        "reports": _report_summary(reports, query_errors=report_query_errors),
         "returns": {
             "headers": len(return_headers),
             "details": len(detailed_returns),
             "detail_errors": detail_errors,
+            "ignored_non_fbo": ignored_non_fbo_returns,
             "profile": profile.get("returns", {}),
         },
         "finance": {
             "rows": len(finance),
+            "ignored_non_fbo": ignored_non_fbo_finance,
             "profile": profile.get("finance", {}),
         },
     }
 
 
+def _html(value: Any, *, limit: int = 500) -> str:
+    return escape(_text(value, limit=limit))
+
+
 def _counts(value: Any) -> str:
     if not isinstance(value, Mapping) or not value:
         return "none"
-    return ", ".join(f"{key}={int(count or 0)}" for key, count in value.items())
+    chunks: list[str] = []
+    for key, count in value.items():
+        try:
+            number = int(count or 0)
+        except (TypeError, ValueError, OverflowError):
+            number = 0
+        chunks.append(f"{_html(key, limit=80)}={number}")
+    return ", ".join(chunks) or "none"
 
 
 def _paths(profile: Any, *, limit: int = 24) -> str:
@@ -271,7 +354,7 @@ def _paths(profile: Any, *, limit: int = 24) -> str:
     values = profile.get("field_paths")
     if not isinstance(values, (list, tuple)):
         return "none"
-    cleaned = [_text(value, limit=120) for value in values if _text(value)]
+    cleaned = [_html(value, limit=120) for value in values if _text(value)]
     return ", ".join(cleaned[:limit]) or "none"
 
 
@@ -285,9 +368,9 @@ def _enums(profile: Any, *, limit: int = 12) -> str:
     for field, values in raw.items():
         if not isinstance(values, Mapping):
             continue
-        rendered = "/".join(_text(value, limit=60) for value in list(values)[:8])
+        rendered = "/".join(_html(value, limit=60) for value in list(values)[:8])
         if rendered:
-            chunks.append(f"{_text(field, limit=60)}={rendered}")
+            chunks.append(f"{_html(field, limit=60)}={rendered}")
     return ", ".join(chunks[:limit]) or "none"
 
 
@@ -318,15 +401,18 @@ def render_probe_text(result: Mapping[str, Any]) -> str:
             f"• Job types: <code>{_counts(reports.get('job_counts'))}</code>",
             f"• Statuses: <code>{_counts(reports.get('status_counts'))}</code>",
             f"• С готовым result: <code>{_counts(ready)}</code>",
+            f"• Ошибок отдельных report-фильтров: <b>{int(reports.get('query_errors') or 0)}</b>",
             "• Signed download links: <b>не выводятся</b>.",
             "",
             "<b>FBO return source:</b>",
             f"• Заголовков: <b>{int(returns.get('headers') or 0)}</b> · деталей: <b>{int(returns.get('details') or 0)}</b>",
+            f"• FBS/DBS строк отброшено: <b>{int(returns.get('ignored_non_fbo') or 0)}</b>",
             f"• Enum: <code>{_enums(return_profile)}</code>",
             f"• Paths: <code>{_paths(return_profile)}</code>",
             "",
             "<b>Finance source:</b>",
-            f"• Строк: <b>{int(finance.get('rows') or 0)}</b>",
+            f"• FBO/unknown строк: <b>{int(finance.get('rows') or 0)}</b>",
+            f"• FBS/DBS строк отброшено: <b>{int(finance.get('ignored_non_fbo') or 0)}</b>",
             f"• Enum: <code>{_enums(finance_profile)}</code>",
             f"• Paths: <code>{_paths(finance_profile)}</code>",
             "",
@@ -338,6 +424,7 @@ def render_probe_text(result: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "NON_FBO_SCHEMES",
     "POLICY_VERSION",
     "REPORT_JOB_TYPES",
     "REPORT_REQUEST_PATH",
