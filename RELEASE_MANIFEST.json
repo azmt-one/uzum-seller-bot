@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.20-r94-manager-history-losses",
-  "source_revision": "tree-sha256:00ecc87fda04980bdcf074b04acad270a47ad6620cd3b4b88e9f795c6fcbb2d1",
+  "release_version": "2026.08.22-r110-official-left-out-losses",
+  "source_revision": "tree-sha256:3df94b2fdbaeb7f16ea8c4cca61af67023d382da887181f3c47aa2b7e3b1d1d0",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

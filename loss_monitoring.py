@@ -431,6 +431,12 @@ def loss_report_source_note(
     stale: bool = False,
 ) -> str:
     uz = str(lang or "").strip().lower().startswith("uz")
+    if missing_source == "official_left_out_report":
+        return (
+            "\nℹ️ Yo‘qotishlar Uzum’ning rasmiy LEFT_OUT hisobotida tasdiqlangan."
+            if uz
+            else "\nℹ️ Потери подтверждены официальным реестром LEFT_OUT от Uzum."
+        )
     if missing_source == "manager_cabinet":
         return (
             "\nℹ️ Yo‘qotish ma’lumotlari do‘kon kabinetida tasdiqlangan."

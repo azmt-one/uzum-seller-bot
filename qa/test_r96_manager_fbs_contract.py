@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 import admin_loss_diagnostics as diagnostics
 import loss_history as loss_history_root
 from loss_history import r96_manager_fbs_contract as r96
+from loss_history import r100_conservative_dbs_independent as r101
 
 
 class FakeManagerCabinet:
@@ -248,11 +249,11 @@ class ManagerDiagnosticRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(received["sentinel"], runtime["sentinel"])
         self.assertIs(
             received["merge_historical_fbo_report"],
-            r96.merge_manager_historical_fbo_report,
+            r101.merge_manager_historical_fbo_report,
         )
         self.assertIsNot(
             runtime["merge_historical_fbo_report"],
-            r96.merge_manager_historical_fbo_report,
+            r101.merge_manager_historical_fbo_report,
         )
         self.assertEqual(observed["source_mode"], "manager")
 
@@ -343,13 +344,18 @@ class ManagerDiagnosticRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scan_status["history_manager_fbs_contract"], r96.SOURCE_MODE)
         self.assertTrue(scan_status["history_manager_fbs_hook_active"])
 
-    def test_left_out_report_is_not_a_loss_source_anymore(self) -> None:
+    def test_left_out_report_is_the_direct_r110_positive_source(self) -> None:
         source = diagnostics.__file__
         self.assertTrue(source.endswith("admin_loss_diagnostics/__init__.py"))
-        module_text = open(source, "r", encoding="utf-8").read()
+        with open(source, "r", encoding="utf-8") as stream:
+            module_text = stream.read()
         self.assertNotIn("fetch_left_out_report", module_text)
         self.assertNotIn("answer_document", module_text)
-        self.assertIn("manager_left_out_report=False", module_text)
+        self.assertIn("merge_manager_historical_fbo_report", module_text)
+        self.assertIn(
+            "try_merge_official_left_out",
+            __import__("inspect").getsource(r101.merge_manager_historical_fbo_report),
+        )
 
 
 if __name__ == "__main__":

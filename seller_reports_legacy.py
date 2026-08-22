@@ -339,7 +339,30 @@ def prepare_compensation_rows(
         commission = _num(source.get("commission"))
         compensation: int | None = None
         compensation_exact: Decimal | None = None
-        if (
+        official_line_total: int | None = None
+        official_total = _num(source.get("official_compensation_total"))
+        official_left_out = bool(
+            normalized_kind == "loss"
+            and (
+                source.get("missing_source") == "official_left_out_report"
+                or source.get("data_source") == "official_left_out_report"
+            )
+        )
+        if official_left_out and official_total is not None and official_total >= 0:
+            try:
+                official_total_decimal = Decimal(str(official_total))
+                compensation_exact = official_total_decimal / Decimal(qty)
+                compensation = int(
+                    compensation_exact.to_integral_value(rounding=ROUND_FLOOR)
+                )
+                official_line_total = int(
+                    official_total_decimal.to_integral_value(rounding=ROUND_HALF_UP)
+                )
+            except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+                compensation_exact = None
+                compensation = None
+                missing_compensation += 1
+        elif (
             price is not None
             and price > 0
             and commission is not None
@@ -370,13 +393,17 @@ def prepare_compensation_rows(
             missing_compensation += 1
 
         total = (
-            int(
-                (compensation_exact * qty).to_integral_value(
-                    rounding=ROUND_HALF_UP
+            official_line_total
+            if official_line_total is not None
+            else (
+                int(
+                    (compensation_exact * qty).to_integral_value(
+                        rounding=ROUND_HALF_UP
+                    )
                 )
+                if compensation_exact is not None
+                else None
             )
-            if compensation_exact is not None
-            else None
         )
         total_qty += qty
         if total is not None:

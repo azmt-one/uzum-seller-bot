@@ -4,6 +4,7 @@ import asyncio
 import unittest
 
 import loss_history
+from loss_history import r100_conservative_dbs_independent as r101
 from loss_monitoring import new_loss_scan_status
 
 
@@ -148,6 +149,7 @@ class MissingStatusManagerHistoryClient(ManagerHistoryClient):
 class ManagerLossHistoryR94Tests(unittest.TestCase):
     def setUp(self) -> None:
         loss_history.clear_history_cache()
+        r101.install_conservative_dbs_independent()
 
     @staticmethod
     def _products() -> list[dict[str, object]]:
@@ -194,35 +196,27 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertTrue(status["history_authoritative"])
-        self.assertTrue(status["history_sources_loaded"])
+        self.assertTrue(status["history_available"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertTrue(status["history_partial_verified"])
+        self.assertFalse(status["history_zero_authoritative"])
+        self.assertFalse(status["history_sources_loaded"])
         self.assertEqual(
             status["history_invoice_source"],
             "manager_cabinet_invoice_products",
         )
-        self.assertEqual(status["history_fbs_status_scope"], ["ALL"])
+        self.assertEqual(status["history_fbs_status_scope"], [])
         self.assertEqual(
             status["history_fbs_source_mode"],
-            "manager_minimal_shop_ids",
+            "disabled_for_fbo_loss",
         )
-        self.assertEqual(len(client.fbs_paths), 1)
-        self.assertIn("page=0", client.fbs_paths[0])
-        self.assertIn("size=50", client.fbs_paths[0])
-        self.assertIn("shopIds=99999", client.fbs_paths[0])
-        self.assertNotIn("places=", client.fbs_paths[0])
-        self.assertNotIn("statuses=", client.fbs_paths[0])
-        self.assertNotIn("scheme=", client.fbs_paths[0])
-        self.assertNotIn("sortBy=", client.fbs_paths[0])
-        self.assertEqual(len(merged), 1)
-        row = next(iter(merged.values()))
-        self.assertEqual(row["missing"], 5)
-        self.assertEqual(row["shipped_to_stock"], 10)
-        self.assertEqual(row["fbo_sold"], 4)
-        self.assertEqual(row["current_stock"], 1)
-        self.assertEqual(
-            row["missing_source"],
-            "historical_fbo_reconciliation",
-        )
+        self.assertEqual(status["history_fbs_dbs_order_requests"], 0)
+        self.assertEqual(status["history_candidate_rows"], 1)
+        self.assertEqual(status["history_candidate_units"], 5)
+        self.assertEqual(client.fbs_paths, [])
+        # R101 keeps the arithmetic gap diagnostic-only until a direct source
+        # such as R110 LEFT_OUT confirms it.
+        self.assertEqual(merged, {})
 
     def test_manager_fbs_probe_falls_back_to_singular_shop_id(self) -> None:
         client = ShopIdFallbackManagerHistoryClient()
@@ -245,15 +239,16 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertTrue(status["history_authoritative"])
+        self.assertTrue(status["history_available"])
+        self.assertFalse(status["history_authoritative"])
+        self.assertTrue(status["history_partial_verified"])
         self.assertEqual(
             status["history_fbs_source_mode"],
-            "manager_minimal_shop_id",
+            "disabled_for_fbo_loss",
         )
-        self.assertEqual(len(client.fbs_paths), 2)
-        self.assertIn("shopIds=99999", client.fbs_paths[0])
-        self.assertIn("shopId=99999", client.fbs_paths[1])
-        self.assertNotIn("shopIds=", client.fbs_paths[1])
+        self.assertEqual(status["history_fbs_dbs_order_requests"], 0)
+        self.assertEqual(client.fbs_paths, [])
+        self.assertEqual(merged, {})
 
     def test_manager_history_preserves_exact_auxiliary_source_failure(self) -> None:
         client = FailingFinanceManagerHistoryClient()
@@ -275,7 +270,7 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(remaining, [])
+        self.assertEqual(remaining, ["HISTORY_INCOMPLETE"])
         self.assertFalse(status["history_available"])
         self.assertFalse(status["history_authoritative"])
         self.assertEqual(status["history_source_error"], "finance:RuntimeError")
@@ -283,6 +278,8 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
         self.assertEqual(status["history_source_error_type"], "RuntimeError")
         self.assertEqual(status["history_source_error_status"], 0)
         self.assertEqual(status["history_error"], "r80_source:finance:RuntimeError")
+        self.assertTrue(status["history_incomplete_blocks_zero"])
+        self.assertTrue(status["history_r101_fail_closed"])
         self.assertEqual(merged, {})
 
     def test_manager_unfiltered_fbs_rows_without_status_fail_closed(self) -> None:
@@ -306,21 +303,13 @@ class ManagerLossHistoryR94Tests(unittest.TestCase):
         )
 
         self.assertEqual(remaining, [])
-        self.assertFalse(status["history_available"])
+        self.assertTrue(status["history_available"])
         self.assertFalse(status["history_authoritative"])
-        self.assertEqual(
-            status["history_source_error"],
-            "fbs:manager_all:ValueError",
-        )
-        self.assertEqual(
-            status["history_source_error_source"],
-            "fbs:manager_all",
-        )
-        self.assertEqual(status["history_source_error_type"], "ValueError")
-        self.assertEqual(
-            status["history_error"],
-            "r80_source:fbs:manager_all:ValueError",
-        )
+        self.assertTrue(status["history_partial_verified"])
+        self.assertEqual(status["history_fbs_dbs_order_requests"], 0)
+        self.assertEqual(status["history_fbs_status_scope"], [])
+        self.assertEqual(status["history_fbs_source_mode"], "disabled_for_fbo_loss")
+        self.assertEqual(client.fbs_paths, [])
         self.assertEqual(merged, {})
 
 

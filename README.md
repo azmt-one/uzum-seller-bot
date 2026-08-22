@@ -1,28 +1,31 @@
-# Seller.pro.uz R94
+# Seller.pro.uz R110
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
 control for multiple shops.
 
-## R94 manager-history loss reconciliation
+## R110 official LEFT_OUT loss registry
 
-R94 keeps the R93 confirmed-data boundary and upgrades the administrator-only
-`/loss_diag_manager SHOP_ID [TELEGRAM_ID]` path from a direct
-`quantityMissing` read to a complete manager-session movement reconciliation.
-It scans all visible active and archived SKU cards, accepted FBO supplies,
-seller returns, FBS/DBS orders and Finance sale/return rows. For each SKU it
-calculates the unresolved balance after excluding sales, physical warehouse
-stock, photo-studio/archive/defect stock, seller withdrawals, buyer returns in
-transit and trustworthy compensation. The personal Seller API token is not
-opened and the command still does not update client snapshots or send client
-notifications.
+R110 keeps the confirmed-data boundary and connects completed Uzum
+`LEFT_OUT_REPORT` XLSX documents from the verified manager session to the same
+loss `TruthSnapshot` used by alerts, Telegram, Excel and PDF. Only one newest
+completed report is read, signed URLs are restricted to the confirmed Uzum
+storage host, and the parser requires a strong SKU/barcode/seller-article
+identity plus a positive whole quantity. Formula cells, ambiguous quantity
+columns, conflicting identities, truncated workbooks and date-bounded reports
+fail closed. An absent or empty report never proves zero losses.
 
-R94 remains fail closed:
+R109's finance cancellation probe remains administrative and read-only. The
+official Seller OpenAPI finance contract does not guarantee the FBO scheme and
+SKU identity that probe needs, so its zero candidates are not promoted to a
+client result. Market Plus remains a QA comparison only.
+
+R110 remains fail closed:
 
 - every marketplace result is classified as confirmed data, confirmed empty,
   incomplete, unavailable or stale; an API failure is never converted to a
   successful zero;
-- paginated product, Finance, FBO, FBS/DBS and return reads must prove that all
+- paginated product, Finance, FBO and return reads must prove that all
   pages were loaded before their rows may update a snapshot or a report;
 - loss alerts and loss reports use the same scoped `TruthSnapshot`; an
   invoice-only lower bound remains an administrator diagnostic and is not
@@ -40,7 +43,7 @@ R94 remains fail closed:
   across the hourly/Telegram/Excel/PDF surfaces.
 
 The implementation and local QA are complete. Production trust still requires
-the post-deploy live verification for shop 41000 in `BOT_HOST_UPDATE_R94.md`.
+the post-deploy live verification for shop 41000 in `BOT_HOST_UPDATE_R110.md`.
 
 ## Client experience
 
@@ -199,7 +202,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R94.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R110.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

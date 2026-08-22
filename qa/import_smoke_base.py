@@ -112,7 +112,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.20-r94-manager-history-losses"
+    == "2026.08.22-r110-official-left-out-losses"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -733,20 +733,21 @@ async def _loss_products_denied(
 
 main.load_products = _loss_products_denied
 try:
-    try:
-        asyncio.run(
-            main._load_all_time_loss_rows(
-                main.UzumClient("loss-filter-token"),
-                9901,
-                force_refresh=True,
-            )
+    denied_client = main.UzumClient("loss-filter-token")
+    denied_rows, denied_filters = asyncio.run(
+        main._load_all_time_loss_rows(
+            denied_client,
+            9901,
+            force_refresh=True,
         )
-        raise AssertionError("403 must propagate from the first loss filter")
-    except RuntimeError as error:
-        assert "Token inactive" in str(error)
+    )
+    denied_status = main._loss_report_scan_status(denied_client, 9901)
 finally:
     main.load_products = original_load_products
 assert loss_filter_calls == [main.LOSS_REPORT_FILTERS[0]]
+assert denied_rows == []
+assert main.LOSS_REPORT_FILTERS[0] in denied_filters
+assert denied_status["loss_truth_snapshot"].status.value == "INCOMPLETE"
 
 
 async def _loss_products_with_archived_missing(
@@ -1028,7 +1029,7 @@ finally:
     main.load_products = original_load_products
     main.get_fbo_cabinet_client = original_get_fbo_cabinet_client
 assert scoped_rows == []
-assert scoped_unavailable == []
+assert scoped_unavailable == ["HISTORY_INCOMPLETE"]
 assert scoped_status["manager_connection_enabled"] is False
 assert scoped_status["cabinet_access_required"] is True
 assert scoped_status["cabinet_fallback_attempted"] is False

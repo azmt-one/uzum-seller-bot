@@ -282,7 +282,8 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             )
             for row in range(1, status_sheet.max_row + 1)
         }
-        self.assertIn("R83", important["Важно"])
+        self.assertIn("R110", important["Важно"])
+        self.assertIn("LEFT_OUT_REPORT", important["Важно"])
         self.assertIn("Market Plus", important["Важно"])
         self.assertEqual(important["Версия исторической формулы"], "16")
 

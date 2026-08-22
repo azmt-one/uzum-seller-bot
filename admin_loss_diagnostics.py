@@ -41,6 +41,7 @@ LOGGER = logging.getLogger("admin_loss_diagnostics")
 _DIRECT_MISSING_SOURCES = {"seller_openapi", "manager_cabinet", "mixed"}
 _HISTORICAL_SOURCE = "historical_fbo_reconciliation"
 _MARKETPLUS_REFERENCE_SOURCE = "market_plus_verified_baseline"
+_OFFICIAL_LEFT_OUT_SOURCE = "official_left_out_report"
 _SOURCE_MODE_HYBRID = "hybrid"
 _SOURCE_MODE_MANAGER = "manager"
 
@@ -108,16 +109,16 @@ def _trusted_historical_base(status: Mapping[str, Any]) -> bool:
 
 def _trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
     normalized = str(source or "unavailable")
+    if normalized == _OFFICIAL_LEFT_OUT_SOURCE:
+        return bool(
+            status.get("history_left_out_available")
+            and int(status.get("history_left_out_rows") or 0) > 0
+            and int(status.get("history_left_out_units") or 0) > 0
+        )
     if normalized in _DIRECT_MISSING_SOURCES:
         return True
     if normalized == _MARKETPLUS_REFERENCE_SOURCE:
-        return bool(
-            status.get("history_reference_applied")
-            and status.get("history_authoritative")
-            and int(status.get("history_formula_version") or 0) >= 82
-            and int(status.get("history_reference_expected_skus") or 0) > 0
-            and int(status.get("history_reference_expected_units") or 0) > 0
-        )
+        return False
     if normalized != _HISTORICAL_SOURCE or not _trusted_historical_base(status):
         return False
     # Partial lower bounds remain visible in the diagnostic workbook, but they
@@ -127,6 +128,8 @@ def _trusted_positive_missing_source(source: Any, status: Mapping[str, Any]) -> 
 
 def _trusted_zero_missing_source(source: Any, status: Mapping[str, Any]) -> bool:
     normalized = str(source or "unavailable")
+    if normalized == _OFFICIAL_LEFT_OUT_SOURCE:
+        return False
     if normalized in _DIRECT_MISSING_SOURCES:
         return bool(status.get("missing_data_available"))
     if normalized != _HISTORICAL_SOURCE or not _trusted_historical_base(status):
@@ -155,7 +158,14 @@ def loss_diagnostic_verdict(
     truncated = bool(_items(status.get("truncated_filters")))
     missing_source = str(status.get("missing_source") or "unavailable")
     historical_partial = bool(status.get("history_partial_verified"))
-    source_incomplete = bool(unavailable_filters) or truncated or historical_partial
+    if missing_source == _OFFICIAL_LEFT_OUT_SOURCE:
+        source_incomplete = not bool(
+            status.get("history_left_out_parse_complete")
+            and status.get("history_left_out_scope_complete")
+            and status.get("history_left_out_positive_authoritative")
+        )
+    else:
+        source_incomplete = bool(unavailable_filters) or truncated or historical_partial
 
     if int(lost_skus) > 0:
         if not _trusted_positive_missing_source(missing_source, status):
@@ -289,6 +299,24 @@ def build_admin_loss_diagnostic_text(
             (
                 "• FBS/DBS исключено из FBO-продаж: "
                 f"<b>{_integer(status.get('history_flow_fbs_dbs_sold_units'))}</b> ед."
+            ),
+        ]
+    if str(status.get("missing_source") or "") == _OFFICIAL_LEFT_OUT_SOURCE:
+        history_lines = [
+            (
+                "• Официальный <code>LEFT_OUT_REPORT</code>: "
+                f"<b>{_integer(status.get('history_left_out_rows'))}</b> SKU · "
+                f"<b>{_integer(status.get('history_left_out_units'))}</b> ед."
+            ),
+            (
+                "• XLSX разобран полностью: "
+                f"{_yes_no(status.get('history_left_out_parse_complete'))} · "
+                "охват реестра подтверждён: "
+                f"{_yes_no(status.get('history_left_out_scope_complete'))}."
+            ),
+            (
+                "• Пустой/отсутствующий LEFT_OUT-файл никогда не используется "
+                "как доказательство нулевых потерь."
             ),
         ]
 
@@ -649,10 +677,10 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "R83: проверенный Market Plus reference для контрольного магазина "
-                "считается подтверждённым положительным источником. Точная сумма "
-                "по строке сохраняется из reference без повторного округления. "
-                "Нулевой all-clear по reference по-прежнему не разрешён."
+                "R110: клиентский положительный реестр формируется только из "
+                "официального LEFT_OUT_REPORT либо другого прямо подтверждённого "
+                "источника Uzum. Market Plus остаётся только QA-сверкой. Пустой "
+                "LEFT_OUT-файл не разрешает нулевой результат."
             ),
         ),
     ]
@@ -984,7 +1012,7 @@ async def _load_manager_only_loss_rows(
             break
 
     if successful_filters == 0 and first_error is not None:
-        raise first_error
+        scan_status["manager_product_scan_error"] = type(first_error).__name__
 
     cabinet_rows = int(scan_status.get("cabinet_sku_rows_scanned") or 0)
     cabinet_field_rows = int(scan_status.get("cabinet_missing_field_rows") or 0)
@@ -1535,11 +1563,12 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R94_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R110_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
-        "admin_candidates_visible=True marketplus_verified_positive=True "
+        "admin_candidates_visible=True marketplus_qa_only=True "
+        "official_left_out_positive=True official_left_out_zero=False "
         "exact_estimated_amount=True manager_only_command=True "
         "manager_full_history=True manager_direct_missing_only=False "
         "manager_only_cache_writes=False"

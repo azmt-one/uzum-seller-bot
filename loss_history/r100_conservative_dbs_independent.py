@@ -40,6 +40,7 @@ from typing import Any
 
 from . import r75_flow_reconciliation as _r75
 from . import r79_hybrid_invoice_source as _r79
+from . import r110_official_left_out as _r110
 
 POLICY_VERSION = 101
 SOURCE_MODE = "strict_fbo_only_all_loss_routes_no_fbs_dbs_order_dependency"
@@ -319,6 +320,22 @@ async def merge_manager_historical_fbo_report(
     )
     if not hook_active:  # pragma: no cover
         raise RuntimeError("manager_fbo_only_hook_not_active")
+
+    handled, left_out_result = await _r110.try_merge_official_left_out(
+        client,
+        int(shop_id),
+        scan_status=scan_status,
+        merged=merged,
+        row_key=row_key,
+    )
+    if handled:
+        scan_status["history_manager_contract_version"] = POLICY_VERSION
+        scan_status["history_manager_fbs_contract"] = SOURCE_MODE
+        scan_status["history_manager_loss_contract"] = SOURCE_MODE
+        scan_status["history_manager_fbs_hook_active"] = installed()
+        scan_status["history_manager_fbo_only"] = True
+        scan_status["history_fbo_only_all_loss_routes"] = True
+        return _r110.result_filters(unavailable_filters, left_out_result)
 
     import loss_history as root
 

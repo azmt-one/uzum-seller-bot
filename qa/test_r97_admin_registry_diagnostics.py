@@ -135,13 +135,13 @@ class R97AdminRegistryDiagnosticTests(unittest.TestCase):
             elapsed_seconds=1.0,
         )
 
-        self.assertIn("R100 — FBO-only контур потерь", text)
+        self.assertIn("R101 — FBO-only контур потерь", text)
         self.assertIn("FBS/DBS: <b>не запрашиваются", text)
         self.assertIn("FBS/DBS order API: <b>0</b>", text)
         self.assertIn("FBS/DBS строки исключены: <b>3</b>", text)
         self.assertIn("подтверждённые FBO: <b>5</b>", text)
         self.assertIn("без указанной схемы: <b>2</b>", text)
-        self.assertIn("R100 manager runtime route", text)
+        self.assertIn("R101 manager runtime route", text)
         self.assertIn("Loss contract: <code>v100</code>", text)
         self.assertIn("manager_strict_fbo_only", text)
         self.assertNotIn("Manager FBS contract: <code>v100</code>", text)

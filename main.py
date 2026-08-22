@@ -38,6 +38,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
+from app.left_out_loss_source import OFFICIAL_SOURCE as OFFICIAL_LEFT_OUT_SOURCE
+from app.left_out_loss_source import SOURCE_ENDPOINT as LEFT_OUT_SOURCE_ENDPOINT
 from app.trial_upgrade import reset_historical_trials_once
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
@@ -241,7 +243,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.20-r94-manager-history-losses"
+APP_BUILD = "2026.08.22-r110-official-left-out-losses"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35554,7 +35556,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.20-r94-manager-history-losses"
+RELEASE_VERSION = "2026.08.22-r110-official-left-out-losses"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38291,6 +38293,13 @@ def _loss_report_scan_status(
 
 def _loss_row_is_confirmed_exact(row: dict[str, Any]) -> bool:
     source = str(row.get("missing_source") or row.get("data_source") or "")
+    if source == OFFICIAL_LEFT_OUT_SOURCE:
+        return bool(
+            _loss_qty(row, "missing") > 0
+            and row.get("reconciliation_complete")
+            and row.get("claim_eligible")
+            and row.get("confirmed_loss") is True
+        )
     if source in {"seller_openapi", "manager_cabinet", "mixed"}:
         return _loss_qty(row, "missing") > 0
     if source == "historical_fbo_reconciliation":
@@ -38330,6 +38339,8 @@ def _loss_truth_source_endpoint(
                 "/v1/finance/orders",
             )
         )
+    if OFFICIAL_LEFT_OUT_SOURCE in sources:
+        endpoints.append(LEFT_OUT_SOURCE_ENDPOINT)
     return ",".join(dict.fromkeys(endpoints)) or "/v1/product/shop/:shop_id"
 
 
@@ -38343,7 +38354,20 @@ def _build_loss_truth_snapshot(
     kind: str,
 ) -> TruthSnapshot:
     quantity_key = "missing" if kind == "loss" else "defected"
-    relevant = [row for row in rows if _loss_qty(row, quantity_key) > 0]
+    official_left_out_positive = bool(
+        kind == "loss"
+        and int(scan_status.get("history_left_out_rows") or 0) > 0
+    )
+    relevant = [
+        row
+        for row in rows
+        if _loss_qty(row, quantity_key) > 0
+        and (
+            not official_left_out_positive
+            or str(row.get("missing_source") or row.get("data_source") or "")
+            == OFFICIAL_LEFT_OUT_SOURCE
+        )
+    ]
     normalized: list[dict[str, Any]] = []
     for row in relevant:
         normalized.append(
@@ -38377,15 +38401,26 @@ def _build_loss_truth_snapshot(
         )
 
     reasons: list[str] = []
-    if unavailable_filters:
+    if unavailable_filters and not official_left_out_positive:
         reasons.append("unavailable_filters:" + ",".join(sorted(set(unavailable_filters))))
-    if scan_status.get("truncated_filters"):
+    if scan_status.get("truncated_filters") and not official_left_out_positive:
         reasons.append(
             "truncated_filters:"
             + ",".join(str(value) for value in scan_status["truncated_filters"])
         )
-    if int(scan_status.get("quantity_conflicts") or 0) > 0:
+    if (
+        int(scan_status.get("quantity_conflicts") or 0) > 0
+        and not official_left_out_positive
+    ):
         reasons.append("quantity_conflicts")
+    if official_left_out_positive and not bool(
+        scan_status.get("history_left_out_parse_complete")
+    ):
+        reasons.append("left_out_parse_incomplete")
+    if official_left_out_positive and not bool(
+        scan_status.get("history_left_out_scope_complete")
+    ):
+        reasons.append("left_out_scope_incomplete")
 
     successful_filters = int(scan_status.get("successful_filters") or 0)
     total_filters = int(scan_status.get("total_filters") or 0)
@@ -38411,12 +38446,21 @@ def _build_loss_truth_snapshot(
             bool(item.get("confirmed_loss")) and bool(item.get("claim_eligible"))
             for item in normalized
         )
-        quantity_available = bool(scan_status.get("missing_data_available"))
-        scope_complete = bool(
-            authoritative_history
-            or scan_status.get("history_zero_authoritative")
-            or direct_scope_complete
-        )
+        if official_left_out_positive:
+            quantity_available = bool(
+                scan_status.get("history_left_out_available")
+            )
+            scope_complete = bool(
+                scan_status.get("history_left_out_positive_authoritative")
+                and scan_status.get("history_left_out_scope_complete")
+            )
+        else:
+            quantity_available = bool(scan_status.get("missing_data_available"))
+            scope_complete = bool(
+                authoritative_history
+                or scan_status.get("history_zero_authoritative")
+                or direct_scope_complete
+            )
     else:
         seller_field_rows = int(scan_status.get("seller_defected_field_rows") or 0)
         rows_confirmed = True
@@ -38545,8 +38589,15 @@ async def _load_all_time_loss_rows(
             )
             history_products.extend(products)
         except Exception as exc:
-            if _uzum_access_error_kind(exc) or _is_uzum_rate_limit_error(exc):
-                raise
+            stop_seller_scan = False
+            if _uzum_access_error_kind(exc):
+                if not manager_connection_enabled:
+                    raise
+                stop_seller_scan = True
+            elif _is_uzum_rate_limit_error(exc):
+                if not manager_connection_enabled:
+                    raise
+                stop_seller_scan = True
             first_error = first_error or exc
             unavailable_filters.append(product_filter)
             logging.warning(
@@ -38555,6 +38606,8 @@ async def _load_all_time_loss_rows(
                 shop_id,
                 exc,
             )
+            if stop_seller_scan:
+                break
             continue
         merge_loss_products(
             products,
@@ -38567,7 +38620,11 @@ async def _load_all_time_loss_rows(
             quantity=_loss_qty,
         )
 
-    if successful_filters == 0 and first_error is not None:
+    if (
+        successful_filters == 0
+        and first_error is not None
+        and not manager_connection_enabled
+    ):
         raise first_error
 
     if not scan_status["missing_data_available"]:
@@ -38647,9 +38704,7 @@ async def _load_all_time_loss_rows(
         successful_filters=successful_filters,
         total_filters=len(filters),
         unavailable_filters=unavailable_filters,
-        cabinet_client=cabinet
-        if cabinet is not None and not scan_status.get("cabinet_fallback_error")
-        else None,
+        cabinet_client=cabinet,
     )
     rows = list(merged.values())
     scan_status["successful_filters"] = int(successful_filters)
@@ -38787,7 +38842,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.20-r94-manager-history-losses"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r110-official-left-out-losses"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

@@ -142,7 +142,10 @@ def _fbo_invoice_watch_key(invoice: dict[str, Any]) -> str:
             _value_by_path(invoice, "totalToStock", "quantityToStock", "totalQuantity"),
         )
     )
-    return "hash:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+    return "hash:" + hashlib.sha1(
+        raw.encode("utf-8"),
+        usedforsecurity=False,
+    ).hexdigest()[:20]
 
 def _fbo_invoice_from_watch_state(
     state: dict[str, Any],

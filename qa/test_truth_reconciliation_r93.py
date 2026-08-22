@@ -57,10 +57,11 @@ class TruthReconciliationR93Tests(unittest.TestCase):
                 "defected": 0,
                 "price": 100_000,
                 "commission": 10,
-                "missing_source": "seller_openapi",
-                "data_source": "seller_openapi",
+                "missing_source": "official_left_out_report",
+                "data_source": "official_left_out_report",
                 "confirmed_loss": True,
                 "claim_eligible": True,
+                "reconciliation_complete": True,
             },
             {
                 "product_id": 12,
@@ -71,27 +72,35 @@ class TruthReconciliationR93Tests(unittest.TestCase):
                 "defected": 0,
                 "price": 200_000,
                 "commission": 12,
-                "missing_source": "seller_openapi",
-                "data_source": "seller_openapi",
+                "missing_source": "official_left_out_report",
+                "data_source": "official_left_out_report",
                 "confirmed_loss": True,
                 "claim_eligible": True,
+                "reconciliation_complete": True,
             },
         ]
         report_rows, report_summary = prepare_compensation_rows(
             source_rows,
             kind="loss",
         )
-        truth = TruthSnapshot.build(
-            kind="loss",
+        truth = main._build_loss_truth_snapshot(
+            source_rows,
+            scan_status={
+                "history_left_out_rows": 2,
+                "history_left_out_units": 5,
+                "history_left_out_available": True,
+                "history_left_out_parse_complete": True,
+                "history_left_out_scope_complete": True,
+                "history_left_out_positive_authoritative": True,
+                "missing_data_available": True,
+                "successful_filters": 0,
+                "total_filters": 3,
+            },
             shop_id=41000,
-            status=DataStatus.SUCCESS_WITH_DATA,
-            rows=[
-                {"sku_id": row["sku"], "quantity": row["quantity"]}
-                for row in report_rows
-            ],
-            source_endpoint="/v1/product/shop/:shop_id",
-            source_scope="seller_api",
-            fetched_at="2026-08-20T10:00:00+00:00",
+            telegram_id=1,
+            # Seller product access is independent from the official XLSX.
+            unavailable_filters=["SELLER_ALL"],
+            kind="loss",
         )
         no_damage = TruthSnapshot.build(
             kind="damage",
@@ -120,6 +129,9 @@ class TruthReconciliationR93Tests(unittest.TestCase):
         )
 
         self.assertEqual(truth.total("quantity"), 5)
+        self.assertEqual(truth.status, DataStatus.SUCCESS_WITH_DATA)
+        self.assertIn("LEFT_OUT_REPORT", truth.source_endpoint)
+        self.assertEqual(truth.notes, ())
         self.assertEqual(report_summary["quantity"], 5)
         self.assertEqual(sum(item["missing_delta"] for item in changes), 5)
         self.assertIn("+5 шт.", notification)

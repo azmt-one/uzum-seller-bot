@@ -22,6 +22,7 @@ from . import r79_hybrid_invoice_source as _r79_hybrid_invoice_source
 from . import r82_marketplus_parity as _r82_marketplus_parity
 from . import r84_live_shadow_parity as _r84_live_shadow_parity
 from . import r85_invoice_line_quantities as _r85_invoice_line_quantities
+from . import r110_official_left_out as _r110_official_left_out
 from .r66_identity import install_identity
 from .r66_reconcile import install_reconciler
 
@@ -258,6 +259,26 @@ async def merge_historical_fbo_report(
     """Keep verified output while measuring the real FBO pipeline independently."""
 
     product_rows = list(products)
+
+    # R110: a completed manager LEFT_OUT document is direct positive Uzum
+    # evidence and is independent from the deprecated product missing counter
+    # and the inferred movement ledger.  It is checked before every historical
+    # fallback, including the read-only Market Plus control comparison.
+    if cabinet_client is not None:
+        handled, left_out_result = (
+            await _r110_official_left_out.try_merge_official_left_out(
+                cabinet_client,
+                int(shop_id),
+                scan_status=scan_status,
+                merged=merged,
+                row_key=row_key,
+            )
+        )
+        if handled:
+            return _r110_official_left_out.result_filters(
+                unavailable_filters,
+                left_out_result,
+            )
     control_reference = _r84_live_shadow_parity.reference_applicable(
         shop_id=int(shop_id),
         merged=merged,
@@ -457,6 +478,12 @@ _legacy.LOGGER.info(
     "live_shadow_enabled=True normalized_invoice_quantity_first=True "
     "legacy_r70_conflicts_fail_closed=True parity_expected_skus=94 "
     "parity_expected_units=213 zero_report_for_control_forbidden=True"
+)
+_legacy.LOGGER.info(
+    "LOSS_RECONCILIATION_R110_LOADED: official_left_out_positive=True "
+    "manager_session=True latest_report_only=True bounded_xlsx=True "
+    "strong_sku_required=True ambiguous_rows_fail_closed=True "
+    "empty_report_zero_authoritative=False marketplus_qa_only=True"
 )
 
 __all__ = [

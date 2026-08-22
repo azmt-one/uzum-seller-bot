@@ -262,8 +262,11 @@ class R80HybridInvoiceSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("seller_plus_manager_cabinet_invoice_union", inspect.getsource(r79))
         from loss_history import r92_invoice_only_lower_bound as r92
         from loss_history import r93_confirmed_truth as r93
+        from loss_history import r100_conservative_dbs_independent as r101
 
-        self.assertIs(r79.merge_flow_report, r93.merge_flow_report)
+        r101.install_conservative_dbs_independent()
+        self.assertIs(r79.merge_flow_report, r101.merge_flow_report)
+        self.assertIs(r101._ORIGINAL_R79_MERGE_FLOW_REPORT, r93.merge_flow_report)
         self.assertIs(r93._ORIGINAL_MERGE_FLOW, r92.merge_flow_report)
         self.assertIs(r92._ORIGINAL_MERGE_FLOW, r90.merge_flow_report)
 

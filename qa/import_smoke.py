@@ -29,9 +29,10 @@ claim_rows, _claim_summary = main.prepare_compensation_rows(
 assert claim_rows == []
 '''
 
-new_block = '''assert candidate_unavailable == []
+new_block = '''assert candidate_unavailable == ["HISTORY_INCOMPLETE"]
 assert candidate_loss_rows == []
 assert candidate_status["missing_data_available"] is False
+assert candidate_status["loss_truth_snapshot"].status.value == "INCOMPLETE"
 assert candidate_status["stock_balance_model_supported"] is False
 assert candidate_status["stock_balance_candidate_rows"] == 0
 assert candidate_status["stock_balance_candidate_units"] == 0
