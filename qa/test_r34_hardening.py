@@ -37,6 +37,7 @@ from app.artifacts import artifact_path, private_artifact_workspace  # noqa: E40
 from app.metrics import ApiMetrics  # noqa: E402
 from app.observability import BackgroundSupervisor  # noqa: E402
 from app.release_r34 import (  # noqa: E402
+    _migration_3406,
     apply_release_migrations,
     durable_fbs_snapshot,
 )
@@ -61,6 +62,96 @@ def _last_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
 
 
 class R34HardeningTests(unittest.TestCase):
+    def test_r112_repairs_only_unrevoked_exact_manager_connection(self) -> None:
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute(
+                """
+                CREATE TABLE shops (
+                    telegram_id INTEGER NOT NULL,
+                    shop_id INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (telegram_id, shop_id)
+                )
+                """
+            )
+            _migration_3406(connection)
+            rows = (
+                (11201, 113982, "2026-08-01T10:00:00+00:00"),
+                (11202, 113982, "2026-08-01T10:00:00+00:00"),
+                (11203, 113982, "2026-08-04T10:00:00+00:00"),
+            )
+            connection.executemany(
+                "INSERT INTO shops (telegram_id, shop_id, updated_at) "
+                "VALUES (?, ?, ?)",
+                rows,
+            )
+            connection.executemany(
+                """
+                INSERT INTO staff_shop_connections (
+                    telegram_id, shop_id, status, error, created_at, updated_at
+                ) VALUES (?, ?, 'connected', NULL, ?, ?)
+                """,
+                [
+                    (
+                        telegram_id,
+                        shop_id,
+                        "2026-08-02T10:00:00+00:00",
+                        "2026-08-02T10:00:00+00:00",
+                    )
+                    for telegram_id, shop_id, _updated_at in rows
+                ],
+            )
+            connection.executemany(
+                """
+                INSERT INTO shop_connection_modes (
+                    telegram_id, shop_id, mode, created_at, updated_at
+                ) VALUES (?, ?, 'api', ?, ?)
+                """,
+                [
+                    (
+                        telegram_id,
+                        shop_id,
+                        "2026-08-03T10:00:00+00:00",
+                        "2026-08-03T10:00:00+00:00",
+                    )
+                    for telegram_id, shop_id, _updated_at in rows
+                ],
+            )
+            connection.execute(
+                """
+                INSERT INTO admin_audit_log (
+                    actor_id, action, target_type, target_id,
+                    details_json, created_at
+                ) VALUES (?, 'manager_access.revoke_self', 'user', ?, '{}', ?)
+                """,
+                (11202, "11202", "2026-08-03T12:00:00+00:00"),
+            )
+
+            _migration_3406(connection)
+            modes = {
+                int(row["telegram_id"]): dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT telegram_id, mode, verified_at, verified_by
+                    FROM shop_connection_modes
+                    WHERE shop_id = 113982
+                    """
+                ).fetchall()
+            }
+        finally:
+            connection.close()
+
+        self.assertEqual(modes[11201]["mode"], "manager")
+        self.assertEqual(
+            modes[11201]["verified_at"],
+            "2026-08-02T10:00:00+00:00",
+        )
+        self.assertEqual(int(modes[11201]["verified_by"]), 0)
+        self.assertEqual(modes[11202]["mode"], "api")
+        self.assertEqual(modes[11203]["mode"], "api")
+
     def test_full_manager_connection_auto_approves_after_both_checks(self) -> None:
         telegram_id = 934001
         shop_id = 934101

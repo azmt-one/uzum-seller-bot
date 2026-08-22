@@ -46,6 +46,39 @@ def _pdf_text(path: Path) -> str:
 
 
 class TruthReconciliationR93Tests(unittest.TestCase):
+    def test_unverified_empty_loss_source_stays_unavailable(self) -> None:
+        unavailable = main._build_loss_truth_snapshot(
+            [],
+            scan_status={
+                "missing_data_available": False,
+                "successful_filters": 3,
+                "total_filters": 3,
+                "sku_rows_scanned": 0,
+                "seller_missing_field_rows": 0,
+            },
+            shop_id=113982,
+            telegram_id=11201,
+            unavailable_filters=[],
+            kind="loss",
+        )
+        verified_empty = main._build_loss_truth_snapshot(
+            [],
+            scan_status={
+                "missing_data_available": True,
+                "successful_filters": 3,
+                "total_filters": 3,
+                "sku_rows_scanned": 0,
+                "seller_missing_field_rows": 0,
+            },
+            shop_id=113982,
+            telegram_id=11201,
+            unavailable_filters=[],
+            kind="loss",
+        )
+
+        self.assertEqual(unavailable.status, DataStatus.UNAVAILABLE)
+        self.assertEqual(verified_empty.status, DataStatus.SUCCESS_EMPTY)
+
     def test_loss_notification_and_report_use_same_data(self) -> None:
         source_rows = [
             {

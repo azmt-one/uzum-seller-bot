@@ -270,6 +270,88 @@ def _migration_3405(connection: sqlite3.Connection) -> None:
     )
 
 
+def _migration_3406(connection: sqlite3.Connection) -> None:
+    """Repair only legacy full connections with durable, unrevoked evidence."""
+
+    init_access_tables(connection)
+    now_text = utc_text()
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS staff_shop_connections (
+            telegram_id INTEGER NOT NULL,
+            shop_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (telegram_id, shop_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS shop_connection_modes (
+            telegram_id INTEGER NOT NULL,
+            shop_id INTEGER NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'api',
+            verified_at TEXT,
+            verified_by INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (telegram_id, shop_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_shop_connection_modes_mode
+        ON shop_connection_modes (mode, shop_id, telegram_id);
+        """
+    )
+    connection.execute(
+        """
+        INSERT OR IGNORE INTO shop_connection_modes (
+            telegram_id, shop_id, mode, created_at, updated_at
+        )
+        SELECT telegram_id, shop_id, 'api', ?, ?
+        FROM shops
+        """,
+        (now_text, now_text),
+    )
+    connection.execute(
+        """
+        UPDATE shop_connection_modes
+        SET mode = 'manager',
+            verified_at = COALESCE(
+                verified_at,
+                (
+                    SELECT staff.updated_at
+                    FROM staff_shop_connections AS staff
+                    WHERE staff.telegram_id = shop_connection_modes.telegram_id
+                      AND staff.shop_id = shop_connection_modes.shop_id
+                    LIMIT 1
+                )
+            ),
+            verified_by = COALESCE(verified_by, 0),
+            updated_at = ?
+        WHERE mode = 'api'
+          AND EXISTS (
+              SELECT 1
+              FROM staff_shop_connections AS staff
+              JOIN shops AS saved
+                ON saved.telegram_id = staff.telegram_id
+               AND saved.shop_id = staff.shop_id
+              WHERE staff.telegram_id = shop_connection_modes.telegram_id
+                AND staff.shop_id = shop_connection_modes.shop_id
+                AND lower(trim(staff.status)) = 'connected'
+                AND staff.updated_at >= saved.updated_at
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM admin_audit_log AS audit
+                    WHERE audit.actor_id = staff.telegram_id
+                      AND audit.action = 'manager_access.revoke_self'
+                      AND audit.created_at >= staff.updated_at
+                )
+          )
+        """,
+        (now_text,),
+    )
+
+
 R34_MIGRATIONS = (
     Migration(
         3401,
@@ -295,6 +377,11 @@ R34_MIGRATIONS = (
         3405,
         "automatic local review replies with idempotent writes",
         _migration_3405,
+    ),
+    Migration(
+        3406,
+        "r112 repair confirmed manager connection modes",
+        _migration_3406,
     ),
 )
 

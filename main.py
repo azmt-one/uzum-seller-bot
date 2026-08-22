@@ -243,7 +243,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r111-accepted-fbo-loss-truth"
+APP_BUILD = "2026.08.22-r112-manager-mode-repair"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35556,7 +35556,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r111-accepted-fbo-loss-truth"
+RELEASE_VERSION = "2026.08.22-r112-manager-mode-repair"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38485,7 +38485,7 @@ def _build_loss_truth_snapshot(
         not reasons
         and scope_complete
         and rows_confirmed
-        and (quantity_available or not normalized)
+        and quantity_available
     )
     if exact:
         data_status = (
@@ -38842,7 +38842,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r111-accepted-fbo-loss-truth"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r112-manager-mode-repair"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39760,6 +39760,10 @@ async def main() -> None:
         APP_BUILD,
     )
     logging.info("DATABASE_READY path=%s wal=%s", DB_PATH, SQLITE_WAL)
+    logging.info(
+        "CONNECTION_MODE_REPAIR_R112_LOADED: exact_user_shop=True "
+        "legacy_connected=True revoke_guard=True unavailable_empty_guard=True"
+    )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
         RELEASE_VERSION,
