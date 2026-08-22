@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+
+from app.admin_openapi_fbo_cancel_candidates import _ManagerSellerOpenApiProxy
 from app.openapi_fbo_cancel_candidates import (
     classify_shortage_reason,
     collect_fbo_cancel_candidates,
@@ -159,3 +162,56 @@ def test_r108_empty_result_explicitly_does_not_mean_zero_losses():
     rendered = render_fbo_cancel_candidates(result)
     assert "не означает «0 потерь»" in rendered
     assert "подтверждённый" not in rendered.casefold() or result["confirmed_losses"] == 0
+
+
+def test_r108_manager_proxy_maps_only_finance_get_without_copying_token():
+    class Cabinet:
+        access_token = "must-not-be-read"
+
+        def __init__(self):
+            self.calls = []
+
+        async def request(self, method, path, payload=None, **kwargs):
+            self.calls.append((method, path, payload, kwargs))
+            return {"payload": {"orders": []}}
+
+    cabinet = Cabinet()
+    proxy = _ManagerSellerOpenApiProxy(cabinet, shop_id=41000, owner_id=123)
+    result = asyncio.run(
+        proxy._request(
+            "GET",
+            "/v1/finance/orders?shopIds=41000&dateFrom=1&dateTo=2",
+        )
+    )
+    assert result == {"payload": {"orders": []}}
+    assert proxy.headers == {"Authorization": "ManagerProxy:123"}
+    assert cabinet.calls == [
+        (
+            "GET",
+            "/seller-openapi/v1/finance/orders?shopIds=41000&dateFrom=1&dateTo=2",
+            None,
+            {"audit_shop_id": 41000, "accept_language": "ru"},
+        )
+    ]
+
+
+def test_r108_manager_proxy_blocks_non_finance_and_writes():
+    class Cabinet:
+        async def request(self, *args, **kwargs):
+            raise AssertionError("blocked request reached cabinet")
+
+    proxy = _ManagerSellerOpenApiProxy(Cabinet(), shop_id=41000, owner_id=123)
+
+    try:
+        asyncio.run(proxy._request("GET", "/v1/shop/41000/invoice"))
+    except RuntimeError as error:
+        assert str(error) == "manager_openapi_proxy_endpoint_not_allowed"
+    else:
+        raise AssertionError("non-finance endpoint was not blocked")
+
+    try:
+        asyncio.run(proxy._request("POST", "/v1/finance/orders"))
+    except RuntimeError as error:
+        assert str(error) == "manager_openapi_proxy_read_only"
+    else:
+        raise AssertionError("write method was not blocked")
