@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-"""R101 manager-loss diagnostic router with strict FBO-only loss scope.
+"""R101 manager-loss diagnostic router with R102 source discovery probe.
 
 The legacy admin diagnostic in ``admin_loss_diagnostics.py`` remains the single
 implementation of the command, workbook, permissions, locks and audit trail.
-R97 keeps its read-only strict-registry shadow, while R101 installs the shared
-FBO-only history policy used by both manager diagnostics and background loss
-monitoring.
+R97 keeps its read-only strict-registry shadow, R101 keeps all loss routes
+strictly FBO-only, and R102 adds a separate admin-only read-only probe for
+historical Uzum sources such as LEFT_OUT_REPORT.
 
-The shadow writes diagnostics only. It cannot change client loss rows,
-notifications, reports or the shared Uzum cabinet client.
+The probe never edits client loss rows, notifications, reports or shared clients.
 """
 
 import asyncio
@@ -22,6 +21,7 @@ from typing import Any
 
 from aiogram.types import Message
 
+from admin_loss_source_probe import register_admin_loss_source_probe
 from loss_history.r100_conservative_dbs_independent import (
     install_conservative_dbs_independent,
     merge_manager_historical_fbo_report,
@@ -321,6 +321,19 @@ def register_admin_loss_diagnostics(runtime: Any) -> None:
     _legacy._schedule = _schedule
     _legacy._run = _run
     _ORIGINAL_REGISTER(runtime)
+
+    probe_runtime = dict(runtime)
+    probe_runtime["loss_diag_targets"] = lambda shop_id, manager_only=True: _targets(
+        runtime,
+        int(shop_id),
+        manager_only=bool(manager_only),
+    )
+    probe_runtime["loss_diag_allowed"] = lambda actor_id: _allowed(
+        runtime,
+        int(actor_id),
+    )
+    register_admin_loss_source_probe(probe_runtime)
+
     LOGGER.info(
         "LOSS_DIAGNOSTICS_R101_LOADED: fbo_only=True all_loss_routes=True "
         "fbs=False dbs=False false_zero_block=True registry_shadow=True "
