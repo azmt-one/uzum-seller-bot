@@ -251,30 +251,30 @@ def build_admin_loss_diagnostic_text(
                 "• Результат этой команды не обновляет клиентские snapshots "
                 "и не отправляет клиентские уведомления."
             ),
-            "<b>R75 — баланс движения FBO:</b>",
-            "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
+            "<b>R111 — баланс ответственности FBO:</b>",
+            "• База ответственности: <code>quantityAccepted</code>.",
             (
-                "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
+                "• Разрыв = принято FBO − продажи FBO − физический остаток Uzum "
                 "− возвраты продавцу − текущие отмены/возвраты покупателей "
                 "− подтверждённая компенсация."
             ),
             (
                 "• Новая поставка того же SKU сама по себе не стирает старый "
-                "разрыв: она одновременно попадает в отгрузку и дальнейший учёт."
+                "разрыв: она одновременно попадает в приёмку и дальнейший учёт."
             ),
         ]
         if manager_only
         else [
-            "<b>R75 — баланс движения FBO:</b>",
-            "• Отгружено: <code>max(quantityToStock, quantityAccepted)</code>.",
+            "<b>R111 — баланс ответственности FBO:</b>",
+            "• База ответственности: <code>quantityAccepted</code>.",
             (
-                "• Потеря = отгружено − продажи FBO − физический остаток Uzum "
+                "• Разрыв = принято FBO − продажи FBO − физический остаток Uzum "
                 "− возвраты продавцу − текущие отмены/возвраты покупателей "
                 "− подтверждённая компенсация."
             ),
             (
                 "• Новая поставка того же SKU сама по себе не стирает старый "
-                "разрыв: она одновременно попадает в отгрузку и дальнейший учёт."
+                "разрыв: она одновременно попадает в приёмку и дальнейший учёт."
             ),
         ]
     )
@@ -289,7 +289,7 @@ def build_admin_loss_diagnostic_text(
                 f"{_yes_no(status.get('history_partial_verified'))}."
             ),
             (
-                "• Отгружено FBO: "
+                "• Принято FBO: "
                 f"<b>{_integer(status.get('history_flow_shipped_units'))}</b> ед. · "
                 "возвраты продавцу: "
                 f"<b>{_integer(status.get('history_flow_seller_return_units'))}</b> · "
@@ -378,8 +378,8 @@ def build_admin_loss_diagnostic_text(
         f"• SKU в листе текущих счётчиков: <b>{snapshot_rows}</b>.",
         (
             f"• Строк в полном <code>FBO ledger</code>: <b>{ledger_count}</b>. "
-            "В нём видны отгрузка, приёмка, FBO/FBS продажи, остаток, "
-            "возвраты и рассчитанная потеря."
+            "В нём видны заявленная отгрузка, фактическая приёмка FBO, "
+            "исходящие единицы, остаток, возвраты и расчётный разрыв."
         ),
         (
             "• Excel больше не скрывает положительные кандидаты строгим фильтром; "
@@ -449,8 +449,8 @@ def build_admin_loss_diagnostic_workbook(
         ("seller_item_code", "Артикул продавца"),
         ("product_title", "Товар"),
         ("sku_title", "Вариант"),
-        ("shipped_to_stock", "Отгружено FBO"),
-        ("invoice_accepted", "Принято FBO"),
+        ("shipped_to_stock", "База ответственности FBO"),
+        ("invoice_accepted", "Принято FBO (источник)"),
         ("fbo_sold", "Продано FBO"),
         ("current_stock", "Физический остаток"),
         ("seller_returns", "Возвраты продавцу"),
@@ -495,8 +495,8 @@ def build_admin_loss_diagnostic_workbook(
         ("seller_item_code", "Артикул продавца"),
         ("product_title", "Товар"),
         ("sku_title", "Вариант"),
-        ("shipped_to_stock", "Отгружено FBO"),
-        ("invoice_accepted", "Принято FBO"),
+        ("shipped_to_stock", "База ответственности FBO"),
+        ("invoice_accepted", "Принято FBO (источник)"),
         ("total_sold", "quantitySold всего"),
         ("fbs_dbs_sold", "Завершено FBS/DBS"),
         ("fbo_sold", "Продажи FBO"),
@@ -645,7 +645,7 @@ def build_admin_loss_diagnostic_workbook(
     metadata = workbook.create_sheet("Статус")
     metadata.append(["Параметр", "Значение"])
     formula = status.get("history_flow_formula") or (
-        "max(quantityToStock,quantityAccepted)-fboSold-currentFboStock-"
+        "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
         "sellerReturns-currentBuyerReverse-compensated"
     )
     rejected_count = _integer(status.get("admin_rejected_untrusted_loss_rows"))
@@ -677,10 +677,11 @@ def build_admin_loss_diagnostic_workbook(
         (
             "Важно",
             (
-                "R110: клиентский положительный реестр формируется только из "
+                "R111: клиентский положительный реестр формируется только из "
                 "официального LEFT_OUT_REPORT либо другого прямо подтверждённого "
-                "источника Uzum. Market Plus остаётся только QA-сверкой. Пустой "
-                "LEFT_OUT-файл не разрешает нулевой результат."
+                "источника Uzum. Расчётный FBO-разрыв хранится отдельно и не "
+                "выдаётся за подтверждённую потерю. Market Plus остаётся только "
+                "QA-сверкой. Пустой LEFT_OUT-файл не разрешает нулевой результат."
             ),
         ),
     ]
@@ -1563,12 +1564,13 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R110_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R111_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
         "admin_candidates_visible=True marketplus_qa_only=True "
         "official_left_out_positive=True official_left_out_zero=False "
+        "quantity_accepted_custody=True truth_layers=True "
         "exact_estimated_amount=True manager_only_command=True "
         "manager_full_history=True manager_direct_missing_only=False "
         "manager_only_cache_writes=False"

@@ -9,7 +9,7 @@ and seller-return invoices.
 
 For one SKU:
 
-    shipped FBO
+    accepted into Uzum FBO custody
     - completed/net FBO sales
     - current physical FBO stock (including defected/archived/pending states)
     - seller return/withdrawal invoices
@@ -17,10 +17,10 @@ For one SKU:
     - explicit compensation, when a trustworthy source provides it
     = unresolved loss
 
-`shipped FBO` uses the accepted invoice's declared `quantityToStock`. When an
-invoice accepted more than declared, the physically accepted quantity is used
-as a floor (`max(quantityToStock, quantityAccepted)`) so an over-acceptance can
-never manufacture an artificial negative shipment baseline.
+`quantityAccepted` is the only custody baseline. The seller-declared
+`quantityToStock` remains diagnostic metadata and can never be counted as
+inventory held by Uzum. If an accepted quantity is absent or conflicting, that
+invoice line is incomplete and cannot prove either a positive loss or zero.
 
 This makes unrelated later supply algebraically neutral: a new supply adds to
 both the shipment baseline and current/sold accounting, so an older shortage
@@ -34,8 +34,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-FORMULA_VERSION = 16
-MAPPING_STRATEGY = "r75_fbo_movement_conservation"
+FORMULA_VERSION = 111
+MAPPING_STRATEGY = "r111_quantity_accepted_fbo_custody"
 SOURCE_NAME = "fbo_movement_conservation"
 BUYER_REVERSE_GRACE_DAYS = 25
 AUX_CACHE_TTL_SECONDS = 6 * 60 * 60
@@ -376,7 +376,10 @@ def reconcile_flow(
     compensation: defaultdict[str, int] = defaultdict(int)
 
     invalid_invoice_lines = 0
-    shipment_fallback_lines = 0
+    accepted_quantity_missing_lines = 0
+    accepted_quantity_conflict_lines = 0
+    declared_quantity_conflict_lines = 0
+    declared_shortfall_units = 0
     shipment_overaccepted_units = 0
     unmapped_invoice_lines = 0
     ambiguous_invoice_lines = 0
@@ -422,23 +425,23 @@ def reconcile_flow(
                 item, r70._ACCEPTED_KEYS
             )
             if to_conflict:
+                declared_quantity_conflict_lines += 1
+                to_stock = None
+            if accepted_conflict:
+                accepted_quantity_conflict_lines += 1
                 invalid_invoice_lines += 1
                 continue
-            if to_stock is None:
-                # Accepted quantity is a safe lower bound when an old DTO lacks
-                # the declared shipment count. It may undercount a reception
-                # shortage, so the scope is marked partial rather than guessed.
-                if accepted is None or accepted_conflict:
-                    invalid_invoice_lines += 1
-                    continue
-                to_stock = int(accepted)
-                shipment_fallback_lines += 1
-            if accepted_conflict:
-                accepted = None
-            baseline = int(to_stock)
-            if accepted is not None and int(accepted) > baseline:
-                shipment_overaccepted_units += int(accepted) - baseline
-                baseline = int(accepted)
+            if accepted is None:
+                accepted_quantity_missing_lines += 1
+                invalid_invoice_lines += 1
+                continue
+            baseline = int(accepted)
+            if to_stock is not None:
+                declared = int(to_stock)
+                if baseline > declared:
+                    shipment_overaccepted_units += baseline - declared
+                elif declared > baseline:
+                    declared_shortfall_units += declared - baseline
             if baseline <= 0:
                 continue
             key, ambiguous = _resolve(
@@ -456,8 +459,7 @@ def reconcile_flow(
                     samples.append(_mapping_sample(legacy, item, "invoice"))
                 continue
             shipped[key] += baseline
-            if accepted is not None:
-                accepted_total[key] += int(accepted)
+            accepted_total[key] += baseline
 
     # Seller withdrawals and defect returns remove physical units from Uzum's
     # custody. Count packed units; use requested amount only after the return is
@@ -564,9 +566,10 @@ def reconcile_flow(
     )
     source_complete = bool(movement_complete and catalog_complete)
     authoritative = bool(source_complete and mapping_complete and shipped)
-    # Missing quantityToStock with a usable accepted fallback is a lower-bound
-    # condition: positive rows remain useful, but zero cannot be authoritative.
-    partial = bool(shipment_fallback_lines or invalid_invoice_lines)
+    # Any invoice line without an unambiguous accepted quantity makes the
+    # ledger partial. Positive rows from other accepted lines are diagnostic
+    # lower bounds; zero is never authoritative in this state.
+    partial = bool(invalid_invoice_lines)
 
     for key, shipped_qty in shipped.items():
         item = catalog.get(key)
@@ -703,7 +706,7 @@ def reconcile_flow(
         history_mapping_strategy=MAPPING_STRATEGY,
         history_invoice_source="seller_openapi_accepted_invoices_plus_products",
         history_flow_formula=(
-            "max(quantityToStock,quantityAccepted)-fboSold-currentFboStock-"
+            "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
             "sellerReturns-currentBuyerReverse-compensated"
         ),
         history_current_products=len(product_rows),
@@ -712,7 +715,17 @@ def reconcile_flow(
         history_flow_shipped_skus=len(shipped),
         history_flow_shipped_units=sum(shipped.values()),
         history_flow_invoice_invalid_lines=int(invalid_invoice_lines),
-        history_flow_invoice_quantity_fallback_lines=int(shipment_fallback_lines),
+        history_flow_invoice_quantity_fallback_lines=0,
+        history_flow_accepted_quantity_missing_lines=int(
+            accepted_quantity_missing_lines
+        ),
+        history_flow_accepted_quantity_conflict_lines=int(
+            accepted_quantity_conflict_lines
+        ),
+        history_flow_declared_quantity_conflict_lines=int(
+            declared_quantity_conflict_lines
+        ),
+        history_flow_declared_shortfall_units=int(declared_shortfall_units),
         history_flow_invoice_overaccepted_units=int(shipment_overaccepted_units),
         history_flow_invoice_unmapped_lines=int(unmapped_invoice_lines),
         history_flow_invoice_ambiguous_lines=int(ambiguous_invoice_lines),

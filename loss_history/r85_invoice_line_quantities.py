@@ -43,8 +43,10 @@ from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
-FORMULA_VERSION = 24
-MAPPING_STRATEGY = "r92_safe_invoice_lower_bound_with_r91_evidence_r90_truth_r89_custody"
+FORMULA_VERSION = 111
+MAPPING_STRATEGY = (
+    "r111_accepted_custody_with_r92_lower_bound_r91_evidence_r90_truth"
+)
 
 
 def _parse_nonnegative_int(value: Any) -> int | None:

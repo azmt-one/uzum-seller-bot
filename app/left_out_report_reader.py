@@ -37,6 +37,31 @@ class LeftOutReportReadError(RuntimeError):
     pass
 
 
+def _repair_read_only_dimensions(sheet: Any) -> bool:
+    """Recalculate a worksheet whose producer incorrectly declares A1:A1.
+
+    Some seller-report generators write all cells but leave the worksheet
+    dimension at A1. In openpyxl read-only mode that silently hides every real
+    row after the first one. The XLSX container is already bounded before this
+    function is called, so a one-time forced calculation is safe.
+    """
+
+    declared_rows = int(getattr(sheet, "max_row", 0) or 0)
+    declared_columns = int(getattr(sheet, "max_column", 0) or 0)
+    if declared_rows > 1 or declared_columns > 1:
+        return False
+    reset = getattr(sheet, "reset_dimensions", None)
+    calculate = getattr(sheet, "calculate_dimension", None)
+    if not callable(reset) or not callable(calculate):
+        return False
+    reset()
+    calculate(force=True)
+    return bool(
+        int(getattr(sheet, "max_row", 0) or 0) > declared_rows
+        or int(getattr(sheet, "max_column", 0) or 0) > declared_columns
+    )
+
+
 def _text(value: Any, *, limit: int = 160) -> str:
     return " ".join(str(value or "").split())[:limit]
 
@@ -303,6 +328,7 @@ def inspect_xlsx_structure(data: bytes) -> dict[str, Any]:
     sheets: list[dict[str, Any]] = []
     try:
         for sheet in workbook.worksheets[:MAX_SHEETS]:
+            dimension_repaired = _repair_read_only_dimensions(sheet)
             max_col = min(max(1, int(sheet.max_column or 1)), MAX_HEADER_COLUMNS)
             best_row = 0
             best_headers: list[str] = []
@@ -334,6 +360,7 @@ def inspect_xlsx_structure(data: bytes) -> dict[str, Any]:
                     "header_row": int(best_row),
                     "headers": best_headers,
                     "roles": _classify_headers(best_headers),
+                    "dimension_repaired": bool(dimension_repaired),
                 }
             )
     finally:
@@ -465,6 +492,7 @@ __all__ = [
     "ALLOWED_REPORT_HOST",
     "POLICY_VERSION",
     "LeftOutReportReadError",
+    "_repair_read_only_dimensions",
     "download_allowlisted_report",
     "inspect_xlsx_structure",
     "inspect_ready_left_out_reports",

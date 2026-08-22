@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.22-r110-official-left-out-losses",
-  "source_revision": "tree-sha256:3df94b2fdbaeb7f16ea8c4cca61af67023d382da887181f3c47aa2b7e3b1d1d0",
+  "release_version": "2026.08.22-r111-accepted-fbo-loss-truth",
+  "source_revision": "tree-sha256:cfc31b0e258845752d90edd4d7f98271c96965c7445a2b2e52a3b000737a25d0",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

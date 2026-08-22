@@ -136,6 +136,40 @@ def _r101_scope_lines(status: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _r111_truth_lines(status: Mapping[str, Any]) -> list[str]:
+    if int(status.get("history_truth_layers_version") or 0) < 111:
+        return []
+    layer = _safe_text(
+        status.get("history_truth_result_layer") or "incomplete",
+        limit=80,
+    )
+    return [
+        "",
+        "<b>R111 — два уровня результата:</b>",
+        (
+            "• Подтверждено официальным реестром Uzum: "
+            f"<b>{_integer(status.get('history_left_out_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('history_left_out_units'))}</b> ед."
+        ),
+        (
+            "• Расчётный FBO-разрыв: "
+            f"<b>{_integer(status.get('history_movement_candidate_rows'))}</b> SKU · "
+            f"<b>{_integer(status.get('history_movement_candidate_units'))}</b> ед."
+        ),
+        (
+            "• Накладные без пригодного quantityAccepted: "
+            f"<b>{_integer(status.get('history_flow_accepted_quantity_missing_lines'))}</b> · "
+            "конфликтующие значения: "
+            f"<b>{_integer(status.get('history_flow_accepted_quantity_conflict_lines'))}</b>."
+        ),
+        f"• Клиентский слой результата: <code>{layer}</code>.",
+        (
+            "• Расчётный разрыв остаётся диагностикой и не выдаётся за "
+            "подтверждённую потерю без прямого источника Uzum."
+        ),
+    ]
+
+
 def _manager_runtime_lines(status: Mapping[str, Any]) -> list[str]:
     version = _integer(status.get("history_manager_contract_version"))
     if version <= 0:
@@ -182,6 +216,10 @@ def build_admin_loss_diagnostic_text(*args: Any, **kwargs: Any) -> str:
     scope_lines = _r101_scope_lines(status)
     if scope_lines:
         text += "\n" + "\n".join(scope_lines)
+
+    truth_lines = _r111_truth_lines(status)
+    if truth_lines:
+        text += "\n" + "\n".join(truth_lines)
 
     runtime_lines = _manager_runtime_lines(status)
     if runtime_lines:

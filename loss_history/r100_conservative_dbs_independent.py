@@ -321,24 +321,9 @@ async def merge_manager_historical_fbo_report(
     if not hook_active:  # pragma: no cover
         raise RuntimeError("manager_fbo_only_hook_not_active")
 
-    handled, left_out_result = await _r110.try_merge_official_left_out(
-        client,
-        int(shop_id),
-        scan_status=scan_status,
-        merged=merged,
-        row_key=row_key,
-    )
-    if handled:
-        scan_status["history_manager_contract_version"] = POLICY_VERSION
-        scan_status["history_manager_fbs_contract"] = SOURCE_MODE
-        scan_status["history_manager_loss_contract"] = SOURCE_MODE
-        scan_status["history_manager_fbs_hook_active"] = installed()
-        scan_status["history_manager_fbo_only"] = True
-        scan_status["history_fbo_only_all_loss_routes"] = True
-        return _r110.result_filters(unavailable_filters, left_out_result)
-
     import loss_history as root
 
+    original_filters = [str(value) for value in (unavailable_filters or [])]
     remaining = await _r79.merge_flow_report(
         root._r67_invoice_shortfall,
         root._r70_loss_reconciliation,
@@ -356,8 +341,26 @@ async def merge_manager_historical_fbo_report(
         row_key,
         successful_filters=int(successful_filters),
         total_filters=int(total_filters),
-        unavailable_filters=list(unavailable_filters),
+        unavailable_filters=list(original_filters),
     )
+    root._capture_r111_movement_layer(scan_status, remaining)
+
+    handled, left_out_result = await _r110.try_merge_official_left_out(
+        client,
+        int(shop_id),
+        scan_status=scan_status,
+        merged=merged,
+        row_key=row_key,
+    )
+    if handled:
+        scan_status["history_truth_result_layer"] = "official_confirmed"
+        remaining = _r110.result_filters(original_filters, left_out_result)
+    else:
+        scan_status["history_truth_result_layer"] = (
+            "movement_gap"
+            if int(scan_status.get("history_movement_candidate_rows") or 0) > 0
+            else "incomplete"
+        )
     scan_status["history_manager_contract_version"] = POLICY_VERSION
     scan_status["history_manager_fbs_contract"] = SOURCE_MODE
     scan_status["history_manager_loss_contract"] = SOURCE_MODE

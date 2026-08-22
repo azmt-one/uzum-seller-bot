@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-"""R110 bridge from manager LEFT_OUT documents to the shared loss model."""
+"""R111 bridge from manager LEFT_OUT documents to the shared loss model.
+
+The historical module filename remains stable so older imports keep working.
+R111 tightens the workbook semantics and exposes the direct official layer
+separately from calculated FBO movement gaps.
+"""
 
 import logging
 from collections.abc import Mapping
@@ -13,7 +18,7 @@ from app.left_out_loss_source import (
 )
 
 INCOMPLETE_FILTER = "LEFT_OUT_REPORT_INCOMPLETE"
-LOGGER = logging.getLogger("loss_history.r110")
+LOGGER = logging.getLogger("loss_history.r111")
 
 
 async def try_merge_official_left_out(
@@ -53,7 +58,7 @@ async def try_merge_official_left_out(
             }
         )
         LOGGER.warning(
-            "LOSS_R110_LEFT_OUT_UNAVAILABLE shop=%s error_type=%s zero_authoritative=False",
+            "LOSS_R111_LEFT_OUT_UNAVAILABLE shop=%s error_type=%s zero_authoritative=False",
             int(shop_id),
             type(error).__name__,
         )
@@ -63,7 +68,7 @@ async def try_merge_official_left_out(
     units = int(result.get("positive_units") or 0)
     handled = bool(rows > 0 and units > 0)
     LOGGER.info(
-        "LOSS_R110_LEFT_OUT shop=%s request=%s job=%s rows=%s units=%s "
+        "LOSS_R111_LEFT_OUT shop=%s request=%s job=%s rows=%s units=%s "
         "parse_complete=%s scope_complete=%s authoritative=%s "
         "zero_authoritative=False rejected=%s bounded_dates=%s",
         int(shop_id),

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import io
+import re
 import unittest
+import zipfile
 
 from openpyxl import Workbook
 
@@ -22,10 +24,11 @@ def _xlsx(
     rows: list[list[object]],
     *,
     headers: list[object] | None = None,
+    title: str = "Выбывшие товары",
 ) -> bytes:
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = "Выбывшие товары"
+    sheet.title = title
     sheet.append(["Официальный отчёт Uzum"])
     sheet.append(headers or ["SKU", "Штрих-код", "Название товара", "Количество", "Компенсация"])
     for row in rows:
@@ -34,6 +37,27 @@ def _xlsx(
     workbook.save(stream)
     workbook.close()
     return stream.getvalue()
+
+
+def _declare_a1_dimension(data: bytes) -> bytes:
+    source = io.BytesIO(data)
+    target = io.BytesIO()
+    with zipfile.ZipFile(source) as archive, zipfile.ZipFile(
+        target,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+    ) as output:
+        for info in archive.infolist():
+            payload = archive.read(info.filename)
+            if info.filename.startswith("xl/worksheets/sheet"):
+                payload = re.sub(
+                    br'<dimension ref="[^"]+"\s*/>',
+                    b'<dimension ref="A1"/>',
+                    payload,
+                    count=1,
+                )
+            output.writestr(info, payload)
+    return target.getvalue()
 
 
 def _report(request_id: int, job_type: str, *, bounded: bool = False) -> dict:
@@ -67,6 +91,79 @@ class ReadyCabinet:
 
 
 class R110OfficialLeftOutLossTests(unittest.TestCase):
+    def test_stock_report_with_generic_quantity_is_not_a_loss_register(self) -> None:
+        parsed = parse_left_out_xlsx(
+            _xlsx(
+                [["SKU-1", 25]],
+                headers=["SKU", "Количество"],
+                title="Отчет по остаткам",
+            ),
+            job_type="LEFT_OUT_REPORT",
+            request_id=109,
+        )
+        self.assertFalse(parsed["parse_complete"])
+        self.assertEqual(parsed["positive_rows"], 0)
+        self.assertEqual(parsed["reason"], "left_out_contract_not_found")
+        self.assertFalse(parsed["dimension_repaired"])
+        self.assertFalse(parsed["explicit_loss_context"])
+
+    def test_read_only_parser_repairs_incorrect_a1_dimension(self) -> None:
+        data = _declare_a1_dimension(
+            _xlsx([["SKU-1", "4780001", "Товар", 2, 200_000]])
+        )
+        parsed = parse_left_out_xlsx(
+            data,
+            job_type="LEFT_OUT_REPORT",
+            request_id=110,
+        )
+        self.assertTrue(parsed["parse_complete"])
+        self.assertTrue(parsed["dimension_repaired"])
+        self.assertTrue(parsed["explicit_loss_context"])
+        self.assertEqual(parsed["positive_units"], 2)
+
+    def test_noorza_stock_columns_remain_rejected_after_dimension_repair(self) -> None:
+        data = _declare_a1_dimension(
+            _xlsx(
+                [
+                    [
+                        9885477,
+                        "Товар",
+                        "1000098854775",
+                        "NOORZA-NRZ-ЧЕРН-M",
+                        2700905,
+                        0,
+                        3,
+                        2,
+                        0,
+                        3,
+                    ]
+                ],
+                headers=[
+                    "ID",
+                    "Наименование",
+                    "Штрихкод",
+                    "SKU",
+                    "ID товара",
+                    "К отправке",
+                    "В продаже",
+                    "Возврат",
+                    "Брак",
+                    "Общий остаток",
+                ],
+                title="Отчет по остаткам",
+            )
+        )
+        parsed = parse_left_out_xlsx(
+            data,
+            job_type="LEFT_OUT_REPORT",
+            request_id=108,
+        )
+        self.assertFalse(parsed["parse_complete"])
+        self.assertEqual(parsed["positive_rows"], 0)
+        self.assertEqual(parsed["reason"], "left_out_contract_not_found")
+        self.assertTrue(parsed["dimension_repaired"])
+        self.assertFalse(parsed["explicit_loss_context"])
+
     def test_parses_positive_rows_and_groups_same_strong_sku(self) -> None:
         parsed = parse_left_out_xlsx(
             _xlsx(

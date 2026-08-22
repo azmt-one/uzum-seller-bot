@@ -284,7 +284,7 @@ class R75FlowReconciliationTests(unittest.TestCase):
         )
         self.assertEqual(result.rows, [])
         self.assertEqual(result.status["history_flow_shipped_units"], 12)
-        self.assertEqual(result.status["history_flow_invoice_overaccepted_units"], 0)
+        self.assertEqual(result.status["history_flow_invoice_overaccepted_units"], 2)
 
     def test_missing_declared_quantity_is_authoritative_when_accepted_is_present(self) -> None:
         result = reconcile(
@@ -348,22 +348,22 @@ class R75FlowReconciliationTests(unittest.TestCase):
     def test_production_route_does_not_require_manager_session(self) -> None:
         source = inspect.getsource(loss_history.merge_historical_fbo_report)
         self.assertNotIn("if cabinet_client is None", source)
-        self.assertIn("merge_flow_report", source)
+        self.assertIn("_merge_historical_fbo_movement_report", source)
 
     def test_formula_version_and_no_resort_matching_are_stable(self) -> None:
         result = reconcile(
             products=[product(active=8)],
             invoices=[invoice(to_stock=10, accepted=8)],
         )
-        self.assertEqual(result.status["history_formula_version"], 24)
+        self.assertEqual(result.status["history_formula_version"], 111)
         self.assertEqual(
             result.status["history_mapping_strategy"],
-            "r89_accepted_fbo_custody_baseline",
+            "r111_accepted_fbo_custody_baseline",
         )
         self.assertEqual(
             result.status["history_flow_formula"],
-            "quantityAccepted-fboSold-currentFboStock-sellerReturns-"
-            "currentBuyerReverse-compensated",
+            "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
+            "sellerReturns-currentBuyerReverse-compensated",
         )
         self.assertEqual(result.status["history_resort_matching"], "disabled_not_sku_attributable")
 

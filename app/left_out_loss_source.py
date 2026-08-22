@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-"""R110: confirmed positive loss rows from an official Uzum LEFT_OUT XLSX.
+"""R111: confirmed positive loss rows from an official Uzum LEFT_OUT XLSX.
 
 The manager cabinet already exposes completed ``LEFT_OUT_REPORT`` documents.
 Unlike the deprecated product ``quantityMissing`` counter and the inferred FBO
 movement gap, a positive row in this report is direct Uzum evidence.  This
 module intentionally authorizes positive rows only: an absent, empty, bounded,
 ambiguous or partially parsed report can never prove that a shop has zero
-losses.
+losses. Generic quantity columns in stock/sales exports are not accepted as a
+loss register, even when Uzum writes a broken ``A1:A1`` worksheet dimension.
 """
 
 import asyncio
@@ -26,14 +27,15 @@ from app.left_out_report_reader import (
     LeftOutReportReadError,
     _check_xlsx_container,
     _load_ready_reports,
+    _repair_read_only_dimensions,
     _validated_link,
     download_allowlisted_report,
 )
 
-POLICY_VERSION = 110
+POLICY_VERSION = 111
 OFFICIAL_SOURCE = "official_left_out_report"
 SOURCE_ENDPOINT = "/seller/documents/requests:LEFT_OUT_REPORT"
-MAPPING_STRATEGY = "r110_official_left_out_positive_register"
+MAPPING_STRATEGY = "r111_explicit_loss_semantics_positive_register"
 
 MAX_SHEETS = 8
 MAX_HEADER_SCAN_ROWS = 25
@@ -66,6 +68,19 @@ _DATE_SCOPE_KEYS = frozenset(
         "periodfrom",
         "periodto",
     }
+)
+_LOSS_CONTEXT_TOKENS = (
+    "потер",
+    "утер",
+    "недост",
+    "выбыл",
+    "выбыв",
+    "missing",
+    "left out",
+    "leftout",
+    "yo qol",
+    "yoqol",
+    "списан",
 )
 
 
@@ -145,6 +160,10 @@ def _contains_any(text: str, tokens: Sequence[str]) -> bool:
     return any(token in text for token in tokens)
 
 
+def _has_explicit_loss_context(value: Any) -> bool:
+    return _contains_any(_header(value), _LOSS_CONTEXT_TOKENS)
+
+
 def _column_role(header: str) -> str:
     if not header:
         return ""
@@ -201,22 +220,7 @@ def _column_role(header: str) -> str:
             "count",
         ),
     ) or header in {"qty", "amount", "кол во"}
-    loss_like = _contains_any(
-        header,
-        (
-            "потер",
-            "утер",
-            "недост",
-            "выбыл",
-            "выбыв",
-            "missing",
-            "left out",
-            "leftout",
-            "yo qol",
-            "yoqol",
-            "списан",
-        ),
-    )
+    loss_like = _contains_any(header, _LOSS_CONTEXT_TOKENS)
     if loss_like and (
         quantity_like
         or header
@@ -241,7 +245,11 @@ def _column_role(header: str) -> str:
     return ""
 
 
-def _header_contract(values: Sequence[Any]) -> dict[str, Any]:
+def _header_contract(
+    values: Sequence[Any],
+    *,
+    sheet_loss_context: bool,
+) -> dict[str, Any]:
     roles: dict[str, list[int]] = {}
     normalized: list[str] = []
     for index, value in enumerate(values):
@@ -259,7 +267,10 @@ def _header_contract(values: Sequence[Any]) -> dict[str, Any]:
     explicit_quantity = list(roles.get("loss_quantity") or [])
     generic_quantity = list(roles.get("quantity") or [])
     quantity_columns = explicit_quantity or generic_quantity
-    valid_quantity = bool(explicit_quantity) or len(generic_quantity) == 1
+    explicit_loss_context = bool(explicit_quantity or sheet_loss_context)
+    valid_quantity = bool(explicit_quantity) or bool(
+        sheet_loss_context and len(generic_quantity) == 1
+    )
     score = (
         (100 if identity_roles else 0)
         + (80 if explicit_quantity else 50 if valid_quantity else 0)
@@ -273,7 +284,8 @@ def _header_contract(values: Sequence[Any]) -> dict[str, Any]:
         "roles": roles,
         "identity_roles": identity_roles,
         "quantity_columns": quantity_columns,
-        "valid": bool(identity_roles and valid_quantity),
+        "explicit_loss_context": explicit_loss_context,
+        "valid": bool(identity_roles and valid_quantity and explicit_loss_context),
         "ambiguous_quantity": bool(not explicit_quantity and len(generic_quantity) > 1),
         "score": score,
     }
@@ -367,9 +379,19 @@ def parse_left_out_xlsx(
 
     candidates: list[dict[str, Any]] = []
     sheet_limit_hit = len(workbook.worksheets) > MAX_SHEETS
+    any_dimension_repaired = False
+    any_explicit_loss_context = False
     try:
         for sheet_index, sheet in enumerate(workbook.worksheets[:MAX_SHEETS]):
+            dimension_repaired = _repair_read_only_dimensions(sheet)
+            any_dimension_repaired = bool(
+                any_dimension_repaired or dimension_repaired
+            )
             max_column = min(max(1, int(sheet.max_column or 1)), MAX_COLUMNS)
+            sheet_loss_context = _has_explicit_loss_context(sheet.title)
+            any_explicit_loss_context = bool(
+                any_explicit_loss_context or sheet_loss_context
+            )
             best: dict[str, Any] | None = None
             for row_number, values in enumerate(
                 sheet.iter_rows(
@@ -381,7 +403,10 @@ def parse_left_out_xlsx(
                 ),
                 start=1,
             ):
-                contract = _header_contract(values)
+                contract = _header_contract(
+                    values,
+                    sheet_loss_context=sheet_loss_context,
+                )
                 if not contract["valid"]:
                     continue
                 candidate = {
@@ -392,6 +417,8 @@ def parse_left_out_xlsx(
                     "max_column": max_column,
                     "column_limit_hit": int(sheet.max_column or 0) > MAX_COLUMNS,
                     "row_limit_hit": int(sheet.max_row or 0) - row_number > MAX_DATA_ROWS,
+                    "dimension_repaired": bool(dimension_repaired),
+                    "sheet_loss_context": bool(sheet_loss_context),
                     **contract,
                 }
                 if best is None or int(candidate["score"]) > int(best["score"]):
@@ -406,6 +433,8 @@ def parse_left_out_xlsx(
                 "positive_rows": 0,
                 "positive_units": 0,
                 "rejected_rows": 0,
+                "dimension_repaired": bool(any_dimension_repaired),
+                "explicit_loss_context": bool(any_explicit_loss_context),
                 "reason": "left_out_contract_not_found",
                 "job_type": str(job_type),
                 "request_id": int(request_id),
@@ -524,6 +553,8 @@ def parse_left_out_xlsx(
             "column_limit_hit": bool(chosen["column_limit_hit"]),
             "row_limit_hit": bool(chosen["row_limit_hit"]),
             "ambiguous_sheet": bool(tied),
+            "dimension_repaired": bool(chosen["dimension_repaired"]),
+            "explicit_loss_context": bool(chosen["explicit_loss_context"]),
             "reason": "ok" if parse_complete else "left_out_parse_incomplete",
             "job_type": str(job_type),
             "request_id": int(request_id),
@@ -719,6 +750,10 @@ def apply_left_out_status(
             "history_left_out_rejected_rows": int(result.get("rejected_rows") or 0),
             "history_left_out_identity_conflicts": int(result.get("identity_conflicts") or 0),
             "history_left_out_bounded_dates": bool(result.get("bounded_dates")),
+            "history_left_out_dimension_repaired": bool(result.get("dimension_repaired")),
+            "history_left_out_explicit_loss_context": bool(
+                result.get("explicit_loss_context")
+            ),
             "history_left_out_job_type": str(result.get("job_type") or ""),
             "history_left_out_request_id": int(result.get("request_id") or 0),
             "history_left_out_report_sha256": str(result.get("report_sha256") or ""),

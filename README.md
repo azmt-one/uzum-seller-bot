@@ -1,26 +1,35 @@
-# Seller.pro.uz R110
+# Seller.pro.uz R111
 
 Production Telegram assistant for Uzum sellers: sales and profit, FBO/FBS
 stock, review replies, reports, notifications, subscriptions and operational
 control for multiple shops.
 
-## R110 official LEFT_OUT loss registry
+## R111 accepted-FBO loss truth
 
-R110 keeps the confirmed-data boundary and connects completed Uzum
-`LEFT_OUT_REPORT` XLSX documents from the verified manager session to the same
-loss `TruthSnapshot` used by alerts, Telegram, Excel and PDF. Only one newest
-completed report is read, signed URLs are restricted to the confirmed Uzum
-storage host, and the parser requires a strong SKU/barcode/seller-article
-identity plus a positive whole quantity. Formula cells, ambiguous quantity
-columns, conflicting identities, truncated workbooks and date-bounded reports
-fail closed. An absent or empty report never proves zero losses.
+R111 separates two different facts that must never be presented as one number:
 
-R109's finance cancellation probe remains administrative and read-only. The
-official Seller OpenAPI finance contract does not guarantee the FBO scheme and
-SKU identity that probe needs, so its zero candidates are not promoted to a
-client result. Market Plus remains a QA comparison only.
+- **officially confirmed loss** comes only from a positive row in an Uzum
+  `LEFT_OUT_REPORT` with explicit loss semantics, a strong SKU/barcode/article
+  identity and a positive whole quantity;
+- **calculated FBO movement gap** starts only from the invoice line actually
+  accepted by Uzum (`quantityAccepted`), then subtracts the conservative FBO
+  outbound upper bound, current physical FBO stock, seller returns, current
+  buyer reverse movements and confirmed compensation.
 
-R110 remains fail closed:
+The declared `quantityToStock` remains visible for diagnostics but is never
+treated as warehouse custody. A missing or conflicting `quantityAccepted`
+fails closed instead of fabricating either a loss or a zero. The movement gap
+is preserved in the administrator diagnostic even when an official report is
+available, but only the direct official layer may become a confirmed client
+loss.
+
+Uzum exports that incorrectly declare worksheet dimension `A1:A1` are read
+after a bounded dimension repair. The semantic contract remains strict: a
+stock or sales export with a generic `Количество` column is not reclassified as
+a loss register. The Noorza stock and sales reports therefore remain useful
+movement inputs, not proof of exact loss by themselves.
+
+R111 remains fail closed:
 
 - every marketplace result is classified as confirmed data, confirmed empty,
   incomplete, unavailable or stale; an API failure is never converted to a
@@ -43,7 +52,7 @@ R110 remains fail closed:
   across the hourly/Telegram/Excel/PDF surfaces.
 
 The implementation and local QA are complete. Production trust still requires
-the post-deploy live verification for shop 41000 in `BOT_HOST_UPDATE_R110.md`.
+the post-deploy live verification for shop 41000 in `BOT_HOST_UPDATE_R111.md`.
 
 ## Client experience
 
@@ -202,7 +211,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R110.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R111.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:

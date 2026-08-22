@@ -243,7 +243,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r110-official-left-out-losses"
+APP_BUILD = "2026.08.22-r111-accepted-fbo-loss-truth"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35556,7 +35556,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r110-official-left-out-losses"
+RELEASE_VERSION = "2026.08.22-r111-accepted-fbo-loss-truth"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38842,7 +38842,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r110-official-left-out-losses"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r111-accepted-fbo-loss-truth"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

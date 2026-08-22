@@ -243,7 +243,7 @@ def _supports_legacy_full_adapter(client) -> bool:
     return all(callable(getattr(client, name, None)) for name in auxiliary)
 
 
-async def merge_historical_fbo_report(
+async def _merge_historical_fbo_movement_report(
     client,
     shop_id: int,
     products,
@@ -260,25 +260,6 @@ async def merge_historical_fbo_report(
 
     product_rows = list(products)
 
-    # R110: a completed manager LEFT_OUT document is direct positive Uzum
-    # evidence and is independent from the deprecated product missing counter
-    # and the inferred movement ledger.  It is checked before every historical
-    # fallback, including the read-only Market Plus control comparison.
-    if cabinet_client is not None:
-        handled, left_out_result = (
-            await _r110_official_left_out.try_merge_official_left_out(
-                cabinet_client,
-                int(shop_id),
-                scan_status=scan_status,
-                merged=merged,
-                row_key=row_key,
-            )
-        )
-        if handled:
-            return _r110_official_left_out.result_filters(
-                unavailable_filters,
-                left_out_result,
-            )
     control_reference = _r84_live_shadow_parity.reference_applicable(
         shop_id=int(shop_id),
         merged=merged,
@@ -473,6 +454,97 @@ async def merge_historical_fbo_report(
     return remaining
 
 
+def _capture_r111_movement_layer(
+    scan_status: dict[str, object],
+    remaining_filters,
+) -> None:
+    """Preserve calculated custody gaps before direct evidence is overlaid."""
+
+    scan_status.update(
+        {
+            "history_truth_layers_version": 111,
+            "history_movement_attempted": bool(scan_status.get("history_attempted")),
+            "history_movement_available": bool(scan_status.get("history_available")),
+            "history_movement_authoritative": bool(
+                scan_status.get("history_authoritative")
+            ),
+            "history_movement_partial": bool(
+                scan_status.get("history_partial_verified")
+            ),
+            "history_movement_candidate_rows": int(
+                scan_status.get("history_candidate_rows") or 0
+            ),
+            "history_movement_candidate_units": int(
+                scan_status.get("history_candidate_units") or 0
+            ),
+            "history_movement_error": str(scan_status.get("history_error") or ""),
+            "history_movement_incomplete_filters": [
+                str(value) for value in (remaining_filters or [])
+            ],
+        }
+    )
+
+
+async def merge_historical_fbo_report(
+    client,
+    shop_id: int,
+    products,
+    scan_status,
+    merged,
+    row_key,
+    *,
+    successful_filters: int,
+    total_filters: int,
+    unavailable_filters,
+    cabinet_client=None,
+):
+    """Build the FBO movement layer, then overlay direct official evidence."""
+
+    original_filters = [str(value) for value in (unavailable_filters or [])]
+    remaining = await _merge_historical_fbo_movement_report(
+        client,
+        int(shop_id),
+        products,
+        scan_status,
+        merged,
+        row_key,
+        successful_filters=int(successful_filters),
+        total_filters=int(total_filters),
+        unavailable_filters=list(original_filters),
+        cabinet_client=cabinet_client,
+    )
+    _capture_r111_movement_layer(scan_status, remaining)
+
+    official_client = cabinet_client
+    if official_client is None and str(
+        getattr(client, "history_source_kind", "") or ""
+    ).strip() == "manager_cabinet":
+        official_client = client
+    if official_client is not None:
+        handled, left_out_result = (
+            await _r110_official_left_out.try_merge_official_left_out(
+                official_client,
+                int(shop_id),
+                scan_status=scan_status,
+                merged=merged,
+                row_key=row_key,
+            )
+        )
+        if handled:
+            scan_status["history_truth_result_layer"] = "official_confirmed"
+            return _r110_official_left_out.result_filters(
+                original_filters,
+                left_out_result,
+            )
+
+    scan_status["history_truth_result_layer"] = (
+        "movement_gap"
+        if int(scan_status.get("history_movement_candidate_rows") or 0) > 0
+        else "incomplete"
+    )
+    return [str(value) for value in (remaining or [])]
+
+
 _legacy.LOGGER.info(
     "LOSS_RECONCILIATION_R85_LOADED: control_shop=41000 public_reference_safe=True "
     "live_shadow_enabled=True normalized_invoice_quantity_first=True "
@@ -480,10 +552,12 @@ _legacy.LOGGER.info(
     "parity_expected_units=213 zero_report_for_control_forbidden=True"
 )
 _legacy.LOGGER.info(
-    "LOSS_RECONCILIATION_R110_LOADED: official_left_out_positive=True "
+    "LOSS_RECONCILIATION_R111_LOADED: official_left_out_positive=True "
     "manager_session=True latest_report_only=True bounded_xlsx=True "
-    "strong_sku_required=True ambiguous_rows_fail_closed=True "
-    "empty_report_zero_authoritative=False marketplus_qa_only=True"
+    "strong_sku_required=True explicit_loss_context=True "
+    "quantity_accepted_custody=True movement_and_official_layers=True "
+    "ambiguous_rows_fail_closed=True empty_report_zero_authoritative=False "
+    "marketplus_qa_only=True"
 )
 
 __all__ = [

@@ -24,15 +24,14 @@ the seller-declared shipment count. Reception shortfall can be diagnosed
 separately, but is not counted as an unresolved warehouse loss.
 """
 
-from types import SimpleNamespace
 from typing import Any
 
 from . import r75_flow_reconciliation as _r75
 
-FORMULA_VERSION = 24
-MAPPING_STRATEGY = "r89_accepted_fbo_custody_baseline"
+FORMULA_VERSION = 111
+MAPPING_STRATEGY = "r111_accepted_fbo_custody_baseline"
 FORMULA = (
-    "quantityAccepted-fboSold-currentFboStock-"
+    "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
     "sellerReturns-currentBuyerReverse-compensated"
 )
 
@@ -51,23 +50,11 @@ def reconcile_flow(
     finance_orders: Any,
     **kwargs: Any,
 ) -> Any:
-    """Run R75 with accepted units as the FBO warehouse custody baseline."""
-
-    # R75 asks for a declared-shipment semantic and an accepted semantic.
-    # At this boundary both deliberately resolve to the accepted semantic.
-    # This keeps all existing mapping, stock, sales, return and fail-closed
-    # behavior intact while preventing pre-acceptance reception differences
-    # from becoming warehouse-loss candidates.
-    accepted_keys = tuple(getattr(r70, "_ACCEPTED_KEYS"))
-    custody_view = SimpleNamespace(
-        _quantity_from_tree=getattr(r70, "_quantity_from_tree"),
-        _TO_STOCK_KEYS=accepted_keys,
-        _ACCEPTED_KEYS=accepted_keys,
-    )
+    """Annotate the native accepted-custody ledger with release semantics."""
 
     result = _ORIGINAL_RECONCILE_FLOW(
         legacy,
-        custody_view,
+        r70,
         identity,
         products,
         invoice_wrappers,
@@ -99,8 +86,8 @@ def reconcile_flow(
             row["source_filters"] = [
                 value
                 for value in (row.get("source_filters") or [])
-                if str(value) != "R75"
-            ] + ["R89"]
+                if str(value) not in {"R75", "R89"}
+            ] + ["R111"]
     return result
 
 

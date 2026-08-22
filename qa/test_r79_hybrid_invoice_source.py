@@ -251,9 +251,13 @@ class R80HybridInvoiceSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status["history_candidate_units"], 2)
 
     def test_production_route_still_passes_manager_session(self) -> None:
-        source = inspect.getsource(loss_history.merge_historical_fbo_report)
-        self.assertIn("_r79_hybrid_invoice_source.merge_flow_report", source)
-        self.assertIn("cabinet_client", source)
+        public_source = inspect.getsource(loss_history.merge_historical_fbo_report)
+        movement_source = inspect.getsource(
+            loss_history._merge_historical_fbo_movement_report
+        )
+        self.assertIn("_merge_historical_fbo_movement_report", public_source)
+        self.assertIn("_r79_hybrid_invoice_source.merge_flow_report", movement_source)
+        self.assertIn("cabinet_client", movement_source)
 
     def test_auxiliary_movements_stay_on_seller_api_under_r90_guard(self) -> None:
         source = inspect.getsource(r90._ORIGINAL_MERGE_FLOW)

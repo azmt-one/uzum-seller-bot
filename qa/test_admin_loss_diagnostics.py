@@ -69,7 +69,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             "Подтверждено для точного контура: <b>94</b> SKU · <b>213</b> ед.",
             text,
         )
-        self.assertIn("max(quantityToStock, quantityAccepted)", text)
+        self.assertIn("quantityAccepted", text)
         self.assertIn("продажи FBO", text)
         self.assertIn("физический остаток Uzum", text)
         self.assertIn("возвраты продавцу", text)
@@ -176,7 +176,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
         self.assertIn("Полная историческая сверка", text)
         self.assertIn("Персональный Seller API не используется", text)
         self.assertIn("поставки, продажи, остатки, возвраты и компенсации", text)
-        self.assertIn("R75 — баланс движения FBO", text)
+        self.assertIn("R111 — баланс ответственности FBO", text)
         self.assertIn("Формула истории: <b>v16</b>", text)
 
     def test_untrusted_historical_positive_is_never_called_a_loss(self) -> None:
@@ -282,7 +282,7 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
             )
             for row in range(1, status_sheet.max_row + 1)
         }
-        self.assertIn("R110", important["Важно"])
+        self.assertIn("R111", important["Важно"])
         self.assertIn("LEFT_OUT_REPORT", important["Важно"])
         self.assertIn("Market Plus", important["Важно"])
         self.assertEqual(important["Версия исторической формулы"], "16")
