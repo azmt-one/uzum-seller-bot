@@ -302,6 +302,11 @@ def _migration_3406(connection: sqlite3.Connection) -> None:
         ON shop_connection_modes (mode, shop_id, telegram_id);
         """
     )
+    shops_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shops'"
+    ).fetchone()
+    if shops_table is None:
+        return
     connection.execute(
         """
         INSERT OR IGNORE INTO shop_connection_modes (
