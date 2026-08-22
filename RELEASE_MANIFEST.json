@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.22-r115-sellerpro-loss-design",
-  "source_revision": "tree-sha256:c05a6eb8c3e75d098adbadf286119868d06479bd24c46bdac1c7a85567198b17",
+  "release_version": "2026.08.22-r116-manual-possible-loss-claim",
+  "source_revision": "tree-sha256:428da920dda85941731c4fb82cad046712baa45d4f370845ce1657ef8c97083e",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }
