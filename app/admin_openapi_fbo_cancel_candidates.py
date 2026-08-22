@@ -22,6 +22,7 @@ LOGGER = logging.getLogger("admin_openapi_fbo_cancel_candidates")
 _REGISTERED: set[int] = set()
 LOOKBACK_DAYS = 365
 WINDOW_DAYS = 30
+AUTH_REJECTED_STATUSES = {401, 403}
 
 
 def _safe_http_status(error: BaseException | None) -> int | None:
@@ -48,7 +49,7 @@ def _safe_http_status(error: BaseException | None) -> int | None:
 
 def _safe_failure_verdict(source_mode: str, status: int | None) -> str:
     if source_mode != "manager_session":
-        if status in {401, 403}:
+        if status in AUTH_REJECTED_STATUSES:
             return "Seller API авторизация отклонена Uzum."
         if status == 429:
             return "Uzum временно ограничил частоту запросов."
@@ -56,7 +57,7 @@ def _safe_failure_verdict(source_mode: str, status: int | None) -> str:
             return "Uzum временно вернул серверную ошибку."
         return "Причина доступа не доказана по одному типу исключения."
 
-    if status in {401, 403}:
+    if status in AUTH_REJECTED_STATUSES:
         return (
             "Manager Bearer отклонён Seller OpenAPI. Этот способ авторизации "
             "для /v1/finance/orders считаем закрытым."
@@ -84,6 +85,23 @@ def _safe_failure_verdict(source_mode: str, status: int | None) -> str:
     return (
         "HTTP-статус не удалось безопасно определить. По одному типу исключения "
         "manager-доступ не закрываем."
+    )
+
+
+def _should_retry_with_manager(
+    *,
+    source_mode: str,
+    rows: list[dict[str, Any]],
+    complete: bool,
+    error_status: int | None,
+) -> bool:
+    """Retry only a clean personal auth rejection through the manager session."""
+
+    return (
+        source_mode == "personal_seller_api"
+        and not complete
+        and not rows
+        and error_status in AUTH_REJECTED_STATUSES
     )
 
 
@@ -178,7 +196,11 @@ async def _load_openapi_history(
                 type(error).__name__,
                 status if status is not None else "unknown",
             )
-            # Fail closed instead of hammering an invalid/inaccessible credential
+            # Authentication failures cannot become valid in the next date window.
+            # Stop immediately instead of repeating an already rejected credential.
+            if status in AUTH_REJECTED_STATUSES and not rows:
+                break
+            # Fail closed instead of hammering an inaccessible/transient credential
             # through all 13 windows. A transient single-window failure may still
             # allow a partial diagnostic from the next window.
             if consecutive_errors >= 2 and not rows:
@@ -253,18 +275,64 @@ def register_admin_openapi_fbo_cancel_candidates(
             owner_id=int(owner_id),
             shop_id=int(shop_id),
         )
+
+        personal_failure: tuple[str | None, int | None] | None = None
+        if _should_retry_with_manager(
+            source_mode=source_mode,
+            rows=rows,
+            complete=complete,
+            error_status=error_status,
+        ):
+            personal_failure = (error_type, error_status)
+            await answer(
+                message,
+                "⚠️ Персональный Seller API отклонён Uzum "
+                f"(<code>{error_status}</code>). Проверяю тот же read-only "
+                "finance-запрос через manager-сессию. Это отдельная авторизация; "
+                "FBS/DBS order API не вызывается.",
+            )
+            source_mode = "manager_session"
+            manager_client = _ManagerSellerOpenApiProxy(
+                cabinet,
+                shop_id=int(shop_id),
+                owner_id=int(owner_id),
+            )
+            rows, complete, windows, error_type, error_status = await _load_openapi_history(
+                runtime,
+                client=manager_client,
+                owner_id=int(owner_id),
+                shop_id=int(shop_id),
+            )
+
         if not complete and not rows:
             status_text = str(error_status) if error_status is not None else "unknown"
             verdict = _safe_failure_verdict(source_mode, error_status)
-            await answer(
-                message,
-                "❌ Seller OpenAPI history не удалось доказанно загрузить.\n"
-                f"• Источник: <code>{source_mode}</code>\n"
-                f"• Тип первой ошибки: <code>{error_type or 'unknown'}</code>\n"
-                f"• HTTP status: <code>{status_text}</code>\n"
-                f"• Вывод: {verdict}\n\n"
-                "Нулевой результат не сформирован. Тело ответа, токены и URL-параметры не выводятся.",
-            )
+            if personal_failure is not None:
+                personal_error_type, personal_status = personal_failure
+                personal_status_text = (
+                    str(personal_status) if personal_status is not None else "unknown"
+                )
+                await answer(
+                    message,
+                    "❌ Оба Seller OpenAPI пути не дали доказанную историю.\n"
+                    "• Персональный Seller API: "
+                    f"<code>{personal_status_text}</code> · "
+                    f"<code>{personal_error_type or 'unknown'}</code> · авторизация отклонена Uzum\n"
+                    "• Manager-сессия → Seller OpenAPI: "
+                    f"<code>{status_text}</code> · <code>{error_type or 'unknown'}</code>\n"
+                    f"• Вывод по manager-сессии: {verdict}\n\n"
+                    "Нулевой результат не сформирован. Тело ответа, токены и URL-параметры не выводятся.",
+                )
+            else:
+                await answer(
+                    message,
+                    "❌ Seller OpenAPI history не удалось доказанно загрузить.\n"
+                    f"• Источник: <code>{source_mode}</code>\n"
+                    f"• Тип первой ошибки: <code>{error_type or 'unknown'}</code>\n"
+                    f"• HTTP status: <code>{status_text}</code>\n"
+                    f"• Вывод: {verdict}\n\n"
+                    "Нулевой результат не сформирован. Тело ответа, токены и URL-параметры не выводятся.",
+                )
             return
 
         scheme_fn = runtime.get("_finance_scheme")
@@ -292,13 +360,17 @@ def register_admin_openapi_fbo_cancel_candidates(
                 "history_error_type": error_type,
                 "history_error_status": error_status,
                 "source_mode": source_mode,
+                "personal_auth_rejected_status": (
+                    personal_failure[1] if personal_failure is not None else None
+                ),
             }
         )
 
         LOGGER.info(
-            "LOSS_FBO_CANCEL_OPENAPI_R108 shop=%s owner=%s source=%s rows=%s "
+            "LOSS_FBO_CANCEL_OPENAPI_R109 shop=%s owner=%s source=%s rows=%s "
             "fbo=%s cancelled_fbo=%s matched=%s units=%s complete=%s "
-            "fbs_dbs_order_requests=0 client_state_changed=False",
+            "personal_auth_rejected_status=%s fbs_dbs_order_requests=0 "
+            "client_state_changed=False",
             shop_id,
             owner_id,
             source_mode,
@@ -308,6 +380,11 @@ def register_admin_openapi_fbo_cancel_candidates(
             int(result.get("matched_rows") or 0),
             float(result.get("matched_units") or 0),
             complete,
+            (
+                personal_failure[1]
+                if personal_failure is not None
+                else "none"
+            ),
         )
 
         text = render_fbo_cancel_candidates(result)
@@ -316,9 +393,16 @@ def register_admin_openapi_fbo_cancel_candidates(
             if source_mode == "personal_seller_api"
             else "manager-сессия → Seller OpenAPI"
         )
+        fallback_note = ""
+        if personal_failure is not None:
+            fallback_note = (
+                f"\nПерсональный Seller API ранее отклонён: <code>{personal_failure[1] or 'unknown'}</code>; "
+                "результат ниже получен только через manager-сессию.\n"
+            )
         prefix = (
             f"🏪 Shop: <code>{int(shop_id)}</code> · источник: <b>{source_label}</b> · период: <b>{LOOKBACK_DAYS} дней</b> "
-            f"· окон: <b>{windows}</b> · полнота: {'✅ да' if complete else '⚠️ частично'}\n\n"
+            f"· окон: <b>{windows}</b> · полнота: {'✅ да' if complete else '⚠️ частично'}\n"
+            f"{fallback_note}\n"
         )
         if not complete:
             text += (
@@ -327,9 +411,10 @@ def register_admin_openapi_fbo_cancel_candidates(
         await answer(message, prefix + text)
 
     LOGGER.info(
-        "LOSS_FBO_CANCEL_OPENAPI_R108_LOADED: admin_only=True seller_openapi=True "
-        "manager_session_fallback=True safe_http_status=True explicit_fbo_required=True "
-        "strong_sku_required=True cancelled_qty_required=True shortage_reason_required=True "
+        "LOSS_FBO_CANCEL_OPENAPI_R109_LOADED: admin_only=True seller_openapi=True "
+        "personal_auth_reject_manager_retry=True manager_session_fallback=True "
+        "safe_http_status=True explicit_fbo_required=True strong_sku_required=True "
+        "cancelled_qty_required=True shortage_reason_required=True "
         "fbs_dbs_order_requests=0 confirmed_losses=0"
     )
 
