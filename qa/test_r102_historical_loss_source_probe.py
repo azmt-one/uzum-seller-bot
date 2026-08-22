@@ -54,13 +54,20 @@ class FakeCabinet:
                         "type": "DEFECTED",
                         "status": "COMPLETED",
                         "customerPhone": "+998000000000",
-                    }
+                    },
+                    {
+                        "id": 8,
+                        "type": "FBS",
+                        "status": "COMPLETED",
+                    },
                 ]
             }
         }
 
     async def get_return(self, shop_id, return_id, *, language):
         self.calls.append(("GET_RETURN", f"{shop_id}:{return_id}:{language}"))
+        if int(return_id) == 8:
+            raise AssertionError("explicit FBS return must be filtered before detail call")
         return {
             "id": return_id,
             "type": "DEFECTED",
@@ -74,9 +81,16 @@ class FakeCabinet:
                 "orders": [
                     {
                         "skuId": 123,
+                        "scheme": "FBO",
                         "operationType": "COMPENSATION",
                         "status": "COMPLETED",
-                    }
+                    },
+                    {
+                        "skuId": 777,
+                        "scheme": "DBS",
+                        "operationType": "SALE",
+                        "status": "COMPLETED",
+                    },
                 ]
             }
         }
@@ -114,6 +128,20 @@ class R102HistoricalLossSourceProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(
             any("/fbs/" in path.lower() for _method, path in cabinet.calls)
         )
+
+    async def test_explicit_non_fbo_rows_are_filtered_before_profiling(self):
+        cabinet = FakeCabinet()
+        result = await probe_existing_historical_sources(cabinet, 41000)
+
+        self.assertEqual(result["returns"]["headers"], 1)
+        self.assertEqual(result["returns"]["ignored_non_fbo"], 1)
+        self.assertEqual(result["finance"]["rows"], 1)
+        self.assertEqual(result["finance"]["ignored_non_fbo"], 1)
+        self.assertFalse(any(":8:" in value for _method, value in cabinet.calls))
+
+        finance_enums = result["finance"]["profile"].get("enum_counts") or {}
+        rendered = str(finance_enums)
+        self.assertNotIn("DBS", rendered)
 
     async def test_signed_report_link_is_never_rendered(self):
         cabinet = FakeCabinet()
