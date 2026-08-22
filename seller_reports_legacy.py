@@ -466,7 +466,7 @@ def prepare_compensation_rows(
 def prepare_loss_candidate_rows(
     source_rows: Iterable[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Normalize calculated FBO gaps for a non-claim investigation report."""
+    """Normalize calculated FBO gaps for seller-requested documents."""
 
     rows: list[dict[str, Any]] = []
     total_qty = 0
@@ -656,6 +656,139 @@ def prepare_loss_candidate_rows(
             if candidate_bases
             else "unavailable"
         ),
+    }
+
+
+def prepare_manual_loss_claim_rows(
+    confirmed_rows: Iterable[dict[str, Any]],
+    candidate_rows: Iterable[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Combine confirmed losses with verified FBO gaps for a manual claim.
+
+    Candidate rows remain ineligible for background notifications and automatic
+    claim generation.  This adapter is used only after a seller explicitly
+    requests claim documents and revalidates every FBO movement component.
+    """
+
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    possible_rows = 0
+    possible_quantity = 0
+
+    def identity(item: dict[str, Any]) -> str:
+        return _clean(
+            item.get("sku_key")
+            or item.get("sku_id")
+            or item.get("barcode")
+            or item.get("sku")
+            or item.get("product_id")
+        )
+
+    for source in confirmed_rows:
+        if not isinstance(source, dict):
+            continue
+        quantity = _qty(source.get("quantity"))
+        key = identity(source)
+        if quantity <= 0 or not key or key in seen:
+            continue
+        seen.add(key)
+        rows.append(dict(source))
+
+    for source in candidate_rows:
+        if not isinstance(source, dict):
+            continue
+        if (
+            source.get("confirmed_loss") is not False
+            or source.get("claim_eligible") is not False
+            or source.get("candidate_notification_eligible") is not False
+            or source.get("evidence_level") != "calculated_fbo_movement_gap"
+            or source.get("data_source") != "historical_fbo_reconciliation"
+        ):
+            continue
+        required = (
+            "accepted",
+            "accounted",
+            "total_sold",
+            "fbs_dbs_sold",
+            "fbo_sold",
+            "current_stock",
+            "seller_returns",
+            "buyer_reverse_in_transit",
+            "compensated",
+        )
+        if any(field not in source or source.get(field) is None for field in required):
+            continue
+        accepted = _qty(source.get("accepted"))
+        accounted = _qty(source.get("accounted"))
+        quantity = _qty(source.get("quantity"))
+        fbo_sold = _qty(source.get("fbo_sold"))
+        if (
+            accepted <= 0
+            or quantity <= 0
+            or accounted > accepted
+            or accepted - accounted != quantity
+            or _qty(source.get("total_sold"))
+            - _qty(source.get("fbs_dbs_sold"))
+            != fbo_sold
+            or sum(
+                _qty(source.get(field))
+                for field in (
+                    "fbo_sold",
+                    "current_stock",
+                    "seller_returns",
+                    "buyer_reverse_in_transit",
+                    "compensated",
+                )
+            )
+            != accounted
+        ):
+            continue
+        key = identity(source)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        compensation = _num(source.get("estimated_compensation"))
+        total = _num(source.get("estimated_value"))
+        claim_row = dict(source)
+        claim_row.update(
+            {
+                "compensation": compensation,
+                "total": total,
+                "manual_claim_source": "possible_loss",
+            }
+        )
+        rows.append(claim_row)
+        possible_rows += 1
+        possible_quantity += quantity
+
+    rows.sort(
+        key=lambda item: (
+            -_qty(item.get("quantity")),
+            str(item.get("title") or "").casefold(),
+            str(item.get("sku_id") or item.get("barcode") or ""),
+        )
+    )
+    total_quantity = sum(_qty(item.get("quantity")) for item in rows)
+    known_total = sum(
+        float(value)
+        for value in (_num(item.get("total")) for item in rows)
+        if value is not None
+    )
+    missing_compensation = sum(
+        1
+        for item in rows
+        if _num(item.get("compensation")) is None or _num(item.get("total")) is None
+    )
+    return rows, {
+        "kind": "loss",
+        "rows": len(rows),
+        "quantity": total_quantity,
+        "known_total": known_total,
+        "missing_compensation": missing_compensation,
+        "complete": missing_compensation == 0,
+        "possible_rows": possible_rows,
+        "possible_quantity": possible_quantity,
+        "manual_only": possible_rows > 0,
     }
 
 
@@ -1810,7 +1943,12 @@ def build_compensation_workbook(
     historical_ledger = bool(
         normalized_kind == "loss"
         and any(
-            item.get("evidence_level") == "historical_fbo_reconciliation"
+            item.get("evidence_level")
+            in {
+                "historical_fbo_reconciliation",
+                "calculated_fbo_movement_gap",
+            }
+            or item.get("manual_claim_source") == "possible_loss"
             for item in rows
             if isinstance(item, dict)
         )
@@ -2004,7 +2142,14 @@ def build_compensation_workbook(
             cell.border = border
         evidence.row_dimensions[1].height = 32
         for item in rows:
-            if item.get("evidence_level") != "historical_fbo_reconciliation":
+            if (
+                item.get("evidence_level")
+                not in {
+                    "historical_fbo_reconciliation",
+                    "calculated_fbo_movement_gap",
+                }
+                and item.get("manual_claim_source") != "possible_loss"
+            ):
                 continue
             evidence.append(
                 [
@@ -2083,7 +2228,12 @@ def build_claim_pdf(
     historical_ledger = bool(
         normalized_kind == "loss"
         and any(
-            item.get("evidence_level") == "historical_fbo_reconciliation"
+            item.get("evidence_level")
+            in {
+                "historical_fbo_reconciliation",
+                "calculated_fbo_movement_gap",
+            }
+            or item.get("manual_claim_source") == "possible_loss"
             for item in rows
             if isinstance(item, dict)
         )
@@ -2414,7 +2564,12 @@ def build_claim_docx(
     historical_ledger = bool(
         normalized_kind == "loss"
         and any(
-            item.get("evidence_level") == "historical_fbo_reconciliation"
+            item.get("evidence_level")
+            in {
+                "historical_fbo_reconciliation",
+                "calculated_fbo_movement_gap",
+            }
+            or item.get("manual_claim_source") == "possible_loss"
             for item in rows
             if isinstance(item, dict)
         )
