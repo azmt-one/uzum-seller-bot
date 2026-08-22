@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Admin-only command registration for R102-R106 historical source probes."""
+"""Admin-only command registration for R102-R107 historical source probes."""
 
 import asyncio
 import logging
@@ -11,6 +11,7 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from admin_warehouse_expenses_probe import register_admin_warehouse_expenses_probe
 from app.fbo_cancel_reason_probe import (
     probe_fbo_cancel_reasons,
     render_fbo_cancel_reason_probe,
@@ -320,6 +321,11 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
             int(result.get("ignored_non_fbo_rows") or 0),
         )
         await answer(message, render_finance_expenses(result))
+
+    register_admin_warehouse_expenses_probe(
+        runtime,
+        resolve_context=_resolve_context,
+    )
 
     LOGGER.info(
         "LOSS_SOURCE_PROBE_R102_LOADED: admin_only=True read_only=True "
