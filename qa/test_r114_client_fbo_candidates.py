@@ -270,17 +270,6 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=True),
             ),
             patch.object(main, "get_user_language", return_value="ru"),
-            patch.object(
-                main,
-                "get_claim_profile",
-                return_value={
-                    "full_name": "QA Seller",
-                    "company": "QA Company",
-                    "tax_id": "123456789",
-                    "bank_account": "20208000000000000001",
-                    "mfo": "00001",
-                },
-            ),
             patch.object(main, "stock_menu_for_message", return_value=None),
             patch.object(main, "answer_message", new=answer),
             patch.object(
@@ -317,7 +306,7 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
         final_text = answer.await_args_list[-1].args[1]
         self.assertIn("возможные потери FBO: 2 шт.", final_text)
         self.assertIn("В претензию включены возможные потери FBO", final_text)
-        self.assertIn("Word-претензия заполнена", final_text)
+        self.assertIn("пустые поля для реквизитов продавца", final_text)
         self.assertNotIn("документ по потерям не создан", final_text)
         api_error.assert_not_awaited()
 

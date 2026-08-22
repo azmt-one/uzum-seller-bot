@@ -460,7 +460,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(wb["Сводка"]["B14"].value, "=B7-B8-B9-B10-B11")
             wb.close()
 
-    def test_claim_requires_complete_profile(self) -> None:
+    def test_claim_pdf_requires_complete_profile(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             rows = [
                 {
@@ -471,25 +471,20 @@ class ReleaseTests(unittest.TestCase):
                     "total": 90000,
                 }
             ]
-            for builder, filename in (
-                (seller_reports.build_claim_pdf, "claim.pdf"),
-                (seller_reports.build_claim_docx, "claim.docx"),
+            with self.assertRaisesRegex(
+                ValueError,
+                "seller_details are incomplete",
             ):
-                with self.subTest(filename=filename):
-                    with self.assertRaisesRegex(
-                        ValueError,
-                        "seller_details are incomplete",
-                    ):
-                        builder(
-                            rows,
-                            Path(folder) / filename,
-                            kind="loss",
-                            shop_id=123,
-                            seller_details={},
-                            lang="ru",
-                        )
+                seller_reports.build_claim_pdf(
+                    rows,
+                    Path(folder) / "claim.pdf",
+                    kind="loss",
+                    shop_id=123,
+                    seller_details={},
+                    lang="ru",
+                )
 
-    def test_claim_docx_is_prefilled_and_editable(self) -> None:
+    def test_claim_docx_keeps_seller_fields_blank_and_editable(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = seller_reports.build_claim_docx(
                 [
@@ -530,8 +525,16 @@ class ReleaseTests(unittest.TestCase):
             )
             self.assertIn("ПРЕТЕНЗИЯ", visible_text)
             self.assertIn("Возможные потери FBO", visible_text)
-            self.assertIn("Тестовый Продавец", visible_text)
-            self.assertIn("20208000000000000001", visible_text)
+            self.assertIn("ПОЛУЧАТЕЛЬ", visible_text)
+            self.assertIn("ИП ООО «Uzum Market»", visible_text)
+            self.assertIn("ИНН 309376127", visible_text)
+            self.assertIn("ОТПРАВИТЕЛЬ", visible_text)
+            self.assertIn("Ф.И.О.", visible_text)
+            self.assertIn("Расчётный счёт", visible_text)
+            self.assertNotIn("Тестовый Продавец", visible_text)
+            self.assertNotIn("ООО Тест", visible_text)
+            self.assertNotIn("20208000000000000001", visible_text)
+            self.assertNotIn("41000", visible_text)
             self.assertIn("Тестовый товар", visible_text)
             self.assertIn("СИНИЙ / L", visible_text)
             self.assertIn("1000000000077", visible_text)
@@ -541,7 +544,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("Seller.pro.uz", visible_text)
             self.assertNotIn("Uzum API", visible_text)
             self.assertNotIn("сформировано", visible_text.casefold())
-            self.assertEqual(document.core_properties.author, "ООО Тест")
+            self.assertEqual(document.core_properties.author, "")
             self.assertEqual(document.sections[0].footer.paragraphs[0].text, "")
 
     def test_full_workbook_is_plain_and_formula_driven(self) -> None:
@@ -755,7 +758,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)

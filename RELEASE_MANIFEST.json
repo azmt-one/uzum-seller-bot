@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.22-r118-minimal-word-claims",
-  "source_revision": "tree-sha256:267c2e89149bd80c22543cfadaa79d606046805bae17c4dceeda8f3f90d94884",
+  "release_version": "2026.08.23-r119-blank-claim-template",
+  "source_revision": "tree-sha256:42aa2eb787decd2577cb067a6bd11bb705f38c58e84c1eea9968e647a9741424",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }
