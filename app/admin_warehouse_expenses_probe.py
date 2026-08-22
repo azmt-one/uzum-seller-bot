@@ -10,6 +10,9 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from app.admin_openapi_fbo_cancel_candidates import (
+    register_admin_openapi_fbo_cancel_candidates,
+)
 from app.warehouse_expenses_report_probe import (
     inspect_warehouse_expenses_report,
     render_warehouse_expenses_report,
@@ -24,6 +27,14 @@ def register_admin_warehouse_expenses_probe(
     *,
     resolve_context: Callable[..., Awaitable[tuple[Any, Any, int, int, int] | None]],
 ) -> None:
+    # R108 is registered from the same packaged app path. Call it before the
+    # R107 idempotency guard so a repeated registration attempt can still heal
+    # a missing R108 command in a long-lived process.
+    register_admin_openapi_fbo_cancel_candidates(
+        runtime,
+        resolve_context=resolve_context,
+    )
+
     dispatcher = runtime.get("dp")
     if not isinstance(dispatcher, Dispatcher):
         raise TypeError("dp must be an aiogram Dispatcher")
