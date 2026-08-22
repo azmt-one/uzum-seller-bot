@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import asyncio
 
-from app.admin_openapi_fbo_cancel_candidates import _ManagerSellerOpenApiProxy
+from app.admin_openapi_fbo_cancel_candidates import (
+    _ManagerSellerOpenApiProxy,
+    _safe_failure_verdict,
+    _safe_http_status,
+)
 from app.openapi_fbo_cancel_candidates import (
     classify_shortage_reason,
     collect_fbo_cancel_candidates,
     render_fbo_cancel_candidates,
     strong_sku,
 )
+from uzum_client import UzumApiError
 
 
 def _scheme(row):
@@ -215,3 +220,34 @@ def test_r108_manager_proxy_blocks_non_finance_and_writes():
         assert str(error) == "manager_openapi_proxy_read_only"
     else:
         raise AssertionError("write method was not blocked")
+
+
+def test_r108_manager_proxy_preserves_only_safe_http_status():
+    class CabinetFailure(RuntimeError):
+        def __init__(self):
+            self.status = 403
+            super().__init__("secret bearer token and raw response must not escape")
+
+    class Cabinet:
+        async def request(self, *args, **kwargs):
+            raise CabinetFailure()
+
+    proxy = _ManagerSellerOpenApiProxy(Cabinet(), shop_id=41000, owner_id=123)
+    try:
+        asyncio.run(proxy._request("GET", "/v1/finance/orders?shopIds=41000"))
+    except UzumApiError as error:
+        assert error.status == 403
+        assert _safe_http_status(error) == 403
+        assert "secret" not in str(error).casefold()
+        assert "bearer" not in str(error).casefold()
+    else:
+        raise AssertionError("manager HTTP failure was not normalized")
+
+
+def test_r108_http_status_verdict_separates_auth_from_route_and_transient_failures():
+    assert "считаем закрытым" in _safe_failure_verdict("manager_session", 401)
+    assert "считаем закрытым" in _safe_failure_verdict("manager_session", 403)
+    assert "ошибка маршрута" in _safe_failure_verdict("manager_session", 404)
+    assert "ещё нельзя считать закрытым" in _safe_failure_verdict("manager_session", 400)
+    assert "временная ошибка" in _safe_failure_verdict("manager_session", 429)
+    assert "временный сбой" in _safe_failure_verdict("manager_session", 503)
