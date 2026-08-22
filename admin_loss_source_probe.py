@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Admin-only command registration for the R102 historical source probe."""
+"""Admin-only command registration for R102/R103 historical source probes."""
 
 import asyncio
 import logging
@@ -11,6 +11,10 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from app.loss_report_link_probe import (
+    probe_left_out_file_metadata,
+    render_left_out_file_metadata,
+)
 from app.loss_source_probe import probe_existing_historical_sources, render_probe_text
 
 LOGGER = logging.getLogger("admin_loss_source_probe")
@@ -67,6 +71,46 @@ def _manager_access_owner(runtime: Mapping[str, Any], shop_id: int) -> int | Non
     return None
 
 
+async def _resolve_context(
+    runtime: Mapping[str, Any],
+    message: Message,
+    *,
+    command_name: str,
+) -> tuple[Any, Any, int, int, int] | None:
+    upsert = runtime.get("upsert_from_message")
+    answer = runtime.get("answer_message")
+    if not callable(upsert) or not callable(answer):
+        return None
+
+    actor_id = int(await asyncio.to_thread(upsert, message))
+    if not await _allowed(runtime, actor_id):
+        await answer(message, "Недостаточно прав.")
+        return None
+
+    raw_text = str(message.text or "").strip()
+    args = raw_text.split()[1:]
+    if len(args) != 1 or not args[0].isdigit() or int(args[0]) <= 0:
+        await answer(message, f"Формат: <code>/{command_name} SHOP_ID</code>.")
+        return None
+
+    shop_id = int(args[0])
+    owner_id = await asyncio.to_thread(_manager_access_owner, runtime, shop_id)
+    if owner_id is None:
+        await answer(
+            message,
+            "❌ Для этого магазина нет подтверждённого manager-доступа.",
+        )
+        return None
+
+    get_cabinet = runtime.get("get_fbo_cabinet_client")
+    cabinet = get_cabinet() if callable(get_cabinet) else None
+    if cabinet is None:
+        await answer(message, "❌ Менеджерская сессия Uzum недоступна.")
+        return None
+
+    return answer, cabinet, actor_id, shop_id, owner_id
+
+
 def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
     dispatcher = runtime.get("dp")
     if not isinstance(dispatcher, Dispatcher):
@@ -78,41 +122,14 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
 
     @dispatcher.message(Command("loss_source_probe"))
     async def loss_source_probe_command(message: Message) -> None:
-        upsert = runtime.get("upsert_from_message")
-        answer = runtime.get("answer_message")
-        if not callable(upsert) or not callable(answer):
+        resolved = await _resolve_context(
+            runtime,
+            message,
+            command_name="loss_source_probe",
+        )
+        if resolved is None:
             return
-
-        actor_id = int(await asyncio.to_thread(upsert, message))
-        if not await _allowed(runtime, actor_id):
-            await answer(message, "Недостаточно прав.")
-            return
-
-        raw_text = str(message.text or "").strip()
-        args = raw_text.split()[1:]
-        if len(args) != 1 or not args[0].isdigit() or int(args[0]) <= 0:
-            await answer(
-                message,
-                "Формат: <code>/loss_source_probe SHOP_ID</code>.\n"
-                "Команда только читает исторические источники manager-cabinet; "
-                "потери и уведомления не изменяет.",
-            )
-            return
-
-        shop_id = int(args[0])
-        owner_id = await asyncio.to_thread(_manager_access_owner, runtime, shop_id)
-        if owner_id is None:
-            await answer(
-                message,
-                "❌ Для этого магазина нет подтверждённого manager-доступа.",
-            )
-            return
-
-        get_cabinet = runtime.get("get_fbo_cabinet_client")
-        cabinet = get_cabinet() if callable(get_cabinet) else None
-        if cabinet is None:
-            await answer(message, "❌ Менеджерская сессия Uzum недоступна.")
-            return
+        answer, cabinet, _actor_id, shop_id, owner_id = resolved
 
         await answer(
             message,
@@ -146,9 +163,53 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         )
         await answer(message, render_probe_text(result))
 
+    @dispatcher.message(Command("loss_source_report_host"))
+    async def loss_source_report_host_command(message: Message) -> None:
+        resolved = await _resolve_context(
+            runtime,
+            message,
+            command_name="loss_source_report_host",
+        )
+        if resolved is None:
+            return
+        answer, cabinet, _actor_id, shop_id, owner_id = resolved
+
+        await answer(
+            message,
+            "🧾 Проверяю только метаданные готовых LEFT_OUT-файлов Uzum. "
+            "Файлы не скачиваются, signed URL не выводятся.",
+        )
+        try:
+            result = await probe_left_out_file_metadata(cabinet, shop_id)
+        except Exception as error:  # fail closed
+            LOGGER.exception(
+                "LOSS_REPORT_HOST_R103_FAILED shop=%s error_type=%s",
+                shop_id,
+                type(error).__name__,
+            )
+            await answer(
+                message,
+                "❌ Метаданные LEFT_OUT-файла получить не удалось. "
+                f"Тип ошибки: <code>{type(error).__name__}</code>.",
+            )
+            return
+
+        LOGGER.info(
+            "LOSS_REPORT_HOST_R103 shop=%s owner=%s reports=%s downloads=0 "
+            "signed_links_exposed=False",
+            shop_id,
+            owner_id,
+            len(result.get("reports") or []),
+        )
+        await answer(message, render_left_out_file_metadata(result))
+
     LOGGER.info(
         "LOSS_SOURCE_PROBE_R102_LOADED: admin_only=True read_only=True "
         "left_out_reports=True fbo_returns=True finance=True fbs=False dbs=False"
+    )
+    LOGGER.info(
+        "LOSS_REPORT_HOST_R103_LOADED: admin_only=True read_only=True "
+        "downloads=0 signed_links_exposed=False"
     )
 
 
