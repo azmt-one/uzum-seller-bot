@@ -8,6 +8,7 @@ import unittest
 from datetime import date, datetime
 from pathlib import Path
 
+from docx import Document
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -461,23 +462,80 @@ class ReleaseTests(unittest.TestCase):
 
     def test_claim_requires_complete_profile(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError, "seller_details are incomplete"):
-                seller_reports.build_claim_pdf(
-                    [
-                        {
-                            "title": "Товар",
-                            "barcode": "1000000000001",
-                            "compensation": 90000,
-                            "quantity": 1,
-                            "total": 90000,
-                        }
-                    ],
-                    Path(folder) / "claim.pdf",
-                    kind="loss",
-                    shop_id=123,
-                    seller_details={},
-                    lang="ru",
-                )
+            rows = [
+                {
+                    "title": "Товар",
+                    "barcode": "1000000000001",
+                    "compensation": 90000,
+                    "quantity": 1,
+                    "total": 90000,
+                }
+            ]
+            for builder, filename in (
+                (seller_reports.build_claim_pdf, "claim.pdf"),
+                (seller_reports.build_claim_docx, "claim.docx"),
+            ):
+                with self.subTest(filename=filename):
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "seller_details are incomplete",
+                    ):
+                        builder(
+                            rows,
+                            Path(folder) / filename,
+                            kind="loss",
+                            shop_id=123,
+                            seller_details={},
+                            lang="ru",
+                        )
+
+    def test_claim_docx_is_prefilled_and_editable(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = seller_reports.build_claim_docx(
+                [
+                    {
+                        "title": "Тестовый товар",
+                        "sku": "СИНИЙ / L",
+                        "sku_id": "77001",
+                        "barcode": "1000000000077",
+                        "compensation": 103750,
+                        "quantity": 2,
+                        "total": 207500,
+                        "manual_claim_source": "possible_loss",
+                        "evidence_level": "calculated_fbo_movement_gap",
+                    }
+                ],
+                Path(folder) / "claim.docx",
+                kind="loss",
+                shop_id=41000,
+                seller_details={
+                    "full_name": "Тестовый Продавец",
+                    "company": "ООО Тест",
+                    "tax_id": "123456789",
+                    "bank_account": "20208000000000000001",
+                    "mfo": "00001",
+                },
+                lang="ru",
+            )
+            self.assertEqual(pdf_support.validate_docx_file(path), path)
+            document = Document(path)
+            visible_text = "\n".join(
+                [paragraph.text for paragraph in document.paragraphs]
+                + [
+                    cell.text
+                    for table in document.tables
+                    for row in table.rows
+                    for cell in row.cells
+                ]
+            )
+            self.assertIn("ПРЕТЕНЗИЯ: ВОЗМОЖНЫЕ ПОТЕРИ FBO", visible_text)
+            self.assertIn("Тестовый Продавец", visible_text)
+            self.assertIn("20208000000000000001", visible_text)
+            self.assertIn("Тестовый товар", visible_text)
+            self.assertIn("СИНИЙ / L", visible_text)
+            self.assertIn("1000000000077", visible_text)
+            self.assertIn("Возможные потери", visible_text)
+            self.assertNotIn("не подтвержден", visible_text.casefold())
 
     def test_full_workbook_is_plain_and_formula_driven(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -690,7 +748,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.22-r116-manual-possible-loss-claim"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)
@@ -1220,6 +1278,15 @@ class ReleaseTests(unittest.TestCase):
                 workbook_path,
             )
 
+            docx_path = root / "valid.docx"
+            document = Document()
+            document.add_paragraph("Seller.pro.uz")
+            document.save(docx_path)
+            self.assertEqual(
+                pdf_support.validate_docx_file(docx_path),
+                docx_path,
+            )
+
             regular, bold = pdf_support.resolve_pdf_font_paths(
                 app_dir=root,
                 system_regular_fonts=(),
@@ -1256,6 +1323,10 @@ class ReleaseTests(unittest.TestCase):
             bad_xlsx.write_bytes(b"not an Excel workbook")
             with self.assertRaises(RuntimeError):
                 pdf_support.validate_xlsx_file(bad_xlsx)
+            bad_docx = root / "broken.docx"
+            bad_docx.write_bytes(b"not a Word document")
+            with self.assertRaises(RuntimeError):
+                pdf_support.validate_docx_file(bad_docx)
 
     def test_every_report_delivery_validates_artifact(self) -> None:
         expectations = {
@@ -1266,7 +1337,7 @@ class ReleaseTests(unittest.TestCase):
             ),
             "loss_claim_documents": (
                 "validate_xlsx_file",
-                "validate_pdf_file",
+                "validate_docx_file",
                 "answer_document",
             ),
             "export_products": ("validate_xlsx_file", "answer_document"),

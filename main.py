@@ -44,7 +44,7 @@ from app.trial_upgrade import reset_historical_trials_once
 from db import Database, TokenCipher
 from seller_pdf_report import build_seller_detail_pdf, build_seller_pdf_report
 from seller_reports import (
-    build_claim_pdf,
+    build_claim_docx,
     build_compensation_workbook,
     build_daily_finance_pdf,
     build_daily_finance_workbook,
@@ -183,6 +183,7 @@ from app.premium_workbook import build_premium_workbook
 from app.runtime_translation import translate_runtime_text_to_uz
 from app.pdf_support import (
     resolve_pdf_font_paths,
+    validate_docx_file,
     validate_pdf_file,
     validate_xlsx_file,
 )
@@ -245,7 +246,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r116-manual-possible-loss-claim"
+APP_BUILD = "2026.08.22-r117-editable-word-claims"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -6968,10 +6969,10 @@ def _locked_feature_description(event: Message | CallbackQuery, lang: str) -> st
     if any(value in source for value in ("потер", "брак", "claim", "loss", "defect", "yo‘q", "brak")):
         return (
             "🔒 <b>Yo‘qotish, brak va pretenziya</b>\nBot alohida reyestrlar "
-            "tayyorlaydi va sotuvchi ma’lumotlari bilan PDF pretenziyani to‘ldiradi."
+            "tayyorlaydi va sotuvchi ma’lumotlari bilan Word pretenziyani to‘ldiradi."
             if lang == "uz"
             else "🔒 <b>Потери, брак и претензии</b>\nБот сформирует отдельные реестры "
-            "и заполнит PDF-претензию сохранёнными реквизитами продавца."
+            "и заполнит редактируемую Word-претензию сохранёнными реквизитами продавца."
         )
     if any(value in source for value in ("excel", "pdf", "отч", "report", "hisobot")):
         return (
@@ -12474,9 +12475,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
         await start_claim_profile_flow(message, state, return_to_claims=True)
         return
     await answer_message(message, 
-        "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda tayyor PDF pretenziyalar yaratilmoqda..."
+        "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda tahrirlanadigan Word pretenziyalar yaratilmoqda..."
         if lang == "uz"
-        else "⌛ Готовлю простые Excel-реестры и готовые PDF-претензии по потерям и браку...",
+        else "⌛ Готовлю Excel-реестры и редактируемые Word-претензии по потерям и браку...",
         reply_markup=stock_menu_for_message(message),
     )
     paths: list[Path] = []
@@ -12578,14 +12579,14 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             jobs.extend(
                 [
                     ("loss", "xlsx", loss_rows, build_compensation_workbook),
-                    ("loss", "pdf", loss_rows, build_claim_pdf),
+                    ("loss", "docx", loss_rows, build_claim_docx),
                 ]
             )
         if damage_rows:
             jobs.extend(
                 [
                     ("damage", "xlsx", damage_rows, build_compensation_workbook),
-                    ("damage", "pdf", damage_rows, build_claim_pdf),
+                    ("damage", "docx", damage_rows, build_claim_docx),
                 ]
             )
 
@@ -12593,11 +12594,11 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             if kind == "loss" and extension == "xlsx":
                 filename = f"Poteriannye_tovary_{shop_id}_{stamp}.xlsx"
             elif kind == "loss":
-                filename = f"Pretenziya_poteri_{shop_id}_{stamp}.pdf"
+                filename = f"Pretenziya_poteri_{shop_id}_{stamp}.docx"
             elif extension == "xlsx":
                 filename = f"Otchet_braki_{shop_id}_{stamp}.xlsx"
             else:
-                filename = f"Pretenziya_brak_{shop_id}_{stamp}.pdf"
+                filename = f"Pretenziya_brak_{shop_id}_{stamp}.docx"
             output = artifact_path(workspace, filename)
             if extension == "xlsx":
                 path = await asyncio.to_thread(
@@ -12620,15 +12621,33 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             if extension == "xlsx":
                 validate_xlsx_file(path)
             else:
-                validate_pdf_file(path)
+                validate_docx_file(path)
             paths.append(Path(path))
             enforce_private_file(path)
 
         summary_parts: list[str] = []
         if loss_rows:
-            summary_parts.append(
-                (f"yo‘qolgan: {loss_summary['quantity']} dona" if lang == "uz" else f"потеряно: {loss_summary['quantity']} шт.")
+            confirmed_loss_quantity = max(
+                0,
+                int(loss_summary.get("quantity") or 0)
+                - possible_loss_quantity,
             )
+            if confirmed_loss_quantity:
+                summary_parts.append(
+                    (
+                        f"yo‘qotishlar: {confirmed_loss_quantity} dona"
+                        if lang == "uz"
+                        else f"потери: {confirmed_loss_quantity} шт."
+                    )
+                )
+            if possible_loss_quantity:
+                summary_parts.append(
+                    (
+                        f"ehtimoliy FBO yo‘qotishlari: {possible_loss_quantity} dona"
+                        if lang == "uz"
+                        else f"возможные потери FBO: {possible_loss_quantity} шт."
+                    )
+                )
         if damage_rows:
             summary_parts.append(
                 (f"brak: {damage_summary['quantity']} dona" if lang == "uz" else f"брак: {damage_summary['quantity']} шт.")
@@ -12638,6 +12657,11 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             "📑 Hujjatlar tayyor · " + ", ".join(summary_parts)
             if lang == "uz"
             else "📑 Документы готовы · " + ", ".join(summary_parts)
+        )
+        caption += (
+            "\n✏️ Word pretenziya to‘ldirilgan va tahrirlash uchun ochiq."
+            if lang == "uz"
+            else "\n✏️ Word-претензия заполнена и доступна для редактирования."
         )
         snapshot_parts = [
             truth.snapshot_id[:16]
@@ -35582,7 +35606,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r116-manual-possible-loss-claim"
+RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38868,7 +38892,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r116-manual-possible-loss-claim"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39797,7 +39821,11 @@ async def main() -> None:
     )
     logging.info(
         "POSSIBLE_LOSS_CLAIMS_R116_LOADED: manual_only=True "
-        "full_fbo_recheck=True pdf_prefilled=True automatic_notifications=False"
+        "full_fbo_recheck=True claim_prefilled=True automatic_notifications=False"
+    )
+    logging.info(
+        "EDITABLE_WORD_CLAIMS_R117_LOADED: docx=True seller_editable=True "
+        "excel_attachment=True pdf=False"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
@@ -39832,7 +39860,7 @@ async def main() -> None:
     logging.info("MANAGEMENT_PDF_LOADED: sales + profit + stock + cancellations + returns + defects")
     logging.info(
         "REPORT_RELIABILITY_R35_LOADED: bundled Unicode fonts + "
-        "validated PDF/XLSX + detailed profit PDF"
+        "validated PDF/XLSX/DOCX + detailed profit PDF"
     )
     logging.info(
         "MENU_CATEGORIES_R36_LOADED: sales + stock + reports + more"
@@ -39883,7 +39911,7 @@ async def main() -> None:
     logging.info("PRODUCT_TITLE_R21_LOADED: Uzum productTitle canonical + distinct variant/SKU")
     logging.info("DELIVERY_GUARD_R21_LOADED: blocked users paused + API failures never shown as zero")
     logging.info("RELEASE_UI_R22_LOADED: sales/profit split + clear action center + compact menus")
-    logging.info("CLAIMS_R22_LOADED: encrypted seller profile + automatic loss/defect PDF claims")
+    logging.info("CLAIMS_R22_LOADED: encrypted seller profile + editable Word claim documents")
     logging.info("SIMPLE_REPORTS_R22_LOADED: neutral Excel/PDF + plain labels + no decorative charts")
     logging.info("DEMO_R23_LOADED: starts after verified connection + one-time anti-abuse")
     logging.info("PRODUCT_LOCALE_R23_LOADED: ru-RU/uz-UZ product titles + language-isolated report caches")

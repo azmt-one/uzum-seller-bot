@@ -134,3 +134,34 @@ def validate_xlsx_file(path: str | Path) -> Path:
             "Созданный файл не является книгой Excel"
         ) from error
     return target
+
+
+def validate_docx_file(path: str | Path) -> Path:
+    """Check the ZIP container and required Word document parts."""
+
+    target = Path(path)
+    if not target.is_file() or target.stat().st_size < 256:
+        raise RuntimeError("Word-файл не создан или пуст")
+    try:
+        with zipfile.ZipFile(target) as archive:
+            names = set(archive.namelist())
+            required = {
+                "[Content_Types].xml",
+                "_rels/.rels",
+                "word/document.xml",
+            }
+            if not required.issubset(names):
+                raise RuntimeError("Созданный файл не является документом Word")
+            document_info = archive.getinfo("word/document.xml")
+            if document_info.file_size <= 0:
+                raise RuntimeError("Документ Word не содержит основную часть")
+            broken_member = archive.testzip()
+            if broken_member is not None:
+                raise RuntimeError(
+                    f"Word-файл повреждён: {Path(broken_member).name}"
+                )
+    except zipfile.BadZipFile as error:
+        raise RuntimeError(
+            "Созданный файл не является документом Word"
+        ) from error
+    return target

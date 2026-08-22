@@ -238,7 +238,7 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
         api_error = AsyncMock()
         message = SimpleNamespace(answer_document=AsyncMock())
         xlsx_rows: list[list[dict[str, object]]] = []
-        pdf_rows: list[list[dict[str, object]]] = []
+        docx_rows: list[list[dict[str, object]]] = []
 
         def fake_xlsx(
             rows: list[dict[str, object]],
@@ -249,13 +249,13 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
             Path(output).write_bytes(b"xlsx")
             return Path(output)
 
-        def fake_pdf(
+        def fake_docx(
             rows: list[dict[str, object]],
             output: Path,
             **_kwargs: object,
         ) -> Path:
-            pdf_rows.append(copy.deepcopy(rows))
-            Path(output).write_bytes(b"pdf")
+            docx_rows.append(copy.deepcopy(rows))
+            Path(output).write_bytes(b"docx")
             return Path(output)
 
         with (
@@ -290,24 +290,34 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(main, "_loss_report_scan_status", return_value=status),
             patch.object(main, "build_compensation_workbook", new=fake_xlsx),
-            patch.object(main, "build_claim_pdf", new=fake_pdf),
+            patch.object(main, "build_claim_docx", new=fake_docx),
             patch.object(main, "validate_xlsx_file", side_effect=lambda path: path),
-            patch.object(main, "validate_pdf_file", side_effect=lambda path: path),
+            patch.object(main, "validate_docx_file", side_effect=lambda path: path),
             patch.object(main, "enforce_private_file", return_value=None),
             patch.object(main, "send_api_error", new=api_error),
         ):
             await main.loss_claim_documents(message, SimpleNamespace())
 
         self.assertEqual(len(xlsx_rows), 1)
-        self.assertEqual(len(pdf_rows), 1)
-        self.assertEqual(pdf_rows[0][0]["quantity"], 2)
+        self.assertEqual(len(docx_rows), 1)
+        self.assertEqual(docx_rows[0][0]["quantity"], 2)
         self.assertEqual(
-            pdf_rows[0][0]["manual_claim_source"],
+            docx_rows[0][0]["manual_claim_source"],
             "possible_loss",
         )
         self.assertEqual(message.answer_document.await_count, 2)
+        sent_names = [
+            call.args[0].filename
+            for call in message.answer_document.await_args_list
+        ]
+        self.assertTrue(any(name.endswith(".xlsx") for name in sent_names))
+        self.assertTrue(any(name.endswith(".docx") for name in sent_names))
+        self.assertFalse(any(name.endswith(".pdf") for name in sent_names))
+        self.assertIn("Word-претензии", answer.await_args_list[0].args[1])
         final_text = answer.await_args_list[-1].args[1]
+        self.assertIn("возможные потери FBO: 2 шт.", final_text)
         self.assertIn("В претензию включены возможные потери FBO", final_text)
+        self.assertIn("Word-претензия заполнена", final_text)
         self.assertNotIn("документ по потерям не создан", final_text)
         api_error.assert_not_awaited()
 

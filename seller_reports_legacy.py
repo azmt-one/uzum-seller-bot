@@ -2550,13 +2550,104 @@ def build_claim_docx(
     seller_details: dict[str, Any] | None = None,
     lang: str = "ru",
 ) -> Path:
+    """Create an editable, prefilled Seller Pro claim in Word format."""
+
     from docx import Document
-    from docx.enum.section import WD_SECTION
     from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_TABLE_ALIGNMENT
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Cm, Pt, RGBColor
+
+    def cm_to_dxa(value: float) -> int:
+        return int(round(value / 2.54 * 1440))
+
+    def set_cell_fill(cell: Any, color: str) -> None:
+        tc_pr = cell._tc.get_or_add_tcPr()
+        shading = tc_pr.first_child_found_in("w:shd")
+        if shading is None:
+            shading = OxmlElement("w:shd")
+            tc_pr.append(shading)
+        shading.set(qn("w:fill"), color)
+
+    def set_cell_borders(cell: Any, *, color: str = "D9E2EA") -> None:
+        tc_pr = cell._tc.get_or_add_tcPr()
+        borders = tc_pr.first_child_found_in("w:tcBorders")
+        if borders is None:
+            borders = OxmlElement("w:tcBorders")
+            tc_pr.append(borders)
+        for edge in ("top", "start", "bottom", "end", "insideH", "insideV"):
+            element = borders.find(qn(f"w:{edge}"))
+            if element is None:
+                element = OxmlElement(f"w:{edge}")
+                borders.append(element)
+            element.set(qn("w:val"), "single")
+            element.set(qn("w:sz"), "4")
+            element.set(qn("w:color"), color)
+
+    def set_cell_margins(cell: Any) -> None:
+        tc_pr = cell._tc.get_or_add_tcPr()
+        margins = tc_pr.first_child_found_in("w:tcMar")
+        if margins is None:
+            margins = OxmlElement("w:tcMar")
+            tc_pr.append(margins)
+        for edge, width in (
+            ("top", 90),
+            ("bottom", 90),
+            ("start", 110),
+            ("end", 110),
+        ):
+            element = margins.find(qn(f"w:{edge}"))
+            if element is None:
+                element = OxmlElement(f"w:{edge}")
+                margins.append(element)
+            element.set(qn("w:w"), str(width))
+            element.set(qn("w:type"), "dxa")
+
+    def set_table_geometry(table: Any, widths_cm: list[float]) -> None:
+        widths_dxa = [cm_to_dxa(value) for value in widths_cm]
+        total_width = sum(widths_dxa)
+        table.autofit = False
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tbl_pr = table._tbl.tblPr
+        tbl_width = tbl_pr.first_child_found_in("w:tblW")
+        if tbl_width is None:
+            tbl_width = OxmlElement("w:tblW")
+            tbl_pr.append(tbl_width)
+        tbl_width.set(qn("w:type"), "dxa")
+        tbl_width.set(qn("w:w"), str(total_width))
+        table_indent = tbl_pr.first_child_found_in("w:tblInd")
+        if table_indent is None:
+            table_indent = OxmlElement("w:tblInd")
+            tbl_pr.append(table_indent)
+        table_indent.set(qn("w:type"), "dxa")
+        table_indent.set(qn("w:w"), "110")
+        layout = tbl_pr.first_child_found_in("w:tblLayout")
+        if layout is None:
+            layout = OxmlElement("w:tblLayout")
+            tbl_pr.append(layout)
+        layout.set(qn("w:type"), "fixed")
+
+        grid = table._tbl.tblGrid
+        for child in list(grid):
+            grid.remove(child)
+        for width in widths_dxa:
+            grid_column = OxmlElement("w:gridCol")
+            grid_column.set(qn("w:w"), str(width))
+            grid.append(grid_column)
+
+        for row in table.rows:
+            for index, cell in enumerate(row.cells):
+                width = widths_dxa[index]
+                cell.width = Cm(widths_cm[index])
+                tc_pr = cell._tc.get_or_add_tcPr()
+                tc_width = tc_pr.first_child_found_in("w:tcW")
+                if tc_width is None:
+                    tc_width = OxmlElement("w:tcW")
+                    tc_pr.append(tc_width)
+                tc_width.set(qn("w:type"), "dxa")
+                tc_width.set(qn("w:w"), str(width))
+                set_cell_margins(cell)
 
     normalized_kind = str(kind).lower()
     if normalized_kind not in {"loss", "damage"}:
@@ -2577,47 +2668,106 @@ def build_claim_docx(
     path = _resolve_output(output, f"sellerpro_claim_{normalized_kind}_", ".docx")
     uz = str(lang).lower() == "uz"
     details = dict(seller_details or {})
+    details["shop_id"] = details.get("shop_id") or shop_id or ""
+    required = ("full_name", "company", "tax_id", "bank_account", "mfo")
+    missing_fields = [field for field in required if not _clean(details.get(field))]
+    if missing_fields:
+        raise ValueError(
+            "seller_details are incomplete: " + ", ".join(missing_fields)
+        )
+
     document = Document()
+    document.core_properties.author = "Seller.pro.uz"
+    document.core_properties.title = "Pretenziya" if uz else "Претензия"
     section = document.sections[0]
-    section.top_margin = Cm(1.15)
-    section.bottom_margin = Cm(1.15)
-    section.left_margin = Cm(1.15)
-    section.right_margin = Cm(1.15)
-    section.header_distance = Cm(0.5)
-    section.footer_distance = Cm(0.5)
+    # A4 is the local-business document override for this formal claim.
+    section.page_width = Cm(21.0)
+    section.page_height = Cm(29.7)
+    section.top_margin = Cm(1.5)
+    section.bottom_margin = Cm(1.5)
+    section.left_margin = Cm(1.5)
+    section.right_margin = Cm(1.5)
+    section.header_distance = Cm(0.7)
+    section.footer_distance = Cm(0.7)
 
     normal = document.styles["Normal"]
     normal.font.name = "Arial"
-    normal.font.size = Pt(8.5)
+    normal.font.size = Pt(9.5)
     normal._element.rPr.rFonts.set(qn("w:ascii"), "Arial")
     normal._element.rPr.rFonts.set(qn("w:hAnsi"), "Arial")
+    normal._element.rPr.rFonts.set(qn("w:eastAsia"), "Arial")
+    normal.paragraph_format.space_before = Pt(0)
+    normal.paragraph_format.space_after = Pt(6)
+    normal.paragraph_format.line_spacing = 1.1
 
     header = document.add_paragraph()
-    header.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    mark = header.add_run("⬡ ")
-    _set_docx_run_font(mark, bold=True, size=15)
-    mark.font.color.rgb = RGBColor(108, 49, 217)
-    brand = header.add_run("UZUM MARKET")
-    _set_docx_run_font(brand, bold=True, size=13)
-    brand.font.color.rgb = RGBColor(108, 49, 217)
+    header.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    header.paragraph_format.space_after = Pt(3)
+    header.paragraph_format.keep_with_next = True
+    brand = header.add_run("SELLER PRO")
+    _set_docx_run_font(brand, bold=True, size=10.5)
+    brand.font.color.rgb = RGBColor(30, 58, 95)
+    category = header.add_run(
+        "  ·  MUROJAAT HUJJATI" if uz else "  ·  ДОКУМЕНТ ДЛЯ ОБРАЩЕНИЯ"
+    )
+    _set_docx_run_font(category, bold=True, size=8)
+    category.font.color.rgb = RGBColor(94, 112, 133)
 
     title = document.add_paragraph()
-    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    title.paragraph_format.space_after = Pt(6)
-    run = title.add_run("PRETENZIYA" if uz else "ПРЕТЕНЗИЯ")
-    _set_docx_run_font(run, bold=True, size=14)
+    title.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    title.paragraph_format.space_after = Pt(4)
+    title.paragraph_format.keep_with_next = True
+    if normalized_kind == "damage":
+        title_text = "BRAK BO‘YICHA PRETENZIYA" if uz else "ПРЕТЕНЗИЯ ПО БРАКУ"
+    elif historical_ledger:
+        title_text = (
+            "FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
+            if uz
+            else "ПРЕТЕНЗИЯ: ВОЗМОЖНЫЕ ПОТЕРИ FBO"
+        )
+    else:
+        title_text = (
+            "YO‘QOLGAN TOVARLAR BO‘YICHA PRETENZIYA"
+            if uz
+            else "ПРЕТЕНЗИЯ ПО ПОТЕРЯННЫМ ТОВАРАМ"
+        )
+    run = title.add_run(title_text)
+    _set_docx_run_font(run, bold=True, size=17)
+    run.font.color.rgb = RGBColor(24, 43, 68)
+
+    generated = document.add_paragraph()
+    generated.paragraph_format.space_after = Pt(8)
+    generated_text = (
+        f"Do‘kon {details['shop_id']}  ·  Tuzilgan sana {datetime.now(UZT):%d.%m.%Y}"
+        if uz
+        else f"Магазин {details['shop_id']}  ·  Дата формирования {datetime.now(UZT):%d.%m.%Y}"
+    )
+    generated_run = generated.add_run(generated_text)
+    _set_docx_run_font(generated_run, size=8.5)
+    generated_run.font.color.rgb = RGBColor(94, 112, 133)
 
     intro = document.add_paragraph()
-    intro.paragraph_format.space_after = Pt(5)
-    intro_text = (
-        "Quyidagi tovarlar bo‘yicha kompensatsiya to‘lashni so‘rayman. "
-        "Maydonlarni yuborishdan oldin sotuvchi ma’lumotlari bilan to‘ldiring."
-        if uz
-        else "Прошу выплатить компенсацию по перечисленным ниже товарам. "
-        "Перед отправкой заполните реквизиты продавца."
-    )
+    intro.paragraph_format.space_after = Pt(8)
+    if normalized_kind == "damage":
+        intro_text = (
+            "Quyida ko‘rsatilgan shikastlangan tovarlar bo‘yicha tekshiruv o‘tkazib, kompensatsiya to‘lashni so‘rayman."
+            if uz
+            else "Прошу провести проверку и выплатить компенсацию по перечисленным ниже повреждённым товарам."
+        )
+    elif historical_ledger:
+        intro_text = (
+            "FBO harakati to‘liq solishtirilganda aniqlangan quyidagi tovarlar bo‘yicha tekshiruv o‘tkazib, kompensatsiya to‘lashni so‘rayman."
+            if uz
+            else "Прошу провести проверку и выплатить компенсацию по перечисленным ниже товарам, выявленным по результатам полной сверки движения FBO."
+        )
+    else:
+        intro_text = (
+            "Quyida ko‘rsatilgan yo‘qolgan tovarlar bo‘yicha kompensatsiya to‘lashni so‘rayman."
+            if uz
+            else "Прошу выплатить компенсацию по перечисленным ниже потерянным товарам."
+        )
     run = intro.add_run(intro_text)
-    _set_docx_run_font(run, size=8.5)
+    _set_docx_run_font(run, size=9.5)
 
     labels = (
         [
@@ -2638,40 +2788,25 @@ def build_claim_docx(
             ("ID магазина", "shop_id"),
         ]
     )
-    details["shop_id"] = details.get("shop_id") or shop_id or ""
     details_table = document.add_table(rows=3, cols=4)
-    details_table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    details_table.autofit = False
-    widths = [Cm(3.2), Cm(6.2), Cm(3.0), Cm(6.0)]
+    detail_widths = [2.75, 6.15, 2.65, 6.25]
     for index, (label, key) in enumerate(labels):
         table_row = index // 2
         pair = (index % 2) * 2
-        details_table.cell(table_row, pair).width = widths[pair]
-        details_table.cell(table_row, pair + 1).width = widths[pair + 1]
         details_table.cell(table_row, pair).text = label
-        details_table.cell(table_row, pair + 1).text = _clean(details.get(key)) or "____________________________"
+        details_table.cell(table_row, pair + 1).text = _clean(details.get(key))
+    set_table_geometry(details_table, detail_widths)
     for row in details_table.rows:
         for index, cell in enumerate(row.cells):
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+            set_cell_borders(cell)
+            set_cell_fill(cell, "EEF2F6" if index % 2 == 0 else "FFFFFF")
             for paragraph in cell.paragraphs:
                 paragraph.paragraph_format.space_before = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
+                paragraph.paragraph_format.line_spacing = 1.05
                 for item in paragraph.runs:
-                    _set_docx_run_font(item, bold=index % 2 == 0, size=7.5)
-            tc_pr = cell._tc.get_or_add_tcPr()
-            tc_borders = tc_pr.first_child_found_in("w:tcBorders")
-            if tc_borders is None:
-                tc_borders = OxmlElement("w:tcBorders")
-                tc_pr.append(tc_borders)
-            for edge in ("top", "left", "bottom", "right", "insideH", "insideV"):
-                tag = "w:" + edge
-                element = tc_borders.find(qn(tag))
-                if element is None:
-                    element = OxmlElement(tag)
-                    tc_borders.append(element)
-                element.set(qn("w:val"), "single")
-                element.set(qn("w:sz"), "4")
-                element.set(qn("w:color"), "D9E2EA")
+                    _set_docx_run_font(item, bold=index % 2 == 0, size=8)
 
     preview_qty = sum(_qty(item.get("quantity")) for item in rows)
     preview_total = sum(float(_num(item.get("total")) or 0) for item in rows)
@@ -2681,12 +2816,13 @@ def build_claim_docx(
         if _num(item.get("compensation")) is None or _num(item.get("total")) is None
     )
     summary = document.add_paragraph()
-    summary.paragraph_format.space_before = Pt(5)
-    summary.paragraph_format.space_after = Pt(5)
+    summary.paragraph_format.space_before = Pt(8)
+    summary.paragraph_format.space_after = Pt(8)
+    summary.paragraph_format.keep_with_next = True
     summary_text = (
-        f"Hujjat tarkibi: {len(rows)} pozitsiya · {preview_qty} dona · hisoblangan summa {_money(preview_total)} so‘m."
+        f"Pretenziya tarkibi: {len(rows)} pozitsiya · {preview_qty} dona · ko‘rib chiqish uchun summa {_money(preview_total)} so‘m."
         if uz
-        else f"Состав претензии: {len(rows)} позиций · {preview_qty} единиц · рассчитанная сумма {_money(preview_total)} сум."
+        else f"Состав претензии: {len(rows)} позиций · {preview_qty} единиц · сумма к рассмотрению {_money(preview_total)} сум."
     )
     if preview_incomplete:
         summary_text += (
@@ -2695,47 +2831,104 @@ def build_claim_docx(
             else f" По {preview_incomplete} строкам сумма оставлена пустой из-за отсутствующих данных."
         )
     summary_run = summary.add_run(summary_text)
-    _set_docx_run_font(summary_run, bold=True, size=8.2)
-    summary_run.font.color.rgb = RGBColor(23, 54, 93)
+    _set_docx_run_font(summary_run, bold=True, size=9)
+    summary_run.font.color.rgb = RGBColor(30, 58, 95)
 
-    reason = "Yo‘qotish" if uz and normalized_kind == "loss" else "Shikastlanish" if uz else "Утеря" if normalized_kind == "loss" else "Повреждение"
-    headers = (
-        ["Tovar nomi", "Shtrix-kod", "Sabab", "Qoplama*", "Soni", "Jami"]
+    note = document.add_paragraph()
+    note.paragraph_format.space_before = Pt(0)
+    note.paragraph_format.space_after = Pt(5)
+    note_text = (
+        "* Qoplama = Uzumdagi joriy narx minus SKU komissiyasi."
         if uz
-        else ["Название товара", "Штрих-код", "Причина", "Размер возмещения*", "Кол-во", "Итого"]
+        else "* Возмещение = текущая стоимость товара в Uzum минус комиссия по SKU."
     )
-    table = document.add_table(rows=1, cols=6)
-    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    table.autofit = False
-    column_widths = [Cm(8.0), Cm(2.7), Cm(2.2), Cm(2.6), Cm(1.2), Cm(2.5)]
+    if historical_ledger:
+        note_text += (
+            " Ehtimoliy yo‘qotishlar = quantityAccepted minus FBO savdosi, "
+            "FBO qoldig‘i, qaytarish/brak va kompensatsiyalar."
+            if uz
+            else " Возможные потери = quantityAccepted минус продажи FBO, "
+            "остаток FBO, возвраты/брак и компенсации."
+        )
+    if preview_incomplete:
+        note_text += (
+            f" {preview_incomplete} ta SKU bo‘yicha narx yoki aniq komissiya yo‘q; qiymat bo‘sh qoldirildi."
+            if uz
+            else f" По {preview_incomplete} SKU нет цены или точной комиссии; сумма оставлена пустой."
+        )
+    note_run = note.add_run(note_text)
+    _set_docx_run_font(note_run, size=7.5)
+    note_run.italic = True
+
+    signature = document.add_paragraph()
+    signature.paragraph_format.space_before = Pt(3)
+    signature.paragraph_format.space_after = Pt(8)
+    signature.add_run(
+        (
+            f"Sana: {datetime.now(UZT):%d.%m.%Y}    F.I.Sh.: {_clean(details['full_name'])}    Imzo: ____________________"
+            if uz
+            else f"Дата: {datetime.now(UZT):%d.%m.%Y}    Ф.И.О.: {_clean(details['full_name'])}    Подпись: ____________________"
+        )
+    )
+    for item in signature.runs:
+        _set_docx_run_font(item, size=8.5)
+
+    register_title = document.add_paragraph()
+    register_title.paragraph_format.space_before = Pt(0)
+    register_title.paragraph_format.space_after = Pt(4)
+    register_title.paragraph_format.keep_with_next = True
+    register_run = register_title.add_run(
+        "Pretenziyaga ilova qilingan tovarlar ro‘yxati"
+        if uz
+        else "Перечень товаров к претензии"
+    )
+    _set_docx_run_font(register_run, bold=True, size=9)
+    register_run.font.color.rgb = RGBColor(30, 58, 95)
+
+    headers = (
+        ["Tovar nomi", "SKU / variant", "Shtrix-kod", "Sabab", "1 dona uchun qoplama*", "Dona", "Jami"]
+        if uz
+        else ["Название товара", "SKU / вариант", "Штрих-код", "Причина", "Возмещение за 1 шт.*", "Шт.", "Сумма"]
+    )
+    table = document.add_table(rows=1, cols=7)
+    column_widths = [5.1, 2.65, 2.65, 2.0, 2.25, 1.1, 2.05]
     for index, header_text in enumerate(headers):
         cell = table.rows[0].cells[index]
-        cell.width = column_widths[index]
         cell.text = header_text
-        shading = OxmlElement("w:shd")
-        shading.set(qn("w:fill"), "E7E7E7")
-        cell._tc.get_or_add_tcPr().append(shading)
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+        set_cell_fill(cell, "1E3A5F")
+        set_cell_borders(cell, color="1E3A5F")
         for paragraph in cell.paragraphs:
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(0)
+            paragraph.paragraph_format.line_spacing = 1.0
+            paragraph.paragraph_format.keep_together = True
             for item in paragraph.runs:
-                _set_docx_run_font(item, bold=True, size=6.6)
+                _set_docx_run_font(item, bold=True, size=7.2)
+                item.font.color.rgb = RGBColor(255, 255, 255)
 
     known_total = 0.0
     total_qty = 0
-    incomplete = 0
     for index, item in enumerate(rows, start=1):
         row = table.add_row()
         compensation = _num(item.get("compensation"))
         total = _num(item.get("total"))
-        if compensation is None or total is None:
-            incomplete += 1
-        else:
+        if compensation is not None and total is not None:
             known_total += total
         quantity = _qty(item.get("quantity"))
         total_qty += quantity
         title_text = _clean(item.get("title"))
+        sku_text = _clean(item.get("sku")) or _identifier(item.get("sku_id"))
+        if normalized_kind == "damage":
+            reason = "Shikastlanish" if uz else "Брак"
+        elif item.get("manual_claim_source") == "possible_loss":
+            reason = "Ehtimoliy yo‘qotish" if uz else "Возможные потери"
+        else:
+            reason = "Yo‘qotish" if uz else "Потеря"
         values = [
             title_text,
+            sku_text or "—",
             _identifier(item.get("barcode")) or "—",
             reason,
             _money(compensation),
@@ -2744,78 +2937,63 @@ def build_claim_docx(
         ]
         for column, value in enumerate(values):
             cell = row.cells[column]
-            cell.width = column_widths[column]
             cell.text = value
             cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
             if index % 2 == 0:
-                shading = OxmlElement("w:shd")
-                shading.set(qn("w:fill"), PALE_BLUE)
-                cell._tc.get_or_add_tcPr().append(shading)
+                set_cell_fill(cell, "F7F9FC")
+            set_cell_borders(cell)
             for paragraph in cell.paragraphs:
-                paragraph.alignment = WD_ALIGN_PARAGRAPH.LEFT if column == 0 else WD_ALIGN_PARAGRAPH.CENTER
+                paragraph.alignment = (
+                    WD_ALIGN_PARAGRAPH.LEFT
+                    if column in {0, 1}
+                    else WD_ALIGN_PARAGRAPH.CENTER
+                )
                 paragraph.paragraph_format.space_before = Pt(0)
                 paragraph.paragraph_format.space_after = Pt(0)
+                paragraph.paragraph_format.line_spacing = 1.05
+                paragraph.paragraph_format.keep_together = True
                 for item_run in paragraph.runs:
-                    _set_docx_run_font(item_run, size=6.2)
+                    _set_docx_run_font(item_run, size=7.4)
         cant_split = OxmlElement("w:cantSplit")
+        cant_split.set(qn("w:val"), "true")
         row._tr.get_or_add_trPr().append(cant_split)
 
     total_row = table.add_row()
-    total_row.cells[0].merge(total_row.cells[3])
-    total_row.cells[0].text = "Umumiy:" if uz else "Итого:"
-    total_row.cells[4].text = str(total_qty)
-    total_row.cells[5].text = _money(known_total)
+    set_table_geometry(table, column_widths)
+    total_row.cells[4].text = "Umumiy:" if uz else "Итого:"
+    total_row.cells[5].text = str(total_qty)
+    total_row.cells[6].text = _money(known_total)
     for cell in total_row.cells:
-        shading = OxmlElement("w:shd")
-        shading.set(qn("w:fill"), "E7E7E7")
-        cell._tc.get_or_add_tcPr().append(shading)
+        set_cell_fill(cell, "E8EEF5")
+        set_cell_borders(cell)
         for paragraph in cell.paragraphs:
             paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            paragraph.paragraph_format.space_before = Pt(0)
+            paragraph.paragraph_format.space_after = Pt(0)
+            paragraph.paragraph_format.keep_together = True
             for item in paragraph.runs:
-                _set_docx_run_font(item, bold=True, size=7)
+                _set_docx_run_font(item, bold=True, size=8)
 
+    total_cant_split = OxmlElement("w:cantSplit")
+    total_cant_split.set(qn("w:val"), "true")
+    total_row._tr.get_or_add_trPr().append(total_cant_split)
     table_header = OxmlElement("w:tblHeader")
     table_header.set(qn("w:val"), "true")
-    table.rows[0]._tr.get_or_add_trPr().insert(0, table_header)
-    note = document.add_paragraph()
-    note.paragraph_format.space_before = Pt(4)
-    note.paragraph_format.space_after = Pt(2)
-    note_text = (
-        "* Qoplama miqdori Uzumdagi joriy sotuv narxidan SKU komissiyasi ayrilgan holda hisoblandi."
-        if uz
-        else "* Размер возмещения рассчитан как текущая стоимость товара в Uzum за вычетом комиссии маркетплейса по SKU."
-    )
-    if historical_ledger:
-        note_text += (
-            " Yo‘qotish miqdori to‘liq FBO tarixi bo‘yicha hisoblandi: qabul "
-            "qilingan miqdordan sotuvlar, qoldiq, qaytarish/brak va hisobga "
-            "olingan kompensatsiyalar ayrildi."
-            if uz
-            else " Количество потерь определено полной FBO-сверкой: из "
-            "принятого количества вычтены продажи, остатки, возвраты/брак и "
-            "учтённые компенсации."
-        )
-    if incomplete:
-        note_text += (
-            f" {incomplete} ta SKU bo‘yicha narx yoki aniq komissiya yo‘q; qiymat taxmin qilinmadi."
-            if uz
-            else f" По {incomplete} SKU нет цены или точной комиссии; сумма не рассчитана и оставлена пустой."
-        )
-    run = note.add_run(note_text)
-    _set_docx_run_font(run, size=7.3)
-    run.italic = True
-
-    signature = document.add_paragraph()
-    signature.paragraph_format.space_before = Pt(8)
-    signature.add_run(("Sana: ______________    Imzo: ____________________" if uz else "Дата: ______________    Подпись: ____________________"))
-    for item in signature.runs:
-        _set_docx_run_font(item, size=8.5)
+    header_properties = table.rows[0]._tr.get_or_add_trPr()
+    header_cant_split = OxmlElement("w:cantSplit")
+    header_cant_split.set(qn("w:val"), "true")
+    header_properties.insert(0, header_cant_split)
+    header_properties.insert(0, table_header)
 
     footer = section.footer
     footer_paragraph = footer.paragraphs[0]
     footer_paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    footer_run = footer_paragraph.add_run("Seller.pro.uz · Uzum API ma’lumotlari" if uz else "Seller.pro.uz · данные Uzum API")
-    _set_docx_run_font(footer_run, size=7)
+    footer_run = footer_paragraph.add_run(
+        "Seller.pro.uz · Uzum API ma’lumotlari asosida"
+        if uz
+        else "Seller.pro.uz · сформировано по данным Uzum API"
+    )
+    _set_docx_run_font(footer_run, size=7.5)
     footer_run.font.color.rgb = RGBColor(128, 139, 150)
 
     document.save(path)
