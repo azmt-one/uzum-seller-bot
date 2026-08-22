@@ -119,9 +119,11 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
         self.assertEqual(summary["known_estimated_value"], 207500)
         self.assertFalse(summary["claim_eligible"])
         self.assertFalse(summary["candidate_notification_eligible"])
-        self.assertIn("Возможные потери FBO", loss_candidate_caption("ru", summary))
-        self.assertIn("реестр не получен", loss_candidate_caption("ru", summary))
-        self.assertIn("Автоуведомления", loss_candidate_caption("ru", summary))
+        caption = loss_candidate_caption("ru", summary)
+        self.assertIn("Возможные потери FBO", caption)
+        self.assertIn("Подробная сверка", caption)
+        self.assertNotIn("реестр не получен", caption)
+        self.assertNotIn("не подтвержд", caption.casefold())
 
         claim_rows, claim_summary = prepare_compensation_rows(
             candidates,
@@ -160,7 +162,7 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
                     [],
                 )
 
-    def test_historical_workbook_exposes_formula_and_non_claim_status(self) -> None:
+    def test_historical_workbook_uses_seller_pro_loss_design(self) -> None:
         candidates = historical_fbo_candidate_rows(
             movement_status(),
             catalog_rows(),
@@ -173,17 +175,24 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
             try:
                 sheet = workbook.active
                 self.assertEqual(sheet.title, "Возможные потери FBO")
-                self.assertIn("не подтверждённые Uzum потери", sheet["A1"].value)
+                self.assertEqual(
+                    sheet["A1"].value,
+                    "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
+                )
+                self.assertIn("1 SKU  ·  2 ед.", sheet["A2"].value)
                 self.assertEqual(sheet["D3"].value, "Принято FBO (quantityAccepted)")
+                self.assertEqual(sheet["M3"].value, "Возможные потери")
                 self.assertEqual(sheet["D4"].value, 12)
                 self.assertEqual(sheet["G4"].value, 5)
                 self.assertEqual(sheet["L4"].value, 10)
                 self.assertEqual(sheet["M4"].value, 2)
-                self.assertEqual(sheet["R4"].value, "Не подтверждено Uzum")
+                self.assertEqual(sheet["R4"].value, "Возможная потеря")
                 self.assertEqual(sheet["M5"].value, "=SUM(M4:M4)")
                 self.assertEqual(sheet["Q5"].value, "=SUM(Q4:Q4)")
                 self.assertEqual(sheet["C4"].data_type, "s")
                 self.assertEqual(sheet["C4"].number_format, "@")
+                self.assertEqual(sheet["A1"].fill.fgColor.rgb, "001E3A5F")
+                self.assertEqual(sheet["M4"].fill.fgColor.rgb, "00FFF1E6")
             finally:
                 workbook.close()
 

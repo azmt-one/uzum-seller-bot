@@ -665,7 +665,7 @@ def loss_candidate_caption(
     *,
     incomplete: bool = False,
 ) -> str:
-    """Explain a calculated gap without presenting it as an Uzum decision."""
+    """Summarize possible FBO losses and the balance used to calculate them."""
 
     uz = str(lang).lower() == "uz"
     rows = int(summary.get("rows") or 0)
@@ -675,37 +675,28 @@ def loss_candidate_caption(
     historical = summary.get("candidate_basis") == "historical_fbo_movement_gap"
     if historical:
         text = (
-            f"🧭 FBO bo‘yicha ehtimoliy yo‘qotishlar: {rows} SKU / "
+            f"📦 FBO bo‘yicha ehtimoliy yo‘qotishlar: {rows} SKU / "
             f"{quantity} dona.\n"
-            "1) Uzum tasdiqlagan yo‘qotishlar: tasdiqlangan reyestr olinmadi.\n"
-            "2) Hisobiy FBO solishtiruvi: quantityAccepted − FBO chiqimi "
-            "(yuqori chegara) − qoldiq − sotuvchiga qaytarishlar − yo‘ldagi "
+            "Hisob: qabul qilingan FBO (quantityAccepted) − FBO chiqimi − "
+            "joriy qoldiq − sotuvchiga qaytarishlar − yo‘ldagi "
             "qaytarish/bekor qilishlar − kompensatsiyalar.\n"
-            "⚠️ Bu qo‘lda tekshiriladigan nomzodlar, tasdiqlangan yo‘qotish "
-            "yoki tayyor pretenziya emas. Ular bo‘yicha avtomatik xabar "
-            "yuborilmaydi."
+            "📎 Har bir pozitsiya bo‘yicha batafsil solishtiruv Excel faylida."
             if uz
-            else f"🧭 Возможные потери FBO: {rows} SKU / {quantity} шт.\n"
-            "1) Подтверждено Uzum: подтверждённый реестр не получен.\n"
-            "2) Расчётная FBO-сверка: quantityAccepted − исходящие FBO "
-            "(верхний предел) − остаток − возвраты продавцу − возвраты/отмены "
+            else f"📦 Возможные потери FBO: {rows} SKU / {quantity} шт.\n"
+            "Расчёт: принято FBO (quantityAccepted) − исходящие FBO − "
+            "текущий остаток − возвраты продавцу − возвраты/отмены "
             "в пути − компенсации.\n"
-            "⚠️ Это кандидаты для ручной проверки, а не подтверждённые потери "
-            "или готовая претензия. Автоуведомления по ним не отправляются."
+            "📎 Подробная сверка по каждой позиции — в Excel."
         )
     else:
         text = (
-            f"🧭 FBO balansi bo‘yicha hisobiy tafovut: {rows} SKU / "
+            f"📦 FBO bo‘yicha ehtimoliy yo‘qotishlar: {rows} SKU / "
             f"{quantity} dona.\nHisob: yaratilgan FBO − barcha joriy holatlar.\n"
-            "⚠️ Bu topilgan ombor tafovuti, ammo Uzum uni alohida yo‘qotish "
-            "hisoblagichi bilan tasdiqlamagan. Bot bu jadvalni pretenziya "
-            "hujjatlariga avtomatik qo‘shmaydi va avtomatik xabar yubormaydi."
+            "📎 Har bir pozitsiya bo‘yicha batafsil solishtiruv Excel faylida."
             if uz
-            else f"🧭 Расчётное расхождение FBO: {rows} SKU / {quantity} шт.\n"
+            else f"📦 Возможные потери FBO: {rows} SKU / {quantity} шт.\n"
             "Расчёт: создано FBO − все текущие состояния.\n"
-            "⚠️ Это найденное складское расхождение, но Uzum не подтвердил его "
-            "отдельным счётчиком потерь. Бот не включает этот список в "
-            "претензионные документы и не отправляет по нему автоуведомления."
+            "📎 Подробная сверка по каждой позиции — в Excel."
         )
     if known_value:
         money = f"{known_value:,.0f}".replace(",", " ") + " сум"
@@ -1492,7 +1483,7 @@ def build_loss_candidate_workbook(
     *,
     lang: str = "ru",
 ) -> Path:
-    """Create a clearly labeled investigation sheet for calculated FBO gaps."""
+    """Create a Seller Pro report of possible FBO losses."""
 
     rows = excel_safe_data(rows)
     path = _resolve_output(output, "sellerpro_loss_candidates_", ".xlsx")
@@ -1508,15 +1499,7 @@ def build_loss_candidate_workbook(
     )
     wb = Workbook()
     ws = wb.active
-    ws.title = (
-        "Ehtimoliy FBO yo‘qotish"
-        if uz and historical
-        else "Возможные потери FBO"
-        if historical
-        else "Hisobiy tafovut"
-        if uz
-        else "Расчётная недостача"
-    )
+    ws.title = "Ehtimoliy FBO yo‘qotish" if uz else "Возможные потери FBO"
     if historical:
         headers = (
             [
@@ -1532,7 +1515,7 @@ def build_loss_candidate_workbook(
                 "Yo‘ldagi qaytarish/bekor qilish",
                 "Kompensatsiya qilingan",
                 "Jami hisobga olingan",
-                "Ehtimoliy tafovut",
+                "Ehtimoliy yo‘qotishlar",
                 "Joriy narx",
                 "Komissiya, %",
                 "1 dona uchun taxminiy kompensatsiya",
@@ -1553,24 +1536,13 @@ def build_loss_candidate_workbook(
                 "Возвраты/отмены в пути",
                 "Компенсировано",
                 "Учтено всего",
-                "Возможный разрыв",
+                "Возможные потери",
                 "Текущая цена",
                 "Комиссия, %",
                 "Оценка возмещения за 1 шт.",
                 "Оценка возможного возмещения",
                 "Статус",
             ]
-        )
-        note = (
-            "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Har bir qator "
-            "quantityAccepted asosidagi FBO harakati bo‘yicha qayta hisoblangan, "
-            "faqat qo‘lda tekshirish uchun va avtomatik pretenziya yoki xabar "
-            "uchun ishlatilmaydi."
-            if uz
-            else "ВАЖНО: это не подтверждённые Uzum потери. Каждая строка "
-            "повторно рассчитана по движению FBO от quantityAccepted, служит "
-            "только для ручной проверки и не используется для автоматической "
-            "претензии или уведомления."
         )
     else:
         headers = (
@@ -1580,7 +1552,7 @@ def build_loss_candidate_workbook(
                 "Shtrix-kod",
                 "FBO yaratilgan",
                 "Holatlar bo‘yicha hisoblangan",
-                "Hisobiy tafovut",
+                "Ehtimoliy yo‘qotishlar",
                 "Joriy narx",
                 "Komissiya, %",
                 "1 dona uchun taxminiy kompensatsiya",
@@ -1594,7 +1566,7 @@ def build_loss_candidate_workbook(
                 "Штрих-код",
                 "Создано FBO",
                 "Учтено по состояниям",
-                "Расчётная недостача",
+                "Возможные потери",
                 "Текущая цена",
                 "Комиссия, %",
                 "Оценочное возмещение за 1 шт.",
@@ -1602,46 +1574,73 @@ def build_loss_candidate_workbook(
                 "Статус",
             ]
         )
-        note = (
-            "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Jadval to‘liq FBO "
-            "balansidagi hisobiy tafovutlarni ko‘rsatadi va pretenziya uchun "
-            "avtomatik ishlatilmaydi."
+    title = (
+        "SELLER PRO  ·  FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
+        if uz
+        else "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
+    )
+    total_units = sum(_qty(item.get("quantity")) for item in rows)
+    if historical:
+        formula = (
+            "Hisob: quantityAccepted − FBO chiqimi − qoldiq − "
+            "qaytarishlar − kompensatsiyalar"
             if uz
-            else "ВАЖНО: это не подтверждённые Uzum потери. Таблица показывает "
-            "расчётные расхождения полного FBO-баланса и автоматически не "
-            "используется для претензий."
+            else "Расчёт: quantityAccepted − исходящие FBO − остаток − "
+            "возвраты − компенсации"
         )
+    else:
+        formula = (
+            "Hisob: yaratilgan FBO − barcha joriy holatlar"
+            if uz
+            else "Расчёт: создано FBO − все текущие состояния"
+        )
+    summary_line = (
+        f"{len(rows)} SKU  ·  {total_units} dona  ·  {formula}"
+        if uz
+        else f"{len(rows)} SKU  ·  {total_units} ед.  ·  {formula}"
+    )
+
+    seller_navy = "1E3A5F"
+    seller_blue = "243B53"
+    seller_orange = "F97316"
+    seller_orange_dark = "C2410C"
+    seller_orange_pale = "FFF1E6"
+    seller_orange_light = "FFF7ED"
+    seller_blue_pale = "F3F7FB"
+    seller_border = "CBD5E1"
+
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
-    note_cell = ws.cell(1, 1, note)
-    note_cell.font = Font(name="Arial", size=10, bold=True, color="7F6000")
-    note_cell.fill = PatternFill("solid", fgColor="FFF2CC")
-    note_cell.alignment = Alignment(vertical="center", wrap_text=True)
-    ws.row_dimensions[1].height = 44
+    title_cell = ws.cell(1, 1, title)
+    title_cell.font = Font(name="Arial", size=15, bold=True, color=WHITE)
+    title_cell.fill = PatternFill("solid", fgColor=seller_navy)
+    title_cell.alignment = Alignment(vertical="center", horizontal="left")
+    ws.row_dimensions[1].height = 34
+
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=len(headers))
+    summary_cell = ws.cell(2, 1, summary_line)
+    summary_cell.font = Font(
+        name="Arial", size=10, bold=True, color=seller_orange_dark
+    )
+    summary_cell.fill = PatternFill("solid", fgColor=seller_orange_light)
+    summary_cell.alignment = Alignment(vertical="center", horizontal="left")
+    ws.row_dimensions[2].height = 30
 
     header_row = 3
-    edge = Side(style="thin", color="A6A6A6")
+    edge = Side(style="thin", color=seller_border)
     border = Border(left=edge, right=edge, top=edge, bottom=edge)
     for column, header in enumerate(headers, start=1):
         cell = ws.cell(header_row, column, header)
         cell.font = Font(name="Arial", size=10, bold=True, color=WHITE)
-        cell.fill = PatternFill("solid", fgColor="5B6065")
+        cell.fill = PatternFill("solid", fgColor=seller_blue)
         cell.alignment = Alignment(
             horizontal="center",
             vertical="center",
             wrap_text=True,
         )
         cell.border = border
-    ws.row_dimensions[header_row].height = 34
+    ws.row_dimensions[header_row].height = 42
 
-    status_text = (
-        "Uzum tasdiqlamagan"
-        if uz and historical
-        else "Не подтверждено Uzum"
-        if historical
-        else "Tekshirish kerak"
-        if uz
-        else "Требует проверки"
-    )
+    status_text = "Ehtimoliy yo‘qotish" if uz else "Возможная потеря"
     for item in rows:
         if historical:
             values = [
@@ -1682,8 +1681,28 @@ def build_loss_candidate_workbook(
         row_number = ws.max_row
         for cell in ws[row_number]:
             cell.font = Font(name="Arial", size=9)
+            cell.fill = PatternFill(
+                "solid",
+                fgColor=WHITE if row_number % 2 == 0 else seller_blue_pale,
+            )
             cell.alignment = Alignment(vertical="top", wrap_text=True)
             cell.border = border
+        quantity_cell = ws.cell(row_number, 13 if historical else 6)
+        quantity_cell.font = Font(
+            name="Arial", size=10, bold=True, color=seller_orange_dark
+        )
+        quantity_cell.fill = PatternFill("solid", fgColor=seller_orange_pale)
+        quantity_cell.alignment = Alignment(
+            horizontal="center", vertical="center", wrap_text=True
+        )
+        status_cell = ws.cell(row_number, 18 if historical else 11)
+        status_cell.font = Font(
+            name="Arial", size=9, bold=True, color=seller_orange_dark
+        )
+        status_cell.fill = PatternFill("solid", fgColor=seller_orange_light)
+        status_cell.alignment = Alignment(
+            horizontal="center", vertical="center", wrap_text=True
+        )
         ws.row_dimensions[row_number].height = 32
 
     total_row = ws.max_row + 1
@@ -1703,10 +1722,16 @@ def build_loss_candidate_workbook(
         f"{get_column_letter(value_column)}{total_row - 1})",
     )
     for cell in ws[total_row]:
-        cell.font = Font(name="Arial", size=9, bold=True)
-        cell.fill = PatternFill("solid", fgColor="E7E7E7")
+        cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
+        cell.fill = PatternFill("solid", fgColor=seller_navy)
         cell.border = border
         cell.alignment = Alignment(vertical="center", wrap_text=True)
+    ws.cell(total_row, quantity_column).font = Font(
+        name="Arial", size=10, bold=True, color=WHITE
+    )
+    ws.cell(total_row, quantity_column).fill = PatternFill(
+        "solid", fgColor=seller_orange
+    )
 
     money_columns = (14, 16, 17) if historical else (7, 9, 10)
     commission_column = 15 if historical else 8
@@ -1723,6 +1748,8 @@ def build_loss_candidate_workbook(
         f"A{header_row}:{get_column_letter(len(headers))}{max(header_row, total_row - 1)}"
     )
     ws.sheet_view.showGridLines = False
+    ws.sheet_view.zoomScale = 85
+    ws.sheet_properties.tabColor = seller_orange
     widths = (
         [
             48,
@@ -1756,12 +1783,8 @@ def build_loss_candidate_workbook(
     ws.print_title_rows = f"{header_row}:{header_row}"
     ws.oddFooter.center.text = (
         "Seller.pro.uz · ehtimoliy FBO yo‘qotishlari"
-        if uz and historical
-        else "Seller.pro.uz · возможные потери FBO"
-        if historical
-        else "Seller.pro.uz · hisobiy FBO tafovuti"
         if uz
-        else "Seller.pro.uz · расчётное расхождение FBO"
+        else "Seller.pro.uz · возможные потери FBO"
     )
     ws.oddFooter.right.text = "Стр. &P / &N"
     wb.calculation.fullCalcOnLoad = True

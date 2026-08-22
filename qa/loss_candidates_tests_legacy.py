@@ -51,7 +51,8 @@ class LossCandidateReportTests(unittest.TestCase):
         caption = loss_candidate_caption("ru", summary)
         self.assertIn("2 шт.", caption)
         self.assertIn("207 500 сум", caption)
-        self.assertIn("не подтвердил", caption)
+        self.assertIn("Подробная сверка", caption)
+        self.assertNotIn("не подтвержд", caption.casefold())
 
         claim_rows, claim_summary = prepare_compensation_rows(
             [candidate],
@@ -184,7 +185,7 @@ class LossCandidateReportTests(unittest.TestCase):
             loss_candidate_caption("ru", summary),
         )
 
-    def test_candidate_workbook_is_explicitly_non_claim(self) -> None:
+    def test_candidate_workbook_uses_seller_pro_loss_design(self) -> None:
         rows, _summary = prepare_loss_candidate_rows([self._candidate()])
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "candidates.xlsx"
@@ -192,17 +193,23 @@ class LossCandidateReportTests(unittest.TestCase):
             workbook = load_workbook(output, data_only=False)
             try:
                 sheet = workbook.active
-                self.assertEqual(sheet.title, "Расчётная недостача")
-                self.assertIn("не подтверждённые Uzum потери", sheet["A1"].value)
+                self.assertEqual(sheet.title, "Возможные потери FBO")
+                self.assertEqual(
+                    sheet["A1"].value,
+                    "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
+                )
+                self.assertEqual(sheet["F3"].value, "Возможные потери")
                 self.assertEqual(sheet["C4"].data_type, "s")
                 self.assertEqual(sheet["C4"].number_format, "@")
                 self.assertEqual(sheet["F4"].value, 2)
                 self.assertEqual(sheet["H4"].value, 17)
                 self.assertEqual(sheet["I4"].value, 103750)
                 self.assertEqual(sheet["J4"].value, 207500)
-                self.assertEqual(sheet["K4"].value, "Требует проверки")
+                self.assertEqual(sheet["K4"].value, "Возможная потеря")
                 self.assertEqual(sheet["F5"].value, "=SUM(F4:F4)")
                 self.assertEqual(sheet["J5"].value, "=SUM(J4:J4)")
+                self.assertEqual(sheet["A1"].fill.fgColor.rgb, "001E3A5F")
+                self.assertEqual(sheet["F4"].fill.fgColor.rgb, "00FFF1E6")
             finally:
                 workbook.close()
 
