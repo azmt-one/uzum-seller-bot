@@ -244,7 +244,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r114-client-fbo-candidates"
+APP_BUILD = "2026.08.22-r115-sellerpro-loss-design"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35590,7 +35590,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r114-client-fbo-candidates"
+RELEASE_VERSION = "2026.08.22-r115-sellerpro-loss-design"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38876,7 +38876,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r114-client-fbo-candidates"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r115-sellerpro-loss-design"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39799,7 +39799,7 @@ async def main() -> None:
         "legacy_connected=True revoke_guard=True unavailable_empty_guard=True"
     )
     logging.info(
-        "CLIENT_FBO_CANDIDATES_R114_LOADED: on_demand=True "
+        "SELLERPRO_LOSS_DESIGN_R115_LOADED: on_demand=True "
         "quantity_accepted_formula=True official_layer_separate=True "
         "claim_eligible=False automatic_notifications=False"
     )
