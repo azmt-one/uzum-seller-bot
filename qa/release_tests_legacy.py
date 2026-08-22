@@ -528,7 +528,8 @@ class ReleaseTests(unittest.TestCase):
                     for cell in row.cells
                 ]
             )
-            self.assertIn("ПРЕТЕНЗИЯ: ВОЗМОЖНЫЕ ПОТЕРИ FBO", visible_text)
+            self.assertIn("ПРЕТЕНЗИЯ", visible_text)
+            self.assertIn("Возможные потери FBO", visible_text)
             self.assertIn("Тестовый Продавец", visible_text)
             self.assertIn("20208000000000000001", visible_text)
             self.assertIn("Тестовый товар", visible_text)
@@ -536,6 +537,12 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("1000000000077", visible_text)
             self.assertIn("Возможные потери", visible_text)
             self.assertNotIn("не подтвержден", visible_text.casefold())
+            self.assertNotIn("SELLER PRO", visible_text)
+            self.assertNotIn("Seller.pro.uz", visible_text)
+            self.assertNotIn("Uzum API", visible_text)
+            self.assertNotIn("сформировано", visible_text.casefold())
+            self.assertEqual(document.core_properties.author, "ООО Тест")
+            self.assertEqual(document.sections[0].footer.paragraphs[0].text, "")
 
     def test_full_workbook_is_plain_and_formula_driven(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -748,7 +755,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)
