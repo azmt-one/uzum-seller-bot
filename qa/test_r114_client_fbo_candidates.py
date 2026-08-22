@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import copy
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from openpyxl import load_workbook
+
+ROOT = Path(__file__).resolve().parents[1]
+STUBS = ROOT / "qa" / "stubs"
+sys.path.insert(0, str(STUBS))
+sys.path.insert(1, str(ROOT))
+
+_temporary_db = tempfile.TemporaryDirectory()
+os.environ.setdefault(
+    "TELEGRAM_BOT_TOKEN",
+    "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
+)
+os.environ.setdefault(
+    "ENCRYPTION_KEY",
+    "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=",
+)
+os.environ.setdefault(
+    "DB_PATH",
+    str(Path(_temporary_db.name) / "r114-client-candidates.db"),
+)
+os.environ.setdefault("NEW_ORDER_NOTIFICATIONS", "0")
+os.environ.setdefault("SALE_NOTIFICATIONS", "0")
+
+import main
+from loss_monitoring import (
+    HISTORICAL_FBO_CANDIDATE_FORMULA,
+    historical_fbo_candidate_rows,
+)
+from seller_reports import (
+    build_loss_candidate_workbook,
+    loss_candidate_caption,
+    prepare_compensation_rows,
+    prepare_loss_candidate_rows,
+)
+
+
+def movement_status() -> dict[str, object]:
+    return {
+        "history_truth_layers_version": 111,
+        "history_truth_result_layer": "movement_gap",
+        "history_model_supported": True,
+        "history_movement_available": True,
+        "history_formula_version": 111,
+        "history_flow_custody_basis": "quantityAccepted",
+        "history_flow_formula": HISTORICAL_FBO_CANDIDATE_FORMULA,
+        "history_movement_candidate_rows": 1,
+        "history_movement_candidate_units": 2,
+        "history_sku_diagnostics": [
+            {
+                "sku_key": "sku_id:77",
+                "product_id": 7,
+                "product_title": "Universal product",
+                "sku_title": "Blue / L",
+                "sku_id": 77,
+                "barcode": "1000000000077",
+                "invoice_accepted": 12,
+                "total_sold": 7,
+                "fbs_dbs_sold": 2,
+                "fbo_sold": 5,
+                "current_stock": 3,
+                "seller_returns": 1,
+                "buyer_reverse_in_transit": 0,
+                "compensated": 1,
+                "accounted": 10,
+                "calculated_missing": 2,
+                "surplus": 0,
+                "complete": True,
+                "reason": "gap",
+                "custody_basis": "quantityAccepted",
+            }
+        ],
+    }
+
+
+def catalog_rows() -> list[dict[str, object]]:
+    return [
+        {
+            "sku_key": "sku_id:77",
+            "sku_id": 77,
+            "barcode": "1000000000077",
+            "price": 125000,
+            "commission": 17,
+        }
+    ]
+
+
+class HistoricalFboCandidateProjectionTests(unittest.TestCase):
+    def test_r111_diagnostics_become_non_claim_candidate_rows(self) -> None:
+        status = movement_status()
+        source_rows = catalog_rows()
+        candidates = historical_fbo_candidate_rows(status, source_rows)
+
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["accepted"], 12)
+        self.assertEqual(candidate["accounted"], 10)
+        self.assertEqual(candidate["gap"], 2)
+        self.assertEqual(candidate["price"], 125000)
+        self.assertEqual(candidate["commission"], 17)
+        self.assertFalse(candidate["confirmed_loss"])
+        self.assertFalse(candidate["claim_eligible"])
+        self.assertFalse(candidate["candidate_notification_eligible"])
+
+        rows, summary = prepare_loss_candidate_rows(candidates)
+        self.assertEqual(summary["candidate_basis"], "historical_fbo_movement_gap")
+        self.assertEqual(summary["rows"], 1)
+        self.assertEqual(summary["quantity"], 2)
+        self.assertEqual(summary["known_estimated_value"], 207500)
+        self.assertFalse(summary["claim_eligible"])
+        self.assertFalse(summary["candidate_notification_eligible"])
+        self.assertIn("Возможные потери FBO", loss_candidate_caption("ru", summary))
+        self.assertIn("реестр не получен", loss_candidate_caption("ru", summary))
+        self.assertIn("Автоуведомления", loss_candidate_caption("ru", summary))
+
+        claim_rows, claim_summary = prepare_compensation_rows(
+            candidates,
+            kind="loss",
+        )
+        self.assertEqual(claim_rows, [])
+        self.assertEqual(claim_summary["quantity"], 0)
+
+    def test_projection_fails_closed_on_contract_or_arithmetic_change(self) -> None:
+        cases: list[tuple[str, object]] = [
+            ("history_truth_result_layer", "official_confirmed"),
+            ("history_formula_version", 110),
+            ("history_flow_custody_basis", "quantityToStock"),
+            ("history_movement_candidate_units", 3),
+        ]
+        for field, value in cases:
+            with self.subTest(field=field):
+                status = movement_status()
+                status[field] = value
+                self.assertEqual(
+                    historical_fbo_candidate_rows(status, catalog_rows()),
+                    [],
+                )
+
+        for field, value in (
+            ("accounted", 9),
+            ("complete", False),
+            ("fbs_dbs_sold", 3),
+            ("invoice_accepted", 12.5),
+        ):
+            with self.subTest(diagnostic_field=field):
+                status = copy.deepcopy(movement_status())
+                status["history_sku_diagnostics"][0][field] = value  # type: ignore[index]
+                self.assertEqual(
+                    historical_fbo_candidate_rows(status, catalog_rows()),
+                    [],
+                )
+
+    def test_historical_workbook_exposes_formula_and_non_claim_status(self) -> None:
+        candidates = historical_fbo_candidate_rows(
+            movement_status(),
+            catalog_rows(),
+        )
+        rows, _summary = prepare_loss_candidate_rows(candidates)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "possible-fbo-losses.xlsx"
+            build_loss_candidate_workbook(rows, output, lang="ru")
+            workbook = load_workbook(output, data_only=False)
+            try:
+                sheet = workbook.active
+                self.assertEqual(sheet.title, "Возможные потери FBO")
+                self.assertIn("не подтверждённые Uzum потери", sheet["A1"].value)
+                self.assertEqual(sheet["D3"].value, "Принято FBO (quantityAccepted)")
+                self.assertEqual(sheet["D4"].value, 12)
+                self.assertEqual(sheet["G4"].value, 5)
+                self.assertEqual(sheet["L4"].value, 10)
+                self.assertEqual(sheet["M4"].value, 2)
+                self.assertEqual(sheet["R4"].value, "Не подтверждено Uzum")
+                self.assertEqual(sheet["M5"].value, "=SUM(M4:M4)")
+                self.assertEqual(sheet["Q5"].value, "=SUM(Q4:Q4)")
+                self.assertEqual(sheet["C4"].data_type, "s")
+                self.assertEqual(sheet["C4"].number_format, "@")
+            finally:
+                workbook.close()
+
+
+class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lost_goods_sends_candidates_only_on_explicit_request(self) -> None:
+        client = object()
+        status = movement_status()
+        status["loss_truth_snapshot"] = None
+        candidate_sender = AsyncMock(return_value=True)
+        answer = AsyncMock()
+        api_error = AsyncMock()
+        with (
+            patch.object(
+                main,
+                "require_connection",
+                new=AsyncMock(return_value=(123, client, 41000)),
+            ),
+            patch.object(
+                main,
+                "require_premium_subscription",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(main, "get_user_language", return_value="ru"),
+            patch.object(main, "stock_menu_for_message", return_value=None),
+            patch.object(main, "answer_message", new=answer),
+            patch.object(
+                main,
+                "_load_all_time_loss_rows",
+                new=AsyncMock(
+                    return_value=(catalog_rows(), ["HISTORY_INCOMPLETE"])
+                ),
+            ),
+            patch.object(main, "_loss_report_scan_status", return_value=status),
+            patch.object(
+                main,
+                "_send_loss_candidate_register",
+                new=candidate_sender,
+            ),
+            patch.object(main, "send_api_error", new=api_error),
+        ):
+            await main._send_compensation_register(
+                SimpleNamespace(),
+                kind="loss",
+            )
+
+        candidate_sender.assert_awaited_once()
+        kwargs = candidate_sender.await_args.kwargs
+        self.assertEqual(kwargs["shop_id"], 41000)
+        self.assertEqual(len(kwargs["source_rows"]), 1)
+        self.assertFalse(kwargs["source_rows"][0]["confirmed_loss"])
+        self.assertFalse(kwargs["source_rows"][0]["claim_eligible"])
+        api_error.assert_not_awaited()
+
+    async def test_damage_route_never_sends_fbo_loss_candidates(self) -> None:
+        client = object()
+        status = movement_status()
+        status["damage_truth_snapshot"] = None
+        candidate_sender = AsyncMock(return_value=True)
+        with (
+            patch.object(
+                main,
+                "require_connection",
+                new=AsyncMock(return_value=(123, client, 41000)),
+            ),
+            patch.object(
+                main,
+                "require_premium_subscription",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(main, "get_user_language", return_value="ru"),
+            patch.object(main, "stock_menu_for_message", return_value=None),
+            patch.object(main, "answer_message", new=AsyncMock()),
+            patch.object(
+                main,
+                "_load_all_time_loss_rows",
+                new=AsyncMock(return_value=(catalog_rows(), [])),
+            ),
+            patch.object(main, "_loss_report_scan_status", return_value=status),
+            patch.object(
+                main,
+                "_send_loss_candidate_register",
+                new=candidate_sender,
+            ),
+            patch.object(main, "send_api_error", new=AsyncMock()),
+        ):
+            await main._send_compensation_register(
+                SimpleNamespace(),
+                kind="damage",
+            )
+
+        candidate_sender.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

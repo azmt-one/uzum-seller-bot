@@ -93,6 +93,7 @@ from loss_monitoring import (
     compensation_report_loading_text,
     empty_loss_report_text as _empty_loss_report_text,
     finalize_loss_scan,
+    historical_fbo_candidate_rows,
     loss_report_source_note,
     loss_rows_from_snapshot as _loss_rows_from_snapshot,
     merge_loss_products,
@@ -243,7 +244,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r113-telegram-safe-diagnostics"
+APP_BUILD = "2026.08.22-r114-client-fbo-candidates"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -12158,7 +12159,7 @@ async def _send_loss_candidate_register(
     if not rows:
         return False
     stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
-    public_name = f"Raschetnaya_nedostacha_FBO_{shop_id}_{stamp}.xlsx"
+    public_name = f"Vozmozhnye_poteri_FBO_{shop_id}_{stamp}.xlsx"
     with private_artifact_workspace(
         telegram_id=telegram_id,
         shop_id=shop_id,
@@ -12227,6 +12228,38 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
         truth_key = "loss_truth_snapshot" if kind == "loss" else "damage_truth_snapshot"
         truth = scan_status.get(truth_key)
         if not isinstance(truth, TruthSnapshot) or truth.status not in CONFIRMED_STATUSES:
+            candidate_sources = (
+                historical_fbo_candidate_rows(scan_status, stock_rows)
+                if kind == "loss"
+                else []
+            )
+            if candidate_sources:
+                sent = await _send_loss_candidate_register(
+                    message,
+                    telegram_id=telegram_id,
+                    shop_id=shop_id,
+                    lang=lang,
+                    source_rows=candidate_sources,
+                    unavailable_filters=unavailable_filters,
+                    truncated=bool(scan_status.get("truncated_filters")),
+                )
+                if sent:
+                    logging.info(
+                        structured_event(
+                            "REPORT_GENERATED",
+                            surface="excel",
+                            kind="loss_candidate",
+                            shop_id=int(shop_id),
+                            displayed_quantity=sum(
+                                int(row.get("gap") or 0)
+                                for row in candidate_sources
+                            ),
+                            confirmed=False,
+                            claim_eligible=False,
+                            automatic_notifications=False,
+                        )
+                    )
+                    return
             reasons = list(getattr(truth, "notes", ()) or ())
             logging.error(
                 structured_event(
@@ -12490,8 +12523,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             and damage_truth.status in CONFIRMED_STATUSES
             else ([], {"rows": 0, "quantity": 0, "missing_compensation": 0})
         )
-        candidate_rows: list[dict[str, Any]] = []
-        candidate_summary: dict[str, Any] = {"rows": 0, "quantity": 0}
+        candidate_rows, candidate_summary = prepare_loss_candidate_rows(
+            historical_fbo_candidate_rows(scan_status, stock_rows)
+        )
 
         for truth, summary, kind_name in (
             (loss_truth, loss_summary, "loss"),
@@ -35556,7 +35590,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r113-telegram-safe-diagnostics"
+RELEASE_VERSION = "2026.08.22-r114-client-fbo-candidates"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38842,7 +38876,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r113-telegram-safe-diagnostics"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r114-client-fbo-candidates"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39763,6 +39797,11 @@ async def main() -> None:
     logging.info(
         "CONNECTION_MODE_REPAIR_R112_LOADED: exact_user_shop=True "
         "legacy_connected=True revoke_guard=True unavailable_empty_guard=True"
+    )
+    logging.info(
+        "CLIENT_FBO_CANDIDATES_R114_LOADED: on_demand=True "
+        "quantity_accepted_formula=True official_layer_separate=True "
+        "claim_eligible=False automatic_notifications=False"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",

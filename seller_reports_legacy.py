@@ -473,20 +473,79 @@ def prepare_loss_candidate_rows(
     known_estimated_value = 0
     missing_compensation = 0
     seen: set[str] = set()
+    candidate_bases: set[str] = set()
     for source in source_rows:
         if not isinstance(source, dict):
             continue
-        if (
-            source.get("confirmed_loss") is not False
-            or source.get("evidence_level") != "calculated_fbo_balance"
-            or source.get("data_source") != "seller_openapi_stock_balance"
+        evidence_level = str(source.get("evidence_level") or "")
+        data_source = str(source.get("data_source") or "")
+        current_counter = bool(
+            evidence_level == "calculated_fbo_balance"
+            and data_source == "seller_openapi_stock_balance"
+        )
+        historical_movement = bool(
+            evidence_level == "calculated_fbo_movement_gap"
+            and data_source == "historical_fbo_reconciliation"
+            and int(source.get("formula_version") or 0) >= 111
+            and str(source.get("formula") or "")
+            == (
+                "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
+                "sellerReturns-currentBuyerReverse-compensated"
+            )
+            and source.get("claim_eligible") is False
+            and source.get("reconciliation_complete") is False
+            and source.get("candidate_notification_eligible") is False
+            and str(source.get("custody_basis") or "") == "quantityAccepted"
+        )
+        if source.get("confirmed_loss") is not False or not (
+            current_counter or historical_movement
         ):
             continue
         gap = _qty(source.get("gap"))
-        created = _qty(source.get("created"))
+        created = _qty(
+            source.get("accepted")
+            if historical_movement
+            else source.get("created")
+        )
         accounted = _qty(source.get("accounted"))
         if gap <= 0 or accounted > created or created - accounted != gap:
             continue
+        component_values: dict[str, int] = {}
+        if historical_movement:
+            component_fields = (
+                "fbo_sold",
+                "current_stock",
+                "seller_returns",
+                "buyer_reverse_in_transit",
+                "compensated",
+                "total_sold",
+                "fbs_dbs_sold",
+            )
+            if any(
+                field not in source or source.get(field) is None
+                for field in component_fields
+            ):
+                continue
+            component_values = {
+                field: _qty(source.get(field)) for field in component_fields
+            }
+            if (
+                sum(
+                    component_values[field]
+                    for field in (
+                        "fbo_sold",
+                        "current_stock",
+                        "seller_returns",
+                        "buyer_reverse_in_transit",
+                        "compensated",
+                    )
+                )
+                != accounted
+                or component_values["total_sold"]
+                - component_values["fbs_dbs_sold"]
+                != component_values["fbo_sold"]
+            ):
+                continue
         key = _clean(
             source.get("sku_key")
             or source.get("sku_id")
@@ -534,6 +593,11 @@ def prepare_loss_candidate_rows(
         else:
             known_estimated_value += estimated_value
         total_qty += gap
+        candidate_bases.add(
+            "historical_fbo_movement_gap"
+            if historical_movement
+            else "current_counter_gap"
+        )
         rows.append(
             {
                 "sku_key": key,
@@ -547,14 +611,27 @@ def prepare_loss_candidate_rows(
                 "sku_id": _identifier(source.get("sku_id")),
                 "barcode": _identifier(source.get("barcode")),
                 "created": created,
+                "accepted": created if historical_movement else None,
                 "accounted": accounted,
                 "quantity": gap,
+                "total_sold": component_values.get("total_sold"),
+                "fbs_dbs_sold": component_values.get("fbs_dbs_sold"),
+                "fbo_sold": component_values.get("fbo_sold"),
+                "current_stock": component_values.get("current_stock"),
+                "seller_returns": component_values.get("seller_returns"),
+                "buyer_reverse_in_transit": component_values.get(
+                    "buyer_reverse_in_transit"
+                ),
+                "compensated": component_values.get("compensated"),
                 "price": price,
                 "commission_percent": commission,
                 "estimated_compensation": estimated_compensation,
                 "estimated_value": estimated_value,
                 "confirmed_loss": False,
-                "evidence_level": "calculated_fbo_balance",
+                "claim_eligible": False,
+                "candidate_notification_eligible": False,
+                "evidence_level": evidence_level,
+                "data_source": data_source,
             }
         )
     rows.sort(
@@ -571,6 +648,14 @@ def prepare_loss_candidate_rows(
         "missing_compensation": missing_compensation,
         "confirmed": False,
         "claim_eligible": False,
+        "candidate_notification_eligible": False,
+        "candidate_basis": (
+            next(iter(candidate_bases))
+            if len(candidate_bases) == 1
+            else "mixed"
+            if candidate_bases
+            else "unavailable"
+        ),
     }
 
 
@@ -587,19 +672,41 @@ def loss_candidate_caption(
     quantity = int(summary.get("quantity") or 0)
     known_value = int(summary.get("known_estimated_value") or 0)
     missing_value = int(summary.get("missing_compensation") or 0)
-    text = (
-        f"🧭 FBO balansi bo‘yicha hisobiy tafovut: {rows} SKU / "
-        f"{quantity} dona.\nHisob: yaratilgan FBO − barcha joriy holatlar.\n"
-        "⚠️ Bu topilgan ombor tafovuti, ammo Uzum uni alohida yo‘qotish "
-        "hisoblagichi bilan tasdiqlamagan. Bot bu jadvalni pretenziya "
-        "hujjatlariga avtomatik qo‘shmaydi."
-        if uz
-        else f"🧭 Расчётное расхождение FBO: {rows} SKU / {quantity} шт.\n"
-        "Расчёт: создано FBO − все текущие состояния.\n"
-        "⚠️ Это найденное складское расхождение, но Uzum не подтвердил его "
-        "отдельным счётчиком потерь. Бот не включает этот список в "
-        "претензионные документы автоматически."
-    )
+    historical = summary.get("candidate_basis") == "historical_fbo_movement_gap"
+    if historical:
+        text = (
+            f"🧭 FBO bo‘yicha ehtimoliy yo‘qotishlar: {rows} SKU / "
+            f"{quantity} dona.\n"
+            "1) Uzum tasdiqlagan yo‘qotishlar: tasdiqlangan reyestr olinmadi.\n"
+            "2) Hisobiy FBO solishtiruvi: quantityAccepted − FBO chiqimi "
+            "(yuqori chegara) − qoldiq − sotuvchiga qaytarishlar − yo‘ldagi "
+            "qaytarish/bekor qilishlar − kompensatsiyalar.\n"
+            "⚠️ Bu qo‘lda tekshiriladigan nomzodlar, tasdiqlangan yo‘qotish "
+            "yoki tayyor pretenziya emas. Ular bo‘yicha avtomatik xabar "
+            "yuborilmaydi."
+            if uz
+            else f"🧭 Возможные потери FBO: {rows} SKU / {quantity} шт.\n"
+            "1) Подтверждено Uzum: подтверждённый реестр не получен.\n"
+            "2) Расчётная FBO-сверка: quantityAccepted − исходящие FBO "
+            "(верхний предел) − остаток − возвраты продавцу − возвраты/отмены "
+            "в пути − компенсации.\n"
+            "⚠️ Это кандидаты для ручной проверки, а не подтверждённые потери "
+            "или готовая претензия. Автоуведомления по ним не отправляются."
+        )
+    else:
+        text = (
+            f"🧭 FBO balansi bo‘yicha hisobiy tafovut: {rows} SKU / "
+            f"{quantity} dona.\nHisob: yaratilgan FBO − barcha joriy holatlar.\n"
+            "⚠️ Bu topilgan ombor tafovuti, ammo Uzum uni alohida yo‘qotish "
+            "hisoblagichi bilan tasdiqlamagan. Bot bu jadvalni pretenziya "
+            "hujjatlariga avtomatik qo‘shmaydi va avtomatik xabar yubormaydi."
+            if uz
+            else f"🧭 Расчётное расхождение FBO: {rows} SKU / {quantity} шт.\n"
+            "Расчёт: создано FBO − все текущие состояния.\n"
+            "⚠️ Это найденное складское расхождение, но Uzum не подтвердил его "
+            "отдельным счётчиком потерь. Бот не включает этот список в "
+            "претензионные документы и не отправляет по нему автоуведомления."
+        )
     if known_value:
         money = f"{known_value:,.0f}".replace(",", " ") + " сум"
         text += (
@@ -1390,47 +1497,120 @@ def build_loss_candidate_workbook(
     rows = excel_safe_data(rows)
     path = _resolve_output(output, "sellerpro_loss_candidates_", ".xlsx")
     uz = str(lang).lower() == "uz"
+    historical = bool(
+        rows
+        and all(
+            isinstance(item, dict)
+            and item.get("evidence_level") == "calculated_fbo_movement_gap"
+            and item.get("data_source") == "historical_fbo_reconciliation"
+            for item in rows
+        )
+    )
     wb = Workbook()
     ws = wb.active
-    ws.title = "Hisobiy tafovut" if uz else "Расчётная недостача"
-    headers = (
-        [
-            "Tovar nomi",
-            "SKU",
-            "Shtrix-kod",
-            "FBO yaratilgan",
-            "Holatlar bo‘yicha hisoblangan",
-            "Hisobiy tafovut",
-            "Joriy narx",
-            "Komissiya, %",
-            "1 dona uchun taxminiy kompensatsiya",
-            "Taxminiy jami kompensatsiya",
-            "Holat",
-        ]
+    ws.title = (
+        "Ehtimoliy FBO yo‘qotish"
+        if uz and historical
+        else "Возможные потери FBO"
+        if historical
+        else "Hisobiy tafovut"
         if uz
-        else [
-            "Название товара",
-            "SKU",
-            "Штрих-код",
-            "Создано FBO",
-            "Учтено по состояниям",
-            "Расчётная недостача",
-            "Текущая цена",
-            "Комиссия, %",
-            "Оценочное возмещение за 1 шт.",
-            "Оценочная сумма возмещения",
-            "Статус",
-        ]
+        else "Расчётная недостача"
     )
-    note = (
-        "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Jadval to‘liq FBO "
-        "balansidagi hisobiy tafovutlarni ko‘rsatadi va pretenziya uchun "
-        "avtomatik ishlatilmaydi."
-        if uz
-        else "ВАЖНО: это не подтверждённые Uzum потери. Таблица показывает "
-        "расчётные расхождения полного FBO-баланса и автоматически не "
-        "используется для претензий."
-    )
+    if historical:
+        headers = (
+            [
+                "Tovar nomi",
+                "SKU",
+                "Shtrix-kod",
+                "Qabul qilingan FBO (quantityAccepted)",
+                "Jami sotilgan",
+                "Chiqarilgan FBS/DBS",
+                "FBO chiqimi (yuqori chegara)",
+                "Joriy FBO qoldig‘i",
+                "Sotuvchiga qaytarilgan",
+                "Yo‘ldagi qaytarish/bekor qilish",
+                "Kompensatsiya qilingan",
+                "Jami hisobga olingan",
+                "Ehtimoliy tafovut",
+                "Joriy narx",
+                "Komissiya, %",
+                "1 dona uchun taxminiy kompensatsiya",
+                "Taxminiy jami kompensatsiya",
+                "Holat",
+            ]
+            if uz
+            else [
+                "Название товара",
+                "SKU",
+                "Штрих-код",
+                "Принято FBO (quantityAccepted)",
+                "Продано всего",
+                "Исключено FBS/DBS",
+                "Исходящие FBO (верхний предел)",
+                "Текущий остаток FBO",
+                "Возвраты продавцу",
+                "Возвраты/отмены в пути",
+                "Компенсировано",
+                "Учтено всего",
+                "Возможный разрыв",
+                "Текущая цена",
+                "Комиссия, %",
+                "Оценка возмещения за 1 шт.",
+                "Оценка возможного возмещения",
+                "Статус",
+            ]
+        )
+        note = (
+            "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Har bir qator "
+            "quantityAccepted asosidagi FBO harakati bo‘yicha qayta hisoblangan, "
+            "faqat qo‘lda tekshirish uchun va avtomatik pretenziya yoki xabar "
+            "uchun ishlatilmaydi."
+            if uz
+            else "ВАЖНО: это не подтверждённые Uzum потери. Каждая строка "
+            "повторно рассчитана по движению FBO от quantityAccepted, служит "
+            "только для ручной проверки и не используется для автоматической "
+            "претензии или уведомления."
+        )
+    else:
+        headers = (
+            [
+                "Tovar nomi",
+                "SKU",
+                "Shtrix-kod",
+                "FBO yaratilgan",
+                "Holatlar bo‘yicha hisoblangan",
+                "Hisobiy tafovut",
+                "Joriy narx",
+                "Komissiya, %",
+                "1 dona uchun taxminiy kompensatsiya",
+                "Taxminiy jami kompensatsiya",
+                "Holat",
+            ]
+            if uz
+            else [
+                "Название товара",
+                "SKU",
+                "Штрих-код",
+                "Создано FBO",
+                "Учтено по состояниям",
+                "Расчётная недостача",
+                "Текущая цена",
+                "Комиссия, %",
+                "Оценочное возмещение за 1 шт.",
+                "Оценочная сумма возмещения",
+                "Статус",
+            ]
+        )
+        note = (
+            "DIQQAT: bu Uzum tasdiqlagan yo‘qotish emas. Jadval to‘liq FBO "
+            "balansidagi hisobiy tafovutlarni ko‘rsatadi va pretenziya uchun "
+            "avtomatik ishlatilmaydi."
+            if uz
+            else "ВАЖНО: это не подтверждённые Uzum потери. Таблица показывает "
+            "расчётные расхождения полного FBO-баланса и автоматически не "
+            "используется для претензий."
+        )
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(headers))
     note_cell = ws.cell(1, 1, note)
     note_cell.font = Font(name="Arial", size=10, bold=True, color="7F6000")
@@ -1453,10 +1633,39 @@ def build_loss_candidate_workbook(
         cell.border = border
     ws.row_dimensions[header_row].height = 34
 
-    status_text = "Tekshirish kerak" if uz else "Требует проверки"
+    status_text = (
+        "Uzum tasdiqlamagan"
+        if uz and historical
+        else "Не подтверждено Uzum"
+        if historical
+        else "Tekshirish kerak"
+        if uz
+        else "Требует проверки"
+    )
     for item in rows:
-        ws.append(
-            [
+        if historical:
+            values = [
+                item.get("title"),
+                item.get("sku") or _identifier(item.get("sku_id")),
+                _identifier(item.get("barcode")),
+                _qty(item.get("accepted")),
+                _qty(item.get("total_sold")),
+                _qty(item.get("fbs_dbs_sold")),
+                _qty(item.get("fbo_sold")),
+                _qty(item.get("current_stock")),
+                _qty(item.get("seller_returns")),
+                _qty(item.get("buyer_reverse_in_transit")),
+                _qty(item.get("compensated")),
+                _qty(item.get("accounted")),
+                _qty(item.get("quantity")),
+                _num(item.get("price")),
+                _num(item.get("commission_percent")),
+                _num(item.get("estimated_compensation")),
+                _num(item.get("estimated_value")),
+                status_text,
+            ]
+        else:
+            values = [
                 item.get("title"),
                 item.get("sku") or _identifier(item.get("sku_id")),
                 _identifier(item.get("barcode")),
@@ -1469,7 +1678,7 @@ def build_loss_candidate_workbook(
                 _num(item.get("estimated_value")),
                 status_text,
             ]
-        )
+        ws.append(values)
         row_number = ws.max_row
         for cell in ws[row_number]:
             cell.font = Font(name="Arial", size=9)
@@ -1479,15 +1688,19 @@ def build_loss_candidate_workbook(
 
     total_row = ws.max_row + 1
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
+    quantity_column = 13 if historical else 6
+    value_column = 17 if historical else 10
     ws.cell(
         total_row,
-        6,
-        f"=SUM(F{header_row + 1}:F{total_row - 1})",
+        quantity_column,
+        f"=SUM({get_column_letter(quantity_column)}{header_row + 1}:"
+        f"{get_column_letter(quantity_column)}{total_row - 1})",
     )
     ws.cell(
         total_row,
-        10,
-        f"=SUM(J{header_row + 1}:J{total_row - 1})",
+        value_column,
+        f"=SUM({get_column_letter(value_column)}{header_row + 1}:"
+        f"{get_column_letter(value_column)}{total_row - 1})",
     )
     for cell in ws[total_row]:
         cell.font = Font(name="Arial", size=9, bold=True)
@@ -1495,10 +1708,12 @@ def build_loss_candidate_workbook(
         cell.border = border
         cell.alignment = Alignment(vertical="center", wrap_text=True)
 
-    for column in (7, 9, 10):
+    money_columns = (14, 16, 17) if historical else (7, 9, 10)
+    commission_column = 15 if historical else 8
+    for column in money_columns:
         for cell in ws[get_column_letter(column)][header_row:]:
             cell.number_format = '#,##0;[Red]-#,##0;–'
-    for cell in ws[get_column_letter(8)][header_row:]:
+    for cell in ws[get_column_letter(commission_column)][header_row:]:
         cell.number_format = '0.00'
     for column in (2, 3):
         for cell in ws[get_column_letter(column)][header_row:total_row - 1]:
@@ -1508,10 +1723,31 @@ def build_loss_candidate_workbook(
         f"A{header_row}:{get_column_letter(len(headers))}{max(header_row, total_row - 1)}"
     )
     ws.sheet_view.showGridLines = False
-    for index, width in enumerate(
-        [52, 22, 20, 15, 20, 18, 17, 14, 22, 24, 20],
-        start=1,
-    ):
+    widths = (
+        [
+            48,
+            22,
+            20,
+            20,
+            15,
+            17,
+            22,
+            18,
+            18,
+            22,
+            17,
+            17,
+            18,
+            17,
+            14,
+            22,
+            24,
+            20,
+        ]
+        if historical
+        else [52, 22, 20, 15, 20, 18, 17, 14, 22, 24, 20]
+    )
+    for index, width in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(index)].width = width
     ws.page_setup.orientation = "landscape"
     ws.sheet_properties.pageSetUpPr.fitToPage = True
@@ -1519,7 +1755,11 @@ def build_loss_candidate_workbook(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = f"{header_row}:{header_row}"
     ws.oddFooter.center.text = (
-        "Seller.pro.uz · hisobiy FBO tafovuti"
+        "Seller.pro.uz · ehtimoliy FBO yo‘qotishlari"
+        if uz and historical
+        else "Seller.pro.uz · возможные потери FBO"
+        if historical
+        else "Seller.pro.uz · hisobiy FBO tafovuti"
         if uz
         else "Seller.pro.uz · расчётное расхождение FBO"
     )
