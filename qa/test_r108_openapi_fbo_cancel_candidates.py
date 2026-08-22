@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from app.openapi_fbo_cancel_candidates import (
+    classify_shortage_reason,
     collect_fbo_cancel_candidates,
     render_fbo_cancel_candidates,
     strong_sku,
@@ -117,6 +118,30 @@ def test_r108_aggregates_same_sku_reason_without_promoting_to_confirmed_loss():
     assert result["candidates"][0]["sku"] == "SKU-A"
     assert result["candidates"][0]["quantity"] == 3
     assert result["confirmed_losses"] == 0
+
+
+def test_r108_recognizes_existing_uzum_warehouse_reason_codes():
+    assert classify_shortage_reason("NOT_FOUND_ON_WAREHOUSE") == "Товар отсутствует"
+    assert classify_shortage_reason("NOT_FOUND_IN_WAREHOUSE") == "Товар отсутствует"
+    assert classify_shortage_reason("OUT_OF_STOCK") == "Товар отсутствует"
+
+    result = collect_fbo_cancel_candidates(
+        [
+            {
+                "scheme": "FBO",
+                "barcode": "4781234567890",
+                "cancelledAmount": 1,
+                "cancelReason": "NOT_FOUND_ON_WAREHOUSE",
+            }
+        ],
+        scheme_fn=_scheme,
+        reason_fn=_reason,
+        cancelled_qty_fn=_qty,
+    )
+    assert result["matched_rows"] == 1
+    assert result["matched_units"] == 1
+    assert result["candidates"][0]["sku"] == "4781234567890"
+    assert result["candidates"][0]["reason"] == "Товар отсутствует"
 
 
 def test_r108_strong_sku_never_falls_back_to_title():
