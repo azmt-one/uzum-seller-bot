@@ -53,6 +53,7 @@ from seller_reports import (
     loss_candidate_caption,
     prepare_compensation_rows,
     prepare_loss_candidate_rows,
+    prepare_manual_loss_claim_rows,
     prepare_stock_product_rows,
 )
 from review_auto_reply import (
@@ -244,7 +245,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r115-sellerpro-loss-design"
+APP_BUILD = "2026.08.22-r116-manual-possible-loss-claim"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -12523,7 +12524,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             and damage_truth.status in CONFIRMED_STATUSES
             else ([], {"rows": 0, "quantity": 0, "missing_compensation": 0})
         )
-        candidate_rows, candidate_summary = prepare_loss_candidate_rows(
+        candidate_rows, _candidate_summary = prepare_loss_candidate_rows(
             historical_fbo_candidate_rows(scan_status, stock_rows)
         )
 
@@ -12552,27 +12553,15 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                     shop_id=shop_id,
                     details={"snapshot_id": truth.snapshot_id},
                 )
+        loss_rows, loss_summary = prepare_manual_loss_claim_rows(
+            loss_rows,
+            candidate_rows,
+        )
+        possible_loss_rows = int(loss_summary.get("possible_rows") or 0)
+        possible_loss_quantity = int(
+            loss_summary.get("possible_quantity") or 0
+        )
         if not loss_rows and not damage_rows:
-            if candidate_rows:
-                await answer_message(
-                    message,
-                    (
-                        f"🧭 FBO balansida {candidate_summary['rows']} SKU / "
-                        f"{candidate_summary['quantity']} dona hisobiy tafovut bor. "
-                        "Uzum yo‘qotishni tasdiqlamagan, shuning uchun bot "
-                        "pretenziya yaratmaydi. Tafsilotlar: «Yo‘qolgan "
-                        "tovarlar» bo‘limi."
-                        if lang == "uz"
-                        else f"🧭 В FBO-балансе найдено расчётное расхождение: "
-                        f"{candidate_summary['rows']} SKU / "
-                        f"{candidate_summary['quantity']} шт. Uzum не подтвердил "
-                        "эти единицы как потерянные, поэтому бот не создаёт "
-                        "претензию. Подробности доступны в разделе "
-                        "«Потерянные товары»."
-                    ),
-                    reply_markup=stock_menu_for_message(message),
-                )
-                return
             text = _empty_loss_report_text(
                 kind="loss",
                 shop_id=shop_id,
@@ -12668,21 +12657,24 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                 if lang == "uz"
                 else f"\n⚠️ По {missing_values} SKU Uzum не передал точную комиссию или цену; сумма оставлена пустой."
             )
-        if not scan_status.get("missing_data_available"):
+        if (
+            not scan_status.get("missing_data_available")
+            and possible_loss_quantity <= 0
+        ):
             caption += (
                 "\n⚠️ Uzum API yo‘qotish hisoblagichini bermadi; yo‘qotish hujjati yaratilmagan."
                 if lang == "uz"
                 else "\n⚠️ Uzum API не передал счётчик потерь; документ по потерям не создан."
             )
-        if candidate_rows:
+        if possible_loss_quantity > 0:
             caption += (
-                f"\n🧭 Bundan tashqari, {candidate_summary['rows']} SKU / "
-                f"{candidate_summary['quantity']} dona hisobiy FBO tafovuti "
-                "topildi. U pretenziyaga qo‘shilmadi."
+                f"\n📦 Pretenziyaga FBO bo‘yicha ehtimoliy yo‘qotishlar "
+                f"kiritildi: {possible_loss_rows} SKU / "
+                f"{possible_loss_quantity} dona."
                 if lang == "uz"
-                else f"\n🧭 Дополнительно найдено расчётное расхождение FBO: "
-                f"{candidate_summary['rows']} SKU / "
-                f"{candidate_summary['quantity']} шт. В претензию оно не включено."
+                else f"\n📦 В претензию включены возможные потери FBO: "
+                f"{possible_loss_rows} SKU / "
+                f"{possible_loss_quantity} шт."
             )
         await answer_message(message, caption, reply_markup=stock_menu_for_message(message))
         for path in paths:
@@ -35590,7 +35582,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r115-sellerpro-loss-design"
+RELEASE_VERSION = "2026.08.22-r116-manual-possible-loss-claim"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38876,7 +38868,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r115-sellerpro-loss-design"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r116-manual-possible-loss-claim"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39801,7 +39793,11 @@ async def main() -> None:
     logging.info(
         "SELLERPRO_LOSS_DESIGN_R115_LOADED: on_demand=True "
         "quantity_accepted_formula=True official_layer_separate=True "
-        "claim_eligible=False automatic_notifications=False"
+        "automatic_claim_eligible=False automatic_notifications=False"
+    )
+    logging.info(
+        "POSSIBLE_LOSS_CLAIMS_R116_LOADED: manual_only=True "
+        "full_fbo_recheck=True pdf_prefilled=True automatic_notifications=False"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
