@@ -18,6 +18,12 @@ _REGISTERED_DISPATCHERS: set[int] = set()
 
 
 async def _allowed(runtime: Mapping[str, Any], actor_id: int) -> bool:
+    access_check = runtime.get("loss_diag_allowed")
+    if callable(access_check):
+        value = access_check(int(actor_id))
+        if hasattr(value, "__await__"):
+            return bool(await value)
+        return bool(value)
     access = runtime.get("admin_access")
     if access is not None and hasattr(access, "has"):
         return bool(await asyncio.to_thread(access.has, int(actor_id)))
@@ -26,43 +32,26 @@ async def _allowed(runtime: Mapping[str, Any], actor_id: int) -> bool:
 
 
 def _candidate_owner_ids(runtime: Mapping[str, Any], shop_id: int) -> list[int]:
-    database = runtime.get("db")
-    if database is None or not hasattr(database, "connect"):
+    resolver = runtime.get("loss_diag_targets")
+    if not callable(resolver):
         return []
-    connection = database.connect()
     try:
-        rows = connection.execute(
-            """
-            SELECT DISTINCT telegram_id
-            FROM shop_connections
-            WHERE shop_id = ?
-            ORDER BY telegram_id
-            """,
-            (int(shop_id),),
-        ).fetchall()
-    except Exception:  # schema compatibility: fall back to the legacy resolver
-        resolver = runtime.get("loss_diag_targets")
-        if not callable(resolver):
-            return []
-        try:
-            targets = resolver(int(shop_id), manager_only=True)
-        except Exception:
-            return []
-        return [
-            int(row.get("telegram_id"))
-            for row in targets
-            if isinstance(row, Mapping) and str(row.get("telegram_id") or "").isdigit()
-        ]
-    finally:
-        connection.close()
+        targets = resolver(int(shop_id), manager_only=True)
+    except TypeError:
+        targets = resolver(int(shop_id))
+    except Exception:
+        return []
     result: list[int] = []
-    for row in rows:
-        try:
-            value = row[0]
-            result.append(int(value))
-        except (TypeError, ValueError, IndexError):
+    for row in targets or ():
+        if not isinstance(row, Mapping):
             continue
-    return result
+        try:
+            owner_id = int(row.get("telegram_id") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if owner_id > 0:
+            result.append(owner_id)
+    return list(dict.fromkeys(result))
 
 
 def _manager_access_owner(runtime: Mapping[str, Any], shop_id: int) -> int | None:
@@ -147,9 +136,10 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
             return
 
         LOGGER.info(
-            "LOSS_SOURCE_PROBE_R102 shop=%s left_out=%s returns=%s finance=%s "
-            "fbs_dbs_requests=0 read_only=True",
+            "LOSS_SOURCE_PROBE_R102 shop=%s owner=%s left_out=%s returns=%s "
+            "finance=%s fbs_dbs_requests=0 read_only=True",
             shop_id,
+            owner_id,
             int(result.get("reports", {}).get("matched_rows") or 0),
             int(result.get("returns", {}).get("headers") or 0),
             int(result.get("finance", {}).get("rows") or 0),
