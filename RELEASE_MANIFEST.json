@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.22-r117-editable-word-claims",
-  "source_revision": "tree-sha256:ae8cf9477dfd92b9cc3dceebfa8cba718259426091e0fb3a1a1fc018beb99fff",
+  "release_version": "2026.08.22-r118-minimal-word-claims",
+  "source_revision": "tree-sha256:267c2e89149bd80c22543cfadaa79d606046805bae17c4dceeda8f3f90d94884",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

@@ -246,7 +246,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r117-editable-word-claims"
+APP_BUILD = "2026.08.22-r118-minimal-word-claims"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35606,7 +35606,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"
+RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38892,7 +38892,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r117-editable-word-claims"
+PREMIUM_RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39826,6 +39826,10 @@ async def main() -> None:
     logging.info(
         "EDITABLE_WORD_CLAIMS_R117_LOADED: docx=True seller_editable=True "
         "excel_attachment=True pdf=False"
+    )
+    logging.info(
+        "MINIMAL_WORD_CLAIMS_R118_LOADED: neutral=True branding=False "
+        "api_footer=False seller_editable=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
