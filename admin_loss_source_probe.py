@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Admin-only command registration for R102/R103/R104 historical source probes."""
+"""Admin-only command registration for R102-R105 historical source probes."""
 
 import asyncio
 import logging
@@ -11,6 +11,10 @@ from aiogram import Dispatcher
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from app.fbo_cancel_reason_probe import (
+    probe_fbo_cancel_reasons,
+    render_fbo_cancel_reason_probe,
+)
 from app.left_out_report_reader import (
     inspect_ready_left_out_reports,
     render_left_out_structure,
@@ -126,23 +130,18 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
 
     @dispatcher.message(Command("loss_source_probe"))
     async def loss_source_probe_command(message: Message) -> None:
-        resolved = await _resolve_context(
-            runtime,
-            message,
-            command_name="loss_source_probe",
-        )
+        resolved = await _resolve_context(runtime, message, command_name="loss_source_probe")
         if resolved is None:
             return
         answer, cabinet, _actor_id, shop_id, owner_id = resolved
-
         await answer(
             message,
-            "🔎 Проверяю исторические FBO-источники Uzum: "
-            "LEFT_OUT reports, возвраты/вывозы и finance. FBS/DBS не запрашиваются.",
+            "🔎 Проверяю исторические FBO-источники Uzum: LEFT_OUT reports, "
+            "возвраты/вывозы и finance. FBS/DBS не запрашиваются.",
         )
         try:
             result = await probe_existing_historical_sources(cabinet, shop_id)
-        except Exception as error:  # external API must fail closed
+        except Exception as error:
             LOGGER.exception(
                 "LOSS_SOURCE_PROBE_R102_FAILED shop=%s error_type=%s",
                 shop_id,
@@ -155,7 +154,6 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
                 "Нулевой результат не сформирован.",
             )
             return
-
         LOGGER.info(
             "LOSS_SOURCE_PROBE_R102 shop=%s owner=%s left_out=%s returns=%s "
             "finance=%s fbs_dbs_requests=0 read_only=True",
@@ -169,15 +167,10 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
 
     @dispatcher.message(Command("loss_source_report_host"))
     async def loss_source_report_host_command(message: Message) -> None:
-        resolved = await _resolve_context(
-            runtime,
-            message,
-            command_name="loss_source_report_host",
-        )
+        resolved = await _resolve_context(runtime, message, command_name="loss_source_report_host")
         if resolved is None:
             return
         answer, cabinet, _actor_id, shop_id, owner_id = resolved
-
         await answer(
             message,
             "🧾 Проверяю только метаданные готовых LEFT_OUT-файлов Uzum. "
@@ -185,7 +178,7 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         )
         try:
             result = await probe_left_out_file_metadata(cabinet, shop_id)
-        except Exception as error:  # fail closed
+        except Exception as error:
             LOGGER.exception(
                 "LOSS_REPORT_HOST_R103_FAILED shop=%s error_type=%s",
                 shop_id,
@@ -197,7 +190,6 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
                 f"Тип ошибки: <code>{type(error).__name__}</code>.",
             )
             return
-
         LOGGER.info(
             "LOSS_REPORT_HOST_R103 shop=%s owner=%s reports=%s downloads=0 "
             "signed_links_exposed=False",
@@ -209,15 +201,10 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
 
     @dispatcher.message(Command("loss_source_report_read"))
     async def loss_source_report_read_command(message: Message) -> None:
-        resolved = await _resolve_context(
-            runtime,
-            message,
-            command_name="loss_source_report_read",
-        )
+        resolved = await _resolve_context(runtime, message, command_name="loss_source_report_read")
         if resolved is None:
             return
         answer, cabinet, _actor_id, shop_id, owner_id = resolved
-
         await answer(
             message,
             "📦 Читаю структуру готовых LEFT_OUT XLSX только с подтверждённого "
@@ -226,7 +213,7 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         )
         try:
             result = await inspect_ready_left_out_reports(cabinet, shop_id)
-        except Exception as error:  # external file source must fail closed
+        except Exception as error:
             LOGGER.exception(
                 "LOSS_REPORT_READ_R104_FAILED shop=%s error_type=%s",
                 shop_id,
@@ -239,7 +226,6 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
                 "Клиентский реестр потерь не изменён.",
             )
             return
-
         LOGGER.info(
             "LOSS_REPORT_READ_R104 shop=%s owner=%s ready=%s downloaded=%s "
             "host_allowlisted=True auth_forwarded=False redirects=False "
@@ -250,6 +236,46 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
             int(result.get("downloaded_reports") or 0),
         )
         await answer(message, render_left_out_structure(result))
+
+    @dispatcher.message(Command("loss_source_cancel_probe"))
+    async def loss_source_cancel_probe_command(message: Message) -> None:
+        resolved = await _resolve_context(runtime, message, command_name="loss_source_cancel_probe")
+        if resolved is None:
+            return
+        answer, cabinet, _actor_id, shop_id, owner_id = resolved
+        await answer(
+            message,
+            "🧭 Проверяю историю отмен finance на признаки отсутствия/недостачи. "
+            "FBS/DBS order API не вызывается; строки без доказанной схемы FBO "
+            "останутся недоказанными.",
+        )
+        try:
+            result = await probe_fbo_cancel_reasons(cabinet, shop_id)
+        except Exception as error:
+            LOGGER.exception(
+                "LOSS_CANCEL_REASON_R105_FAILED shop=%s error_type=%s",
+                shop_id,
+                type(error).__name__,
+            )
+            await answer(
+                message,
+                "❌ Историю причин отмены проверить не удалось. "
+                f"Тип ошибки: <code>{type(error).__name__}</code>. "
+                "Клиентский реестр потерь не изменён.",
+            )
+            return
+        LOGGER.info(
+            "LOSS_CANCEL_REASON_R105 shop=%s owner=%s rows=%s explicit_fbo=%s "
+            "unknown_scheme=%s ignored_non_fbo=%s fbs_dbs_order_requests=0 "
+            "client_state_changed=False",
+            shop_id,
+            owner_id,
+            int(result.get("total_rows") or 0),
+            int(result.get("explicit_fbo_rows") or 0),
+            int(result.get("unknown_scheme_rows") or 0),
+            int(result.get("ignored_non_fbo_rows") or 0),
+        )
+        await answer(message, render_fbo_cancel_reason_probe(result))
 
     LOGGER.info(
         "LOSS_SOURCE_PROBE_R102_LOADED: admin_only=True read_only=True "
@@ -263,6 +289,11 @@ def register_admin_loss_source_probe(runtime: Mapping[str, Any]) -> None:
         "LOSS_REPORT_READ_R104_LOADED: admin_only=True structural_only=True "
         "allowed_host=um-seller-docs-prod.storage.yandexcloud.net "
         "auth_forwarded=False redirects=False client_state_changed=False"
+    )
+    LOGGER.info(
+        "LOSS_CANCEL_REASON_R105_LOADED: admin_only=True finance_only=True "
+        "fbs_dbs_order_requests=0 explicit_fbo_required=True "
+        "unknown_scheme_unproven=True client_state_changed=False"
     )
 
 
