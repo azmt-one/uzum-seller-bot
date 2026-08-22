@@ -246,7 +246,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.22-r118-minimal-word-claims"
+APP_BUILD = "2026.08.23-r119-blank-claim-template"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -12460,20 +12460,6 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
     if not await require_premium_subscription(message, telegram_id):
         return
     lang = get_user_language(telegram_id)
-    seller_details = get_claim_profile(telegram_id)
-    if not claim_profile_complete(seller_details):
-        await answer_message(message, 
-            (
-                "🧾 Pretenziya uchun sotuvchi rekvizitlari hali to‘ldirilmagan. "
-                "Ularni bir marta kiriting — hujjatlar avtomatik tayyorlanadi."
-                if lang == "uz"
-                else "🧾 Для претензии ещё не заполнены реквизиты продавца. "
-                "Введите их один раз — дальше документы будут заполняться автоматически."
-            ),
-            reply_markup=settings_menu_for_message(message),
-        )
-        await start_claim_profile_flow(message, state, return_to_claims=True)
-        return
     await answer_message(message, 
         "⌛ Yo‘qotish va brak bo‘yicha Excel reyestrlari hamda tahrirlanadigan Word pretenziyalar yaratilmoqda..."
         if lang == "uz"
@@ -12615,7 +12601,7 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
                     output,
                     kind=kind,
                     shop_id=shop_id,
-                    seller_details=seller_details,
+                    seller_details=None,
                     lang=lang,
                 )
             if extension == "xlsx":
@@ -12659,9 +12645,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             else "📑 Документы готовы · " + ", ".join(summary_parts)
         )
         caption += (
-            "\n✏️ Word pretenziya to‘ldirilgan va tahrirlash uchun ochiq."
+            "\n✏️ Word pretenziyasida sotuvchi rekvizitlari uchun bo‘sh maydonlar qoldirilgan."
             if lang == "uz"
-            else "\n✏️ Word-претензия заполнена и доступна для редактирования."
+            else "\n✏️ В Word-претензии оставлены пустые поля для реквизитов продавца."
         )
         snapshot_parts = [
             truth.snapshot_id[:16]
@@ -35606,7 +35592,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"
+RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38892,7 +38878,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.22-r118-minimal-word-claims"
+PREMIUM_RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39830,6 +39816,10 @@ async def main() -> None:
     logging.info(
         "MINIMAL_WORD_CLAIMS_R118_LOADED: neutral=True branding=False "
         "api_footer=False seller_editable=True"
+    )
+    logging.info(
+        "BLANK_WORD_CLAIMS_R119_LOADED: recipient_block=True "
+        "seller_fields_blank=True editable=True branding=False"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
