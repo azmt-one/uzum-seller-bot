@@ -42,6 +42,7 @@ from seller_reports import (
     loss_candidate_caption,
     prepare_compensation_rows,
     prepare_loss_candidate_rows,
+    prepare_manual_loss_claim_rows,
 )
 
 
@@ -132,6 +133,29 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
         self.assertEqual(claim_rows, [])
         self.assertEqual(claim_summary["quantity"], 0)
 
+        manual_rows, manual_summary = prepare_manual_loss_claim_rows([], rows)
+        self.assertEqual(manual_summary["rows"], 1)
+        self.assertEqual(manual_summary["quantity"], 2)
+        self.assertEqual(manual_summary["possible_quantity"], 2)
+        self.assertEqual(manual_rows[0]["compensation"], 103750)
+        self.assertEqual(manual_rows[0]["total"], 207500)
+        self.assertEqual(
+            manual_rows[0]["manual_claim_source"],
+            "possible_loss",
+        )
+        self.assertFalse(manual_rows[0]["claim_eligible"])
+
+    def test_manual_claim_adapter_rechecks_candidate_arithmetic(self) -> None:
+        candidates = historical_fbo_candidate_rows(
+            movement_status(),
+            catalog_rows(),
+        )
+        rows, _summary = prepare_loss_candidate_rows(candidates)
+        rows[0]["accounted"] = 9
+        claim_rows, claim_summary = prepare_manual_loss_claim_rows([], rows)
+        self.assertEqual(claim_rows, [])
+        self.assertEqual(claim_summary["quantity"], 0)
+
     def test_projection_fails_closed_on_contract_or_arithmetic_change(self) -> None:
         cases: list[tuple[str, object]] = [
             ("history_truth_result_layer", "official_confirmed"),
@@ -198,6 +222,95 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
 
 
 class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_manual_claim_route_includes_possible_fbo_losses(self) -> None:
+        client = object()
+        status = movement_status()
+        status.update(
+            {
+                "loss_truth_snapshot": None,
+                "damage_truth_snapshot": None,
+                "missing_data_available": False,
+                "missing_source": "historical_fbo_reconciliation",
+                "truncated_filters": [],
+            }
+        )
+        answer = AsyncMock()
+        api_error = AsyncMock()
+        message = SimpleNamespace(answer_document=AsyncMock())
+        xlsx_rows: list[list[dict[str, object]]] = []
+        pdf_rows: list[list[dict[str, object]]] = []
+
+        def fake_xlsx(
+            rows: list[dict[str, object]],
+            output: Path,
+            **_kwargs: object,
+        ) -> Path:
+            xlsx_rows.append(copy.deepcopy(rows))
+            Path(output).write_bytes(b"xlsx")
+            return Path(output)
+
+        def fake_pdf(
+            rows: list[dict[str, object]],
+            output: Path,
+            **_kwargs: object,
+        ) -> Path:
+            pdf_rows.append(copy.deepcopy(rows))
+            Path(output).write_bytes(b"pdf")
+            return Path(output)
+
+        with (
+            patch.object(
+                main,
+                "require_connection",
+                new=AsyncMock(return_value=(123, client, 41000)),
+            ),
+            patch.object(
+                main,
+                "require_premium_subscription",
+                new=AsyncMock(return_value=True),
+            ),
+            patch.object(main, "get_user_language", return_value="ru"),
+            patch.object(
+                main,
+                "get_claim_profile",
+                return_value={
+                    "full_name": "QA Seller",
+                    "company": "QA Company",
+                    "tax_id": "123456789",
+                    "bank_account": "20208000000000000001",
+                    "mfo": "00001",
+                },
+            ),
+            patch.object(main, "stock_menu_for_message", return_value=None),
+            patch.object(main, "answer_message", new=answer),
+            patch.object(
+                main,
+                "_load_all_time_loss_rows",
+                new=AsyncMock(return_value=(catalog_rows(), [])),
+            ),
+            patch.object(main, "_loss_report_scan_status", return_value=status),
+            patch.object(main, "build_compensation_workbook", new=fake_xlsx),
+            patch.object(main, "build_claim_pdf", new=fake_pdf),
+            patch.object(main, "validate_xlsx_file", side_effect=lambda path: path),
+            patch.object(main, "validate_pdf_file", side_effect=lambda path: path),
+            patch.object(main, "enforce_private_file", return_value=None),
+            patch.object(main, "send_api_error", new=api_error),
+        ):
+            await main.loss_claim_documents(message, SimpleNamespace())
+
+        self.assertEqual(len(xlsx_rows), 1)
+        self.assertEqual(len(pdf_rows), 1)
+        self.assertEqual(pdf_rows[0][0]["quantity"], 2)
+        self.assertEqual(
+            pdf_rows[0][0]["manual_claim_source"],
+            "possible_loss",
+        )
+        self.assertEqual(message.answer_document.await_count, 2)
+        final_text = answer.await_args_list[-1].args[1]
+        self.assertIn("В претензию включены возможные потери FBO", final_text)
+        self.assertNotIn("документ по потерям не создан", final_text)
+        api_error.assert_not_awaited()
+
     async def test_lost_goods_sends_candidates_only_on_explicit_request(self) -> None:
         client = object()
         status = movement_status()
