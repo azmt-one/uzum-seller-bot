@@ -730,8 +730,9 @@ def historical_fbo_candidate_rows(
     The function deliberately replays the arithmetic from the preserved SKU
     diagnostics instead of trusting a displayed counter or a precomputed total.
     It fails closed unless the accepted-custody formula, result layer and every
-    positive row all match the R111 contract.  Returned rows are never claim or
-    notification evidence.
+    positive row all match the R111 contract. Returned rows never trigger an
+    automatic claim or notification; an explicit manual claim route may adapt
+    them only after repeating the arithmetic checks.
     """
 
     if not isinstance(status, Mapping):
