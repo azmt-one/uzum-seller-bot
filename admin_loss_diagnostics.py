@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
 from collections.abc import Mapping, MutableMapping, Sequence
-from html import escape
+from html import escape, unescape
 from io import BytesIO
 from typing import Any
 
@@ -44,6 +45,8 @@ _MARKETPLUS_REFERENCE_SOURCE = "market_plus_verified_baseline"
 _OFFICIAL_LEFT_OUT_SOURCE = "official_left_out_report"
 _SOURCE_MODE_HYBRID = "hybrid"
 _SOURCE_MODE_MANAGER = "manager"
+_TELEGRAM_DIAGNOSTIC_TEXT_LIMIT = 2800
+_HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>")
 
 
 def _source_mode(value: Any) -> str:
@@ -69,11 +72,88 @@ def _number(value: Any) -> float:
     return max(0.0, number) if math.isfinite(number) else 0.0
 
 
+def _telegram_text_units(value: str) -> int:
+    """Count Telegram's UTF-16 text units, including astral emoji pairs."""
+
+    return len(str(value).encode("utf-16-le")) // 2
+
+
+def _escape_limited(value: str, *, limit: int) -> str:
+    """Escape HTML while keeping the rendered source within a hard unit limit."""
+
+    normalized_limit = max(1, int(limit))
+    rendered: list[str] = []
+    used = 0
+    truncated = False
+    for character in value:
+        escaped = escape(character)
+        cost = _telegram_text_units(escaped)
+        reserve = 1
+        if used + cost + reserve > normalized_limit:
+            truncated = True
+            break
+        rendered.append(escaped)
+        used += cost
+    if not truncated:
+        return "".join(rendered)
+    return "".join(rendered) + "…"
+
+
 def _safe_text(value: Any, *, limit: int = 180) -> str:
     normalized = " ".join(str(value or "").split())
     if not normalized:
         return "none"
-    return escape(normalized[:limit])
+    return _escape_limited(normalized, limit=limit)
+
+
+def _plain_html_line_chunks(line: str, *, limit: int) -> list[str]:
+    """Split one oversized line as escaped plain text without losing content."""
+
+    plain = unescape(_HTML_TAG.sub("", str(line)))
+    chunks: list[str] = []
+    current: list[str] = []
+    used = 0
+    for character in plain:
+        escaped = escape(character)
+        cost = _telegram_text_units(escaped)
+        if current and used + cost > limit:
+            chunks.append("".join(current))
+            current = []
+            used = 0
+        current.append(escaped)
+        used += cost
+    if current or not chunks:
+        chunks.append("".join(current))
+    return chunks
+
+
+def _split_admin_diagnostic_text(
+    text: str,
+    *,
+    limit: int = _TELEGRAM_DIAGNOSTIC_TEXT_LIMIT,
+) -> list[str]:
+    """Pack complete HTML lines into Telegram-safe diagnostic messages."""
+
+    normalized_limit = max(256, min(int(limit), 4000))
+    chunks: list[str] = []
+    current = ""
+    for line in str(text or "").split("\n"):
+        line_parts = (
+            [line]
+            if _telegram_text_units(line) <= normalized_limit
+            else _plain_html_line_chunks(line, limit=normalized_limit)
+        )
+        for line_part in line_parts:
+            candidate = line_part if not current else current + "\n" + line_part
+            if _telegram_text_units(candidate) <= normalized_limit:
+                current = candidate
+                continue
+            if current:
+                chunks.append(current)
+            current = line_part
+    if current or not chunks:
+        chunks.append(current)
+    return chunks
 
 
 def _yes_no(value: Any) -> str:
@@ -324,16 +404,16 @@ def build_admin_loss_diagnostic_text(
         "🧪 <b>Администраторская диагностика потерь</b>",
         "",
         (
-            f"🏪 Магазин: <b>{escape(str(shop_title or '—'))}</b> "
+            f"🏪 Магазин: <b>{_safe_text(shop_title or '—', limit=160)}</b> "
             f"(<code>{int(shop_id)}</code>)"
         ),
         (
             f"👤 Подключение: <code>{int(owner_id)}</code> · "
-            f"{escape(str(owner_label or '—'))}"
+            f"{_safe_text(owner_label or '—', limit=220)}"
         ),
         f"⏱ Время проверки: <b>{max(0.0, float(elapsed_seconds)):.1f} сек.</b>",
         "",
-        f"{verdict_icon} <b>{escape(verdict)}</b>",
+        f"{verdict_icon} <b>{_safe_text(verdict, limit=220)}</b>",
         (
             "• Подтверждено для точного контура: "
             f"<b>{_integer(lost_skus)}</b> SKU · "
@@ -826,6 +906,24 @@ async def _send_snapshot(
         ),
     )
     return True
+
+
+async def _send_admin_diagnostic_text(
+    answer_message: Any,
+    message: Message,
+    text: str,
+    *,
+    reply_markup: InlineKeyboardMarkup,
+) -> int:
+    """Deliver the complete admin diagnostic without crossing Telegram limits."""
+
+    chunks = _split_admin_diagnostic_text(text)
+    for index, chunk in enumerate(chunks):
+        if index == len(chunks) - 1:
+            await answer_message(message, chunk, reply_markup=reply_markup)
+        else:
+            await answer_message(message, chunk)
+    return len(chunks)
 
 
 async def _prompt(
@@ -1323,7 +1421,8 @@ async def _run(
                     bool(status.get("history_partial_verified")),
                     str(status.get("history_error") or "none"),
                 )
-                await answer_message(
+                diagnostic_chunks = await _send_admin_diagnostic_text(
+                    answer_message,
                     message,
                     text,
                     reply_markup=_retry_markup(
@@ -1331,6 +1430,15 @@ async def _run(
                         owner_id,
                         source_mode=normalized_mode,
                     ),
+                )
+                LOGGER.info(
+                    "Admin loss diagnostic text delivered actor=%s owner=%s "
+                    "shop=%s chunks=%s utf16_units=%s",
+                    actor_id,
+                    owner_id,
+                    shop_id,
+                    diagnostic_chunks,
+                    _telegram_text_units(text),
                 )
                 try:
                     await _send_snapshot(
@@ -1387,7 +1495,10 @@ async def _run(
                     if isinstance(status_code, int)
                     else ""
                 )
-                safe_error = escape(runtime["redact_sensitive"](error, limit=220))
+                safe_error = _safe_text(
+                    runtime["redact_sensitive"](error, limit=220),
+                    limit=900,
+                )
                 await answer_message(
                     message,
                     "❌ <b>Диагностика не выполнена</b>\n\n"
@@ -1564,7 +1675,7 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
     # registration error can therefore be retried instead of becoming sticky.
     _REGISTERED_DISPATCHERS.add(dispatcher_key)
     LOGGER.info(
-        "LOSS_DIAGNOSTICS_R111_LOADED: background_hard_timeout=45m "
+        "LOSS_DIAGNOSTICS_R113_LOADED: background_hard_timeout=45m "
         "deep_scheduler_priority=True workbook_off_event_loop=True "
         "sqlite_reads_off_event_loop=True shop_global_lock=True "
         "r75_ledger_fields=True partial_positive_safe=True "
@@ -1573,5 +1684,6 @@ def register_admin_loss_diagnostics(runtime: MutableMapping[str, Any]) -> None:
         "quantity_accepted_custody=True truth_layers=True "
         "exact_estimated_amount=True manager_only_command=True "
         "manager_full_history=True manager_direct_missing_only=False "
-        "manager_only_cache_writes=False"
+        "manager_only_cache_writes=False telegram_safe_chunks=True "
+        "telegram_chunk_utf16_limit=2800"
     )

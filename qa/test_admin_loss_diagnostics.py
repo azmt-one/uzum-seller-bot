@@ -352,6 +352,51 @@ class AdminLossDiagnosticTextTests(unittest.TestCase):
 
 
 class PromptStateSafetyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_diagnostic_is_sent_in_complete_telegram_safe_chunks(
+        self,
+    ) -> None:
+        payload = "\n".join(
+            f"<b>R97 section {index}</b> · <code>{'x' * 90}</code>"
+            for index in range(100)
+        )
+        self.assertGreater(diagnostics._telegram_text_units(payload), 4096)
+
+        calls: list[tuple[str, dict[str, object]]] = []
+
+        async def answer_message(message, text, **kwargs) -> None:
+            calls.append((str(text), dict(kwargs)))
+
+        markup = object()
+        count = await diagnostics._send_admin_diagnostic_text(
+            answer_message,
+            object(),
+            payload,
+            reply_markup=markup,
+        )
+
+        self.assertEqual(count, len(calls))
+        self.assertGreater(count, 1)
+        self.assertEqual("\n".join(text for text, _kwargs in calls), payload)
+        self.assertTrue(
+            all(
+                diagnostics._telegram_text_units(text) <= 2800
+                for text, _kwargs in calls
+            )
+        )
+        self.assertTrue(
+            all("reply_markup" not in kwargs for _text, kwargs in calls[:-1])
+        )
+        self.assertIs(calls[-1][1]["reply_markup"], markup)
+        for text, _kwargs in calls:
+            self.assertEqual(text.count("<b>"), text.count("</b>"))
+            self.assertEqual(text.count("<code>"), text.count("</code>"))
+
+    async def test_escaped_diagnostic_value_respects_post_escape_limit(self) -> None:
+        value = diagnostics._safe_text("<&\"'" * 500, limit=180)
+
+        self.assertLessEqual(diagnostics._telegram_text_units(value), 180)
+        self.assertTrue(value.endswith("…"))
+
     async def test_prompt_clears_fsm_state_when_send_fails(self) -> None:
         class State:
             def __init__(self) -> None:

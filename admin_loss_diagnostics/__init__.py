@@ -277,6 +277,7 @@ def _sync_legacy_overrides() -> None:
         "_load_manager_only_loss_rows",
         "build_admin_loss_diagnostic_workbook",
         "_send_snapshot",
+        "_send_admin_diagnostic_text",
         "build_admin_loss_diagnostic_text",
         "_trusted_positive_missing_source",
         "_trusted_zero_missing_source",
