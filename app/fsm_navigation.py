@@ -121,6 +121,18 @@ def resolve_global_callback_action(
     return None
 
 
+async def _clear_navigation_state(state: Any, data: dict[str, Any]) -> None:
+    """Clear persisted FSM and aiogram's per-update cached raw_state.
+
+    aiogram 3 StateFilter reads ``raw_state`` loaded by FSMContextMiddleware.
+    Clearing only FSMContext would leave the old value cached for the current
+    update and a state-specific handler could still match. Both values therefore
+    must be cleared before handler filters are evaluated.
+    """
+    await state.clear()
+    data["raw_state"] = None
+
+
 class FSMNavigationEscapeMiddleware(BaseMiddleware):
     """Clear incompatible manual-input FSM before aiogram 3 message filters."""
 
@@ -155,7 +167,7 @@ class FSMNavigationEscapeMiddleware(BaseMiddleware):
         if self._before_clear is not None:
             await self._before_clear(state, event, str(previous_state), action)
 
-        await state.clear()
+        await _clear_navigation_state(state, data)
         self._log_escape(event, previous_state, action)
         return await handler(event, data)
 
@@ -194,7 +206,7 @@ class FSMCallbackNavigationEscapeMiddleware(BaseMiddleware):
         previous_state = await state.get_state()
         if not previous_state:
             return await handler(event, data)
-        await state.clear()
+        await _clear_navigation_state(state, data)
         user = getattr(event, "from_user", None)
         self._logger.info(
             "FSM_NAVIGATION_ESCAPE user_id=%s from_state=%s action=callback:%s "
