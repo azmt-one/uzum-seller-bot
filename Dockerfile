@@ -22,7 +22,7 @@ RUN python -m pip install --no-cache-dir --require-hashes \
     && python -m pip uninstall --yes setuptools wheel \
     && python -m pip check
 
-COPY --chown=sellerpro:sellerpro main.py db.py formatters.py loss_history.py loss_monitoring.py review_auto_reply.py /app/
+COPY --chown=sellerpro:sellerpro main.py run_bot.py db.py formatters.py loss_history.py loss_monitoring.py review_auto_reply.py /app/
 COPY --chown=sellerpro:sellerpro seller_pdf_report.py seller_reports.py /app/
 COPY --chown=sellerpro:sellerpro subscription_automation.py /app/
 COPY --chown=sellerpro:sellerpro uzum_cabinet.py uzum_client.py uzum_finance.py uzum_reviews.py /app/
@@ -33,4 +33,4 @@ USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
     CMD ["python", "-m", "app.healthcheck"]
 
-CMD ["python", "main.py"]
+CMD ["python", "run_bot.py"]
