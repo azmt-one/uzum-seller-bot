@@ -112,7 +112,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.08.24-r122-stale-access-notice-hotfix"
+    == "2026.08.25-r123-static-excel-totals-hotfix"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800

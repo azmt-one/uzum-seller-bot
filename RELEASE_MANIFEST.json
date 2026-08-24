@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.24-r122-stale-access-notice-hotfix",
-  "source_revision": "tree-sha256:1e5e964affe7ec8875d1ce38f68f1c7d33b6c77412dbf7fbaa39147f3002913f",
+  "release_version": "2026.08.25-r123-static-excel-totals-hotfix",
+  "source_revision": "tree-sha256:79d2ea012ac5fc594e6f1fcc0b7a799cc3361854de50c7594dbfd70e3e0b72d6",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

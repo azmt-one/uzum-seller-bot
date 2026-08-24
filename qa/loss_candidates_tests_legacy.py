@@ -206,12 +206,18 @@ class LossCandidateReportTests(unittest.TestCase):
                 self.assertEqual(sheet["I4"].value, 103750)
                 self.assertEqual(sheet["J4"].value, 207500)
                 self.assertEqual(sheet["K4"].value, "Возможная потеря")
-                self.assertEqual(sheet["F5"].value, "=SUM(F4:F4)")
-                self.assertEqual(sheet["J5"].value, "=SUM(J4:J4)")
+                self.assertEqual(sheet["F5"].value, 2)
+                self.assertEqual(sheet["J5"].value, 207500)
                 self.assertEqual(sheet["A1"].fill.fgColor.rgb, "001E3A5F")
                 self.assertEqual(sheet["F4"].fill.fgColor.rgb, "00FFF1E6")
             finally:
                 workbook.close()
+            preview = load_workbook(output, data_only=True)
+            try:
+                self.assertEqual(preview.active["F5"].value, 2)
+                self.assertEqual(preview.active["J5"].value, 207500)
+            finally:
+                preview.close()
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ main.bot.session = _StubSession()
 
 asyncio.run(main.main())
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.08.24-r122-stale-access-notice-hotfix"
+assert main.PREMIUM_RELEASE_VERSION == "2026.08.25-r123-static-excel-totals-hotfix"
 assert main._FSM_NAVIGATION_RUNTIME_INSTALLED is True
 regular_font, bold_font = main._fbo_pdf_font_paths()
 assert regular_font.is_file()

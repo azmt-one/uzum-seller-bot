@@ -1584,8 +1584,10 @@ def _build_legacy_compensation_workbook(
     total_row = header_row + len(rows) + 1
     qty_col = total_col - 1
     ws.cell(total_row, 1, "Umumiy:" if uz else "Итого:")
-    ws.cell(total_row, qty_col, f"=SUM({get_column_letter(qty_col)}{header_row + 1}:{get_column_letter(qty_col)}{total_row - 1})")
-    ws.cell(total_row, total_col, f"=SUM({get_column_letter(total_col)}{header_row + 1}:{get_column_letter(total_col)}{total_row - 1})")
+    # Telegram and iOS Quick Look do not calculate workbook formulas.  Store
+    # the already-known totals so previews cannot display a false zero.
+    ws.cell(total_row, qty_col, total_qty)
+    ws.cell(total_row, total_col, known_total)
     for cell in ws[total_row]:
         cell.font = Font(name="Arial", bold=True)
         cell.fill = PatternFill("solid", fgColor=PALE_GRAY)
@@ -1713,6 +1715,11 @@ def build_loss_candidate_workbook(
         else "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
     )
     total_units = sum(_qty(item.get("quantity")) for item in rows)
+    known_estimated_value = sum(
+        float(value)
+        for value in (_num(item.get("estimated_value")) for item in rows)
+        if value is not None
+    )
     if historical:
         formula = (
             "Hisob: quantityAccepted − FBO chiqimi − qoldiq − "
@@ -1842,18 +1849,10 @@ def build_loss_candidate_workbook(
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
     quantity_column = 13 if historical else 6
     value_column = 17 if historical else 10
-    ws.cell(
-        total_row,
-        quantity_column,
-        f"=SUM({get_column_letter(quantity_column)}{header_row + 1}:"
-        f"{get_column_letter(quantity_column)}{total_row - 1})",
-    )
-    ws.cell(
-        total_row,
-        value_column,
-        f"=SUM({get_column_letter(value_column)}{header_row + 1}:"
-        f"{get_column_letter(value_column)}{total_row - 1})",
-    )
+    # Formula-only cells have no cached result when openpyxl creates the file;
+    # Telegram/iPhone previews therefore showed 0 until Excel recalculated it.
+    ws.cell(total_row, quantity_column, total_units)
+    ws.cell(total_row, value_column, known_estimated_value)
     for cell in ws[total_row]:
         cell.font = Font(name="Arial", size=9, bold=True, color=WHITE)
         cell.fill = PatternFill("solid", fgColor=seller_navy)
@@ -2052,17 +2051,15 @@ def build_compensation_workbook(
     total_row = ws.max_row + 1
     total_col = len(headers)
     qty_col = total_col - 1
+    total_qty = sum(_qty(item.get("quantity")) for item in rows)
+    known_total = sum(
+        float(value)
+        for value in (_num(item.get("total")) for item in rows)
+        if value is not None
+    )
     ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
-    ws.cell(
-        total_row,
-        qty_col,
-        f"=SUM({get_column_letter(qty_col)}2:{get_column_letter(qty_col)}{total_row - 1})",
-    )
-    ws.cell(
-        total_row,
-        total_col,
-        f"=SUM({get_column_letter(total_col)}2:{get_column_letter(total_col)}{total_row - 1})",
-    )
+    ws.cell(total_row, qty_col, total_qty)
+    ws.cell(total_row, total_col, known_total)
     for cell in ws[total_row]:
         cell.font = Font(name="Arial", size=9, bold=True)
         cell.fill = total_fill

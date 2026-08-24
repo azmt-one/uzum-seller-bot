@@ -211,14 +211,56 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
                 self.assertEqual(sheet["L4"].value, 10)
                 self.assertEqual(sheet["M4"].value, 2)
                 self.assertEqual(sheet["R4"].value, "Возможная потеря")
-                self.assertEqual(sheet["M5"].value, "=SUM(M4:M4)")
-                self.assertEqual(sheet["Q5"].value, "=SUM(Q4:Q4)")
+                self.assertEqual(sheet["M5"].value, 2)
+                self.assertEqual(sheet["Q5"].value, 207500)
                 self.assertEqual(sheet["C4"].data_type, "s")
                 self.assertEqual(sheet["C4"].number_format, "@")
                 self.assertEqual(sheet["A1"].fill.fgColor.rgb, "001E3A5F")
                 self.assertEqual(sheet["M4"].fill.fgColor.rgb, "00FFF1E6")
             finally:
                 workbook.close()
+            preview = load_workbook(output, data_only=True)
+            try:
+                self.assertEqual(preview.active["M5"].value, 2)
+                self.assertEqual(preview.active["Q5"].value, 207500)
+            finally:
+                preview.close()
+
+    def test_historical_workbook_total_is_preview_safe_across_rows(self) -> None:
+        quantities = [2, 1, 1, 1, 1, 1, 1, 1, 1]
+        rows = [
+            {
+                "title": f"Product {index}",
+                "sku": f"SKU-{index}",
+                "barcode": f"10000000000{index:02d}",
+                "accepted": quantity,
+                "total_sold": 0,
+                "fbs_dbs_sold": 0,
+                "fbo_sold": 0,
+                "current_stock": 0,
+                "seller_returns": 0,
+                "buyer_reverse_in_transit": 0,
+                "compensated": 0,
+                "accounted": 0,
+                "quantity": quantity,
+                "estimated_compensation": 100,
+                "estimated_value": quantity * 100,
+                "evidence_level": "calculated_fbo_movement_gap",
+                "data_source": "historical_fbo_reconciliation",
+            }
+            for index, quantity in enumerate(quantities, start=1)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "preview-safe-total.xlsx"
+            build_loss_candidate_workbook(rows, output, lang="uz")
+            preview = load_workbook(output, data_only=True)
+            try:
+                total_row = preview.active.max_row
+                self.assertEqual(preview.active.cell(total_row, 13).value, 10)
+                self.assertEqual(preview.active.cell(total_row, 17).value, 1000)
+                self.assertEqual(preview.active.cell(total_row, 13).data_type, "n")
+            finally:
+                preview.close()
 
 
 class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):

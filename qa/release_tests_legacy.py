@@ -411,13 +411,12 @@ class ReleaseTests(unittest.TestCase):
             wb = load_workbook(register, data_only=False)
             self.assertEqual(wb.sheetnames, ["Потерянные товары"])
             self.assertEqual(wb.active["A1"].value, "Название товара")
-            self.assertTrue(
-                str(
-                    wb.active.cell(
-                        wb.active.max_row,
-                        wb.active.max_column,
-                    ).value
-                ).startswith("=SUM(")
+            self.assertEqual(
+                wb.active.cell(
+                    wb.active.max_row,
+                    wb.active.max_column,
+                ).value,
+                180000,
             )
             self.assertFalse(wb.active._charts)
             wb.close()
@@ -758,7 +757,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.24-r122-stale-access-notice-hotfix"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.25-r123-static-excel-totals-hotfix"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)

@@ -237,7 +237,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.24-r122-stale-access-notice-hotfix"
+APP_BUILD = "2026.08.25-r123-static-excel-totals-hotfix"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35514,7 +35514,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.24-r122-stale-access-notice-hotfix"
+RELEASE_VERSION = "2026.08.25-r123-static-excel-totals-hotfix"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38856,7 +38856,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.24-r122-stale-access-notice-hotfix"
+PREMIUM_RELEASE_VERSION = "2026.08.25-r123-static-excel-totals-hotfix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39805,7 +39805,8 @@ async def main() -> None:
     )
     logging.info(
         "ACCESS_NOTICE_R122_LOADED: current_token_guard=True "
-        "replacement_cleanup=True stale_group_recipients=False"
+        "replacement_cleanup=True stale_group_recipients=False; "
+        "EXCEL_TOTALS_R123_LOADED: static_client_totals=True preview_safe=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
