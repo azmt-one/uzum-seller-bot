@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.pdf_support import resolve_pdf_font_paths
+from formatters import localized_product_title, localized_sku_title
 
 
 UZT = timezone(timedelta(hours=5))
@@ -102,6 +103,12 @@ def _num_any(value: Any) -> float:
     n = _num_from_value(value)
     return float(n or 0)
 
+
+def optional_number(value: Any) -> float | None:
+    """Return a real numeric value without turning missing evidence into zero."""
+
+    return _num_from_value(value)
+
 def _fmt_qty(value: Any) -> str:
     n = _num_any(value)
     if abs(n - int(n)) < 0.00001:
@@ -122,6 +129,194 @@ def _invoice_status(item: dict[str, Any]) -> str:
     return _status_text_any(
         _value_by_path(item, "invoiceStatus", "status", "state", "invoiceStatus.value")
     )
+
+
+def _short_text(value: Any, limit: int = 70) -> str:
+    text = " ".join(str(value or "-").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _distinct_sku_for_display(title: Any, sku: Any) -> str:
+    title_text = " ".join(str(title or "").split())
+    sku_text = " ".join(str(sku or "").split())
+    if not sku_text or sku_text in {"-", "—"}:
+        return ""
+    return "" if title_text and title_text.casefold() == sku_text.casefold() else sku_text
+
+
+def _format_money(value: float) -> str:
+    return f"{value:,.0f}".replace(",", " ") + " сум"
+
+
+def _optional_qty_text(value: Any, lang: str) -> str:
+    number = optional_number(value)
+    if number is None:
+        return "ma’lumot yo‘q" if normalize_lang(lang) == "uz" else "нет данных"
+    return _fmt_qty(number)
+
+
+def format_invoice_line(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    lang: str = "ru",
+) -> str:
+    """Render an invoice header without inventing missing quantities."""
+
+    uz = normalize_lang(lang) == "uz"
+    invoice_id = _invoice_id(item)
+    number = escape(_short_text(_invoice_number(item), 80))
+    status = escape(_short_text(_invoice_status(item), 60))
+    created = _date_text_any(_value_by_path(item, "dateCreated", "createdAt", "creationDate"))
+    accepted_date = _date_text_any(
+        _value_by_path(item, "dateAccepted", "acceptedAt", "acceptanceDate")
+    )
+    time_from = _date_text_any(_value_by_path(item, "timeSlotReservation.timeFrom", "timeFrom"))
+    time_to = _date_text_any(_value_by_path(item, "timeSlotReservation.timeTo", "timeTo"))
+    total_to_stock = _value_by_path(item, "totalToStock", "quantityToStock", "totalQuantity")
+    total_accepted = _value_by_path(item, "totalAccepted", "quantityAccepted", "acceptedQuantity")
+    full_price = optional_number(_value_by_path(item, "fullPrice", "totalPrice", "price"))
+
+    lines = [f"{idx}. <b>{'Yukxat' if uz else 'Накладная'} №{number}</b>"]
+    if invoice_id not in (None, ""):
+        lines.append(f"ID: <code>{escape(str(invoice_id))}</code>")
+    lines.append(f"{'Holat' if uz else 'Статус'}: <b>{status}</b>")
+    if created != "—":
+        lines.append(f"{'Yaratilgan' if uz else 'Создана'}: {escape(created)}")
+    if time_from != "—" or time_to != "—":
+        lines.append(
+            f"{'Yetkazish vaqti' if uz else 'Окно поставки'}: "
+            f"{escape(time_from)} — {escape(time_to)}"
+        )
+    if accepted_date != "—":
+        lines.append(f"{'Qabul qilingan' if uz else 'Принята'}: {escape(accepted_date)}")
+    if total_to_stock is not None or total_accepted is not None:
+        planned_text = _optional_qty_text(total_to_stock, lang)
+        accepted_text = _optional_qty_text(total_accepted, lang)
+        lines.append(
+            (
+                f"Yetkaziladi: <b>{planned_text}</b> dona | "
+                f"Qabul qilindi: <b>{accepted_text}</b> dona"
+                if uz
+                else f"К поставке: <b>{planned_text}</b> шт. | "
+                f"Принято: <b>{accepted_text}</b> шт."
+            )
+        )
+    if full_price is not None:
+        lines.append(f"{'Summa' if uz else 'Сумма'}: <b>{_format_money(full_price)}</b>")
+    return "\n".join(lines)
+
+
+def format_invoice_product_line(
+    item: dict[str, Any],
+    idx: int,
+    *,
+    lang: str = "ru",
+) -> str:
+    """Render one invoice product and calculate a difference only from known values."""
+
+    product_text = localized_product_title(item, lang, default="—")
+    sku_title = localized_sku_title(item, lang, default="")
+    title = escape(_short_text(product_text, 90))
+    distinct_sku = _distinct_sku_for_display(product_text, sku_title)
+    sku_text = escape(_short_text(distinct_sku, 90)) if distinct_sku else ""
+    item_id = _value_by_path(item, "id", "skuId", "productId")
+    to_stock = _value_by_path(item, "quantityToStock", "toStock", "quantity")
+    accepted = _value_by_path(item, "quantityAccepted", "accepted", "acceptedQuantity")
+    purchase_price = optional_number(_value_by_path(item, "purchasePrice"))
+    to_stock_number = optional_number(to_stock)
+    accepted_number = optional_number(accepted)
+    diff = (
+        to_stock_number - accepted_number
+        if to_stock_number is not None and accepted_number is not None
+        else None
+    )
+
+    uz = normalize_lang(lang) == "uz"
+    lines = [f"{idx}. <b>{title}</b>"]
+    if item_id not in (None, ""):
+        lines.append(f"ID/SKU: <code>{escape(str(item_id))}</code>")
+    if sku_text:
+        lines.append(f"SKU: {sku_text}")
+    lines.append(
+        (
+            f"Yuk xatida: <b>{_optional_qty_text(to_stock, lang)}</b> dona | "
+            f"Qabul qilindi: <b>{_optional_qty_text(accepted, lang)}</b> dona"
+            if uz
+            else f"По накладной: <b>{_optional_qty_text(to_stock, lang)}</b> шт. | "
+            f"Принято: <b>{_optional_qty_text(accepted, lang)}</b> шт."
+        )
+    )
+    if diff is not None and abs(diff) > 0.00001:
+        sign = "−" if diff > 0 else "+"
+        lines.append(
+            f"{'Farq' if uz else 'Расхождение'}: "
+            f"<b>{sign}{_fmt_qty(abs(diff))}</b> {'dona' if uz else 'шт.'}"
+        )
+    if purchase_price is not None:
+        lines.append(
+            f"{'Xarid narxi' if uz else 'Закупочная цена'}: "
+            f"<b>{_format_money(purchase_price)}</b>"
+        )
+
+    sku_list = _value_by_path(item, "skuForInvoiceDtoList", "skuList", "skus")
+    if isinstance(sku_list, list) and sku_list:
+        sku_lines: list[str] = []
+        for sku in sku_list[:3]:
+            if not isinstance(sku, dict):
+                continue
+            sku_name = escape(_short_text(localized_sku_title(sku, lang, default="SKU"), 60))
+            sku_to = _value_by_path(sku, "quantityToStock", "quantity", "toStock")
+            sku_acc = _value_by_path(sku, "quantityAccepted", "accepted", "acceptedQuantity")
+            sku_lines.append(
+                f"• {sku_name}: {_optional_qty_text(sku_to, lang)} / "
+                f"{'qabul qilindi' if uz else 'принято'} {_optional_qty_text(sku_acc, lang)}"
+            )
+        if sku_lines:
+            if len(sku_list) > 3:
+                sku_lines.append(f"• {'yana' if uz else 'ещё'} {len(sku_list) - 3} SKU")
+            lines.append(("Ichida:\n" if uz else "Внутри:\n") + "\n".join(sku_lines))
+    return "\n".join(lines)
+
+
+def invoice_product_totals(
+    products: list[dict[str, Any]],
+) -> dict[str, float | bool | None]:
+    """Aggregate only complete invoice evidence; unknown fields stay unknown."""
+
+    planned = [
+        optional_number(_value_by_path(item, "quantityToStock", "toStock", "quantity"))
+        for item in products
+    ]
+    accepted = [
+        optional_number(
+            _value_by_path(item, "quantityAccepted", "accepted", "acceptedQuantity")
+        )
+        for item in products
+    ]
+    prices = [optional_number(_value_by_path(item, "purchasePrice")) for item in products]
+    planned_total = sum(value for value in planned if value is not None) if all(
+        value is not None for value in planned
+    ) else None
+    accepted_total = sum(value for value in accepted if value is not None) if all(
+        value is not None for value in accepted
+    ) else None
+    purchase_total = sum(
+        float(price) * float(quantity)
+        for price, quantity in zip(prices, planned)
+        if price is not None and quantity is not None
+    ) if all(value is not None for value in prices + planned) else None
+    return {
+        "planned": planned_total,
+        "accepted": accepted_total,
+        "difference": (
+            planned_total - accepted_total
+            if planned_total is not None and accepted_total is not None
+            else None
+        ),
+        "purchase": purchase_total,
+        "has_missing": any(value is None for value in planned + accepted + prices),
+    }
 
 def _fbo_first_value(item: dict[str, Any], paths: tuple[str, ...]) -> tuple[Any, bool]:
     for path in paths:

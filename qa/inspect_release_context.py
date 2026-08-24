@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_COPY_SOURCES = {
     "requirements.lock",
     "main.py",
+    "run_bot.py",
     "db.py",
     "formatters.py",
     "loss_history.py",

@@ -42,7 +42,7 @@ main.bot.session = _StubSession()
 
 asyncio.run(main.main())
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.08.23-r119-blank-claim-template"
+assert main.PREMIUM_RELEASE_VERSION == "2026.08.24-r120-reliability-hardening"
 regular_font, bold_font = main._fbo_pdf_font_paths()
 assert regular_font.is_file()
 assert bold_font.is_file()

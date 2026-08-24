@@ -1,11 +1,35 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
+from typing import Any
 
 MigrationBody = Callable[[sqlite3.Connection], None]
+
+
+def schema_once(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Run a schema initializer once per process and retry after failures."""
+
+    completed = False
+    lock = threading.Lock()
+
+    @wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        nonlocal completed
+        if completed:
+            return None
+        with lock:
+            if completed:
+                return None
+            result = function(*args, **kwargs)
+            completed = True
+            return result
+
+    return wrapper
 
 
 def utc_now_text() -> str:
@@ -65,4 +89,3 @@ def apply_migrations(
         completed.append(migration.version)
         applied.add(migration.version)
     return completed
-

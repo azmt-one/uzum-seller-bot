@@ -825,6 +825,61 @@ class R34HardeningTests(unittest.TestCase):
         finally:
             main.bot = original_bot
 
+    def test_one_outbox_failure_does_not_strand_next_claimed_row(self) -> None:
+        class PartialFailureBot:
+            def __init__(self, failed_user: int) -> None:
+                self.failed_user = failed_user
+                self.messages: list[tuple[int, str]] = []
+
+            async def send_message(
+                self,
+                chat_id: int,
+                text: str,
+                *args,
+                **kwargs,
+            ) -> None:
+                if int(chat_id) == self.failed_user:
+                    raise RuntimeError("one malformed delivery")
+                self.messages.append((int(chat_id), str(text)))
+
+        first_user = 880342
+        second_user = 880343
+        main.init_release_watch_tables()
+        with main.db.connect() as connection:
+            connection.execute("DELETE FROM notification_outbox")
+            connection.commit()
+        self.assertTrue(
+            main._enqueue_system_message(first_user, "qa-batch-first", "first")
+        )
+        self.assertTrue(
+            main._enqueue_system_message(second_user, "qa-batch-second", "second")
+        )
+
+        original_bot = main.bot
+        try:
+            delivery_bot = PartialFailureBot(first_user)
+            main.bot = delivery_bot
+            asyncio.run(main._deliver_pending_notifications())
+        finally:
+            main.bot = original_bot
+
+        self.assertEqual(delivery_bot.messages, [(second_user, "second")])
+        with main.db.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT telegram_id, status, attempts
+                FROM notification_outbox
+                ORDER BY id
+                """
+            ).fetchall()
+        self.assertEqual(
+            [tuple(row) for row in rows],
+            [
+                (first_user, "pending", 1),
+                (second_user, "sent", 0),
+            ],
+        )
+
     def test_real_token_cipher_supports_rotation_and_legacy_ciphertext(self) -> None:
         script = """
 from cryptography.fernet import Fernet

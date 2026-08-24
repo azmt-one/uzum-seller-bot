@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from loss_history import r96_manager_fbs_contract as r96
@@ -58,7 +59,7 @@ class R99FboOnlyOrderScopeTests(unittest.TestCase):
 
     def test_r99_scope_does_not_change_shared_cabinet(self) -> None:
         # The R99 module must remain a manager-loss policy layer only.
-        source = open(r99.__file__, "r", encoding="utf-8").read()
+        source = Path(r99.__file__).read_text(encoding="utf-8")
         self.assertNotIn("import uzum_cabinet", source)
         self.assertNotIn("UzumCabinetClient", source)
         self.assertIn("Shared cabinet", source)

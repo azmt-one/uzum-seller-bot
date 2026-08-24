@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode
 
@@ -125,6 +127,64 @@ REVIEW_ENVELOPE_KEYS = (
     "result",
     "page",
 )
+
+ReviewPage = tuple[
+    list[dict[str, Any]],
+    str | None,
+    str | None,
+    str | None,
+]
+
+
+def _review_pagination_key(item: dict[str, Any]) -> str:
+    for key in REVIEW_ID_KEYS:
+        value = item.get(key)
+        if value not in (None, ""):
+            return f"{key}:{value}"
+    return "payload:" + json.dumps(
+        item,
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+        separators=(",", ":"),
+    )
+
+
+async def collect_review_pages(
+    fetch_page: Callable[[int, int], Awaitable[ReviewPage]],
+    *,
+    page_size: int = 50,
+    max_pages: int = 20,
+) -> ReviewPage:
+    """Load a complete review snapshot or fail closed on a truncated scan."""
+
+    size = max(1, int(page_size))
+    limit = max(1, int(max_pages))
+    collected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    last_path: str | None = None
+    seller_id: str | None = None
+    for page in range(limit):
+        items, path, error, current_seller_id = await fetch_page(page, size)
+        last_path = path or last_path
+        seller_id = current_seller_id or seller_id
+        if error:
+            return [], last_path, error, seller_id
+        added = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            key = _review_pagination_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            collected.append(item)
+            added += 1
+        if len(items) < size:
+            return collected, last_path, None, seller_id
+        if page > 0 and added == 0:
+            return [], last_path, "review_pagination_stalled", seller_id
+    return [], last_path, "review_pagination_incomplete", seller_id
 
 
 def format_review_path(

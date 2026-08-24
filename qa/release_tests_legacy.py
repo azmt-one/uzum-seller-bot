@@ -738,7 +738,7 @@ class ReleaseTests(unittest.TestCase):
             MAIN_SOURCE,
             _main_function("check_new_reviews_once"),
         )
-        self.assertIn("get_reviews_from_cabinet", source)
+        self.assertIn("get_all_reviews_from_cabinet", source)
         self.assertIn("_cabinet_review_scope_initialized", source)
         self.assertIn("_mark_cabinet_review_notified", source)
         self.assertIn(
@@ -758,7 +758,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"',
+            'PREMIUM_RELEASE_VERSION = "2026.08.24-r120-reliability-hardening"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)

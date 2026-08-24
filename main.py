@@ -11,7 +11,6 @@ import os
 import random
 import sqlite3
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -126,6 +125,7 @@ from uzum_finance import (
 from uzum_reviews import (
     build_review_list_payload,
     build_review_reply_payload,
+    collect_review_pages,
     extract_review_items,
     review_list_candidates,
     review_reply_candidates,
@@ -139,6 +139,7 @@ from app.business_profit import (
     _profit_summary_from_unit_rows,
     calculate_business_profit,
 )
+from app.cache_limits import prune_mapping
 from app.artifacts import (
     artifact_path,
     enforce_private_file,
@@ -164,6 +165,9 @@ from app.fbo_acceptance import (
     build_fbo_acceptance_notification,
     build_fbo_acceptance_pdf,
     fbo_invoice_acceptance_is_terminal,
+    format_invoice_line as _format_invoice_line,
+    format_invoice_product_line as _format_invoice_product_line,
+    invoice_product_totals,
     summarize_fbo_acceptance,
 )
 from app.data_integrity import (
@@ -177,7 +181,13 @@ from app.data_integrity import (
     structured_event,
     utc_now_text as integrity_utc_now_text,
 )
+from app.delivery_reliability import (
+    ensure_outbox_event,
+    recover_stale_fbo_checks,
+    recover_stale_subscription_claims,
+)
 from app.metrics import ApiMetrics
+from app.migrations import schema_once
 from app.observability import BackgroundSupervisor, persist_worker_state
 from app.premium_workbook import build_premium_workbook
 from app.runtime_translation import translate_runtime_text_to_uz
@@ -214,31 +224,6 @@ from app.stock_availability import (
     stock_sellable_quantity,
 )
 
-# --- Самостоятельный генератор управленческого Excel-отчёта ---
-
-
-def schema_once(function: Any) -> Any:
-    """Run one schema initializer once per process, retrying after failure."""
-
-    completed = False
-    lock = threading.Lock()
-
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        nonlocal completed
-        if completed:
-            return None
-        with lock:
-            if completed:
-                return None
-            result = function(*args, **kwargs)
-            completed = True
-            return result
-
-    wrapper.__name__ = getattr(function, "__name__", "schema_initializer")
-    wrapper.__doc__ = getattr(function, "__doc__", None)
-    return wrapper
-
-
 def _t(lang: str, ru: str, uz: str) -> str:
     return uz if str(lang).lower() == "uz" else ru
 
@@ -246,7 +231,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.23-r119-blank-claim-template"
+APP_BUILD = "2026.08.24-r120-reliability-hardening"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -704,6 +689,7 @@ FBO_SLOT_MAX_REQUESTS_PER_CYCLE = max(
         int(os.getenv("FBO_SLOT_MAX_REQUESTS_PER_CYCLE", "20") or "20"),
     ),
 )
+FBO_SLOT_CHECK_LEASE_SECONDS = 300
 FBO_SLOT_LOOKAHEAD_DAYS = max(
     1,
     min(30, int(os.getenv("FBO_SLOT_LOOKAHEAD_DAYS", "14") or "14")),
@@ -737,6 +723,7 @@ SUBSCRIPTION_EXPIRED_QUEUE_DAYS = max(
 SUBSCRIPTION_ADMIN_DIGEST_HOUR_UZT = max(
     0, min(23, int(os.getenv("SUBSCRIPTION_ADMIN_DIGEST_HOUR_UZT", "9") or "9"))
 )
+SUBSCRIPTION_REMINDER_CLAIM_LEASE_SECONDS = 900
 
 # Печать SKU-этикеток через официальный Uzum Seller OpenAPI.
 # Swagger разрешает до 100 SKU и до 100 этикеток на один SKU.
@@ -1461,19 +1448,6 @@ _TRIAL_NOTICE_COLUMNS = {
     "day_before": "day_before_notice_sent_at",
     "expired": "expired_notice_sent_at",
 }
-
-
-def trial_notice_was_sent(telegram_id: int, notice: str) -> bool:
-    column = _TRIAL_NOTICE_COLUMNS.get(str(notice))
-    if column is None:
-        raise ValueError(f"Unknown demo notice: {notice}")
-    init_subscription_tables()
-    with db.connect() as conn:
-        row = conn.execute(
-            f"SELECT {column} FROM trial_notice_state WHERE telegram_id = ?",
-            (int(telegram_id),),
-        ).fetchone()
-    return bool(row and row[column])
 
 
 def mark_trial_notice_sent(telegram_id: int, notice: str) -> None:
@@ -2524,8 +2498,18 @@ def refresh_subscription_reminder_queue(now: datetime | None = None) -> dict[str
     return summary
 
 
+def recover_stale_subscription_reminders() -> int:
+    init_subscription_automation_tables()
+    return recover_stale_subscription_claims(
+        db.connect,
+        now=_utc_now(),
+        lease_seconds=SUBSCRIPTION_REMINDER_CLAIM_LEASE_SECONDS,
+    )
+
+
 def list_pending_subscription_reminders(limit: int = 100) -> list[dict[str, Any]]:
     init_subscription_automation_tables()
+    recover_stale_subscription_reminders()
     with db.connect() as conn:
         rows = conn.execute(
             """
@@ -2567,6 +2551,7 @@ def get_subscription_reminder(queue_id: int, pending_only: bool = False) -> dict
 
 
 def claim_subscription_reminder(queue_id: int, admin_id: int) -> bool:
+    recover_stale_subscription_reminders()
     now_text = _dt_to_db(_utc_now()) or ""
     with db.connect() as conn:
         cursor = conn.execute(
@@ -3623,10 +3608,16 @@ def claim_fbo_slot_write(request_id: int) -> bool:
 
 def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
     init_fbo_booking_tables()
-    now_text = _dt_to_db(_utc_now()) or ""
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
     claimed: list[dict[str, Any]] = []
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        recover_stale_fbo_checks(
+            conn,
+            now=now,
+            lease_seconds=FBO_SLOT_CHECK_LEASE_SECONDS,
+        )
         rows = conn.execute(
             """
             SELECT id
@@ -4164,7 +4155,7 @@ def mark_telegram_delivery_blocked(
                 UPDATE notification_outbox
                 SET status = 'dead', next_attempt_at = NULL,
                     last_error = ?, updated_at = ?
-                WHERE telegram_id = ? AND status = 'pending'
+                WHERE telegram_id = ? AND status IN ('pending', 'processing')
                 """,
                 (error_text, now_text, int(telegram_id)),
             )
@@ -8458,6 +8449,10 @@ def _uzum_sku_finance_lock(key: tuple[int, int]) -> asyncio.Lock:
     stored = _UZUM_SKU_FINANCE_LOCKS.get(key)
     if stored is None or stored[0] is not loop:
         lock = asyncio.Lock()
+        prune_mapping(
+            _UZUM_SKU_FINANCE_LOCKS, 500, keep=key,
+            can_remove=lambda value: not value[1].locked(),
+        )
         _UZUM_SKU_FINANCE_LOCKS[key] = (loop, lock)
         return lock
     return stored[1]
@@ -8574,6 +8569,7 @@ async def sync_uzum_sku_financials(
                 )
                 return _uzum_sku_finance_status(*key, stale=True)
             status = _replace_uzum_sku_financials(*key, list(rows or []))
+            prune_mapping(_UZUM_SKU_FINANCE_SYNCED_AT, 500, keep=key)
             _UZUM_SKU_FINANCE_SYNCED_AT[key] = time.monotonic()
             logging.info(
                 "Uzum SKU finance sync user=%s shop=%s sku=%s with_cost=%s missing=%s ikpu=%s",
@@ -14979,7 +14975,20 @@ async def check_fbo_slot_requests_once() -> None:
         return
     rows = claim_due_fbo_slot_requests(FBO_SLOT_MAX_REQUESTS_PER_CYCLE)
     for row in rows:
-        await _process_fbo_slot_request(row)
+        try:
+            await _process_fbo_slot_request(row)
+        except Exception as error:
+            logging.exception(
+                "FBO slot request failed outside guarded processing id=%s",
+                row.get("id"),
+            )
+            try:
+                await _handle_fbo_search_error(row, error)
+            except Exception:
+                logging.exception(
+                    "FBO slot request recovery failed id=%s",
+                    row.get("id"),
+                )
         await asyncio.sleep(0.15)
 
 
@@ -15948,59 +15957,6 @@ async def fbo_booking_admin_resume(message: Message) -> None:
     await answer_message(message, f"▶️ Возобновлено запросов: <b>{int(changed)}</b>.")
 
 
-def _format_invoice_line(
-    item: dict[str, Any],
-    idx: int,
-    *,
-    lang: str = "ru",
-) -> str:
-    uz = normalize_lang(lang) == "uz"
-    invoice_id = _invoice_id(item)
-    number = escape(_short_text(_invoice_number(item), 80))
-    status = escape(_short_text(_invoice_status(item), 60))
-    created = _date_text_any(_value_by_path(item, "dateCreated", "createdAt", "creationDate"))
-    accepted_date = _date_text_any(_value_by_path(item, "dateAccepted", "acceptedAt", "acceptanceDate"))
-    time_from = _date_text_any(_value_by_path(item, "timeSlotReservation.timeFrom", "timeFrom"))
-    time_to = _date_text_any(_value_by_path(item, "timeSlotReservation.timeTo", "timeTo"))
-    total_to_stock = _value_by_path(item, "totalToStock", "quantityToStock", "totalQuantity")
-    total_accepted = _value_by_path(item, "totalAccepted", "quantityAccepted", "acceptedQuantity")
-    full_price = _value_by_path(item, "fullPrice", "totalPrice", "price")
-
-    lines = [
-        f"{idx}. <b>{'Yukxat' if uz else 'Накладная'} №{number}</b>"
-    ]
-    if invoice_id not in (None, ""):
-        lines.append(f"ID: <code>{escape(str(invoice_id))}</code>")
-    lines.append(f"{'Holat' if uz else 'Статус'}: <b>{status}</b>")
-    if created != "—":
-        lines.append(f"{'Yaratilgan' if uz else 'Создана'}: {escape(created)}")
-    if time_from != "—" or time_to != "—":
-        lines.append(
-            f"{'Yetkazish vaqti' if uz else 'Окно поставки'}: "
-            f"{escape(time_from)} — {escape(time_to)}"
-        )
-    if accepted_date != "—":
-        lines.append(
-            f"{'Qabul qilingan' if uz else 'Принята'}: {escape(accepted_date)}"
-        )
-    if total_to_stock not in (None, "") or total_accepted not in (None, ""):
-        lines.append(
-            (
-                f"Yetkaziladi: <b>{_fmt_qty(total_to_stock)}</b> dona | "
-                f"Qabul qilindi: <b>{_fmt_qty(total_accepted)}</b> dona"
-                if uz
-                else f"К поставке: <b>{_fmt_qty(total_to_stock)}</b> шт. | "
-                f"Принято: <b>{_fmt_qty(total_accepted)}</b> шт."
-            )
-        )
-    if _num_any(full_price):
-        lines.append(
-            f"{'Summa' if uz else 'Сумма'}: "
-            f"<b>{_format_money(_num_any(full_price))}</b>"
-        )
-    return "\n".join(lines)
-
-
 def _invoice_list_markup(
     invoices: list[dict[str, Any]],
     lang: str,
@@ -16107,81 +16063,6 @@ async def fbo_invoices(message: Message) -> None:
         await send_api_error(message, e)
 
 
-def _format_invoice_product_line(
-    item: dict[str, Any],
-    idx: int,
-    *,
-    lang: str = "ru",
-) -> str:
-    product_text = localized_product_title(item, lang, default="—")
-    sku_title = localized_sku_title(item, lang, default="")
-    title = escape(_short_text(product_text, 90))
-    distinct_sku = _distinct_sku_for_display(product_text, sku_title)
-    sku_text = escape(_short_text(distinct_sku, 90)) if distinct_sku else ""
-    item_id = _value_by_path(item, "id", "skuId", "productId")
-    to_stock = _value_by_path(item, "quantityToStock", "toStock", "quantity")
-    accepted = _value_by_path(item, "quantityAccepted", "accepted", "acceptedQuantity")
-    # Only the documented Uzum purchasePrice is a cost. ``price`` can be the
-    # sale price and must never be used as a profitability fallback.
-    purchase_price = _value_by_path(item, "purchasePrice")
-    diff = _num_any(to_stock) - _num_any(accepted)
-
-    uz = normalize_lang(lang) == "uz"
-    lines = [f"{idx}. <b>{title}</b>"]
-    if item_id not in (None, ""):
-        lines.append(f"ID/SKU: <code>{escape(str(item_id))}</code>")
-    if sku_text:
-        lines.append(f"SKU: {sku_text}")
-    lines.append(
-        (
-            f"Yuk xatida: <b>{_fmt_qty(to_stock)}</b> dona | "
-            f"Qabul qilindi: <b>{_fmt_qty(accepted)}</b> dona"
-            if uz
-            else f"По накладной: <b>{_fmt_qty(to_stock)}</b> шт. | "
-            f"Принято: <b>{_fmt_qty(accepted)}</b> шт."
-        )
-    )
-    if abs(diff) > 0.00001:
-        sign = "−" if diff > 0 else "+"
-        lines.append(
-            f"{'Farq' if uz else 'Расхождение'}: "
-            f"<b>{sign}{_fmt_qty(abs(diff))}</b> {'dona' if uz else 'шт.'}"
-        )
-    if _num_any(purchase_price):
-        lines.append(
-            f"{'Xarid narxi' if uz else 'Закупочная цена'}: "
-            f"<b>{_format_money(_num_any(purchase_price))}</b>"
-        )
-
-    sku_list = _value_by_path(item, "skuForInvoiceDtoList", "skuList", "skus")
-    if isinstance(sku_list, list) and sku_list:
-        sku_lines: list[str] = []
-        for sku in sku_list[:3]:
-            if not isinstance(sku, dict):
-                continue
-            sku_name = escape(
-                _short_text(
-                    localized_sku_title(sku, lang, default="SKU"),
-                    60,
-                )
-            )
-            sku_to = _value_by_path(sku, "quantityToStock", "quantity", "toStock")
-            sku_acc = _value_by_path(sku, "quantityAccepted", "accepted", "acceptedQuantity")
-            sku_lines.append(
-                f"• {sku_name}: {_fmt_qty(sku_to)} / "
-                f"{'qabul qilindi' if uz else 'принято'} {_fmt_qty(sku_acc)}"
-            )
-        if sku_lines:
-            if len(sku_list) > 3:
-                sku_lines.append(
-                    f"• {'yana' if uz else 'ещё'} {len(sku_list) - 3} SKU"
-                )
-            lines.append(
-                ("Ichida:\n" if uz else "Внутри:\n") + "\n".join(sku_lines)
-            )
-    return "\n".join(lines)
-
-
 async def _send_fbo_invoice_products(
     message: Message,
     *,
@@ -16242,41 +16123,11 @@ async def _send_fbo_invoice_products(
             )
             return
 
-        total_to_stock = sum(
-            _num_any(
-                _value_by_path(
-                    item,
-                    "quantityToStock",
-                    "toStock",
-                    "quantity",
-                )
-            )
-            for item in products
-        )
-        total_accepted = sum(
-            _num_any(
-                _value_by_path(
-                    item,
-                    "quantityAccepted",
-                    "accepted",
-                    "acceptedQuantity",
-                )
-            )
-            for item in products
-        )
-        diff = total_to_stock - total_accepted
-        total_purchase = sum(
-            _num_any(_value_by_path(item, "purchasePrice"))
-            * _num_any(
-                _value_by_path(
-                    item,
-                    "quantityToStock",
-                    "toStock",
-                    "quantity",
-                )
-            )
-            for item in products
-        )
+        totals = invoice_product_totals(products)
+        total_to_stock = totals["planned"]
+        total_accepted = totals["accepted"]
+        diff = totals["difference"]
+        total_purchase = totals["purchase"]
 
         lines = [
             title,
@@ -16285,24 +16136,24 @@ async def _send_fbo_invoice_products(
             f"<code>{invoice_id}</code>",
             f"{'Pozitsiyalar' if uz else 'Позиций'}: <b>{len(products)}</b>",
             (
-                f"Yuk xatida: <b>{_fmt_qty(total_to_stock)}</b> dona"
+                f"Yuk xatida: <b>{_fmt_qty(total_to_stock) if total_to_stock is not None else 'ma’lumot yo‘q'}</b> dona"
                 if uz
-                else f"По накладной: <b>{_fmt_qty(total_to_stock)}</b> шт."
+                else f"По накладной: <b>{_fmt_qty(total_to_stock) if total_to_stock is not None else 'нет данных'}</b> шт."
             ),
             (
-                f"Qabul qilindi: <b>{_fmt_qty(total_accepted)}</b> dona"
+                f"Qabul qilindi: <b>{_fmt_qty(total_accepted) if total_accepted is not None else 'ma’lumot yo‘q'}</b> dona"
                 if uz
-                else f"Принято: <b>{_fmt_qty(total_accepted)}</b> шт."
+                else f"Принято: <b>{_fmt_qty(total_accepted) if total_accepted is not None else 'нет данных'}</b> шт."
             ),
         ]
-        if abs(diff) > 0.00001:
+        if diff is not None and abs(diff) > 0.00001:
             sign = "−" if diff > 0 else "+"
             lines.append(
                 f"{'Farq' if uz else 'Расхождение'}: "
                 f"<b>{sign}{_fmt_qty(abs(diff))}</b> "
                 f"{'dona' if uz else 'шт.'}"
             )
-        if total_purchase:
+        if total_purchase is not None:
             lines.append(
                 (
                     "Xarid narxi bo‘yicha summa"
@@ -16310,6 +16161,12 @@ async def _send_fbo_invoice_products(
                     else "Сумма по закупочной цене"
                 )
                 + f": <b>{_format_money(total_purchase)}</b>"
+            )
+        if totals["has_missing"]:
+            lines.append(
+                "⚠️ Yetishmayotgan miqdor yoki narxlar nolga almashtirilmadi."
+                if uz
+                else "⚠️ Отсутствующие количества или цены не заменены нулями."
             )
 
         for idx, item in enumerate(products[:80], start=1):
@@ -17547,6 +17404,7 @@ async def _cabinet_seller_id_for_shop(
         )
     if not seller_id:
         seller_id = str(int(shop_id))
+    prune_mapping(_CABINET_REVIEW_SELLER_CACHE, 500, keep=int(shop_id))
     _CABINET_REVIEW_SELLER_CACHE[int(shop_id)] = seller_id
     return seller_id
 
@@ -17610,13 +17468,33 @@ async def get_reviews_from_cabinet(
     return [], last_path, last_error or "review_endpoint_not_found", seller_id
 
 
+async def get_all_reviews_from_cabinet(
+    shop_id: int,
+    *,
+    size: int = 50,
+    max_pages: int = 100,
+    rating: str = "ALL",
+    lang: str = "ru",
+) -> tuple[list[dict[str, Any]], str | None, str | None, str | None]:
+    return await collect_review_pages(
+        lambda page, page_size: get_reviews_from_cabinet(
+            int(shop_id),
+            page=page,
+            size=page_size,
+            rating=rating,
+            lang=lang,
+        ),
+        page_size=size,
+        max_pages=max_pages,
+    )
+
+
 async def _cabinet_review_answer_visible(
     shop_id: int,
     review_id: str,
 ) -> bool:
-    items, _, error, _ = await get_reviews_from_cabinet(
+    items, _, error, _ = await get_all_reviews_from_cabinet(
         int(shop_id),
-        page=0,
         size=50,
     )
     if error:
@@ -17916,9 +17794,8 @@ async def _load_and_store_reviews(
     mark_seen: bool,
     size: int = 20,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    items, path, error, seller_id = await get_reviews_from_cabinet(
+    items, path, error, seller_id = await get_all_reviews_from_cabinet(
         int(shop_id),
-        page=0,
         size=size,
         lang=get_user_language(telegram_id),
     )
@@ -20165,25 +20042,30 @@ def build_review_notification(review: Any, shop_id: int, lang: str = "ru") -> st
     )
 
 
-async def check_new_reviews_once() -> None:
+async def check_new_reviews_once(
+    groups: Iterable[dict[str, Any]] | None = None,
+) -> None:
     if not CABINET_REVIEWS_ENABLED or get_fbo_cabinet_client() is None:
         return
-    for group in connected_watch_groups():
+    review_groups = connected_watch_groups() if groups is None else groups
+    for group in review_groups:
         shop_id = int(group["shop_id"])
         telegram_ids = [
             int(value)
             for value in group["telegram_ids"]
             if manager_features_enabled_for_shop(int(value), shop_id)
             and (
-                product_setting_enabled(int(value), "notify_reviews")
+                (
+                    REVIEW_NOTIFICATIONS
+                    and product_setting_enabled(int(value), "notify_reviews")
+                )
                 or _review_auto_reply_enabled(int(value), shop_id)
             )
         ]
         if not telegram_ids:
             continue
-        items, path, error, seller_id = await get_reviews_from_cabinet(
+        items, path, error, seller_id = await get_all_reviews_from_cabinet(
             shop_id,
-            page=0,
             size=50,
             lang=normalize_lang(str(group.get("lang") or "ru")),
         )
@@ -20240,9 +20122,12 @@ async def check_new_reviews_once() -> None:
             )
             auto_processed = 0
             for row in pending:
-                notify_enabled = product_setting_enabled(
-                    telegram_id,
-                    "notify_reviews",
+                notify_enabled = (
+                    REVIEW_NOTIFICATIONS
+                    and product_setting_enabled(
+                        telegram_id,
+                        "notify_reviews",
+                    )
                 )
                 auto_result: dict[str, Any] | None = None
                 auto_enabled = _review_auto_reply_enabled(
@@ -20271,39 +20156,43 @@ async def check_new_reviews_once() -> None:
                     _mark_cabinet_review_notified(int(row["id"]))
                     continue
                 try:
-                    await send_bot_message(
-                        telegram_id,
-                        (
-                            build_review_auto_reply_notification(
-                                build_review_notification(
-                                    _cabinet_review_payload(row),
-                                    shop_id=shop_id,
-                                    lang=get_user_language(telegram_id),
-                                ),
-                                get_user_language(telegram_id),
-                                auto_result,
-                            )
-                            if auto_result
-                            else build_review_notification(
+                    notification_text = (
+                        build_review_auto_reply_notification(
+                            build_review_notification(
                                 _cabinet_review_payload(row),
                                 shop_id=shop_id,
                                 lang=get_user_language(telegram_id),
-                            )
-                        ),
-                        reply_markup=_review_notification_markup(
-                            int(row["id"]),
+                            ),
                             get_user_language(telegram_id),
-                        ),
+                            auto_result,
+                        )
+                        if auto_result
+                        else build_review_notification(
+                            _cabinet_review_payload(row),
+                            shop_id=shop_id,
+                            lang=get_user_language(telegram_id),
+                        )
                     )
-                    _mark_cabinet_review_notified(int(row["id"]))
-                    await asyncio.sleep(0.15)
+                    queued = _enqueue_notification_durable(
+                        "review_notification",
+                        telegram_id,
+                        shop_id,
+                        f"review:{row['review_key']}",
+                        {
+                            "text": notification_text,
+                            "record_id": int(row["id"]),
+                        },
+                    )
+                    if queued:
+                        _mark_cabinet_review_notified(int(row["id"]))
                 except Exception:
                     logging.exception(
-                        "Reviews watcher: failed to send notification user=%s record=%s",
+                        "Reviews watcher: failed to queue notification user=%s record=%s",
                         telegram_id,
                         int(row["id"]),
                     )
         await asyncio.sleep(0.5)
+    await _deliver_pending_notifications()
 
 
 async def reviews_watch_loop() -> None:
@@ -20313,9 +20202,9 @@ async def reviews_watch_loop() -> None:
         REVIEW_NOTIFICATIONS and CABINET_REVIEWS_ENABLED,
         bool(fbo_cabinet_session_info().get("configured")),
     )
-    if not REVIEW_NOTIFICATIONS:
+    if not REVIEW_NOTIFICATIONS and not REVIEW_AUTO_REPLY_ENABLED:
         logging.info(
-            "Reviews watcher disabled globally; no Uzum cabinet review requests will be made"
+            "Reviews watcher disabled: notifications and automatic replies are off"
         )
         while True:
             await asyncio.sleep(3600)
@@ -20326,10 +20215,14 @@ async def reviews_watch_loop() -> None:
         while True:
             await asyncio.sleep(3600)
     while True:
-        try:
-            await check_new_reviews_once()
-        except Exception:
-            logging.exception("Reviews watcher crashed")
+        for group in connected_watch_groups():
+            try:
+                await check_new_reviews_once([group])
+            except Exception:
+                logging.exception(
+                    "Reviews watcher shop cycle failed shop=%s",
+                    group.get("shop_id"),
+                )
         await asyncio.sleep(max(60, REVIEW_CHECK_INTERVAL_SECONDS))
 
 
@@ -23543,28 +23436,40 @@ async def _process_broadcast_campaign(campaign_id: int) -> None:
             counts.get(status, 0)
             for status in ("pending", "retry", "sending")
         )
-        if remaining == 0:
-            conn.execute(
-                """
-                UPDATE broadcast_campaigns
-                SET status = 'completed', completed_at = ?
-                WHERE id = ?
-                """,
-                (_dt_to_db(_utc_now()) or "", int(campaign_id)),
-            )
-            conn.commit()
     if remaining == 0:
         try:
-            await send_bot_message(
-                int(campaign["actor_id"]),
-                "✅ <b>Рассылка завершена</b>\n\n"
-                f"Отправлено: <b>{counts.get('sent', 0)}</b>\n"
-                f"Не доставлено после повторов: <b>{counts.get('failed', 0)}</b>",
-                reply_markup=admin_menu_for_user(int(campaign["actor_id"])),
+            actor_id = int(campaign["actor_id"])
+            queued = _enqueue_notification_durable(
+                "broadcast_completion",
+                actor_id,
+                0,
+                f"broadcast:{int(campaign_id)}:completed",
+                {
+                    "text": (
+                        "✅ <b>Рассылка завершена</b>\n\n"
+                        f"Отправлено: <b>{counts.get('sent', 0)}</b>\n"
+                        "Не доставлено после повторов: "
+                        f"<b>{counts.get('failed', 0)}</b>"
+                    ),
+                    "campaign_id": int(campaign_id),
+                },
             )
+            if not queued:
+                raise RuntimeError("broadcast_completion_not_durable")
+            with db.connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE broadcast_campaigns
+                    SET status = 'completed', completed_at = ?
+                    WHERE id = ?
+                    """,
+                    (_dt_to_db(_utc_now()) or "", int(campaign_id)),
+                )
+                conn.commit()
+            await _deliver_pending_notifications()
         except Exception:
             logging.exception(
-                "Broadcast completion notice failed campaign=%s",
+                "Broadcast completion notice queue failed campaign=%s",
                 campaign_id,
             )
 
@@ -31015,19 +30920,22 @@ async def daily_report_loop() -> None:
                                 respect_access_pause=True,
                             )
                         )
-                        await send_bot_message(telegram_id, text, reply_markup=main_menu_for_user(telegram_id))
-                        mark_scheduled_report_sent(telegram_id, kind, period_key)
-                        if kind == "daily":
-                            mark_daily_report_sent(telegram_id, period_key)
-                        await asyncio.sleep(0.5)
-                    except TelegramForbiddenError as error:
-                        mark_telegram_delivery_blocked(telegram_id, error)
-                        logging.warning(
-                            "Scheduled reports paused user=%s kind=%s reason=bot_blocked",
+                        queued = _enqueue_notification_durable(
+                            "scheduled_report",
                             telegram_id,
-                            kind,
+                            0,
+                            f"{kind}:{period_key}",
+                            {"text": text, "kind": kind, "period": period_key},
                         )
-                        break
+                        if queued:
+                            mark_scheduled_report_sent(
+                                telegram_id,
+                                kind,
+                                period_key,
+                            )
+                            if kind == "daily":
+                                mark_daily_report_sent(telegram_id, period_key)
+                            await _deliver_pending_notifications()
                     except BackgroundUzumAccessPaused:
                         logging.info(
                             "Scheduled report skipped user=%s kind=%s reason=uzum_access_paused",
@@ -31060,21 +30968,28 @@ async def subscription_reminder_loop() -> None:
                     summary = refresh_subscription_reminder_queue()
                     rows = list_pending_subscription_reminders(500)
                     digest = build_subscription_action_digest(rows, int(summary.get("created") or 0))
-                    sent_to_admin = False
-                    for admin_id in sorted(all_admin_ids()):
+                    admin_ids = sorted(all_admin_ids())
+                    all_admins_queued = bool(admin_ids)
+                    for admin_id in admin_ids:
                         try:
-                            await send_bot_message(
+                            queued = _enqueue_notification_durable(
+                                "subscription_admin_digest",
                                 admin_id,
-                                digest,
-                                reply_markup=subscription_queue_markup(rows) or ADMIN_PANEL_MENU_RU,
+                                0,
+                                f"subscription-digest:{today_key}",
+                                {"text": digest, "day": today_key},
                             )
-                            sent_to_admin = True
-                            await asyncio.sleep(0.2)
+                            all_admins_queued = all_admins_queued and queued
                         except Exception:
-                            logging.exception("Subscription action digest failed for admin=%s", admin_id)
-                    if sent_to_admin:
+                            all_admins_queued = False
+                            logging.exception(
+                                "Subscription action digest queue failed for admin=%s",
+                                admin_id,
+                            )
+                    if all_admins_queued:
                         _subscription_automation_state_set("last_admin_digest_day", today_key)
-                    elif not all_admin_ids():
+                        await _deliver_pending_notifications()
+                    elif not admin_ids:
                         logging.error("Subscription action digest skipped: no admin roles configured")
         except Exception:
             logging.exception("Subscription draft loop error")
@@ -31149,7 +31064,6 @@ async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
                     "Повторно подключать API-ключ не нужно.\n\n"
                     "Для полного доступа выберите тариф 👇"
                 )
-                markup: Any = payment_plan_markup(lang, feedback=True)
         elif trial_until - now <= timedelta(hours=24):
             if not row.get("day_before_notice_sent_at"):
                 notice = "day_before"
@@ -31162,28 +31076,29 @@ async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
                     f"Осталось: <b>{demo_remaining_text(telegram_id, lang)}</b>.\n"
                     "Подключение и настройки сохранятся. Выберите тариф, чтобы работа не прерывалась."
                 )
-                markup = demo_capabilities_markup(lang)
 
         if notice is None:
             continue
         try:
-            await send_bot_message(
+            queued = _enqueue_notification_durable(
+                "trial_notice",
                 telegram_id,
-                text,
-                reply_markup=markup,
+                0,
+                f"trial:{notice}",
+                {"text": text, "notice": notice},
             )
-            mark_trial_notice_sent(telegram_id, notice)
-            summary[notice] += 1
-        except TelegramForbiddenError as error:
-            mark_telegram_delivery_blocked(telegram_id, error)
-            summary["skipped"] += 1
+            if queued:
+                mark_trial_notice_sent(telegram_id, notice)
+                summary[notice] += 1
+            else:
+                summary["skipped"] += 1
         except Exception:
             logging.exception(
-                "Demo lifecycle notice failed user=%s notice=%s",
+                "Demo lifecycle notice queue failed user=%s notice=%s",
                 telegram_id,
                 notice,
             )
-        await asyncio.sleep(0.1)
+    await _deliver_pending_notifications()
     return summary
 
 
@@ -35592,7 +35507,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"
+RELEASE_VERSION = "2026.08.24-r120-reliability-hardening"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -37091,6 +37006,25 @@ def _enqueue_notification(
     return bool(cursor.rowcount)
 
 
+def _enqueue_notification_durable(
+    event_type: str,
+    telegram_id: int,
+    shop_id: int,
+    event_key: str,
+    payload: dict[str, Any],
+) -> bool:
+    """Return True when the event was inserted or already exists durably."""
+    return ensure_outbox_event(
+        _enqueue_notification,
+        db.connect,
+        event_type=str(event_type),
+        telegram_id=int(telegram_id),
+        shop_id=int(shop_id),
+        event_key=str(event_key),
+        payload=payload,
+    )
+
+
 def _enqueue_system_message(
     telegram_id: int,
     event_key: str,
@@ -37099,30 +37033,13 @@ def _enqueue_system_message(
     clean_text = str(text or "").strip()
     if not clean_text or len(clean_text) > 4000:
         raise ValueError("System notification text must contain 1–4000 characters")
-    created = _enqueue_notification(
+    return _enqueue_notification_durable(
         "system_message",
         int(telegram_id),
         0,
         str(event_key),
         {"text": clean_text},
     )
-    if created:
-        return True
-    with db.connect() as conn:
-        row = conn.execute(
-            """
-            SELECT 1
-            FROM notification_outbox
-            WHERE event_type = 'system_message'
-              AND telegram_id = ?
-              AND shop_id = 0
-              AND event_key = ?
-              AND status IN ('pending', 'processing', 'sent')
-            LIMIT 1
-            """,
-            (int(telegram_id), str(event_key)),
-        ).fetchone()
-    return row is not None
 
 
 async def send_critical_client_message(
@@ -37170,8 +37087,6 @@ def _claim_pending_notifications(limit: int) -> list[dict[str, Any]]:
     stale_before = _dt_to_db(now - timedelta(minutes=5)) or ""
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        # A process can die after claiming but before sending.  Releasing only
-        # an old claim avoids concurrent sends while keeping the queue live.
         conn.execute(
             """
             UPDATE notification_outbox
@@ -37510,12 +37425,17 @@ async def _deliver_pending_notifications() -> None:
             telegram_id = int(row["telegram_id"])
             shop_id = int(row["shop_id"])
             event_type = str(row["event_type"])
+            reply_markup: Any = main_menu_for_user(telegram_id)
             if not telegram_delivery_allowed(telegram_id):
                 _defer_notification_claim(notification_id)
                 continue
             required_feature = None if event_type in {
                 "access_issue",
                 "system_message",
+                "trial_notice",
+                "review_notification",
+                "subscription_admin_digest",
+                "broadcast_completion",
             } else (
                 "sales_notifications"
                 if event_type in {"sale", "sale_digest"}
@@ -37525,8 +37445,6 @@ async def _deliver_pending_notifications() -> None:
                 required_feature is not None
                 and not feature_access_allowed(telegram_id, required_feature)
             ):
-                # Do not retry an event that is no longer allowed after a
-                # subscription transition.  The durable row remains auditable.
                 _mark_notification_sent(notification_id)
                 logging.info(
                     "Notification suppressed by access type=%s user=%s shop=%s",
@@ -37618,6 +37536,44 @@ async def _deliver_pending_notifications() -> None:
                     raise ValueError(
                         "Outbox system notification must contain 1–4000 characters"
                     )
+            elif event_type == "scheduled_report":
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError("Outbox scheduled report has no valid text")
+            elif event_type == "trial_notice":
+                text = str(payload.get("text") or "").strip()
+                notice = str(payload.get("notice") or "")
+                if not text or len(text) > 4000 or notice not in {"day_before", "expired"}:
+                    raise ValueError("Outbox trial notice is invalid")
+                lang = get_user_language(telegram_id)
+                reply_markup = (
+                    payment_plan_markup(lang, feedback=True)
+                    if notice == "expired"
+                    else demo_capabilities_markup(lang)
+                )
+            elif event_type == "review_notification":
+                text = str(payload.get("text") or "").strip()
+                record_id = int(payload.get("record_id") or 0)
+                if not text or len(text) > 4000 or record_id <= 0:
+                    raise ValueError("Outbox review notification is invalid")
+                reply_markup = _review_notification_markup(
+                    record_id,
+                    get_user_language(telegram_id),
+                )
+            elif event_type == "subscription_admin_digest":
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError("Outbox subscription digest is invalid")
+                pending_reminders = list_pending_subscription_reminders(500)
+                reply_markup = (
+                    subscription_queue_markup(pending_reminders)
+                    or ADMIN_PANEL_MENU_RU
+                )
+            elif event_type == "broadcast_completion":
+                text = str(payload.get("text") or "").strip()
+                if not text or len(text) > 4000:
+                    raise ValueError("Outbox broadcast completion is invalid")
+                reply_markup = admin_menu_for_user(telegram_id)
             elif event_type in {"supply_reminder", "return_pickup_reminder"}:
                 text = str(payload.get("text") or "").strip()
                 if not text:
@@ -37685,7 +37641,7 @@ async def _deliver_pending_notifications() -> None:
             await send_bot_message(
                 telegram_id,
                 text,
-                reply_markup=main_menu_for_user(telegram_id),
+                reply_markup=reply_markup,
             )
             _mark_notification_sent(notification_id)
             logging.info(
@@ -37733,8 +37689,7 @@ async def _deliver_pending_notifications() -> None:
                             owner_id,
                             notification_id,
                         )
-            # Telegram/network outage usually affects subsequent messages too.
-            break
+            continue
 
 
 async def _load_finance_watch_pages(
@@ -38771,9 +38726,11 @@ async def _load_all_time_loss_rows(
         unavailable_filters=unavailable_filters,
         kind="damage",
     )
+    prune_mapping(_LOSS_REPORT_STATUS, 500, keep=cache_key)
     _LOSS_REPORT_STATUS[cache_key] = scan_status
     if not unavailable_filters and (rows or scan_status.get("history_authoritative")):
         import copy
+        prune_mapping(_LOSS_REPORT_CACHE, 500, keep=cache_key)
         _LOSS_REPORT_CACHE[cache_key] = (
             time.monotonic(),
             copy.deepcopy(rows),
@@ -38878,7 +38835,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.23-r119-blank-claim-template"
+PREMIUM_RELEASE_VERSION = "2026.08.24-r120-reliability-hardening"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39820,6 +39777,10 @@ async def main() -> None:
     logging.info(
         "BLANK_WORD_CLAIMS_R119_LOADED: recipient_block=True "
         "seller_fields_blank=True editable=True branding=False"
+    )
+    logging.info(
+        "RELIABILITY_R120_LOADED: honest_fbo_quantities=True review_pagination=True "
+        "stale_claim_recovery=True durable_direct_notifications=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",

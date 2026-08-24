@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from loss_history import r75_flow_reconciliation as r75
@@ -234,7 +235,7 @@ class R101FboOnlyAllLossRoutesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("history_incomplete_blocks_zero", scan_status)
 
     def test_policy_never_imports_non_loss_order_layers(self) -> None:
-        source = open(r101.__file__, "r", encoding="utf-8").read()
+        source = Path(r101.__file__).read_text(encoding="utf-8")
         self.assertNotIn("r98_dbs_status_scope", source)
         self.assertNotIn("r99_fbo_only_order_scope", source)
         self.assertNotIn("/seller/fbs/order/", source)
