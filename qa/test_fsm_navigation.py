@@ -9,13 +9,18 @@ from app.fsm_navigation import (
     FSMCallbackNavigationEscapeMiddleware,
     FSMNavigationEscapeMiddleware,
     FSMWaitingPromptMiddleware,
+    canonical_global_navigation_text,
     collect_global_navigation_texts,
     resolve_global_callback_action,
     resolve_global_navigation_action,
 )
+from run_bot import install_fsm_navigation_runtime
 
 
 REQUIRED_UZ = {
+    "☰ Yana",
+    "⚙️ Sozlamalar",
+    "🔌 API-kalitni yangilash",
     "💎 Mening obunam",
     "💳 Tarifni tanlash",
     "🔐 Uzum ulanishi",
@@ -23,6 +28,9 @@ REQUIRED_UZ = {
     "ℹ️ Yordam",
 }
 REQUIRED_RU = {
+    "☰ Ещё",
+    "⚙️ Настройки",
+    "🔌 Обновить API-ключ",
     "💎 Моя подписка",
     "💳 Выбрать тариф",
     "🔐 Подключение Uzum",
@@ -57,6 +65,20 @@ class FakeButton:
 class FakeMarkup:
     def __init__(self, *texts: str) -> None:
         self.keyboard = [[FakeButton(text) for text in texts]]
+
+
+class FakeRegistry:
+    def __init__(self) -> None:
+        self.middlewares: list[Any] = []
+
+    def outer_middleware(self, middleware: Any) -> None:
+        self.middlewares.append(middleware)
+
+
+class FakeDispatcher:
+    def __init__(self) -> None:
+        self.message = FakeRegistry()
+        self.callback_query = FakeRegistry()
 
 
 class FSMNavigationRegressionTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +163,55 @@ class FSMNavigationRegressionTests(unittest.IsolatedAsyncioTestCase):
         state, seen = await self._dispatch("💎 Mening obunam")
         self.assertEqual(state.clear_calls, 1)
         self.assertEqual(seen, [None])
+
+    async def test_screenshot_more_alias_escapes_and_routes_canonical_text(self) -> None:
+        dispatcher = FakeDispatcher()
+        runtime = SimpleNamespace(
+            dp=dispatcher,
+            LIMITED_ALLOWED_CALLBACK_PREFIXES=("conn:", "set_lang:"),
+            ConnectStates=SimpleNamespace(
+                waiting_for_shop_id=SimpleNamespace(
+                    state="ConnectStates:waiting_for_shop_id"
+                )
+            ),
+            PaymentStates=SimpleNamespace(
+                waiting_for_receipt=SimpleNamespace(
+                    state="PaymentStates:waiting_for_receipt"
+                )
+            ),
+            MAIN_MENU_UZ_CONNECTED=FakeMarkup("☰ Yana", "⚙️ Sozlamalar"),
+            SETTINGS_MENU_RU=FakeMarkup("🔌 Обновить API-ключ"),
+        )
+        self.assertTrue(install_fsm_navigation_runtime(runtime))
+        self.assertFalse(install_fsm_navigation_runtime(runtime))
+        self.assertEqual(len(dispatcher.message.middlewares), 2)
+        self.assertEqual(len(dispatcher.callback_query.middlewares), 2)
+
+        escape = dispatcher.message.middlewares[0]
+        state = FakeState("ConnectStates:waiting_for_shop_id")
+        seen: list[tuple[str, str | None, str | None]] = []
+
+        async def downstream(event: Any, data: dict[str, Any]) -> str:
+            seen.append(
+                (
+                    str(event.text),
+                    await data["state"].get_state(),
+                    data.get("raw_state"),
+                )
+            )
+            return "handled"
+
+        result = await escape(
+            downstream,
+            SimpleNamespace(text="≡ Yana", from_user=SimpleNamespace(id=777)),
+            {
+                "state": state,
+                "raw_state": "ConnectStates:waiting_for_shop_id",
+            },
+        )
+        self.assertEqual(result, "handled")
+        self.assertEqual(state.clear_calls, 1)
+        self.assertEqual(seen, [("☰ Yana", None, None)])
 
     async def test_other_manual_input_states_use_same_global_escape(self) -> None:
         states = (
@@ -266,6 +337,18 @@ class FSMNavigationRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(
             resolve_global_callback_action("fboslot:start", ("conn:", "set_lang:"))
         )
+        self.assertEqual(
+            canonical_global_navigation_text("Настройки", self.global_texts),
+            "⚙️ Настройки",
+        )
+        self.assertEqual(
+            canonical_global_navigation_text("Обновить api", self.global_texts),
+            "🔌 Обновить API-ключ",
+        )
+        self.assertEqual(
+            canonical_global_navigation_text("≡ Yana", self.global_texts),
+            "☰ Yana",
+        )
 
     def test_main_source_keeps_strict_shop_id_and_api_ownership_checks(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
@@ -276,13 +359,19 @@ class FSMNavigationRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(label, source)
 
     def test_production_entrypoint_has_cancel_and_callback_routing(self) -> None:
+        main_source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
         source = (Path(__file__).resolve().parents[1] / "run_bot.py").read_text(encoding="utf-8")
         self.assertIn("PaymentStates.waiting_for_receipt.state", source)
         self.assertIn("cancel_payment_request", source)
         self.assertIn("FSMNavigationEscapeMiddleware", source)
         self.assertIn("FSMCallbackNavigationEscapeMiddleware", source)
         self.assertIn("FSMWaitingPromptMiddleware", source)
-        self.assertIn("rows.append([main.KeyboardButton(text=cancel_text)])", source)
+        self.assertIn("rows.append([runtime.KeyboardButton(text=cancel_text)])", source)
+        self.assertIn("def install_fsm_navigation_runtime", source)
+        self.assertIn(
+            "install_fsm_navigation_runtime(sys.modules[__name__])",
+            main_source,
+        )
 
 
 if __name__ == "__main__":

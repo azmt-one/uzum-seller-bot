@@ -10,6 +10,7 @@ import math
 import os
 import random
 import sqlite3
+import sys
 import tempfile
 import time
 import urllib.error
@@ -231,7 +232,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.24-r120-reliability-hardening"
+APP_BUILD = "2026.08.24-r121-fsm-entrypoint-hotfix"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35507,7 +35508,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.24-r120-reliability-hardening"
+RELEASE_VERSION = "2026.08.24-r121-fsm-entrypoint-hotfix"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38835,7 +38836,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.24-r120-reliability-hardening"
+PREMIUM_RELEASE_VERSION = "2026.08.24-r121-fsm-entrypoint-hotfix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39741,6 +39742,9 @@ def _record_release_install() -> None:
 
 
 async def main() -> None:
+    from run_bot import install_fsm_navigation_runtime
+
+    install_fsm_navigation_runtime(sys.modules[__name__])
     owners = all_owner_ids()
     if not owners:
         raise RuntimeError(

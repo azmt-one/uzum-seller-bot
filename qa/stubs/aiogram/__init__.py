@@ -59,9 +59,15 @@ class Dispatcher:
         return None
 
 
+class _BotSession:
+    async def close(self) -> None:
+        return None
+
+
 class Bot:
     def __init__(self, token: str, **kwargs: Any) -> None:
         self.token = token
+        self.session = _BotSession()
 
     async def send_message(self, *args: Any, **kwargs: Any) -> None:
         return None

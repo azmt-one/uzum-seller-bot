@@ -42,7 +42,8 @@ main.bot.session = _StubSession()
 
 asyncio.run(main.main())
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.08.24-r120-reliability-hardening"
+assert main.PREMIUM_RELEASE_VERSION == "2026.08.24-r121-fsm-entrypoint-hotfix"
+assert main._FSM_NAVIGATION_RUNTIME_INSTALLED is True
 regular_font, bold_font = main._fbo_pdf_font_paths()
 assert regular_font.is_file()
 assert bold_font.is_file()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
+from copy import copy
 from typing import Any
 
 from aiogram import BaseMiddleware
@@ -61,6 +62,20 @@ _ACTION_BY_PREFIX = {
     "👑": "admin",
 }
 
+_TEXT_ALIASES = {
+    "настройки": "⚙️ Настройки",
+    "sozlamalar": "⚙️ Sozlamalar",
+    "обновить api": "🔌 Обновить API-ключ",
+    "обновить апи": "🔌 Обновить API-ключ",
+    "api-kalitni yangilash": "🔌 API-kalitni yangilash",
+    "ещё": "☰ Ещё",
+    "еще": "☰ Ещё",
+    "≡ ещё": "☰ Ещё",
+    "≡ еще": "☰ Ещё",
+    "yana": "☰ Yana",
+    "≡ yana": "☰ Yana",
+}
+
 
 def collect_global_navigation_texts(namespace: Mapping[str, Any]) -> frozenset[str]:
     """Collect exact texts from persistent ReplyKeyboardMarkup constants.
@@ -99,12 +114,50 @@ def resolve_global_navigation_action(
     if value.startswith("/"):
         token = value.split(maxsplit=1)[0].lower().split("@", 1)[0]
         return GLOBAL_COMMAND_ACTIONS.get(token)
-    if value not in global_texts:
+    canonical = canonical_global_navigation_text(value, global_texts)
+    if canonical is None:
         return None
     for prefix, action in _ACTION_BY_PREFIX.items():
-        if value.startswith(prefix):
+        if canonical.startswith(prefix):
             return action
     return "menu_button"
+
+
+def canonical_global_navigation_text(
+    text: str | None,
+    global_texts: Collection[str],
+) -> str | None:
+    """Return the exact keyboard label for known human-typed menu aliases."""
+    value = str(text or "").strip()
+    if value in global_texts:
+        return value
+    canonical = _TEXT_ALIASES.get(value.casefold())
+    if canonical in global_texts:
+        return canonical
+    return None
+
+
+def _event_with_navigation_text(event: Any, canonical: str | None) -> Any:
+    current = str(getattr(event, "text", "") or "").strip()
+    if canonical is None or current == canonical:
+        return event
+    model_copy = getattr(event, "model_copy", None)
+    if callable(model_copy):
+        try:
+            return model_copy(update={"text": canonical})
+        except Exception:
+            logging.getLogger("app.fsm_navigation").exception(
+                "Failed to canonicalize navigation event with model_copy"
+            )
+    try:
+        cloned = copy(event)
+        setattr(cloned, "text", canonical)
+        return cloned
+    except Exception:
+        logging.getLogger("app.fsm_navigation").exception(
+            "Failed to canonicalize navigation event"
+        )
+        return event
 
 
 def resolve_global_callback_action(
@@ -153,10 +206,8 @@ class FSMNavigationEscapeMiddleware(BaseMiddleware):
         data: dict[str, Any],
     ) -> Any:
         state = data.get("state")
-        action = resolve_global_navigation_action(
-            getattr(event, "text", None),
-            self._global_texts,
-        )
+        incoming_text = getattr(event, "text", None)
+        action = resolve_global_navigation_action(incoming_text, self._global_texts)
         if state is None or action is None:
             return await handler(event, data)
 
@@ -169,7 +220,8 @@ class FSMNavigationEscapeMiddleware(BaseMiddleware):
 
         await _clear_navigation_state(state, data)
         self._log_escape(event, previous_state, action)
-        return await handler(event, data)
+        canonical = canonical_global_navigation_text(incoming_text, self._global_texts)
+        return await handler(_event_with_navigation_text(event, canonical), data)
 
     def _log_escape(self, event: Any, previous_state: str, action: str) -> None:
         user = getattr(event, "from_user", None)
