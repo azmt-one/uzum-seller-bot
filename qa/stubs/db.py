@@ -14,6 +14,14 @@ class Database:
         connection.row_factory = sqlite3.Row
         return connection
 
+    def get_encrypted_token(self, telegram_id: int) -> str | None:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT uzum_token_encrypted FROM users WHERE telegram_id = ?",
+                (int(telegram_id),),
+            ).fetchone()
+        return str(row["uzum_token_encrypted"]) if row and row["uzum_token_encrypted"] else None
+
 
 class TokenCipher:
     def __init__(self, key: str) -> None:

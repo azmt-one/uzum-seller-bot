@@ -147,6 +147,11 @@ from app.artifacts import (
     private_artifact_workspace,
 )
 from app.billing import extend_subscription_atomic, record_manual_payment_atomic
+from app.access_notice_guard import (
+    access_incident_users as _guard_access_incident_users,
+    access_issue_notification_is_current as _guard_access_issue_is_current,
+    discard_replaced_token_access_notifications as _guard_discard_access_notices,
+)
 from app.connection_notifications import build_connection_admin_notice
 from app.fbo_acceptance import (
     _date_text_any,
@@ -232,7 +237,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.24-r121-fsm-entrypoint-hotfix"
+APP_BUILD = "2026.08.24-r122-stale-access-notice-hotfix"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -8673,6 +8678,7 @@ async def connect_token(
         default_shop_id = db.save_connection(telegram_id, encrypted, shops)
         ensure_api_connection_modes(telegram_id, shops)
         _clear_verified_uzum_access(token, shops)
+        _discard_replaced_token_access_notifications(telegram_id, token)
         demo_activation = activate_demo_after_connection(
             telegram_id,
             token,
@@ -35508,7 +35514,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.24-r121-fsm-entrypoint-hotfix"
+RELEASE_VERSION = "2026.08.24-r122-stale-access-notice-hotfix"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -37524,6 +37530,20 @@ async def _deliver_pending_notifications() -> None:
             elif event_type == "access_issue":
                 access_kind = str(payload.get("access_kind") or "forbidden")
                 reported_shop_id = int(payload.get("reported_shop_id") or 0)
+                if not _access_issue_notification_is_current(
+                    telegram_id,
+                    str(row.get("event_key") or ""),
+                    reported_shop_id,
+                ):
+                    _mark_notification_sent(notification_id)
+                    logging.info(
+                        "Stale Uzum access notification suppressed "
+                        "user=%s shop=%s incident=%s",
+                        telegram_id,
+                        reported_shop_id,
+                        row.get("event_key"),
+                    )
+                    continue
                 text = build_uzum_access_issue_message(
                     access_kind,
                     shop_id=reported_shop_id,
@@ -38836,7 +38856,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.24-r121-fsm-entrypoint-hotfix"
+PREMIUM_RELEASE_VERSION = "2026.08.24-r122-stale-access-notice-hotfix"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39245,41 +39265,38 @@ def _clear_verified_uzum_access(
     return cleared
 
 
+def _discard_replaced_token_access_notifications(
+    telegram_id: int,
+    current_token: str,
+) -> int:
+    return _guard_discard_access_notices(
+        db,
+        telegram_id,
+        current_token,
+        now_text=_dt_to_db(_utc_now()) or "",
+    )
+
+
+def _access_issue_notification_is_current(
+    telegram_id: int,
+    event_key: str,
+    reported_shop_id: int,
+) -> bool:
+    return _guard_access_issue_is_current(
+        db,
+        cipher,
+        telegram_id,
+        event_key,
+        reported_shop_id,
+    )
+
+
 def _access_incident_users(
     state: dict[str, Any],
     group: dict[str, Any],
 ) -> list[int]:
-    """Find every connected user affected by the same safe token scope."""
-    target_fingerprint = str(state["token_fingerprint"])
-    target_shop_id = int(state.get("reported_shop_id") or 0)
-    affected = {int(value) for value in group.get("telegram_ids") or []}
-    with db.connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT u.telegram_id, u.uzum_token_encrypted,
-                   COALESCE(s.shop_id, u.default_shop_id) AS shop_id
-            FROM users AS u
-            LEFT JOIN shops AS s ON s.telegram_id = u.telegram_id
-            WHERE u.uzum_token_encrypted IS NOT NULL
-            """
-        ).fetchall()
-    for row in rows:
-        encrypted = str(row["uzum_token_encrypted"] or "")
-        try:
-            fingerprint = hashlib.sha256(
-                cipher.decrypt(encrypted).encode("utf-8")
-            ).hexdigest()
-        except Exception:
-            continue
-        if fingerprint != target_fingerprint:
-            continue
-        if (
-            state.get("scope_type") == "shop"
-            and int(row["shop_id"] or 0) != target_shop_id
-        ):
-            continue
-        affected.add(int(row["telegram_id"]))
-    return sorted(affected)
+    del group
+    return _guard_access_incident_users(db, cipher, state)
 
 
 def build_uzum_access_issue_message(
@@ -39785,6 +39802,10 @@ async def main() -> None:
     logging.info(
         "RELIABILITY_R120_LOADED: honest_fbo_quantities=True review_pagination=True "
         "stale_claim_recovery=True durable_direct_notifications=True"
+    )
+    logging.info(
+        "ACCESS_NOTICE_R122_LOADED: current_token_guard=True "
+        "replacement_cleanup=True stale_group_recipients=False"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",

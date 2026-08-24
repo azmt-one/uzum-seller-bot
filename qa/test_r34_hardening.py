@@ -350,6 +350,191 @@ class R34HardeningTests(unittest.TestCase):
         self.assertEqual(events, ["deleted", "notified"])
         self.assertTrue(any("Магазин подключён" in text for text in answers))
 
+    def test_replaced_api_key_suppresses_stale_access_warning(self) -> None:
+        telegram_id = 934004
+        shared_user_id = 934005
+        shop_id = 72437
+        old_token = "old-background-api-token"
+        new_token = "new-verified-api-token"
+        now_text = main._dt_to_db(main._utc_now()) or ""
+        with main.db.connect() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    telegram_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    uzum_token_encrypted TEXT,
+                    default_shop_id INTEGER
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS shops (
+                    telegram_id INTEGER NOT NULL,
+                    shop_id INTEGER NOT NULL,
+                    title TEXT,
+                    raw_json TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (telegram_id, shop_id)
+                )
+                """
+            )
+            connection.executemany(
+                """
+                INSERT INTO users (
+                    telegram_id, username, first_name, created_at, updated_at,
+                    uzum_token_encrypted, default_shop_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                    uzum_token_encrypted = excluded.uzum_token_encrypted,
+                    default_shop_id = excluded.default_shop_id,
+                    updated_at = excluded.updated_at
+                """,
+                [
+                    (
+                        current_user_id,
+                        f"stale-token-test-{current_user_id}",
+                        "Stale",
+                        now_text,
+                        now_text,
+                        main.cipher.encrypt(old_token),
+                        shop_id,
+                    )
+                    for current_user_id in (telegram_id, shared_user_id)
+                ],
+            )
+            connection.executemany(
+                """
+                INSERT OR REPLACE INTO shops (
+                    telegram_id, shop_id, title, raw_json, updated_at
+                ) VALUES (?, ?, ?, '{}', ?)
+                """,
+                [
+                    (current_user_id, shop_id, "FELIZAT", now_text)
+                    for current_user_id in (telegram_id, shared_user_id)
+                ],
+            )
+            connection.commit()
+        old_fingerprint = main.hashlib.sha256(
+            old_token.encode("utf-8")
+        ).hexdigest()
+        group = {
+            "watch_key": "qa-old-key-group",
+            "shop_id": shop_id,
+            "lang": "uz",
+            "token_fingerprint": old_fingerprint,
+            "telegram_ids": [telegram_id],
+        }
+        state = main._watcher_access_pause(
+            "Sales watcher",
+            group,
+            RuntimeError(
+                "Uzum API error 403: {'error': 'Shop is not available'}"
+            ),
+        )
+        self.assertIsNotNone(state)
+        assert state is not None
+        self.assertEqual(
+            main._access_incident_users(state, group),
+            [telegram_id, shared_user_id],
+        )
+        self.assertEqual(
+            main._enqueue_access_issue_notifications(state, group),
+            2,
+        )
+        self.assertTrue(
+            main._access_issue_notification_is_current(
+                telegram_id,
+                str(state["incident_id"]),
+                shop_id,
+            )
+        )
+
+        # The client saves a verified replacement while the old watcher and
+        # its durable outbox notice are still in flight.
+        with main.db.connect() as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET uzum_token_encrypted = ?, updated_at = ?
+                WHERE telegram_id = ?
+                """,
+                (main.cipher.encrypt(new_token), now_text, telegram_id),
+            )
+            connection.commit()
+        discarded = main._discard_replaced_token_access_notifications(
+            telegram_id,
+            new_token,
+        )
+
+        self.assertEqual(discarded, 1)
+        self.assertEqual(
+            main._access_incident_users(state, group),
+            [shared_user_id],
+        )
+        self.assertFalse(
+            main._access_issue_notification_is_current(
+                telegram_id,
+                str(state["incident_id"]),
+                shop_id,
+            )
+        )
+        self.assertTrue(
+            main._access_issue_notification_is_current(
+                shared_user_id,
+                str(state["incident_id"]),
+                shop_id,
+            )
+        )
+        with main.db.connect() as connection:
+            notice = connection.execute(
+                """
+                SELECT status, last_error
+                FROM notification_outbox
+                WHERE telegram_id = ? AND event_type = 'access_issue'
+                  AND event_key = ?
+                """,
+                (telegram_id, str(state["incident_id"])),
+            ).fetchone()
+            shared_notice = connection.execute(
+                """
+                SELECT status
+                FROM notification_outbox
+                WHERE telegram_id = ? AND event_type = 'access_issue'
+                  AND event_key = ?
+                """,
+                (shared_user_id, str(state["incident_id"])),
+            ).fetchone()
+        self.assertIsNotNone(notice)
+        assert notice is not None
+        self.assertEqual(str(notice["status"]), "dead")
+        self.assertEqual(str(notice["last_error"]), "access_token_replaced")
+        self.assertIsNotNone(shared_notice)
+        assert shared_notice is not None
+        self.assertEqual(str(shared_notice["status"]), "pending")
+        with main.db.connect() as connection:
+            connection.execute(
+                "DELETE FROM notification_outbox WHERE telegram_id IN (?, ?)",
+                (telegram_id, shared_user_id),
+            )
+            connection.execute(
+                "DELETE FROM uzum_access_pause WHERE incident_id = ?",
+                (str(state["incident_id"]),),
+            )
+            connection.execute(
+                "DELETE FROM shops WHERE telegram_id IN (?, ?)",
+                (telegram_id, shared_user_id),
+            )
+            connection.execute(
+                "DELETE FROM users WHERE telegram_id IN (?, ?)",
+                (telegram_id, shared_user_id),
+            )
+            connection.commit()
+
     def test_connection_notice_contains_client_shop_and_no_secrets(self) -> None:
         telegram_id = 934003
         delivered: list[tuple[int, str, str]] = []
