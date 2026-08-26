@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release_version": "2026.08.26-r124-loss-scope-review-window",
-  "source_revision": "tree-sha256:816082f452f28ba8023e20dfd035e0a27c43fcf67ddbb637d91b7bd86f481636",
+  "source_revision": "tree-sha256:e961d2fe43d9ccda00d0d44e0e50456fcb4004ef73204c025843f5af501fb738",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }
