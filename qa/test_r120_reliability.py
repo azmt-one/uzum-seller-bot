@@ -353,7 +353,7 @@ class MainIntegrationSourceTests(unittest.TestCase):
 
         self.assertIn("review_partial_window_available(items, error)", loader)
         self.assertIn("return records, error", loader)
-        self.assertIn("Полный архив временно недоступен", menu)
+        self.assertIn("review_menu_summary_text(", menu)
         self.assertIn("if error and not partial_window", watcher)
         self.assertIn("complete=%s", watcher)
         self.assertIn("partial_window", check)
