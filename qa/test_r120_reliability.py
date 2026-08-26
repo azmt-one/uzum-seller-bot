@@ -250,7 +250,7 @@ class ReviewPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path, "p1")
         self.assertEqual(seller_id, "7")
 
-    async def test_page_limit_discards_partial_snapshot(self) -> None:
+    async def test_page_limit_preserves_rows_with_incomplete_scope(self) -> None:
         async def fetch(page: int, size: int):
             return ([{"reviewId": f"{page}-{index}"} for index in range(size)], "p", None, "7")
 
@@ -260,8 +260,51 @@ class ReviewPaginationTests(unittest.IsolatedAsyncioTestCase):
             max_pages=2,
         )
 
-        self.assertEqual(rows, [])
+        self.assertEqual(
+            [row["reviewId"] for row in rows],
+            ["0-0", "0-1", "1-0", "1-1"],
+        )
         self.assertEqual(error, "review_pagination_incomplete")
+
+    async def test_repeated_page_preserves_current_window(self) -> None:
+        async def fetch(page: int, size: int):
+            del page
+            return (
+                [{"reviewId": str(index)} for index in range(size)],
+                "reviews",
+                None,
+                "7",
+            )
+
+        rows, _, error, _ = await collect_review_pages(
+            fetch,
+            page_size=2,
+            max_pages=5,
+        )
+
+        self.assertEqual([row["reviewId"] for row in rows], ["0", "1"])
+        self.assertEqual(error, "review_pagination_stalled")
+
+    async def test_later_page_error_preserves_prior_rows(self) -> None:
+        async def fetch(page: int, size: int):
+            if page == 0:
+                return (
+                    [{"reviewId": str(index)} for index in range(size)],
+                    "p0",
+                    None,
+                    "7",
+                )
+            return ([], "p1", "cabinet_503", "7")
+
+        rows, path, error, _ = await collect_review_pages(
+            fetch,
+            page_size=2,
+            max_pages=5,
+        )
+
+        self.assertEqual([row["reviewId"] for row in rows], ["0", "1"])
+        self.assertEqual(path, "p1")
+        self.assertEqual(error, "cabinet_503")
 
 
 class MainIntegrationSourceTests(unittest.TestCase):
@@ -301,6 +344,19 @@ class MainIntegrationSourceTests(unittest.TestCase):
             "not REVIEW_NOTIFICATIONS and not REVIEW_AUTO_REPLY_ENABLED",
             reviews,
         )
+
+    def test_review_partial_window_is_not_claimed_as_complete(self) -> None:
+        loader = self.segment("_load_and_store_reviews")
+        menu = self.segment("_render_reviews_menu")
+        watcher = self.segment("check_new_reviews_once")
+        check = self.segment("reviews_check")
+
+        self.assertIn("review_partial_window_available(items, error)", loader)
+        self.assertIn("return records, error", loader)
+        self.assertIn("Полный архив временно недоступен", menu)
+        self.assertIn("if error and not partial_window", watcher)
+        self.assertIn("complete=%s", watcher)
+        self.assertIn("partial_window", check)
 
 
 if __name__ == "__main__":
