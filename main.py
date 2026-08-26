@@ -19259,13 +19259,13 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
         if action == "toggle":
             enabled = product_setting_enabled(telegram_id, "notify_reviews")
             if not enabled:
-                _, error = await _load_and_store_reviews(
+                loaded, error = await _load_and_store_reviews(
                     telegram_id,
                     int(shop_id),
                     mark_seen=True,
                     size=20,
                 )
-                if error:
+                if error and not review_partial_window_available(loaded, error):
                     await callback.answer(
                         "Avval sharhlarga kirishni tekshiring"
                         if uz
@@ -19323,13 +19323,13 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             )
         )
         if not current:
-            _, error = await _load_and_store_reviews(
+            loaded, error = await _load_and_store_reviews(
                 telegram_id,
                 int(shop_id),
                 mark_seen=True,
                 size=50,
             )
-            if error:
+            if error and not review_partial_window_available(loaded, error):
                 await callback.answer(
                     "Avval sharhlarga kirishni tekshiring"
                     if uz
