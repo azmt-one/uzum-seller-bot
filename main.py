@@ -128,6 +128,8 @@ from uzum_reviews import (
     build_review_reply_payload,
     collect_review_pages,
     extract_review_items,
+    review_check_failure_text, review_check_success_text,
+    review_menu_summary_text,
     review_partial_window_available,
     review_list_candidates,
     review_reply_candidates,
@@ -17944,35 +17946,10 @@ async def _render_reviews_menu(
                 or 0
             )
         )
-        auto_line = (
-            f"🤖 Avtojavoblar: <b>{'yoqilgan' if auto_enabled else 'o‘chiq'}</b>\n"
-            if uz
-            else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
-        )
-        partial_line = (
-            "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy sharhlar oynasi ko‘rsatildi.\n"
-            if partial_window and uz
-            else "⚠️ Полный архив временно недоступен; показано текущее окно отзывов.\n"
-            if partial_window
-            else ""
-        )
-        text = (
-            "⭐ <b>Sharhlar</b>\n\n"
-            f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
-            f"🟠 Javob kutilmoqda: <b>{pending_count}</b>\n"
-            f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
-            f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
-            f"{partial_line}{auto_line}\n"
-            "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
-            if uz
-            else "⭐ <b>Отзывы</b>\n\n"
-            f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
-            f"🟠 Ждут ответа: <b>{pending_count}</b>\n"
-            f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
-            f"✅ С ответом: <b>{answered_count}</b>\n\n"
-            f"{partial_line}{auto_line}\n"
-            "Отзывы без ответа закончились. Выберите историю или фильтр."
-        )
+        text = review_menu_summary_text(
+            lang=lang, shop_id=int(shop_id), pending_count=pending_count,
+            critical_count=critical_count, answered_count=answered_count,
+            auto_enabled=auto_enabled, partial_window=partial_window)
     markup = _reviews_menu_markup(telegram_id, stored_records)
     if edit:
         try:
@@ -19928,33 +19905,12 @@ async def reviews_check(message: Message) -> None:
     )
     partial_window = review_partial_window_available(items, error)
     if not error or partial_window:
-        scope_line = (
-            "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy oyna yuklandi.\n"
-            if partial_window and lang == "uz"
-            else "⚠️ Полный архив временно недоступен; текущее окно загружено.\n"
-            if partial_window
-            else ""
+        await answer_message(
+            message,
+            review_check_success_text(
+                lang, int(shop_id), len(items), partial_window=partial_window),
+            reply_markup=menu_for_message(message),
         )
-        if lang == "uz":
-            await answer_message(message, 
-                "✅ <b>Sharhlarga kirish ishlayapti</b>\n\n"
-                f"Do‘kon: <code>{shop_id}</code>\n"
-                "Manba: <b>xizmat menejeri sessiyasi</b>\n"
-                f"Yuklangan sharhlar: <b>{len(items)}</b>\n"
-                f"{scope_line}\n"
-                "Endi «⭐ Sharhlar» tugmasi orqali ularni ko‘rish mumkin.",
-                reply_markup=menu_for_message(message),
-            )
-        else:
-            await answer_message(message, 
-                "✅ <b>Доступ к отзывам работает</b>\n\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                "Источник: <b>сессия служебного менеджера</b>\n"
-                f"Загружено отзывов: <b>{len(items)}</b>\n"
-                f"{scope_line}\n"
-                "Теперь их можно смотреть кнопкой «⭐ Отзывы».",
-                reply_markup=menu_for_message(message),
-            )
         logging.info(
             "Cabinet reviews check succeeded user=%s shop=%s count=%s "
             "partial=%s error=%s",
@@ -19973,24 +19929,11 @@ async def reviews_check(message: Message) -> None:
         shop_id=int(shop_id),
         lang=lang,
     )
-    if lang == "uz":
-        await answer_message(message, 
-            "⚠️ <b>Sharhlarni olishning iloji bo‘lmadi</b>\n\n"
-            "Xizmat menejeriga aynan shu do‘kon uchun «Menejer» huquqi "
-            "berilganini tekshiring. Agar huquq mavjud bo‘lsa, Uzum kabinetining "
-            "ichki so‘rovi o‘zgargan bo‘lishi mumkin.\n\n"
-            f"Natija: <code>{escape(error_summary)}</code>",
-            reply_markup=menu_for_message(message),
-        )
-    else:
-        await answer_message(message, 
-            "⚠️ <b>Не удалось получить отзывы</b>\n\n"
-            "Проверьте, что служебному номеру дана роль «Менеджер» именно "
-            "для этого магазина. Если доступ уже есть, возможно, Uzum изменил "
-            "внутренний запрос кабинета.\n\n"
-            f"Результат: <code>{escape(error_summary)}</code>",
-            reply_markup=menu_for_message(message),
-        )
+    await answer_message(
+        message,
+        review_check_failure_text(lang, error_summary),
+        reply_markup=menu_for_message(message),
+    )
     logging.warning(
         "Cabinet reviews check failed user=%s shop=%s error=%s",
         telegram_id,
