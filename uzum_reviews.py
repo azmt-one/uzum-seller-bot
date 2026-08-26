@@ -135,6 +135,28 @@ ReviewPage = tuple[
     str | None,
 ]
 
+REVIEW_PARTIAL_WINDOW_ERRORS = frozenset(
+    {
+        "review_pagination_stalled",
+        "review_pagination_incomplete",
+    }
+)
+
+
+def review_partial_window_available(
+    items: list[dict[str, Any]],
+    error: str | None,
+) -> bool:
+    """Return true only for a non-empty, bounded review window.
+
+    Uzum has deployments where the review endpoint returns page zero again for
+    every subsequent page.  Those rows are still useful for the current inbox,
+    but the accompanying pagination error must remain visible so callers never
+    present the window as a complete archive.
+    """
+
+    return bool(items and str(error or "") in REVIEW_PARTIAL_WINDOW_ERRORS)
+
 
 def _review_pagination_key(item: dict[str, Any]) -> str:
     for key in REVIEW_ID_KEYS:
@@ -156,7 +178,12 @@ async def collect_review_pages(
     page_size: int = 50,
     max_pages: int = 20,
 ) -> ReviewPage:
-    """Load a complete review snapshot or fail closed on a truncated scan."""
+    """Load reviews and preserve partial rows with an explicit scope error.
+
+    A later-page failure, repeated page, or page limit never becomes a complete
+    snapshot.  Keeping the already fetched rows lets the interactive inbox work
+    while the non-null error prevents archival or baseline claims.
+    """
 
     size = max(1, int(page_size))
     limit = max(1, int(max_pages))
@@ -169,7 +196,7 @@ async def collect_review_pages(
         last_path = path or last_path
         seller_id = current_seller_id or seller_id
         if error:
-            return [], last_path, error, seller_id
+            return collected, last_path, error, seller_id
         added = 0
         for item in items:
             if not isinstance(item, dict):
@@ -183,8 +210,8 @@ async def collect_review_pages(
         if len(items) < size:
             return collected, last_path, None, seller_id
         if page > 0 and added == 0:
-            return [], last_path, "review_pagination_stalled", seller_id
-    return [], last_path, "review_pagination_incomplete", seller_id
+            return collected, last_path, "review_pagination_stalled", seller_id
+    return collected, last_path, "review_pagination_incomplete", seller_id
 
 
 def format_review_path(
