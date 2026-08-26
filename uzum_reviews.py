@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Awaitable, Callable
+from html import escape
 from typing import Any
 from urllib.parse import urlencode
 
@@ -156,6 +157,97 @@ def review_partial_window_available(
     """
 
     return bool(items and str(error or "") in REVIEW_PARTIAL_WINDOW_ERRORS)
+
+
+def review_menu_summary_text(
+    *,
+    lang: str,
+    shop_id: int,
+    pending_count: int,
+    critical_count: int,
+    answered_count: int,
+    auto_enabled: bool,
+    partial_window: bool,
+) -> str:
+    uz = str(lang).lower() == "uz"
+    auto = (
+        f"🤖 Avtojavoblar: <b>{'yoqilgan' if auto_enabled else 'o‘chiq'}</b>\n"
+        if uz
+        else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
+    )
+    partial = (
+        "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy sharhlar oynasi ko‘rsatildi.\n"
+        if partial_window and uz
+        else "⚠️ Полный архив временно недоступен; показано текущее окно отзывов.\n"
+        if partial_window
+        else ""
+    )
+    return (
+        "⭐ <b>Sharhlar</b>\n\n"
+        f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
+        f"🟠 Javob kutilmoqda: <b>{pending_count}</b>\n"
+        f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
+        f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
+        f"{partial}{auto}\n"
+        "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
+        if uz
+        else "⭐ <b>Отзывы</b>\n\n"
+        f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
+        f"🟠 Ждут ответа: <b>{pending_count}</b>\n"
+        f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
+        f"✅ С ответом: <b>{answered_count}</b>\n\n"
+        f"{partial}{auto}\n"
+        "Отзывы без ответа закончились. Выберите историю или фильтр."
+    )
+
+
+def review_check_success_text(
+    lang: str,
+    shop_id: int,
+    count: int,
+    *,
+    partial_window: bool,
+) -> str:
+    uz = str(lang).lower() == "uz"
+    partial = (
+        "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy oyna yuklandi.\n"
+        if partial_window and uz
+        else "⚠️ Полный архив временно недоступен; текущее окно загружено.\n"
+        if partial_window
+        else ""
+    )
+    return (
+        "✅ <b>Sharhlarga kirish ishlayapti</b>\n\n"
+        f"Do‘kon: <code>{int(shop_id)}</code>\n"
+        "Manba: <b>xizmat menejeri sessiyasi</b>\n"
+        f"Yuklangan sharhlar: <b>{int(count)}</b>\n"
+        f"{partial}\nEndi «⭐ Sharhlar» tugmasi orqali ularni ko‘rish mumkin."
+        if uz
+        else "✅ <b>Доступ к отзывам работает</b>\n\n"
+        f"Магазин: <code>{int(shop_id)}</code>\n"
+        "Источник: <b>сессия служебного менеджера</b>\n"
+        f"Загружено отзывов: <b>{int(count)}</b>\n"
+        f"{partial}\nТеперь их можно смотреть кнопкой «⭐ Отзывы»."
+    )
+
+
+def review_check_failure_text(lang: str, error_summary: str) -> str:
+    result = escape(str(error_summary))
+    if str(lang).lower() == "uz":
+        return (
+            "⚠️ <b>Sharhlarni olishning iloji bo‘lmadi</b>\n\n"
+            "Xizmat menejeriga aynan shu do‘kon uchun «Menejer» huquqi "
+            "berilganini tekshiring. Agar huquq mavjud bo‘lsa, Uzum kabinetining "
+            "ichki so‘rovi o‘zgargan bo‘lishi mumkin.\n\n"
+            f"Natija: <code>{result}</code>"
+        )
+    return (
+        "⚠️ <b>Не удалось получить отзывы</b>\n\n"
+        "Проверьте, что служебному номеру дана роль «Менеджер» именно "
+        "для этого магазина. Если доступ уже есть, возможно, Uzum изменил "
+        "внутренний запрос кабинета.\n\n"
+        f"Результат: <code>{result}</code>"
+    )
 
 
 def _review_pagination_key(item: dict[str, Any]) -> str:
