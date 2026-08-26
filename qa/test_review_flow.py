@@ -24,6 +24,20 @@ class FakeBot:
         self.messages.append((int(telegram_id), str(text), reply_markup))
 
 
+class FakeEditableMessage:
+    def __init__(self) -> None:
+        self.text = ""
+        self.reply_markup: Any = None
+
+    async def edit_text(
+        self,
+        text: str,
+        reply_markup: Any = None,
+    ) -> None:
+        self.text = str(text)
+        self.reply_markup = reply_markup
+
+
 class FakeReplyCabinet:
     def __init__(
         self,
@@ -98,6 +112,10 @@ class ReviewFlowTests(unittest.TestCase):
         self.original_client = main._FBO_CABINET_CLIENT
         self.original_visible = main._cabinet_review_answer_visible
         self.original_seller_cache = dict(main._CABINET_REVIEW_SELLER_CACHE)
+        self.original_fetch_cache = dict(main._CABINET_REVIEW_FETCHER.cache)
+        self.original_fetch_locks = dict(main._CABINET_REVIEW_FETCHER.locks)
+        main._CABINET_REVIEW_FETCHER.cache.clear()
+        main._CABINET_REVIEW_FETCHER.locks.clear()
         self.fake_bot = FakeBot()
         main.bot = self.fake_bot
         main.connected_watch_groups = lambda *fields, **kwargs: [
@@ -119,6 +137,80 @@ class ReviewFlowTests(unittest.TestCase):
         main._CABINET_REVIEW_SELLER_CACHE.update(
             self.original_seller_cache
         )
+        main._CABINET_REVIEW_FETCHER.cache.clear()
+        main._CABINET_REVIEW_FETCHER.cache.update(self.original_fetch_cache)
+        main._CABINET_REVIEW_FETCHER.locks.clear()
+        main._CABINET_REVIEW_FETCHER.locks.update(self.original_fetch_locks)
+
+    def test_duplicate_review_refreshes_share_one_cabinet_scan(self) -> None:
+        calls: list[tuple[int, int]] = []
+        cabinet = object()
+        main.get_fbo_cabinet_client = lambda: cabinet
+
+        async def loader(
+            shop_id: int,
+            *,
+            page: int,
+            size: int,
+            **kwargs: Any,
+        ):
+            del shop_id, kwargs
+            calls.append((page, size))
+            await asyncio.sleep(0)
+            return [_review("cached-1", "Отзыв")], "reviews", None, "42"
+
+        main.get_reviews_from_cabinet = loader
+
+        async def scenario() -> None:
+            first, second = await asyncio.gather(
+                main.get_all_reviews_from_cabinet(self.shop_id, size=20),
+                main.get_all_reviews_from_cabinet(self.shop_id, size=20),
+            )
+            self.assertEqual(first[0][0]["reviewId"], "cached-1")
+            self.assertEqual(second[0][0]["reviewId"], "cached-1")
+            await main.get_all_reviews_from_cabinet(
+                self.shop_id,
+                size=20,
+                force_refresh=True,
+            )
+
+        asyncio.run(scenario())
+
+        self.assertEqual(calls, [(0, 20), (0, 20)])
+
+    def test_menu_uses_stored_reviews_during_first_page_429(self) -> None:
+        main._upsert_cabinet_review_record(
+            self.telegram_id,
+            self.shop_id,
+            _review("stored-429", "Сохранённый отзыв"),
+            seller_id="42",
+            source_path="/seller/product-reviews",
+            mark_seen=True,
+        )
+
+        async def limited(*args: Any, **kwargs: Any):
+            del args, kwargs
+            return (
+                [],
+                "/seller/product-reviews?page=0&size=20",
+                "Uzum cabinet error 429: Too Many Requests",
+                "42",
+            )
+
+        target = FakeEditableMessage()
+        with patch.object(main, "get_all_reviews_from_cabinet", limited):
+            asyncio.run(
+                main._render_reviews_menu(
+                    target,
+                    self.telegram_id,
+                    self.shop_id,
+                    edit=True,
+                )
+            )
+
+        self.assertIn("показаны ранее загруженные отзывы", target.text)
+        self.assertNotIn("Сейчас не удалось загрузить отзывы", target.text)
+        self.assertIsNotNone(target.reply_markup)
 
     def test_list_request_matches_current_cabinet_protocol(self) -> None:
         fake = FakeReplyCabinet(

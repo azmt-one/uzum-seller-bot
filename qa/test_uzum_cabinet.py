@@ -5,8 +5,9 @@ import os
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+import uzum_cabinet
 from uzum_cabinet import (
     CabinetApiError,
     UzumCabinetClient,
@@ -122,6 +123,58 @@ class AsyncProbeClient(UzumCabinetClient):
 
 
 class CabinetClientTests(unittest.TestCase):
+    def test_production_client_shares_429_cooldown_across_requests(self) -> None:
+        class SchedulerProbe:
+            def __init__(self) -> None:
+                self.waits: list[tuple[str, int]] = []
+                self.cooldowns: list[tuple[str, float]] = []
+
+            @staticmethod
+            def token_key(token: str) -> str:
+                return f"key:{token}"
+
+            async def wait(self, token_key: str, *, priority: int) -> None:
+                self.waits.append((token_key, priority))
+
+            def cooldown(self, token_key: str, seconds: float) -> None:
+                self.cooldowns.append((token_key, seconds))
+
+        scheduler = SchedulerProbe()
+        client = UzumCabinetClient("access", "refresh")
+        transport = AsyncMock(
+            side_effect=[
+                CabinetApiError(
+                    429,
+                    "Too Many Requests",
+                    retryable=True,
+                    retry_after=2,
+                ),
+                {"payload": []},
+            ]
+        )
+
+        with patch.object(
+            uzum_cabinet,
+            "_CABINET_API_SCHEDULER",
+            scheduler,
+        ), patch.object(client, "_request_async", transport):
+            result = asyncio.run(
+                client.request(
+                    "POST",
+                    "/seller/product-reviews?page=0&size=20",
+                    {"shopIds": [5937]},
+                )
+            )
+
+        self.assertEqual(result, {"payload": []})
+        self.assertEqual(len(scheduler.waits), 2)
+        self.assertEqual(scheduler.waits[0][0], "key:refresh")
+        self.assertEqual(len(scheduler.cooldowns), 1)
+        self.assertGreaterEqual(
+            scheduler.cooldowns[0][1],
+            uzum_cabinet._CABINET_API_429_BASE_DELAY_SECONDS,
+        )
+
     def test_request_propagates_per_call_language(self) -> None:
         client = AsyncProbeClient()
 

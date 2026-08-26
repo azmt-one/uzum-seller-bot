@@ -16,10 +16,27 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
+from app.request_scheduler import PriorityRequestScheduler, request_priority
 from app.security import redact_sensitive
 
 LOGGER = logging.getLogger(__name__)
 _CABINET_READ_RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0)
+_CABINET_API_MIN_INTERVAL_SECONDS = max(
+    0.0,
+    float(os.getenv("CABINET_API_MIN_INTERVAL_SECONDS", "0.35") or "0.35"),
+)
+_CABINET_API_429_BASE_DELAY_SECONDS = max(
+    1.0,
+    float(os.getenv("CABINET_API_429_BASE_DELAY_SECONDS", "10") or "10"),
+)
+_CABINET_API_429_MAX_DELAY_SECONDS = max(
+    _CABINET_API_429_BASE_DELAY_SECONDS,
+    float(os.getenv("CABINET_API_429_MAX_DELAY_SECONDS", "60") or "60"),
+)
+_CABINET_API_SCHEDULER = PriorityRequestScheduler(
+    min_interval=_CABINET_API_MIN_INTERVAL_SECONDS,
+    max_concurrent=12,
+)
 _FINANCE_API_BASE_URL = "https://api.uzum.uz/api/seller"
 _ALLOWED_ABSOLUTE_API_HOSTS = {"api.uzum.uz"}
 
@@ -672,8 +689,18 @@ class UzumCabinetClient:
         outcome = "ok"
         try:
             safe_to_retry = self._safe_to_retry(method, path)
+            production_scheduler = type(self) is UzumCabinetClient
+            token_key = _CABINET_API_SCHEDULER.token_key(
+                self.refresh_token or self.access_token
+            )
+            priority = request_priority(path)
             for attempt in range(len(_CABINET_READ_RETRY_DELAYS_SECONDS) + 1):
                 try:
+                    if production_scheduler:
+                        await _CABINET_API_SCHEDULER.wait(
+                            token_key,
+                            priority=priority,
+                        )
                     async with semaphore:
                         # Keep subclass-based deterministic tests and custom
                         # transports compatible; production uses pooled async HTTP.
@@ -704,6 +731,16 @@ class UzumCabinetClient:
                         float(error.retry_after or 0.0),
                         _CABINET_READ_RETRY_DELAYS_SECONDS[attempt],
                     )
+                    if error.status == 429 and production_scheduler:
+                        delay = min(
+                            _CABINET_API_429_MAX_DELAY_SECONDS,
+                            max(
+                                delay,
+                                _CABINET_API_429_BASE_DELAY_SECONDS
+                                * (2**attempt),
+                            ),
+                        )
+                        _CABINET_API_SCHEDULER.cooldown(token_key, delay)
                     LOGGER.warning(
                         "Cabinet API transient read failure: retry %s/%s "
                         "in %.1fs method=%s endpoint=%s status=%s",
@@ -714,7 +751,8 @@ class UzumCabinetClient:
                         self._audit_endpoint(path),
                         error.status,
                     )
-                    await asyncio.sleep(delay)
+                    if error.status != 429 or not production_scheduler:
+                        await asyncio.sleep(delay)
             raise RuntimeError("Unreachable cabinet retry state")
         except CabinetApiError as error:
             status_code = int(error.status)

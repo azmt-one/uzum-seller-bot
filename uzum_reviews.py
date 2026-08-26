@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Awaitable, Callable
 from html import escape
 from typing import Any
@@ -136,12 +138,120 @@ ReviewPage = tuple[
     str | None,
 ]
 
+
+class ReviewFetchCoalescer:
+    """Short-lived per-scope cache that shares one in-flight review scan."""
+
+    def __init__(self, *, ttl_seconds: float = 20.0, max_entries: int = 200) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.max_entries = max(1, int(max_entries))
+        self.cache: dict[tuple[Any, ...], tuple[float, ReviewPage]] = {}
+        self.locks: dict[tuple[Any, ...], asyncio.Lock] = {}
+
+    @staticmethod
+    def _copy(result: ReviewPage) -> ReviewPage:
+        items, path, error, seller_id = result
+        return list(items), path, error, seller_id
+
+    def _fresh(self, key: tuple[Any, ...]) -> ReviewPage | None:
+        cached = self.cache.get(key)
+        if cached is None:
+            return None
+        if time.monotonic() - cached[0] > self.ttl_seconds:
+            return None
+        return self._copy(cached[1])
+
+    async def load(
+        self,
+        key: tuple[Any, ...],
+        loader: Callable[[], Awaitable[ReviewPage]],
+        *,
+        force_refresh: bool = False,
+    ) -> ReviewPage:
+        if not force_refresh:
+            cached = self._fresh(key)
+            if cached is not None:
+                return cached
+        lock = self.locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            if not force_refresh:
+                cached = self._fresh(key)
+                if cached is not None:
+                    return cached
+            result = await loader()
+            self.cache[key] = (time.monotonic(), self._copy(result))
+            if len(self.cache) > self.max_entries:
+                oldest = min(self.cache, key=lambda item: self.cache[item][0])
+                self.cache.pop(oldest, None)
+                self.locks.pop(oldest, None)
+            return self._copy(result)
+
 REVIEW_PARTIAL_WINDOW_ERRORS = frozenset(
     {
         "review_pagination_stalled",
         "review_pagination_incomplete",
+        "review_pagination_rate_limited",
+        "review_pagination_transient",
     }
 )
+
+
+def review_error_is_transient(error: str | None) -> bool:
+    """Recognize temporary cabinet failures without treating auth errors alike."""
+
+    text = str(error or "").strip().lower()
+    if not text:
+        return False
+    if any(
+        marker in text
+        for marker in (
+            " 429",
+            "429 ",
+            "429:",
+            "error 429",
+            "too many requests",
+            "rate limit",
+            "network_error",
+            "networkerror",
+            "timeout",
+            "temporar",
+            "connection reset",
+            "connectionerror",
+        )
+    ):
+        return True
+    return any(
+        marker in text
+        for marker in (
+            " 500",
+            " 502",
+            " 503",
+            " 504",
+            "error 500",
+            "error 502",
+            "error 503",
+            "error 504",
+            "cabinet_500",
+            "cabinet_502",
+            "cabinet_503",
+            "cabinet_504",
+        )
+    )
+
+
+def review_error_is_rate_limited(error: str | None) -> bool:
+    text = str(error or "").strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            " 429",
+            "429 ",
+            "429:",
+            "error 429",
+            "too many requests",
+            "rate limit",
+        )
+    )
 
 
 def review_partial_window_available(
@@ -159,6 +269,15 @@ def review_partial_window_available(
     return bool(items and str(error or "") in REVIEW_PARTIAL_WINDOW_ERRORS)
 
 
+def review_stored_window_available(
+    items: list[dict[str, Any]],
+    error: str | None,
+) -> bool:
+    """Allow durable reviews to remain usable during a temporary refresh error."""
+
+    return bool(items and review_error_is_transient(error))
+
+
 def review_menu_summary_text(
     *,
     lang: str,
@@ -168,6 +287,7 @@ def review_menu_summary_text(
     answered_count: int,
     auto_enabled: bool,
     partial_window: bool,
+    stored_window: bool = False,
 ) -> str:
     uz = str(lang).lower() == "uz"
     auto = (
@@ -176,7 +296,13 @@ def review_menu_summary_text(
         else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
     )
     partial = (
-        "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy sharhlar oynasi ko‘rsatildi.\n"
+        "⚠️ Uzum yangilashni vaqtincha chekladi; avval yuklangan sharhlar "
+        "ko‘rsatildi.\n"
+        if stored_window and uz
+        else "⚠️ Uzum временно ограничил обновление; показаны ранее "
+        "загруженные отзывы.\n"
+        if stored_window
+        else "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy sharhlar oynasi ko‘rsatildi.\n"
         if partial_window and uz
         else "⚠️ Полный архив временно недоступен; показано текущее окно отзывов.\n"
         if partial_window
@@ -250,6 +376,45 @@ def review_check_failure_text(lang: str, error_summary: str) -> str:
     )
 
 
+def review_menu_failure_text(
+    lang: str,
+    error: str,
+    *,
+    error_summary: str = "",
+) -> str:
+    """Render a refresh failure while keeping auth and rate limits distinct."""
+
+    uz = str(lang).lower() == "uz"
+    if "manager_session_missing" in str(error):
+        return (
+            "⏸ <b>Menejer sessiyasi ulanmagan</b>"
+            if uz
+            else "⏸ <b>Сессия служебного менеджера не подключена</b>"
+        )
+    if "403" in str(error):
+        return (
+            "⛔ <b>Xizmat menejeri bu do‘kon sharhlarini ko‘rmayapti</b>\n\n"
+            "Uzum Seller'da xizmat raqamiga aynan shu do‘kon uchun "
+            "«Menejer» huquqini bering."
+            if uz
+            else "⛔ <b>Служебный менеджер не видит отзывы этого магазина</b>\n\n"
+            "В Uzum Seller дайте служебному номеру роль «Менеджер» "
+            "именно для этого магазина."
+        )
+    result = escape(str(error_summary or error))
+    return (
+        "⚠️ <b>Sharhlarni hozir yuklab bo‘lmadi</b>\n\n"
+        "Uzum kabineti so‘rovi o‘zgargan bo‘lishi mumkin. "
+        "Administrator diagnostika orqali yo‘lni tekshirishi kerak.\n\n"
+        f"Natija: <code>{result}</code>"
+        if uz
+        else "⚠️ <b>Сейчас не удалось загрузить отзывы</b>\n\n"
+        "Возможно, Uzum изменил внутренний запрос кабинета. "
+        "Передайте владельцу код ниже.\n\n"
+        f"Результат: <code>{result}</code>"
+    )
+
+
 def _review_pagination_key(item: dict[str, Any]) -> str:
     for key in REVIEW_ID_KEYS:
         value = item.get(key)
@@ -288,6 +453,10 @@ async def collect_review_pages(
         last_path = path or last_path
         seller_id = current_seller_id or seller_id
         if error:
+            if collected and review_error_is_rate_limited(error):
+                error = "review_pagination_rate_limited"
+            elif collected and review_error_is_transient(error):
+                error = "review_pagination_transient"
             return collected, last_path, error, seller_id
         added = 0
         for item in items:

@@ -82,6 +82,12 @@ HISTORICAL_FBO_CANDIDATE_FORMULA = (
     "quantityAccepted-fboOutboundUpperBound-currentFboStock-"
     "sellerReturns-currentBuyerReverse-compensated"
 )
+# An incomplete movement scope can be shown only as an investigation list and
+# only while the aggregate gap remains small relative to all accepted FBO
+# custody in the same fully revalidated SKU ledger. This blocks the observed
+# 63,969 / 82,414 gross false-gap shape while retaining the 199 / 91,887
+# bounded candidate window.
+HISTORICAL_FBO_INVESTIGATION_MAX_GAP_BPS = 500
 
 
 @dataclass(frozen=True)
@@ -726,18 +732,84 @@ def _positive_status_int(status: Mapping[str, Any], name: str) -> int:
     return int(value or 0) if present and value is not None else 0
 
 
-def _historical_fbo_candidate_scope_safe(status: Mapping[str, Any]) -> bool:
-    """Allow exact movement gaps or a proven invoice-only lower bound.
+def _historical_fbo_diagnostic_totals(
+    diagnostics: Iterable[Mapping[str, Any]],
+) -> tuple[int, bool]:
+    """Revalidate every SKU row used as an uncertain-scope denominator."""
 
-    A per-SKU equation can be internally consistent while the global scan is
-    still missing subtractive movements.  In particular, unmapped seller
-    returns or FBS/DBS orders can make a large apparent gap disappear.  R90–R93
-    already classify that scope; the client projection must enforce the same
-    boundary instead of replaying every diagnostic row from an incomplete scan.
-    """
+    accepted_total = 0
+    row_count = 0
+    required_names = (
+        "invoice_accepted",
+        "total_sold",
+        "fbs_dbs_sold",
+        "fbo_sold",
+        "current_stock",
+        "seller_returns",
+        "buyer_reverse_in_transit",
+        "compensated",
+        "accounted",
+        "calculated_missing",
+        "surplus",
+    )
+    for raw in diagnostics:
+        if not isinstance(raw, Mapping):
+            return 0, False
+        values: dict[str, int] = {}
+        for name in required_names:
+            value, present = _nonnegative_integer_field(raw, (name,))
+            if not present or value is None:
+                return 0, False
+            values[name] = value
+        accepted = values["invoice_accepted"]
+        accounted = values["accounted"]
+        expected_gap = max(0, accepted - accounted)
+        expected_surplus = max(0, accounted - accepted)
+        expected_reason = (
+            "gap"
+            if expected_gap > 0
+            else "surplus"
+            if expected_surplus > 0
+            else "balanced"
+        )
+        if not (
+            raw.get("complete") is True
+            and str(raw.get("custody_basis") or "") == "quantityAccepted"
+            and accepted > 0
+            and values["total_sold"] >= values["fbs_dbs_sold"]
+            and values["total_sold"] - values["fbs_dbs_sold"]
+            == values["fbo_sold"]
+            and sum(
+                values[name]
+                for name in (
+                    "fbo_sold",
+                    "current_stock",
+                    "seller_returns",
+                    "buyer_reverse_in_transit",
+                    "compensated",
+                )
+            )
+            == accounted
+            and values["calculated_missing"] == expected_gap
+            and values["surplus"] == expected_surplus
+            and str(raw.get("reason") or "") == expected_reason
+        ):
+            return 0, False
+        accepted_total += accepted
+        row_count += 1
+    return accepted_total, bool(row_count and accepted_total > 0)
+
+
+def _historical_fbo_candidate_scope_safe(
+    status: Mapping[str, Any],
+    diagnostics: Iterable[Mapping[str, Any]],
+    *,
+    candidate_units: int,
+) -> tuple[str, int]:
+    """Classify a candidate scope without promoting it to confirmed loss."""
 
     if bool(status.get("history_movement_authoritative")):
-        return True
+        return "authoritative_movement", 0
 
     invoice_uncertainty = sum(
         _positive_status_int(status, name)
@@ -757,7 +829,7 @@ def _historical_fbo_candidate_scope_safe(status: Mapping[str, Any]) -> bool:
             for row in partial_rows
         )
     )
-    return bool(
+    invoice_only_lower_bound = bool(
         status.get("history_movement_partial")
         and status.get("history_partial_verified")
         and not status.get("history_authoritative")
@@ -769,6 +841,41 @@ def _historical_fbo_candidate_scope_safe(status: Mapping[str, Any]) -> bool:
         and _positive_status_int(status, "history_flow_ambiguous_outbound") == 0
         and _positive_status_int(status, "history_flow_incomplete_skus") == 0
         and has_partial_rows
+    )
+    if invoice_only_lower_bound:
+        return "verified_invoice_lower_bound", 0
+
+    accepted_total, diagnostics_safe = _historical_fbo_diagnostic_totals(
+        diagnostics
+    )
+    declared_accepted = _positive_status_int(
+        status,
+        "history_flow_shipped_units",
+    )
+    accepted_total_matches = bool(
+        not declared_accepted or declared_accepted == accepted_total
+    )
+    bounded_investigation = bool(
+        status.get("history_movement_partial")
+        and status.get("history_partial_verified")
+        and not status.get("history_authoritative")
+        and status.get("history_catalog_complete")
+        and _positive_status_int(status, "history_flow_incomplete_skus") == 0
+        and _positive_status_int(
+            status,
+            "history_catalog_duplicate_conflicts",
+        )
+        == 0
+        and diagnostics_safe
+        and accepted_total_matches
+        and int(candidate_units) > 0
+        and int(candidate_units) * 10_000
+        <= accepted_total * HISTORICAL_FBO_INVESTIGATION_MAX_GAP_BPS
+    )
+    return (
+        ("bounded_incomplete_investigation", accepted_total)
+        if bounded_investigation
+        else ("", accepted_total)
     )
 
 
@@ -801,30 +908,6 @@ def historical_fbo_candidate_rows(
         != HISTORICAL_FBO_CANDIDATE_FORMULA
     ):
         return []
-    if not _historical_fbo_candidate_scope_safe(status):
-        LOGGER.warning(
-            "Historical FBO candidate projection blocked by incomplete scope: "
-            "authoritative=%s partial=%s sources_loaded=%s catalog_complete=%s "
-            "invoice_unmapped=%s outbound_unmapped=%s outbound_ambiguous=%s "
-            "error=%s",
-            bool(status.get("history_movement_authoritative")),
-            bool(status.get("history_movement_partial")),
-            bool(status.get("history_sources_loaded")),
-            bool(status.get("history_catalog_complete")),
-            _positive_status_int(
-                status,
-                "history_flow_invoice_unmapped_lines",
-            ),
-            _positive_status_int(status, "history_flow_unmapped_outbound"),
-            _positive_status_int(status, "history_flow_ambiguous_outbound"),
-            str(
-                status.get("history_movement_error")
-                or status.get("history_error")
-                or "none"
-            )[:300],
-        )
-        return []
-
     expected_rows = int(status.get("history_movement_candidate_rows") or 0)
     expected_units = int(status.get("history_movement_candidate_units") or 0)
     if expected_rows <= 0 or expected_units <= 0:
@@ -978,6 +1061,44 @@ def historical_fbo_candidate_rows(
             invalid_positive_row,
         )
         return []
+    candidate_scope, accepted_total = _historical_fbo_candidate_scope_safe(
+        status,
+        diagnostics,
+        candidate_units=actual_units,
+    )
+    if not candidate_scope:
+        LOGGER.warning(
+            "Historical FBO candidate projection blocked by incomplete scope: "
+            "authoritative=%s partial=%s sources_loaded=%s catalog_complete=%s "
+            "accepted=%s candidates=%s gap_bps=%s invoice_unmapped=%s "
+            "outbound_unmapped=%s outbound_ambiguous=%s error=%s",
+            bool(status.get("history_movement_authoritative")),
+            bool(status.get("history_movement_partial")),
+            bool(status.get("history_sources_loaded")),
+            bool(status.get("history_catalog_complete")),
+            accepted_total,
+            actual_units,
+            (
+                int(actual_units * 10_000 / accepted_total)
+                if accepted_total > 0
+                else -1
+            ),
+            _positive_status_int(
+                status,
+                "history_flow_invoice_unmapped_lines",
+            ),
+            _positive_status_int(status, "history_flow_unmapped_outbound"),
+            _positive_status_int(status, "history_flow_ambiguous_outbound"),
+            str(
+                status.get("history_movement_error")
+                or status.get("history_error")
+                or "none"
+            )[:300],
+        )
+        return []
+    for row in result:
+        row["candidate_scope"] = candidate_scope
+        row["investigation_only"] = True
     result.sort(
         key=lambda item: (
             -int(item.get("gap") or 0),

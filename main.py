@@ -124,13 +124,16 @@ from uzum_finance import (
     supply_reminder_bucket,
 )
 from uzum_reviews import (
+    ReviewFetchCoalescer,
     build_review_list_payload,
     build_review_reply_payload,
     collect_review_pages,
     extract_review_items,
     review_check_failure_text, review_check_success_text,
+    review_menu_failure_text,
     review_menu_summary_text,
     review_partial_window_available,
+    review_stored_window_available,
     review_list_candidates,
     review_reply_candidates,
     review_text_sections,
@@ -240,7 +243,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.26-r124-loss-scope-review-window"
+APP_BUILD = "2026.08.27-r125-review-rate-limit-loss-window"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -16923,7 +16926,7 @@ REVIEW_AUTO_REPLY_MAX_PER_CYCLE = max(
 )
 
 _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
-
+_CABINET_REVIEW_FETCHER = ReviewFetchCoalescer(ttl_seconds=20.0, max_entries=200)
 
 @schema_once
 def init_cabinet_review_tables() -> None:
@@ -17482,22 +17485,27 @@ async def get_all_reviews_from_cabinet(
     shop_id: int,
     *,
     size: int = 50,
-    max_pages: int = 100,
+    max_pages: int = 20,
     rating: str = "ALL",
     lang: str = "ru",
+    force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None, str | None, str | None]:
-    return await collect_review_pages(
-        lambda page, page_size: get_reviews_from_cabinet(
-            int(shop_id),
-            page=page,
-            size=page_size,
-            rating=rating,
-            lang=lang,
-        ),
-        page_size=size,
-        max_pages=max_pages,
+    """Load a bounded review window and coalesce duplicate shop refreshes."""
+    key = (
+        asyncio.get_running_loop(), id(get_fbo_cabinet_client()), int(shop_id),
+        max(1, int(size)), max(1, int(max_pages)),
+        str(rating or "ALL").upper(), normalize_lang(lang),
     )
-
+    return await _CABINET_REVIEW_FETCHER.load(
+        key,
+        lambda: collect_review_pages(
+            lambda page, page_size: get_reviews_from_cabinet(
+                int(shop_id), page=page, size=page_size, rating=rating, lang=lang),
+            page_size=size,
+            max_pages=max_pages,
+        ),
+        force_refresh=force_refresh,
+    )
 
 async def _cabinet_review_answer_visible(
     shop_id: int,
@@ -17506,6 +17514,7 @@ async def _cabinet_review_answer_visible(
     items, _, error, _ = await get_all_reviews_from_cabinet(
         int(shop_id),
         size=50,
+        force_refresh=True,
     )
     for item in items:
         if _review_id(item) != str(review_id):
@@ -17805,11 +17814,13 @@ async def _load_and_store_reviews(
     *,
     mark_seen: bool,
     size: int = 20,
+    force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     items, path, error, seller_id = await get_all_reviews_from_cabinet(
         int(shop_id),
         size=size,
         lang=get_user_language(telegram_id),
+        force_refresh=force_refresh,
     )
     partial_window = review_partial_window_available(items, error)
     if error and not partial_window:
@@ -17855,6 +17866,7 @@ async def _render_reviews_menu(
     shop_id: int,
     *,
     edit: bool = False,
+    force_refresh: bool = False,
 ) -> None:
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
@@ -17863,26 +17875,18 @@ async def _render_reviews_menu(
         int(shop_id),
         mark_seen=True,
         size=20,
+        force_refresh=force_refresh,
     )
     partial_window = review_partial_window_available(records, error)
-    if error and not partial_window:
-        if "manager_session_missing" in error:
-            text = (
-                "⏸ <b>Menejer sessiyasi ulanmagan</b>"
-                if uz
-                else "⏸ <b>Сессия служебного менеджера не подключена</b>"
-            )
-        elif "403" in error:
-            text = (
-                "⛔ <b>Xizmat menejeri bu do‘kon sharhlarini ko‘rmayapti</b>\n\n"
-                "Uzum Seller'da xizmat raqamiga aynan shu do‘kon uchun "
-                "«Menejer» huquqini bering."
-                if uz
-                else "⛔ <b>Служебный менеджер не видит отзывы этого магазина</b>\n\n"
-                "В Uzum Seller дайте служебному номеру роль «Менеджер» "
-                "именно для этого магазина."
-            )
-        else:
+    stored_records = _review_records_for_shop(
+        telegram_id,
+        int(shop_id),
+        limit=200,
+    )
+    stored_window = review_stored_window_available(stored_records, error)
+    if error and not partial_window and not stored_window:
+        error_summary = ""
+        if "manager_session_missing" not in error and "403" not in error:
             error_summary = client_error_summary(
                 error,
                 action="reviews_menu",
@@ -17890,27 +17894,16 @@ async def _render_reviews_menu(
                 shop_id=int(shop_id),
                 lang=lang,
             )
-            text = (
-                "⚠️ <b>Sharhlarni hozir yuklab bo‘lmadi</b>\n\n"
-                "Uzum kabineti so‘rovi o‘zgargan bo‘lishi mumkin. "
-                "Administrator diagnostika orqali yo‘lni tekshirishi kerak.\n\n"
-                f"Natija: <code>{escape(error_summary)}</code>"
-                if uz
-                else "⚠️ <b>Сейчас не удалось загрузить отзывы</b>\n\n"
-                "Возможно, Uzum изменил внутренний запрос кабинета. "
-                "Передайте владельцу код ниже.\n\n"
-                f"Результат: <code>{escape(error_summary)}</code>"
-            )
+        text = review_menu_failure_text(
+            lang,
+            error,
+            error_summary=error_summary,
+        )
         if edit:
             await target.edit_text(text)
         else:
             await answer_message(target, text, reply_markup=menu_for_message(target))
         return
-    stored_records = _review_records_for_shop(
-        telegram_id,
-        int(shop_id),
-        limit=200,
-    )
     pending_records = _review_queue_records(stored_records, "pending")
     if not edit and pending_records:
         placeholder = await answer_message(target, 
@@ -17949,7 +17942,8 @@ async def _render_reviews_menu(
         text = review_menu_summary_text(
             lang=lang, shop_id=int(shop_id), pending_count=pending_count,
             critical_count=critical_count, answered_count=answered_count,
-            auto_enabled=auto_enabled, partial_window=partial_window)
+            auto_enabled=auto_enabled, partial_window=partial_window,
+            stored_window=stored_window)
     markup = _reviews_menu_markup(telegram_id, stored_records)
     if edit:
         try:
@@ -19261,6 +19255,7 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             telegram_id,
             int(shop_id),
             edit=True,
+            force_refresh=action == "refresh",
         )
         await callback.answer(
             (
@@ -19902,6 +19897,7 @@ async def reviews_check(message: Message) -> None:
         int(shop_id),
         mark_seen=True,
         size=20,
+        force_refresh=True,
     )
     partial_window = review_partial_window_available(items, error)
     if not error or partial_window:
@@ -35509,7 +35505,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.26-r124-loss-scope-review-window"
+RELEASE_VERSION = "2026.08.27-r125-review-rate-limit-loss-window"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38851,7 +38847,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.26-r124-loss-scope-review-window"
+PREMIUM_RELEASE_VERSION = "2026.08.27-r125-review-rate-limit-loss-window"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39808,6 +39804,10 @@ async def main() -> None:
         "marketplus_reference=qa_only review_partial_window=True "
         "review_archive_claims_complete_only=True"
     )
+    logging.info(
+        "REVIEW_LOSS_R125_LOADED: cabinet_shared_cooldown=True review_fetch_coalescing=True "
+        "stored_review_window=True bounded_loss_candidates=True gross_gap_guard_bps=500 "
+        "claim_eligible=False automatic_notifications=False")
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
         RELEASE_VERSION,

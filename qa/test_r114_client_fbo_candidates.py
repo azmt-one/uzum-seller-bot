@@ -98,6 +98,70 @@ def catalog_rows() -> list[dict[str, object]]:
     ]
 
 
+def _ledger_row(
+    index: int,
+    *,
+    accepted: int,
+    gap: int,
+) -> dict[str, object]:
+    accounted = int(accepted) - int(gap)
+    return {
+        "sku_key": f"sku_id:{10_000 + index}",
+        "product_id": 20_000 + index,
+        "product_title": f"Product {index}",
+        "sku_title": f"Variant {index}",
+        "sku_id": 10_000 + index,
+        "barcode": f"1000000{10_000 + index}",
+        "invoice_accepted": accepted,
+        "total_sold": accounted,
+        "fbs_dbs_sold": 0,
+        "fbo_sold": accounted,
+        "current_stock": 0,
+        "seller_returns": 0,
+        "buyer_reverse_in_transit": 0,
+        "compensated": 0,
+        "accounted": accounted,
+        "calculated_missing": gap,
+        "surplus": 0,
+        "complete": True,
+        "reason": "gap" if gap else "balanced",
+        "custody_basis": "quantityAccepted",
+    }
+
+
+def _incomplete_investigation_status(
+    diagnostics: list[dict[str, object]],
+) -> dict[str, object]:
+    status = movement_status()
+    candidate_rows = [row for row in diagnostics if row["calculated_missing"]]
+    status.update(
+        {
+            "history_movement_candidate_rows": len(candidate_rows),
+            "history_movement_candidate_units": sum(
+                int(row["calculated_missing"]) for row in candidate_rows
+            ),
+            "history_movement_authoritative": False,
+            "history_movement_partial": True,
+            "history_partial_verified": True,
+            "history_authoritative": False,
+            "history_sources_loaded": False,
+            "history_catalog_complete": True,
+            "history_catalog_duplicate_conflicts": 0,
+            "history_verified_lower_bound_diagnostic": False,
+            "history_flow_invoice_invalid_lines": 1,
+            "history_flow_unmapped_outbound": 43,
+            "history_flow_ambiguous_outbound": 0,
+            "history_flow_incomplete_skus": 0,
+            "history_flow_shipped_units": sum(
+                int(row["invoice_accepted"]) for row in diagnostics
+            ),
+            "history_sku_diagnostics": diagnostics,
+            "history_error": "flow_sources_incomplete_partial_rows",
+        }
+    )
+    return status
+
+
 class HistoricalFboCandidateProjectionTests(unittest.TestCase):
     def test_r111_diagnostics_become_non_claim_candidate_rows(self) -> None:
         status = movement_status()
@@ -190,31 +254,67 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
     def test_incomplete_outbound_mapping_cannot_publish_large_false_gap(
         self,
     ) -> None:
-        status = movement_status()
-        status.update(
-            {
-                "history_movement_candidate_rows": 295,
-                "history_movement_candidate_units": 63_969,
-                "history_movement_authoritative": False,
-                "history_movement_partial": True,
-                "history_partial_verified": True,
-                "history_authoritative": False,
-                "history_sources_loaded": True,
-                "history_catalog_complete": True,
-                "history_verified_lower_bound_diagnostic": False,
-                "history_flow_invoice_invalid_lines": 1,
-                "history_flow_unmapped_outbound": 43,
-                "history_flow_ambiguous_outbound": 0,
-                "history_flow_incomplete_skus": 0,
-                "history_partial_candidate_rows_data": [
-                    {"sku_id": 77, "missing": 2}
-                ],
-            }
-        )
+        diagnostics = [
+            _ledger_row(
+                index,
+                accepted=(279 if index < 294 else 388),
+                gap=(217 if index < 294 else 171),
+            )
+            for index in range(295)
+        ]
+        status = _incomplete_investigation_status(diagnostics)
+
+        self.assertEqual(status["history_movement_candidate_units"], 63_969)
+        self.assertEqual(status["history_flow_shipped_units"], 82_414)
 
         self.assertEqual(
-            historical_fbo_candidate_rows(status, catalog_rows()),
+            historical_fbo_candidate_rows(status),
             [],
+        )
+
+    def test_small_revalidated_incomplete_window_remains_visible(self) -> None:
+        candidate_rows = [
+            _ledger_row(
+                index,
+                accepted=(587 if index < 94 else 609),
+                gap=(2 if index < 94 else 11),
+            )
+            for index in range(95)
+        ]
+        balanced_rows = [
+            _ledger_row(
+                95 + index,
+                accepted=(298 if index == 0 else 162),
+                gap=0,
+            )
+            for index in range(222)
+        ]
+        status = _incomplete_investigation_status(
+            candidate_rows + balanced_rows
+        )
+
+        self.assertEqual(status["history_movement_candidate_rows"], 95)
+        self.assertEqual(status["history_movement_candidate_units"], 199)
+        self.assertEqual(status["history_flow_shipped_units"], 91_887)
+
+        candidates = historical_fbo_candidate_rows(status)
+
+        self.assertEqual(len(candidates), 95)
+        self.assertEqual(sum(int(row["gap"]) for row in candidates), 199)
+        self.assertTrue(
+            all(
+                row["candidate_scope"]
+                == "bounded_incomplete_investigation"
+                for row in candidates
+            )
+        )
+        self.assertTrue(all(row["investigation_only"] for row in candidates))
+        self.assertTrue(all(row["claim_eligible"] is False for row in candidates))
+        self.assertTrue(
+            all(
+                row["candidate_notification_eligible"] is False
+                for row in candidates
+            )
         )
 
     def test_invoice_only_partial_scope_keeps_verified_lower_bound(self) -> None:

@@ -304,7 +304,33 @@ class ReviewPaginationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([row["reviewId"] for row in rows], ["0", "1"])
         self.assertEqual(path, "p1")
-        self.assertEqual(error, "cabinet_503")
+        self.assertEqual(error, "review_pagination_transient")
+
+    async def test_later_page_rate_limit_keeps_loaded_reviews(self) -> None:
+        async def fetch(page: int, size: int):
+            if page == 0:
+                return (
+                    [{"reviewId": str(index)} for index in range(size)],
+                    "p0",
+                    None,
+                    "7",
+                )
+            return (
+                [],
+                "p1",
+                "Uzum cabinet error 429: Too Many Requests",
+                "7",
+            )
+
+        rows, path, error, _ = await collect_review_pages(
+            fetch,
+            page_size=2,
+            max_pages=5,
+        )
+
+        self.assertEqual([row["reviewId"] for row in rows], ["0", "1"])
+        self.assertEqual(path, "p1")
+        self.assertEqual(error, "review_pagination_rate_limited")
 
 
 class MainIntegrationSourceTests(unittest.TestCase):

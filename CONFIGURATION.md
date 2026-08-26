@@ -51,6 +51,10 @@ request.
 
 Manager-cabinet traffic uses separate limits:
 
+- `CABINET_API_MIN_INTERVAL_SECONDS=0.35` spaces requests that share the
+  service-manager session;
+- `CABINET_API_429_BASE_DELAY_SECONDS=10` and
+  `CABINET_API_429_MAX_DELAY_SECONDS=60` apply a shared cooldown after 429;
 - `CABINET_READ_CONCURRENCY=12` allows independent review and slot reads;
 - `CABINET_WRITE_CONCURRENCY=1` serializes mutations such as review replies;
 - the refresh-token lock covers only token rotation, not ordinary requests;

@@ -11,6 +11,7 @@ from uzum_reviews import (
     review_check_success_text,
     review_menu_summary_text,
     review_partial_window_available,
+    review_stored_window_available,
     review_list_candidates,
     review_reply_candidates,
 )
@@ -56,6 +57,36 @@ class UzumReviewHelpersTests(unittest.TestCase):
         self.assertFalse(
             review_partial_window_available([], "review_pagination_stalled")
         )
+
+    def test_temporary_refresh_error_can_use_durable_reviews(self) -> None:
+        rows = [{"reviewId": "stored-1"}]
+        self.assertTrue(
+            review_stored_window_available(
+                rows,
+                "Uzum cabinet error 429: Too Many Requests",
+            )
+        )
+        self.assertTrue(
+            review_stored_window_available(rows, "cabinet_503")
+        )
+        self.assertFalse(
+            review_stored_window_available(rows, "Uzum cabinet error 403")
+        )
+        self.assertFalse(
+            review_stored_window_available([], "Uzum cabinet error 429")
+        )
+
+        menu = review_menu_summary_text(
+            lang="ru",
+            shop_id=41000,
+            pending_count=1,
+            critical_count=0,
+            answered_count=3,
+            auto_enabled=False,
+            partial_window=False,
+            stored_window=True,
+        )
+        self.assertIn("показаны ранее загруженные отзывы", menu)
 
     def test_extracts_nested_review_page(self) -> None:
         payload = {
