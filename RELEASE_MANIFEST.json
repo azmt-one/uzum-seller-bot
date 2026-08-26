@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.08.25-r123-static-excel-totals-hotfix",
-  "source_revision": "tree-sha256:79d2ea012ac5fc594e6f1fcc0b7a799cc3361854de50c7594dbfd70e3e0b72d6",
+  "release_version": "2026.08.26-r124-loss-scope-review-window",
+  "source_revision": "tree-sha256:pending-r124-ci",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }
