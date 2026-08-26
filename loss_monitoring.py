@@ -721,6 +721,57 @@ def _candidate_identity_values(source: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(values)
 
 
+def _positive_status_int(status: Mapping[str, Any], name: str) -> int:
+    value, present = _nonnegative_integer_field(status, (name,))
+    return int(value or 0) if present and value is not None else 0
+
+
+def _historical_fbo_candidate_scope_safe(status: Mapping[str, Any]) -> bool:
+    """Allow exact movement gaps or a proven invoice-only lower bound.
+
+    A per-SKU equation can be internally consistent while the global scan is
+    still missing subtractive movements.  In particular, unmapped seller
+    returns or FBS/DBS orders can make a large apparent gap disappear.  R90–R93
+    already classify that scope; the client projection must enforce the same
+    boundary instead of replaying every diagnostic row from an incomplete scan.
+    """
+
+    if bool(status.get("history_movement_authoritative")):
+        return True
+
+    invoice_uncertainty = sum(
+        _positive_status_int(status, name)
+        for name in (
+            "history_flow_invoice_unmapped_lines",
+            "history_flow_invoice_ambiguous_lines",
+            "history_flow_invoice_invalid_lines",
+            "history_flow_invoice_quantity_fallback_lines",
+        )
+    )
+    partial_rows = status.get("history_partial_candidate_rows_data")
+    has_partial_rows = bool(
+        isinstance(partial_rows, list)
+        and any(
+            isinstance(row, Mapping)
+            and _positive_status_int(row, "missing") > 0
+            for row in partial_rows
+        )
+    )
+    return bool(
+        status.get("history_movement_partial")
+        and status.get("history_partial_verified")
+        and not status.get("history_authoritative")
+        and status.get("history_sources_loaded")
+        and status.get("history_catalog_complete")
+        and status.get("history_verified_lower_bound_diagnostic")
+        and invoice_uncertainty > 0
+        and _positive_status_int(status, "history_flow_unmapped_outbound") == 0
+        and _positive_status_int(status, "history_flow_ambiguous_outbound") == 0
+        and _positive_status_int(status, "history_flow_incomplete_skus") == 0
+        and has_partial_rows
+    )
+
+
 def historical_fbo_candidate_rows(
     status: Mapping[str, Any],
     source_rows: Iterable[Mapping[str, Any]] = (),
@@ -749,6 +800,29 @@ def historical_fbo_candidate_rows(
         or str(status.get("history_flow_formula") or "")
         != HISTORICAL_FBO_CANDIDATE_FORMULA
     ):
+        return []
+    if not _historical_fbo_candidate_scope_safe(status):
+        LOGGER.warning(
+            "Historical FBO candidate projection blocked by incomplete scope: "
+            "authoritative=%s partial=%s sources_loaded=%s catalog_complete=%s "
+            "invoice_unmapped=%s outbound_unmapped=%s outbound_ambiguous=%s "
+            "error=%s",
+            bool(status.get("history_movement_authoritative")),
+            bool(status.get("history_movement_partial")),
+            bool(status.get("history_sources_loaded")),
+            bool(status.get("history_catalog_complete")),
+            _positive_status_int(
+                status,
+                "history_flow_invoice_unmapped_lines",
+            ),
+            _positive_status_int(status, "history_flow_unmapped_outbound"),
+            _positive_status_int(status, "history_flow_ambiguous_outbound"),
+            str(
+                status.get("history_movement_error")
+                or status.get("history_error")
+                or "none"
+            )[:300],
+        )
         return []
 
     expected_rows = int(status.get("history_movement_candidate_rows") or 0)

@@ -128,6 +128,9 @@ from uzum_reviews import (
     build_review_reply_payload,
     collect_review_pages,
     extract_review_items,
+    review_check_failure_text, review_check_success_text,
+    review_menu_summary_text,
+    review_partial_window_available,
     review_list_candidates,
     review_reply_candidates,
     review_text_sections,
@@ -237,7 +240,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.25-r123-static-excel-totals-hotfix"
+APP_BUILD = "2026.08.26-r124-loss-scope-review-window"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -17504,16 +17507,18 @@ async def _cabinet_review_answer_visible(
         int(shop_id),
         size=50,
     )
-    if error:
-        return False
     for item in items:
         if _review_id(item) != str(review_id):
             continue
         answer = _review_answer(item)
         return answer not in (None, "", "—", "None")
+    if error:
+        logging.warning(
+            "Cabinet review reply verification incomplete shop=%s error=%s",
+            int(shop_id),
+            str(error)[:300],
+        )
     return False
-
-
 async def _send_cabinet_review_reply(
     row: dict[str, Any],
     answer_text: str,
@@ -17806,7 +17811,8 @@ async def _load_and_store_reviews(
         size=size,
         lang=get_user_language(telegram_id),
     )
-    if error:
+    partial_window = review_partial_window_available(items, error)
+    if error and not partial_window:
         _record_cabinet_review_scope_error(
             telegram_id,
             int(shop_id),
@@ -17826,10 +17832,23 @@ async def _load_and_store_reviews(
             mark_seen=mark_seen,
         )
         records.append(row)
-    _set_cabinet_review_scope(telegram_id, int(shop_id), error=None)
-    return records, None
-
-
+    if error:
+        _record_cabinet_review_scope_error(
+            telegram_id,
+            int(shop_id),
+            error,
+        )
+        logging.warning(
+            "Cabinet reviews: using bounded current window user=%s shop=%s "
+            "rows=%s error=%s",
+            telegram_id,
+            int(shop_id),
+            len(records),
+            str(error)[:300],
+        )
+    else:
+        _set_cabinet_review_scope(telegram_id, int(shop_id), error=None)
+    return records, error
 async def _render_reviews_menu(
     target: Message,
     telegram_id: int,
@@ -17845,7 +17864,8 @@ async def _render_reviews_menu(
         mark_seen=True,
         size=20,
     )
-    if error:
+    partial_window = review_partial_window_available(records, error)
+    if error and not partial_window:
         if "manager_session_missing" in error:
             text = (
                 "⏸ <b>Menejer sessiyasi ulanmagan</b>"
@@ -17863,14 +17883,23 @@ async def _render_reviews_menu(
                 "именно для этого магазина."
             )
         else:
+            error_summary = client_error_summary(
+                error,
+                action="reviews_menu",
+                user_id=telegram_id,
+                shop_id=int(shop_id),
+                lang=lang,
+            )
             text = (
                 "⚠️ <b>Sharhlarni hozir yuklab bo‘lmadi</b>\n\n"
                 "Uzum kabineti so‘rovi o‘zgargan bo‘lishi mumkin. "
-                "Administrator diagnostika orqali yo‘lni tekshirishi kerak."
+                "Administrator diagnostika orqali yo‘lni tekshirishi kerak.\n\n"
+                f"Natija: <code>{escape(error_summary)}</code>"
                 if uz
                 else "⚠️ <b>Сейчас не удалось загрузить отзывы</b>\n\n"
                 "Возможно, Uzum изменил внутренний запрос кабинета. "
-                "Владелец увидит ID ошибки в диагностике."
+                "Передайте владельцу код ниже.\n\n"
+                f"Результат: <code>{escape(error_summary)}</code>"
             )
         if edit:
             await target.edit_text(text)
@@ -17917,28 +17946,10 @@ async def _render_reviews_menu(
                 or 0
             )
         )
-        auto_line = (
-            f"🤖 Avtojavoblar: <b>{'yoqilgan' if auto_enabled else 'o‘chiq'}</b>\n"
-            if uz
-            else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
-        )
-        text = (
-            "⭐ <b>Sharhlar</b>\n\n"
-            f"🏪 Do‘kon: <code>{int(shop_id)}</code>\n"
-            f"🟠 Javob kutilmoqda: <b>{pending_count}</b>\n"
-            f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
-            f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
-            f"{auto_line}\n"
-            "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
-            if uz
-            else "⭐ <b>Отзывы</b>\n\n"
-            f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
-            f"🟠 Ждут ответа: <b>{pending_count}</b>\n"
-            f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
-            f"✅ С ответом: <b>{answered_count}</b>\n\n"
-            f"{auto_line}\n"
-            "Отзывы без ответа закончились. Выберите историю или фильтр."
-        )
+        text = review_menu_summary_text(
+            lang=lang, shop_id=int(shop_id), pending_count=pending_count,
+            critical_count=critical_count, answered_count=answered_count,
+            auto_enabled=auto_enabled, partial_window=partial_window)
     markup = _reviews_menu_markup(telegram_id, stored_records)
     if edit:
         try:
@@ -17949,8 +17960,6 @@ async def _render_reviews_menu(
             raise
     else:
         await answer_message(target, text, reply_markup=markup)
-
-
 @dp.message(Command("reviews"))
 async def reviews(message: Message) -> None:
     req = await require_connection(message)
@@ -19227,13 +19236,13 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
         if action == "toggle":
             enabled = product_setting_enabled(telegram_id, "notify_reviews")
             if not enabled:
-                _, error = await _load_and_store_reviews(
+                loaded, error = await _load_and_store_reviews(
                     telegram_id,
                     int(shop_id),
                     mark_seen=True,
                     size=20,
                 )
-                if error:
+                if error and not review_partial_window_available(loaded, error):
                     await callback.answer(
                         "Avval sharhlarga kirishni tekshiring"
                         if uz
@@ -19291,13 +19300,13 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
             )
         )
         if not current:
-            _, error = await _load_and_store_reviews(
+            loaded, error = await _load_and_store_reviews(
                 telegram_id,
                 int(shop_id),
                 mark_seen=True,
                 size=50,
             )
-            if error:
+            if error and not review_partial_window_available(loaded, error):
                 await callback.answer(
                     "Avval sharhlarga kirishni tekshiring"
                     if uz
@@ -19888,43 +19897,28 @@ async def reviews_check(message: Message) -> None:
     lang = get_user_language(telegram_id)
     if not await require_manager_features(message, telegram_id, shop_id):
         return
-    items, path, error, _ = await get_reviews_from_cabinet(
+    items, error = await _load_and_store_reviews(
+        telegram_id,
         int(shop_id),
-        page=0,
-        size=5,
-        lang=lang,
+        mark_seen=True,
+        size=20,
     )
-    if not error:
-        await _load_and_store_reviews(
-            telegram_id,
-            int(shop_id),
-            mark_seen=True,
-            size=20,
+    partial_window = review_partial_window_available(items, error)
+    if not error or partial_window:
+        await answer_message(
+            message,
+            review_check_success_text(
+                lang, int(shop_id), len(items), partial_window=partial_window),
+            reply_markup=menu_for_message(message),
         )
-        if lang == "uz":
-            await answer_message(message, 
-                "✅ <b>Sharhlarga kirish ishlayapti</b>\n\n"
-                f"Do‘kon: <code>{shop_id}</code>\n"
-                "Manba: <b>xizmat menejeri sessiyasi</b>\n"
-                f"Topilgan sharhlar: <b>{len(items)}</b>\n\n"
-                "Endi «⭐ Sharhlar» tugmasi orqali ularni ko‘rish mumkin.",
-                reply_markup=menu_for_message(message),
-            )
-        else:
-            await answer_message(message, 
-                "✅ <b>Доступ к отзывам работает</b>\n\n"
-                f"Магазин: <code>{shop_id}</code>\n"
-                "Источник: <b>сессия служебного менеджера</b>\n"
-                f"Найдено отзывов: <b>{len(items)}</b>\n\n"
-                "Теперь их можно смотреть кнопкой «⭐ Отзывы».",
-                reply_markup=menu_for_message(message),
-            )
         logging.info(
-            "Cabinet reviews check succeeded user=%s shop=%s count=%s path=%s",
+            "Cabinet reviews check succeeded user=%s shop=%s count=%s "
+            "partial=%s error=%s",
             telegram_id,
             int(shop_id),
             len(items),
-            str(path or "")[:300],
+            partial_window,
+            str(error or "none")[:300],
         )
         return
 
@@ -19935,33 +19929,17 @@ async def reviews_check(message: Message) -> None:
         shop_id=int(shop_id),
         lang=lang,
     )
-    if lang == "uz":
-        await answer_message(message, 
-            "⚠️ <b>Sharhlarni olishning iloji bo‘lmadi</b>\n\n"
-            "Xizmat menejeriga aynan shu do‘kon uchun «Menejer» huquqi "
-            "berilganini tekshiring. Agar huquq mavjud bo‘lsa, Uzum kabinetining "
-            "ichki so‘rovi o‘zgargan bo‘lishi mumkin.\n\n"
-            f"Natija: <code>{escape(error_summary)}</code>",
-            reply_markup=menu_for_message(message),
-        )
-    else:
-        await answer_message(message, 
-            "⚠️ <b>Не удалось получить отзывы</b>\n\n"
-            "Проверьте, что служебному номеру дана роль «Менеджер» именно "
-            "для этого магазина. Если доступ уже есть, возможно, Uzum изменил "
-            "внутренний запрос кабинета.\n\n"
-            f"Результат: <code>{escape(error_summary)}</code>",
-            reply_markup=menu_for_message(message),
-        )
+    await answer_message(
+        message,
+        review_check_failure_text(lang, error_summary),
+        reply_markup=menu_for_message(message),
+    )
     logging.warning(
-        "Cabinet reviews check failed user=%s shop=%s path=%s error=%s",
+        "Cabinet reviews check failed user=%s shop=%s error=%s",
         telegram_id,
         int(shop_id),
-        str(path or "")[:300],
         str(error or "")[:300],
     )
-
-
 @dp.message(Command("reviews_notify_status"))
 async def reviews_notify_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
@@ -20076,7 +20054,8 @@ async def check_new_reviews_once(
             size=50,
             lang=normalize_lang(str(group.get("lang") or "ru")),
         )
-        if error:
+        partial_window = review_partial_window_available(items, error)
+        if error and not partial_window:
             for telegram_id in telegram_ids:
                 _record_cabinet_review_scope_error(
                     telegram_id,
@@ -20091,6 +20070,15 @@ async def check_new_reviews_once(
             )
             await asyncio.sleep(0.5)
             continue
+        if partial_window:
+            logging.warning(
+                "Reviews watcher: bounded current window shop=%s rows=%s "
+                "path=%s error=%s",
+                shop_id,
+                len(items),
+                str(path or "")[:300],
+                str(error)[:300],
+            )
 
         for telegram_id in telegram_ids:
             initialized = _cabinet_review_scope_initialized(
@@ -20108,17 +20096,26 @@ async def check_new_reviews_once(
                     source_path=path,
                     mark_seen=not initialized,
                 )
-            _set_cabinet_review_scope(
-                telegram_id,
-                shop_id,
-                error=None,
-            )
+            if error:
+                _record_cabinet_review_scope_error(
+                    telegram_id,
+                    shop_id,
+                    error,
+                )
+            else:
+                _set_cabinet_review_scope(
+                    telegram_id,
+                    shop_id,
+                    error=None,
+                )
             if not initialized:
                 logging.info(
-                    "Reviews watcher initialized user=%s shop=%s reviews=%s",
+                    "Reviews watcher baseline user=%s shop=%s reviews=%s "
+                    "complete=%s",
                     telegram_id,
                     shop_id,
                     len(items),
+                    not partial_window,
                 )
                 continue
 
@@ -20200,8 +20197,6 @@ async def check_new_reviews_once(
                     )
         await asyncio.sleep(0.5)
     await _deliver_pending_notifications()
-
-
 async def reviews_watch_loop() -> None:
     logging.info(
         "Reviews watcher started. Interval: %s seconds. Enabled: %s manager_session=%s",
@@ -35514,7 +35509,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.25-r123-static-excel-totals-hotfix"
+RELEASE_VERSION = "2026.08.26-r124-loss-scope-review-window"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38856,7 +38851,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.25-r123-static-excel-totals-hotfix"
+PREMIUM_RELEASE_VERSION = "2026.08.26-r124-loss-scope-review-window"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39807,6 +39802,11 @@ async def main() -> None:
         "ACCESS_NOTICE_R122_LOADED: current_token_guard=True "
         "replacement_cleanup=True stale_group_recipients=False; "
         "EXCEL_TOTALS_R123_LOADED: static_client_totals=True preview_safe=True"
+    )
+    logging.info(
+        "LOSS_SCOPE_R124_LOADED: outbound_mapping_guard=True "
+        "marketplus_reference=qa_only review_partial_window=True "
+        "review_archive_claims_complete_only=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",

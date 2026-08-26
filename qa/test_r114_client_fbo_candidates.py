@@ -52,6 +52,8 @@ def movement_status() -> dict[str, object]:
         "history_truth_result_layer": "movement_gap",
         "history_model_supported": True,
         "history_movement_available": True,
+        "history_movement_authoritative": True,
+        "history_movement_partial": False,
         "history_formula_version": 111,
         "history_flow_custody_basis": "quantityAccepted",
         "history_flow_formula": HISTORICAL_FBO_CANDIDATE_FORMULA,
@@ -171,7 +173,6 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
                     historical_fbo_candidate_rows(status, catalog_rows()),
                     [],
                 )
-
         for field, value in (
             ("accounted", 9),
             ("complete", False),
@@ -185,6 +186,62 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
                     historical_fbo_candidate_rows(status, catalog_rows()),
                     [],
                 )
+
+    def test_incomplete_outbound_mapping_cannot_publish_large_false_gap(
+        self,
+    ) -> None:
+        status = movement_status()
+        status.update(
+            {
+                "history_movement_candidate_rows": 295,
+                "history_movement_candidate_units": 63_969,
+                "history_movement_authoritative": False,
+                "history_movement_partial": True,
+                "history_partial_verified": True,
+                "history_authoritative": False,
+                "history_sources_loaded": True,
+                "history_catalog_complete": True,
+                "history_verified_lower_bound_diagnostic": False,
+                "history_flow_invoice_invalid_lines": 1,
+                "history_flow_unmapped_outbound": 43,
+                "history_flow_ambiguous_outbound": 0,
+                "history_flow_incomplete_skus": 0,
+                "history_partial_candidate_rows_data": [
+                    {"sku_id": 77, "missing": 2}
+                ],
+            }
+        )
+
+        self.assertEqual(
+            historical_fbo_candidate_rows(status, catalog_rows()),
+            [],
+        )
+
+    def test_invoice_only_partial_scope_keeps_verified_lower_bound(self) -> None:
+        status = movement_status()
+        status.update(
+            {
+                "history_movement_authoritative": False,
+                "history_movement_partial": True,
+                "history_partial_verified": True,
+                "history_authoritative": False,
+                "history_sources_loaded": True,
+                "history_catalog_complete": True,
+                "history_verified_lower_bound_diagnostic": True,
+                "history_flow_invoice_invalid_lines": 1,
+                "history_flow_unmapped_outbound": 0,
+                "history_flow_ambiguous_outbound": 0,
+                "history_flow_incomplete_skus": 0,
+                "history_partial_candidate_rows_data": [
+                    {"sku_id": 77, "missing": 2}
+                ],
+            }
+        )
+
+        candidates = historical_fbo_candidate_rows(status, catalog_rows())
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["gap"], 2)
+        self.assertFalse(candidates[0]["claim_eligible"])
 
     def test_historical_workbook_uses_seller_pro_loss_design(self) -> None:
         candidates = historical_fbo_candidate_rows(
