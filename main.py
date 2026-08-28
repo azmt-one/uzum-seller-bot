@@ -1608,6 +1608,91 @@ def set_trial_days(telegram_id: int, days: int) -> datetime:
     return new_until
 
 
+def reset_client_demo(telegram_id: int) -> tuple[str, datetime | None]:
+    """Reset demo for one client without changing paid or blocked access."""
+    telegram_id = int(telegram_id)
+    row = ensure_subscription(telegram_id)
+    if int(row.get("blocked") or 0) == 1:
+        return "blocked", None
+
+    paid_until = _dt_from_db(row.get("subscription_until"))
+    if paid_until is not None:
+        return "paid", paid_until
+
+    now = _utc_now()
+    now_text = _dt_to_db(now) or ""
+    connected = db.has_uzum_connection(telegram_id)
+    trial_until = now + timedelta(days=TRIAL_DAYS) if connected else None
+    trial_until_text = _dt_to_db(trial_until) if trial_until else None
+
+    with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE subscriptions
+            SET trial_started_at = ?, trial_until = ?, updated_at = ?
+            WHERE telegram_id = ? AND blocked = 0 AND subscription_until IS NULL
+            """,
+            (
+                now_text if connected else None,
+                trial_until_text,
+                now_text,
+                telegram_id,
+            ),
+        )
+        if connected:
+            conn.execute(
+                """
+                INSERT INTO trial_redemptions (telegram_id, started_at, trial_until)
+                VALUES (?, ?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                    started_at = excluded.started_at,
+                    trial_until = excluded.trial_until
+                """,
+                (telegram_id, now_text, trial_until_text),
+            )
+            conn.execute(
+                "UPDATE trial_redemption_tokens SET redeemed_at = ? WHERE telegram_id = ?",
+                (now_text, telegram_id),
+            )
+            conn.execute(
+                "UPDATE trial_redemption_shops SET redeemed_at = ? WHERE telegram_id = ?",
+                (now_text, telegram_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO trial_notice_state (telegram_id, updated_at)
+                VALUES (?, ?)
+                ON CONFLICT(telegram_id) DO UPDATE SET
+                    connected_notice_sent_at = NULL,
+                    day_before_notice_sent_at = NULL,
+                    expired_notice_sent_at = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (telegram_id, now_text),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM trial_redemptions WHERE telegram_id = ?",
+                (telegram_id,),
+            )
+            conn.execute(
+                "DELETE FROM trial_redemption_tokens WHERE telegram_id = ?",
+                (telegram_id,),
+            )
+            conn.execute(
+                "DELETE FROM trial_redemption_shops WHERE telegram_id = ?",
+                (telegram_id,),
+            )
+            conn.execute(
+                "DELETE FROM trial_notice_state WHERE telegram_id = ?",
+                (telegram_id,),
+            )
+        conn.commit()
+
+    return ("started", trial_until) if connected else ("waiting_connection", None)
+
+
 def set_blocked(telegram_id: int, blocked: bool) -> None:
     ensure_subscription(telegram_id)
     now = _utc_now()
@@ -22747,6 +22832,57 @@ async def admin_trial(message: Message) -> None:
     await answer_message(message, 
         f"🎁 Пользователю <code>{target}</code> добавлено <b>{max(1, days)}</b> дн. демо. "
         f"Новый срок: <b>{_fmt_dt(new_until)}</b>",
+        reply_markup=menu_for_message(message),
+    )
+
+
+@dp.message(Command("reset_trial"))
+async def admin_reset_client_trial(message: Message) -> None:
+    admin_id = upsert_from_message(message)
+    if not has_admin_permission(admin_id, "subscriptions.manage"):
+        return
+
+    args = parse_args(message.text or "").split()
+    if not args or not args[0].isdigit():
+        await answer_message(
+            message,
+            "Напишите так: <code>/reset_trial TELEGRAM_ID</code>",
+            reply_markup=menu_for_message(message),
+        )
+        return
+
+    target = int(args[0])
+    if db.get_user(target) is None:
+        await answer_message(
+            message,
+            f"❌ Пользователь <code>{target}</code> не найден.",
+            reply_markup=menu_for_message(message),
+        )
+        return
+
+    result, trial_until = reset_client_demo(target)
+    if result == "blocked":
+        text_result = (
+            f"⛔ Пользователь <code>{target}</code> заблокирован. Demo не изменено."
+        )
+    elif result == "paid":
+        text_result = (
+            f"ℹ️ У пользователя <code>{target}</code> есть запись оплаченной подписки. "
+            "Demo не изменено."
+        )
+    elif result == "started":
+        text_result = (
+            f"✅ Demo пользователя <code>{target}</code> обнулено и запущено заново.\n"
+            f"Доступно до: <b>{_fmt_dt(trial_until)}</b>"
+        )
+    else:
+        text_result = (
+            f"✅ Demo пользователя <code>{target}</code> обнулено.\n"
+            "Новые 3 дня начнутся после успешного подключения магазина."
+        )
+    await answer_message(
+        message,
+        text_result,
         reply_markup=menu_for_message(message),
     )
 
