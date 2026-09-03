@@ -42,7 +42,7 @@ main.bot.session = _StubSession()
 
 asyncio.run(main.main())
 
-assert main.PREMIUM_RELEASE_VERSION == "2026.08.27-r125-review-rate-limit-loss-window"
+assert main.PREMIUM_RELEASE_VERSION == "2026.09.03-r126-business-dynamics"
 assert main._FSM_NAVIGATION_RUNTIME_INSTALLED is True
 regular_font, bold_font = main._fbo_pdf_font_paths()
 assert regular_font.is_file()

@@ -69,6 +69,11 @@ def normalize_business_snapshot(raw: dict[str, Any] | None) -> dict[str, Any]:
         key: _finite_number(source.get(key)) if result_complete else None
         for key in component_keys
     }
+    component_values = {
+        key: value
+        for key, value in components.items()
+        if value is not None
+    }
     if result_complete and any(value is None for value in components.values()):
         result_complete = False
         components = {key: None for key in component_keys}
@@ -80,20 +85,20 @@ def normalize_business_snapshot(raw: dict[str, Any] | None) -> dict[str, Any]:
     reconciliation_valid = True
     if result_complete:
         marketplace_expenses = (
-            float(components["calculation_commission"])
-            + float(components["calculation_logistics"])
-            + float(components["other_payout_deductions"])
-            - float(components["payout_adjustment"])
-            + float(components["uzum_expense_deductions"])
-            - float(components["uzum_expense_refunds"])
+            component_values["calculation_commission"]
+            + component_values["calculation_logistics"]
+            + component_values["other_payout_deductions"]
+            - component_values["payout_adjustment"]
+            + component_values["uzum_expense_deductions"]
+            - component_values["uzum_expense_refunds"]
         )
         total_expenses = (
             marketplace_expenses
-            + float(components["cost_total"])
-            + float(components["tax_expense"])
-            + float(components["external_expense_total"])
+            + component_values["cost_total"]
+            + component_values["tax_expense"]
+            + component_values["external_expense_total"]
         )
-        net_profit = float(components["net_profit"])
+        net_profit = component_values["net_profit"]
         if revenue is not None:
             reconciliation_gap = revenue - total_expenses - net_profit
             reconciliation_valid = abs(reconciliation_gap) <= max(

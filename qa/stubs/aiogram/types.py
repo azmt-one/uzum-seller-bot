@@ -10,6 +10,10 @@ class _Simple:
 
 
 class CallbackQuery(_Simple):
+    from_user: Any
+    message: Any
+    data: str | None
+
     async def answer(self, *args: Any, **kwargs: Any) -> None:
         return None
 
@@ -39,6 +43,10 @@ class KeyboardButton(_Simple):
 
 
 class Message(_Simple):
+    text: str | None
+    from_user: Any
+    chat: Any
+
     async def answer(self, *args: Any, **kwargs: Any) -> None:
         return None
 
