@@ -931,7 +931,7 @@ async def _render_callback_report(
 
 
 def register_business_dynamics_runtime(runtime: MutableMapping[str, Any]) -> None:
-    """Register client and admin handlers after main report helpers exist."""
+    """Register the client-facing business dynamics handlers."""
 
     dispatcher = runtime["dp"]
     identity = id(dispatcher)
@@ -1000,127 +1000,6 @@ def register_business_dynamics_runtime(runtime: MutableMapping[str, Any]) -> Non
             target_id=viewer_id,
             period=period,
             admin_view=False,
-            force=True,
-        )
-
-    @dispatcher.message(Command("client_dynamics"))
-    async def client_dynamics_command(message: Message) -> None:
-        viewer_id = runtime["upsert_from_message"](message)
-        lang = runtime["normalize_lang"](runtime["get_user_language"](viewer_id))
-        if not runtime["has_admin_permission"](viewer_id, "analytics.view"):
-            await runtime["answer_message"](message, "⛔ Недостаточно прав.")
-            return
-        parts = str(message.text or "").split()
-        if len(parts) < 2 or not parts[1].isdigit():
-            await runtime["answer_message"](
-                message,
-                "Format: <code>/client_dynamics TELEGRAM_ID [today|7|30]</code>"
-                if lang == "uz"
-                else "Формат: <code>/client_dynamics TELEGRAM_ID [today|7|30]</code>",
-                reply_markup=runtime["admin_menu_for_user"](viewer_id),
-            )
-            return
-        target_id = int(parts[1])
-        period = _period_code(parts[2], default=None) if len(parts) > 2 else "30d"
-        if period is None:
-            await runtime["answer_message"](
-                message,
-                "Период: <code>today</code>, <code>7</code> или <code>30</code>.",
-            )
-            return
-        await _render_message_report(
-            runtime,
-            message,
-            viewer_id=viewer_id,
-            target_id=target_id,
-            period=period,
-            admin_view=True,
-            force=False,
-        )
-
-    @dispatcher.message(F.text.in_({"📈 Аналитика клиентов", "📈 Mijozlar tahlili"}))
-    async def clients_analytics_message(message: Message) -> None:
-        viewer_id = runtime["upsert_from_message"](message)
-        lang = runtime["normalize_lang"](runtime["get_user_language"](viewer_id))
-        if not runtime["has_admin_permission"](viewer_id, "analytics.view"):
-            await runtime["answer_message"](message, "⛔ Недостаточно прав.")
-            return
-        rows = _connected_clients(runtime)
-        await runtime["answer_message"](
-            message,
-            _clients_text(rows, lang=lang),
-            reply_markup=_clients_markup(rows, 0, lang=lang),
-        )
-
-    @dispatcher.callback_query(F.data.startswith("bdcl:"))
-    async def clients_analytics_page(callback: CallbackQuery) -> None:
-        if not callback.from_user or not callback.message:
-            return
-        viewer_id = int(callback.from_user.id)
-        lang = runtime["normalize_lang"](runtime["get_user_language"](viewer_id))
-        if not runtime["has_admin_permission"](viewer_id, "analytics.view"):
-            await callback.answer("Недостаточно прав", show_alert=True)
-            return
-        try:
-            page = int(str(callback.data or "").split(":", 1)[-1])
-        except (TypeError, ValueError):
-            await callback.answer()
-            return
-        rows = _connected_clients(runtime)
-        await _safe_edit(
-            callback.message,
-            _clients_text(rows, lang=lang),
-            reply_markup=_clients_markup(rows, page, lang=lang),
-        )
-        await callback.answer()
-
-    @dispatcher.callback_query(F.data.startswith("bdc:"))
-    async def client_dynamics_period(callback: CallbackQuery) -> None:
-        if not callback.from_user:
-            return
-        viewer_id = int(callback.from_user.id)
-        if not runtime["has_admin_permission"](viewer_id, "analytics.view"):
-            await callback.answer("Недостаточно прав", show_alert=True)
-            return
-        parts = str(callback.data or "").split(":")
-        if len(parts) != 3 or not parts[1].isdigit():
-            await callback.answer()
-            return
-        period = _period_code(parts[2], default=None)
-        if period is None:
-            await callback.answer()
-            return
-        await _render_callback_report(
-            runtime,
-            callback,
-            target_id=int(parts[1]),
-            period=period,
-            admin_view=True,
-            force=False,
-        )
-
-    @dispatcher.callback_query(F.data.startswith("bdcr:"))
-    async def client_dynamics_refresh(callback: CallbackQuery) -> None:
-        if not callback.from_user:
-            return
-        viewer_id = int(callback.from_user.id)
-        if not runtime["has_admin_permission"](viewer_id, "analytics.view"):
-            await callback.answer("Недостаточно прав", show_alert=True)
-            return
-        parts = str(callback.data or "").split(":")
-        if len(parts) != 3 or not parts[1].isdigit():
-            await callback.answer()
-            return
-        period = _period_code(parts[2], default=None)
-        if period is None:
-            await callback.answer()
-            return
-        await _render_callback_report(
-            runtime,
-            callback,
-            target_id=int(parts[1]),
-            period=period,
-            admin_view=True,
             force=True,
         )
 

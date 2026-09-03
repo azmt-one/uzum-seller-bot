@@ -146,6 +146,7 @@ from app.business_profit import (
     _profit_summary_from_unit_rows,
     calculate_business_profit,
 )
+from app.admin_client_management import register_admin_client_management
 from app.business_dynamics_runtime import register_business_dynamics_runtime
 from app.cache_limits import prune_mapping
 from app.artifacts import (
@@ -244,7 +245,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.03-r126-business-dynamics"
+APP_BUILD = "2026.09.03-r127-admin-client-management"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -5969,7 +5970,7 @@ ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="📈 Аналитика клиентов")],
+        [KeyboardButton(text="👤 Управление клиентом")],
         [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -5983,7 +5984,7 @@ ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="📈 Mijozlar tahlili")],
+        [KeyboardButton(text="👤 Mijozni boshqarish")],
         [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -5997,7 +5998,7 @@ ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="📈 Аналитика клиентов")],
+        [KeyboardButton(text="👤 Управление клиентом")],
         [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -6010,7 +6011,7 @@ ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="📈 Mijozlar tahlili")],
+        [KeyboardButton(text="👤 Mijozni boshqarish")],
         [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -28158,6 +28159,7 @@ async def _all_shops_business_stats(
 
 
 register_business_dynamics_runtime(globals())
+register_admin_client_management(globals())
 
 
 def _format_all_shops_business(
@@ -35661,7 +35663,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.03-r126-business-dynamics"
+RELEASE_VERSION = "2026.09.03-r127-admin-client-management"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -39003,7 +39005,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.03-r126-business-dynamics"
+PREMIUM_RELEASE_VERSION = "2026.09.03-r127-admin-client-management"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39967,6 +39969,11 @@ async def main() -> None:
     logging.info(
         "BUSINESS_DYNAMICS_R126_LOADED: periods=today,7d,30d "
         "telegram_client_grouping=True expense_share=True cache_seconds=600"
+    )
+    logging.info(
+        "ADMIN_CLIENT_MANAGEMENT_R127_LOADED: telegram_id_lookup=True "
+        "confirmed_actions=True demo_reset=True subscription_extend=True "
+        "role_scoped_blocking=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
