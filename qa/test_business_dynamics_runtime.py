@@ -1,8 +1,17 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from app import business_dynamics_runtime as runtime_module
+from app.artifacts import (
+    artifact_path,
+    enforce_private_file,
+    private_artifact_workspace,
+)
+from app.pdf_support import validate_pdf_file
 
 
 def snapshot(
@@ -100,6 +109,57 @@ class BusinessDynamicsRuntimeTests(unittest.TestCase):
         self.assertIn("Комиссия Uzum", text)
         self.assertIn("Себестоимость", text)
         self.assertIn("не считаются повторно", text)
+
+    def test_chat_summary_keeps_details_in_pdf(self) -> None:
+        current = snapshot(
+            revenue=1_000,
+            commission=100,
+            logistics=50,
+            other_deductions=20,
+            uzum_expenses=30,
+            cost=400,
+            tax=40,
+            external=10,
+            profit=350,
+        )
+        previous = snapshot(
+            revenue=800,
+            commission=80,
+            logistics=40,
+            other_deductions=10,
+            uzum_expenses=30,
+            cost=280,
+            tax=32,
+            external=28,
+            profit=300,
+        )
+        text = runtime_module._format_chat_summary(
+            {
+                "normalize_lang": lambda value: "ru",
+                "get_user_language": lambda telegram_id: "ru",
+                "_format_money": formatter,
+            },
+            {
+                "period": "30d",
+                "shops_count": 1,
+                "current_totals": current,
+                "previous_totals": previous,
+                "current_shops": [],
+                "previous_shops": [],
+                "generated_at": 1,
+            },
+            viewer_id=1,
+            target_id=1,
+            admin_view=False,
+            cache_hit=False,
+        )
+
+        self.assertIn("GMV (оборот)", text)
+        self.assertIn("Все затраты", text)
+        self.assertIn("Чистая прибыль", text)
+        self.assertIn("в подробном PDF", text)
+        self.assertNotIn("Детализация затрат", text)
+        self.assertNotIn("Комиссия Uzum", text)
 
     def test_zero_previous_period_is_not_presented_as_one_hundred_percent(self) -> None:
         current = snapshot(
@@ -215,6 +275,149 @@ class BusinessDynamicsCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][2], 7)
         self.assertEqual(calls[1][0], calls[0][0] - 7 * 24 * 60 * 60 * 1000)
+
+
+class BusinessDynamicsDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    def _payload(self) -> dict[str, object]:
+        current = snapshot(
+            revenue=1_000,
+            commission=100,
+            logistics=50,
+            other_deductions=20,
+            uzum_expenses=30,
+            cost=400,
+            tax=40,
+            external=10,
+            profit=350,
+        )
+        previous = snapshot(
+            revenue=800,
+            commission=80,
+            logistics=40,
+            other_deductions=10,
+            uzum_expenses=30,
+            cost=280,
+            tax=32,
+            external=28,
+            profit=300,
+        )
+        return {
+            "period": "30d",
+            "shops_count": 1,
+            "current_totals": current,
+            "previous_totals": previous,
+            "current_shops": [],
+            "previous_shops": [],
+            "generated_at": 1,
+        }
+
+    def _runtime(self, wait_message: object) -> dict[str, object]:
+        return {
+            "normalize_lang": lambda value: "ru",
+            "get_user_language": lambda telegram_id: "ru",
+            "_format_money": formatter,
+            "get_uzum_for_user": lambda telegram_id: object(),
+            "answer_message": AsyncMock(return_value=wait_message),
+            "report_menu_for_user": lambda telegram_id: None,
+            "admin_menu_for_user": lambda telegram_id: None,
+            "track_product_event": MagicMock(),
+        }
+
+    async def test_success_shows_short_chat_summary_after_pdf(self) -> None:
+        wait_message = SimpleNamespace(edit_text=AsyncMock())
+        runtime = self._runtime(wait_message)
+        with (
+            patch.object(
+                runtime_module,
+                "_load_report",
+                AsyncMock(return_value=(self._payload(), False)),
+            ),
+            patch.object(
+                runtime_module,
+                "_send_business_dynamics_pdf",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            await runtime_module._render_message_report(
+                runtime,
+                SimpleNamespace(),
+                viewer_id=7,
+                target_id=7,
+                period="30d",
+                admin_view=False,
+                force=False,
+            )
+
+        text = wait_message.edit_text.await_args.args[0]
+        self.assertIn("в подробном PDF", text)
+        self.assertNotIn("Детализация затрат", text)
+        event = runtime["track_product_event"].call_args.kwargs["properties"]
+        self.assertTrue(event["pdf_sent"])
+
+    async def test_pdf_failure_falls_back_to_complete_text_report(self) -> None:
+        wait_message = SimpleNamespace(edit_text=AsyncMock())
+        runtime = self._runtime(wait_message)
+        with (
+            patch.object(
+                runtime_module,
+                "_load_report",
+                AsyncMock(return_value=(self._payload(), False)),
+            ),
+            patch.object(
+                runtime_module,
+                "_send_business_dynamics_pdf",
+                AsyncMock(side_effect=RuntimeError("telegram upload failed")),
+            ),
+        ):
+            await runtime_module._render_message_report(
+                runtime,
+                SimpleNamespace(),
+                viewer_id=7,
+                target_id=7,
+                period="30d",
+                admin_view=False,
+                force=False,
+            )
+
+        text = wait_message.edit_text.await_args.args[0]
+        self.assertIn("Детализация затрат", text)
+        self.assertIn("Комиссия Uzum", text)
+        event = runtime["track_product_event"].call_args.kwargs["properties"]
+        self.assertFalse(event["pdf_sent"])
+
+    async def test_pdf_uses_private_workspace_and_is_removed_after_delivery(self) -> None:
+        delivered_paths: list[Path] = []
+
+        async def answer_document(document: object, **kwargs: object) -> None:
+            path = Path(document.args[0])
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertIn("Подробная динамика бизнеса", str(kwargs.get("caption")))
+            delivered_paths.append(path)
+
+        root = Path(__file__).resolve().parents[1]
+        runtime = {
+            "normalize_lang": lambda value: "ru",
+            "get_user_language": lambda telegram_id: "ru",
+            "private_artifact_workspace": private_artifact_workspace,
+            "artifact_path": artifact_path,
+            "enforce_private_file": enforce_private_file,
+            "validate_pdf_file": validate_pdf_file,
+            "_fbo_pdf_font_paths": lambda: (
+                root / "app" / "fonts" / "DejaVuSans.ttf",
+                root / "app" / "fonts" / "DejaVuSans-Bold.ttf",
+            ),
+        }
+        await runtime_module._send_business_dynamics_pdf(
+            runtime,
+            SimpleNamespace(answer_document=answer_document),
+            self._payload(),
+            viewer_id=7,
+            target_id=7,
+        )
+
+        self.assertEqual(len(delivered_paths), 1)
+        self.assertFalse(delivered_paths[0].exists())
 
 
 if __name__ == "__main__":

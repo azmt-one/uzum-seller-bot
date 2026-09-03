@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.09.03-r127-admin-client-management",
-  "source_revision": "tree-sha256:f85bec5afb98f7c7a604e8a15473ef0f4f51f70770c3f3ce5d82c242ab14e930",
+  "release_version": "2026.09.03-r128-business-dynamics-pdf",
+  "source_revision": "tree-sha256:77c1ba7deea17631d15368d623dd0f312db3c1bc37c91094517aef6291be1e04",
   "requirements_lock_sha256": "0da070dd07b7bd0516e995177901bcabae0818bec0384353b920a07f7aac01cc",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

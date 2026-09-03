@@ -245,7 +245,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.03-r127-admin-client-management"
+APP_BUILD = "2026.09.03-r128-business-dynamics-pdf"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -6298,7 +6298,7 @@ def _reports_section_text(lang: str) -> str:
     if normalize_lang(lang) == "uz":
         return (
             "📊 <b>Hisobotlar</b>\n\n"
-            "📈 <b>Biznes dinamikasi</b> — joriy davrni oldingi davr bilan taqqoslaydi: aylanma, xarajat, foyda va do‘konlar.\n"
+            "📈 <b>Biznes dinamikasi</b> — chatda qisqa xulosa, davrlar, xarajatlar va barcha do‘konlar batafsil PDFda.\n"
             "📅 <b>Kunlik hisobot</b> — tanlangan kun uchun savdo, xarajat va foyda; chat, PDF va Excel.\n"
             "📄 <b>PDF hisobot</b> — oddiy xulosa; keyin bugun, 7 yoki 30 kunni tanlaysiz.\n"
             "📊 <b>30 kunlik Excel</b> — savdo, tovarlar, qoldiq va muammolar alohida varaqlarda.\n"
@@ -6308,7 +6308,7 @@ def _reports_section_text(lang: str) -> str:
         )
     return (
         "📊 <b>Отчёты</b>\n\n"
-        "📈 <b>Динамика бизнеса</b> — сравнение с прошлым периодом: оборот, расходы, прибыль и магазины.\n"
+        "📈 <b>Динамика бизнеса</b> — короткий итог в чате, сравнение периодов, расходы и все магазины в подробном PDF.\n"
         "📅 <b>Отчёт за день</b> — продажи, расходы и прибыль за выбранную дату; в чате, PDF и Excel.\n"
         "📄 <b>PDF-отчёт</b> — простая сводка; после нажатия выберите сегодня, 7 или 30 дней.\n"
         "📊 <b>Excel за 30 дней</b> — продажи, товары, склад и проблемы на отдельных листах.\n"
@@ -35663,7 +35663,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.03-r127-admin-client-management"
+RELEASE_VERSION = "2026.09.03-r128-business-dynamics-pdf"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -39005,7 +39005,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.03-r127-admin-client-management"
+PREMIUM_RELEASE_VERSION = "2026.09.03-r128-business-dynamics-pdf"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39974,6 +39974,10 @@ async def main() -> None:
         "ADMIN_CLIENT_MANAGEMENT_R127_LOADED: telegram_id_lookup=True "
         "confirmed_actions=True demo_reset=True subscription_extend=True "
         "role_scoped_blocking=True"
+    )
+    logging.info(
+        "PDF_REPORTS_R128_LOADED: business_dynamics=True short_chat_summary=True "
+        "detailed_pdf=True fallback_text=True"
     )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",

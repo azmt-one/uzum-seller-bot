@@ -21,12 +21,14 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
 )
 
 from app.business_dynamics import build_business_dynamics, compare_values
+from app.business_dynamics_pdf import build_business_dynamics_pdf
 
 LOGGER = logging.getLogger("business_dynamics")
 UZT = timezone(timedelta(hours=5))
@@ -637,6 +639,143 @@ def _format_report(
     return "\n".join(line for line in lines if line is not None)
 
 
+def _format_chat_summary(
+    runtime: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    *,
+    viewer_id: int,
+    target_id: int,
+    admin_view: bool,
+    cache_hit: bool,
+) -> str:
+    """Keep Telegram compact; the detailed comparison is delivered as PDF."""
+
+    lang = runtime["normalize_lang"](runtime["get_user_language"](int(viewer_id)))
+    uz = lang == "uz"
+    formatter = runtime["_format_money"]
+    period = str(payload.get("period") or "30d")
+    current_label, previous_label = _period_label(period, lang=lang)
+    current = dict(payload.get("current_totals") or {})
+    previous = dict(payload.get("previous_totals") or {})
+    dynamics = build_business_dynamics(current, previous)
+    lines = [
+        "📈 <b>Biznes dinamikasi</b>" if uz else "📈 <b>Динамика бизнеса</b>",
+    ]
+    if admin_view:
+        row = _client_row(runtime, int(target_id))
+        lines.append(
+            f"👤 Telegram: <b>{escape(_client_label(row, target_id))}</b> · "
+            f"<code>{int(target_id)}</code>"
+        )
+    lines.extend(
+        [
+            f"🗓 <b>{current_label}</b> ↔ {previous_label}",
+            (
+                f"🏪 Do‘konlar: <b>{int(payload.get('shops_count') or 0)}</b>"
+                if uz
+                else f"🏪 Магазинов: <b>{int(payload.get('shops_count') or 0)}</b>"
+            ),
+            "",
+            _metric_line(
+                dynamics,
+                "revenue",
+                "GMV (aylanma)" if uz else "GMV (оборот)",
+                "💰",
+                formatter,
+                lang=lang,
+            ),
+            _metric_line(
+                dynamics,
+                "total_expenses",
+                "Barcha xarajatlar" if uz else "Все затраты",
+                "🧾",
+                formatter,
+                lang=lang,
+                share_key="total_expense_share",
+            ),
+            _metric_line(
+                dynamics,
+                "net_profit",
+                "Sof foyda" if uz else "Чистая прибыль",
+                "✅",
+                formatter,
+                lang=lang,
+                share_key="net_margin",
+            ),
+        ]
+    )
+    lines.extend(["", *_alert_lines(dynamics, formatter, lang=lang)])
+    if not dynamics.get("comparison_complete"):
+        lines.append(
+            "⚠️ To‘liq bo‘lmagan ma’lumot 0 deb olinmadi."
+            if uz
+            else "⚠️ Неполные данные не заменены нулями."
+        )
+    lines.extend(
+        [
+            "",
+            (
+                "📄 Xarajatlar tarkibi va barcha do‘konlar — batafsil PDFda."
+                if uz
+                else "📄 Состав расходов и все магазины — в подробном PDF."
+            ),
+            (
+                "🕒 10 daqiqalik tayyor natija"
+                if uz
+                else "🕒 Готовый результат из кеша (до 10 минут)"
+            )
+            if cache_hit
+            else ("🕒 Uzum’dan yangi hisob" if uz else "🕒 Свежий расчёт из Uzum"),
+        ]
+    )
+    return "\n".join(line for line in lines if line is not None)
+
+
+async def _send_business_dynamics_pdf(
+    runtime: Mapping[str, Any],
+    message: Message,
+    payload: Mapping[str, Any],
+    *,
+    viewer_id: int,
+    target_id: int,
+) -> None:
+    lang = runtime["normalize_lang"](runtime["get_user_language"](int(viewer_id)))
+    uz = lang == "uz"
+    period = str(payload.get("period") or "30d")
+    stamp = datetime.fromtimestamp(
+        float(payload.get("generated_at") or time.time()),
+        tz=UZT,
+    ).strftime("%Y%m%d_%H%M")
+    public_name = f"sellerpro_business_dynamics_{period}_{stamp}.pdf"
+    with runtime["private_artifact_workspace"](
+        telegram_id=int(viewer_id),
+        shop_id=int(target_id),
+        purpose="business_dynamics",
+    ) as workspace:
+        output = runtime["artifact_path"](workspace, public_name)
+        regular_font, bold_font = runtime["_fbo_pdf_font_paths"]()
+        await asyncio.to_thread(
+            build_business_dynamics_pdf,
+            payload,
+            output,
+            lang=lang,
+            regular_font_path=regular_font,
+            bold_font_path=bold_font,
+        )
+        runtime["validate_pdf_file"](output)
+        runtime["enforce_private_file"](output)
+        await message.answer_document(
+            FSInputFile(str(output), filename=public_name),
+            caption=(
+                "📄 <b>Biznes dinamikasi batafsil</b>\n"
+                "Taqqoslash, xarajatlar tarkibi va barcha do‘konlar."
+                if uz
+                else "📄 <b>Подробная динамика бизнеса</b>\n"
+                "Сравнение, состав расходов и все магазины."
+            ),
+        )
+
+
 def _report_markup(
     period: str,
     *,
@@ -808,13 +947,41 @@ async def _render_message_report(
             period,
             force=force,
         )
-        text = _format_report(
-            runtime,
-            payload,
-            viewer_id=viewer_id,
-            target_id=target_id,
-            admin_view=admin_view,
-            cache_hit=cache_hit,
+        pdf_sent = True
+        try:
+            await _send_business_dynamics_pdf(
+                runtime,
+                message,
+                payload,
+                viewer_id=viewer_id,
+                target_id=target_id,
+            )
+        except Exception:
+            pdf_sent = False
+            LOGGER.exception(
+                "Business dynamics PDF failed viewer=%s target=%s period=%s",
+                viewer_id,
+                target_id,
+                period,
+            )
+        text = (
+            _format_chat_summary(
+                runtime,
+                payload,
+                viewer_id=viewer_id,
+                target_id=target_id,
+                admin_view=admin_view,
+                cache_hit=cache_hit,
+            )
+            if pdf_sent
+            else _format_report(
+                runtime,
+                payload,
+                viewer_id=viewer_id,
+                target_id=target_id,
+                admin_view=admin_view,
+                cache_hit=cache_hit,
+            )
         )
         await _safe_edit(
             wait_message,
@@ -832,6 +999,7 @@ async def _render_message_report(
                 "period": str(payload.get("period") or period),
                 "admin_view": bool(admin_view),
                 "cache_hit": bool(cache_hit),
+                "pdf_sent": bool(pdf_sent),
             },
             first_value=True,
         )
@@ -887,15 +1055,43 @@ async def _render_callback_report(
             period,
             force=force,
         )
-        await _safe_edit(
-            callback.message,
-            _format_report(
+        pdf_sent = True
+        try:
+            await _send_business_dynamics_pdf(
                 runtime,
+                callback.message,
                 payload,
                 viewer_id=viewer_id,
                 target_id=target_id,
-                admin_view=admin_view,
-                cache_hit=cache_hit,
+            )
+        except Exception:
+            pdf_sent = False
+            LOGGER.exception(
+                "Business dynamics PDF callback failed viewer=%s target=%s period=%s",
+                viewer_id,
+                target_id,
+                period,
+            )
+        await _safe_edit(
+            callback.message,
+            (
+                _format_chat_summary(
+                    runtime,
+                    payload,
+                    viewer_id=viewer_id,
+                    target_id=target_id,
+                    admin_view=admin_view,
+                    cache_hit=cache_hit,
+                )
+                if pdf_sent
+                else _format_report(
+                    runtime,
+                    payload,
+                    viewer_id=viewer_id,
+                    target_id=target_id,
+                    admin_view=admin_view,
+                    cache_hit=cache_hit,
+                )
             ),
             reply_markup=_report_markup(
                 str(payload.get("period") or period),
