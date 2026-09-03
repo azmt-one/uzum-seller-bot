@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release_version": "2026.09.03-r126-business-dynamics",
-  "source_revision": "tree-sha256:067103942cc10f821fa0426c6e835532019bb43cda9ce5e63ccab02cdeb58188",
+  "source_revision": "tree-sha256:0881c6b6aff663b9d02347207ab0f1594a9ee9f7bd9d5e6743ae85ecf1872b1c",
   "requirements_lock_sha256": "7a64f8140662173b8572eec4c109399239ca8c327c19ecce1628692522dba440",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

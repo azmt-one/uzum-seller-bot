@@ -1033,6 +1033,16 @@ class R34HardeningTests(unittest.TestCase):
         with main.db.connect() as connection:
             connection.execute("DELETE FROM notification_outbox")
             connection.commit()
+
+        def cleanup_notification_rows() -> None:
+            with main.db.connect() as connection:
+                connection.execute(
+                    "DELETE FROM notification_outbox WHERE telegram_id IN (?, ?)",
+                    (first_user, second_user),
+                )
+                connection.commit()
+
+        self.addCleanup(cleanup_notification_rows)
         self.assertTrue(
             main._enqueue_system_message(first_user, "qa-batch-first", "first")
         )
