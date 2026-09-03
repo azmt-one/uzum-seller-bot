@@ -10,7 +10,6 @@ current or comparison period is incomplete.
 import math
 from typing import Any
 
-
 _EPSILON = 1e-6
 
 

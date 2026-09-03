@@ -28,7 +28,6 @@ from aiogram.types import (
 
 from app.business_dynamics import build_business_dynamics, compare_values
 
-
 LOGGER = logging.getLogger("business_dynamics")
 UZT = timezone(timedelta(hours=5))
 REPORT_CACHE_SECONDS = 10 * 60
@@ -848,7 +847,7 @@ async def _render_message_report(
             wait_message,
             "Ulangan do‘konlar topilmadi." if lang == "uz" else "Подключённые магазины не найдены."
         )
-    except Exception as error:
+    except Exception:
         LOGGER.exception(
             "Business dynamics failed viewer=%s target=%s period=%s",
             viewer_id,
