@@ -146,6 +146,7 @@ from app.business_profit import (
     _profit_summary_from_unit_rows,
     calculate_business_profit,
 )
+from app.business_dynamics_runtime import register_business_dynamics_runtime
 from app.cache_limits import prune_mapping
 from app.artifacts import (
     artifact_path,
@@ -243,7 +244,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.08.27-r125-review-rate-limit-loss-window"
+APP_BUILD = "2026.09.03-r126-business-dynamics"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -5669,6 +5670,7 @@ NOTIFY_MENU_UZ = ReplyKeyboardMarkup(
 
 REPORT_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
+        [KeyboardButton(text="📈 Динамика бизнеса")],
         [KeyboardButton(text="📅 Отчёт за день")],
         [KeyboardButton(text="📄 PDF-отчёт"), KeyboardButton(text="📊 Excel за 30 дней")],
         [KeyboardButton(text="🌙 Сводка за вчера"), KeyboardButton(text="📅 Автоотчёты")],
@@ -5680,6 +5682,7 @@ REPORT_MENU_RU = ReplyKeyboardMarkup(
 
 REPORT_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
+        [KeyboardButton(text="📈 Biznes dinamikasi")],
         [KeyboardButton(text="📅 Kunlik hisobot")],
         [KeyboardButton(text="📄 PDF hisobot"), KeyboardButton(text="📊 30 kunlik Excel")],
         [KeyboardButton(text="🌙 Kechagi xulosa"), KeyboardButton(text="📅 Avtohisobotlar")],
@@ -5966,6 +5969,7 @@ ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
+        [KeyboardButton(text="📈 Аналитика клиентов")],
         [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -5979,6 +5983,7 @@ ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
+        [KeyboardButton(text="📈 Mijozlar tahlili")],
         [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -5992,6 +5997,7 @@ ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
+        [KeyboardButton(text="📈 Аналитика клиентов")],
         [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
         [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
         [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
@@ -6004,6 +6010,7 @@ ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
 ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
+        [KeyboardButton(text="📈 Mijozlar tahlili")],
         [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
         [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
         [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
@@ -6290,6 +6297,7 @@ def _reports_section_text(lang: str) -> str:
     if normalize_lang(lang) == "uz":
         return (
             "📊 <b>Hisobotlar</b>\n\n"
+            "📈 <b>Biznes dinamikasi</b> — joriy davrni oldingi davr bilan taqqoslaydi: aylanma, xarajat, foyda va do‘konlar.\n"
             "📅 <b>Kunlik hisobot</b> — tanlangan kun uchun savdo, xarajat va foyda; chat, PDF va Excel.\n"
             "📄 <b>PDF hisobot</b> — oddiy xulosa; keyin bugun, 7 yoki 30 kunni tanlaysiz.\n"
             "📊 <b>30 kunlik Excel</b> — savdo, tovarlar, qoldiq va muammolar alohida varaqlarda.\n"
@@ -6299,6 +6307,7 @@ def _reports_section_text(lang: str) -> str:
         )
     return (
         "📊 <b>Отчёты</b>\n\n"
+        "📈 <b>Динамика бизнеса</b> — сравнение с прошлым периодом: оборот, расходы, прибыль и магазины.\n"
         "📅 <b>Отчёт за день</b> — продажи, расходы и прибыль за выбранную дату; в чате, PDF и Excel.\n"
         "📄 <b>PDF-отчёт</b> — простая сводка; после нажатия выберите сегодня, 7 или 30 дней.\n"
         "📊 <b>Excel за 30 дней</b> — продажи, товары, склад и проблемы на отдельных листах.\n"
@@ -27983,6 +27992,7 @@ async def _all_shops_business_stats(
     date_to: int,
     *,
     days: int,
+    force_expenses: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
     """Build one honest profit view for every connected shop.
 
@@ -28047,6 +28057,7 @@ async def _all_shops_business_stats(
                 sid,
                 date_from,
                 date_to,
+                force=force_expenses,
             )
             business = calculate_business_profit(
                 cost_summary,
@@ -28115,6 +28126,12 @@ async def _all_shops_business_stats(
             "uzum_expense_total": aggregate_business_field("uzum_expense_total"),
             "uzum_expense_deductions": aggregate_business_field("uzum_expense_deductions"),
             "uzum_expense_refunds": aggregate_business_field("uzum_expense_refunds"),
+            "uzum_storage_expense": aggregate_business_field("uzum_storage_expense"),
+            "uzum_advertising_expense": aggregate_business_field("uzum_advertising_expense"),
+            "uzum_penalty_expense": aggregate_business_field("uzum_penalty_expense"),
+            "uzum_other_expense": aggregate_business_field("uzum_other_expense"),
+            "advertising_expense": aggregate_business_field("advertising_expense"),
+            "other_expense": aggregate_business_field("other_expense"),
             "external_expense_total": aggregate_business_field("external_expense_total"),
             "net_profit": aggregate_business_field("net_profit"),
             "coverage": (
@@ -28138,6 +28155,9 @@ async def _all_shops_business_stats(
         }
     )
     return totals, per_shop, len(shops_list)
+
+
+register_business_dynamics_runtime(globals())
 
 
 def _format_all_shops_business(
@@ -35641,7 +35661,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.08.27-r125-review-rate-limit-loss-window"
+RELEASE_VERSION = "2026.09.03-r126-business-dynamics"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38983,7 +39003,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.08.27-r125-review-rate-limit-loss-window"
+PREMIUM_RELEASE_VERSION = "2026.09.03-r126-business-dynamics"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39944,6 +39964,10 @@ async def main() -> None:
         "REVIEW_LOSS_R125_LOADED: cabinet_shared_cooldown=True review_fetch_coalescing=True "
         "stored_review_window=True bounded_loss_candidates=True gross_gap_guard_bps=500 "
         "claim_eligible=False automatic_notifications=False")
+    logging.info(
+        "BUSINESS_DYNAMICS_R126_LOADED: periods=today,7d,30d "
+        "telegram_client_grouping=True expense_share=True cache_seconds=600"
+    )
     logging.info(
         "RELEASE_HARDENING_LOADED version=%s: finance math + persistent watchers + retry outbox",
         RELEASE_VERSION,

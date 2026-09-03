@@ -211,7 +211,7 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R125.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R126.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:
