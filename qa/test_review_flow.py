@@ -205,6 +205,7 @@ class ReviewFlowTests(unittest.TestCase):
                     self.telegram_id,
                     self.shop_id,
                     edit=True,
+                    force_refresh=True,
                 )
             )
 

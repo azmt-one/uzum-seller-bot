@@ -168,12 +168,18 @@ class ReviewFetchCoalescer:
         *,
         force_refresh: bool = False,
     ) -> ReviewPage:
+        requested_at = time.monotonic()
         if not force_refresh:
             cached = self._fresh(key)
             if cached is not None:
                 return cached
         lock = self.locks.setdefault(key, asyncio.Lock())
         async with lock:
+            # A forced refresh bypasses an older cache, but another scan that
+            # completed while this call waited already satisfies this request.
+            completed = self.cache.get(key)
+            if force_refresh and completed is not None and completed[0] >= requested_at:
+                return self._copy(completed[1])
             if not force_refresh:
                 cached = self._fresh(key)
                 if cached is not None:
@@ -217,6 +223,7 @@ def review_error_is_transient(error: str | None) -> bool:
             "temporar",
             "connection reset",
             "connectionerror",
+            "review_refresh_",
         )
     ):
         return True
@@ -288,6 +295,7 @@ def review_menu_summary_text(
     auto_enabled: bool,
     partial_window: bool,
     stored_window: bool = False,
+    refresh_pending: bool = False,
 ) -> str:
     uz = str(lang).lower() == "uz"
     auto = (
@@ -296,17 +304,25 @@ def review_menu_summary_text(
         else f"🤖 Автоответы: <b>{'включены' if auto_enabled else 'выключены'}</b>\n"
     )
     partial = (
-        "⚠️ Uzum yangilashni vaqtincha chekladi; avval yuklangan sharhlar "
+        "⏳ Saqlangan sharhlar ko‘rsatildi; yangilash davom etmoqda.\n"
+        if refresh_pending and uz
+        else "⏳ Показаны сохранённые отзывы; обновление выполняется в фоне.\n"
+        if refresh_pending
+        else "⚠️ Hozir yangilab bo‘lmadi; avval yuklangan sharhlar "
         "ko‘rsatildi.\n"
         if stored_window and uz
-        else "⚠️ Uzum временно ограничил обновление; показаны ранее "
+        else "⚠️ Обновить пока не удалось; показаны ранее "
         "загруженные отзывы.\n"
         if stored_window
-        else "⚠️ To‘liq arxiv vaqtincha mavjud emas; joriy sharhlar oynasi ko‘rsatildi.\n"
+        else "ℹ️ Joriy sharhlar oynasi ko‘rsatildi; bu to‘liq arxiv emas.\n"
         if partial_window and uz
-        else "⚠️ Полный архив временно недоступен; показано текущее окно отзывов.\n"
+        else "ℹ️ Показано текущее окно отзывов, а не полный архив.\n"
         if partial_window
         else ""
+    )
+    footer = (
+        "Yuklangan sharhlar bo‘yicha hisob. Tarix yoki filtrni tanlang."
+        if uz else "Счётчики — по загруженным отзывам. Выберите историю или фильтр."
     )
     return (
         "⭐ <b>Sharhlar</b>\n\n"
@@ -315,7 +331,7 @@ def review_menu_summary_text(
         f"⚠️ 1–3 yulduz va javobsiz: <b>{critical_count}</b>\n"
         f"✅ Javob berilgan: <b>{answered_count}</b>\n\n"
         f"{partial}{auto}\n"
-        "Javobsiz sharhlar tugadi. Tarix yoki filtrni tanlang."
+        f"{footer}"
         if uz
         else "⭐ <b>Отзывы</b>\n\n"
         f"🏪 Магазин: <code>{int(shop_id)}</code>\n"
@@ -323,7 +339,7 @@ def review_menu_summary_text(
         f"⚠️ Оценка 1–3 и без ответа: <b>{critical_count}</b>\n"
         f"✅ С ответом: <b>{answered_count}</b>\n\n"
         f"{partial}{auto}\n"
-        "Отзывы без ответа закончились. Выберите историю или фильтр."
+        f"{footer}"
     )
 
 
@@ -400,6 +416,13 @@ def review_menu_failure_text(
             else "⛔ <b>Служебный менеджер не видит отзывы этого магазина</b>\n\n"
             "В Uzum Seller дайте служебному номеру роль «Менеджер» "
             "именно для этого магазина."
+        )
+    if review_error_is_transient(error):
+        return (
+            "⏳ <b>Sharhlarni hozir yangilab bo‘lmadi</b>\n\n"
+            "Birozdan so‘ng «Yangilash»ni bosing. Do‘konni qayta ulash kerak emas."
+            if uz else "⏳ <b>Обновление отзывов временно недоступно</b>\n\n"
+            "Чуть позже нажмите «Обновить». Переподключать магазин не нужно."
         )
     result = escape(str(error_summary or error))
     return (

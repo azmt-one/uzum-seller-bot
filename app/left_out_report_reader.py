@@ -183,29 +183,28 @@ async def download_allowlisted_report(url: str) -> bytes:
         follow_redirects=False,
         trust_env=False,
         headers=headers,
-    ) as client:
-        async with client.stream("GET", str(url)) as response:
-            if response.status_code in {301, 302, 303, 307, 308}:
-                raise LeftOutReportReadError("report_redirect_rejected")
-            if response.status_code != 200:
-                raise LeftOutReportReadError(
-                    f"report_download_http_{int(response.status_code)}"
-                )
-            declared = response.headers.get("content-length")
-            if declared:
-                try:
-                    if int(declared) > MAX_DOWNLOAD_BYTES:
-                        raise LeftOutReportReadError("report_download_too_large")
-                except ValueError:
-                    pass
-
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if total > MAX_DOWNLOAD_BYTES:
+    ) as client, client.stream("GET", str(url)) as response:
+        if response.status_code in {301, 302, 303, 307, 308}:
+            raise LeftOutReportReadError("report_redirect_rejected")
+        if response.status_code != 200:
+            raise LeftOutReportReadError(
+                f"report_download_http_{int(response.status_code)}"
+            )
+        declared = response.headers.get("content-length")
+        if declared:
+            try:
+                if int(declared) > MAX_DOWNLOAD_BYTES:
                     raise LeftOutReportReadError("report_download_too_large")
-                chunks.append(chunk)
+            except ValueError:
+                pass
+
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise LeftOutReportReadError("report_download_too_large")
+            chunks.append(chunk)
 
     data = b"".join(chunks)
     if not data:
@@ -494,7 +493,7 @@ __all__ = [
     "LeftOutReportReadError",
     "_repair_read_only_dimensions",
     "download_allowlisted_report",
-    "inspect_xlsx_structure",
     "inspect_ready_left_out_reports",
+    "inspect_xlsx_structure",
     "render_left_out_structure",
 ]

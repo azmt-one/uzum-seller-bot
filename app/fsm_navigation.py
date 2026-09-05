@@ -7,7 +7,6 @@ from typing import Any
 
 from aiogram import BaseMiddleware
 
-
 EscapeHook = Callable[[Any, Any, str, str], Awaitable[None]]
 PromptHook = Callable[[Any, Any, str, str | None], Awaitable[None]]
 
@@ -151,7 +150,7 @@ def _event_with_navigation_text(event: Any, canonical: str | None) -> Any:
             )
     try:
         cloned = copy(event)
-        setattr(cloned, "text", canonical)
+        cloned.text = canonical
         return cloned
     except Exception:
         logging.getLogger("app.fsm_navigation").exception(

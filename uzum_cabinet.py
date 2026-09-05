@@ -721,26 +721,28 @@ class UzumCabinetClient:
                 except asyncio.CancelledError:
                     raise
                 except CabinetApiError as error:
+                    delay = max(
+                        float(error.retry_after or 0.0),
+                        _CABINET_READ_RETRY_DELAYS_SECONDS[min(attempt, len(_CABINET_READ_RETRY_DELAYS_SECONDS) - 1)],
+                    )
+                    if error.status == 429 and production_scheduler:
+                        delay = max(
+                            delay,
+                            min(
+                                _CABINET_API_429_MAX_DELAY_SECONDS,
+                                _CABINET_API_429_BASE_DELAY_SECONDS
+                                * (2**attempt),
+                            ),
+                        )
+                        _CABINET_API_SCHEDULER.cooldown(token_key, delay)
+                    # Even a final read failure or a non-retryable write must
+                    # leave the shared token cooling down for the next caller.
                     if (
                         not safe_to_retry
                         or not error.retryable
                         or attempt >= len(_CABINET_READ_RETRY_DELAYS_SECONDS)
                     ):
                         raise
-                    delay = max(
-                        float(error.retry_after or 0.0),
-                        _CABINET_READ_RETRY_DELAYS_SECONDS[attempt],
-                    )
-                    if error.status == 429 and production_scheduler:
-                        delay = min(
-                            _CABINET_API_429_MAX_DELAY_SECONDS,
-                            max(
-                                delay,
-                                _CABINET_API_429_BASE_DELAY_SECONDS
-                                * (2**attempt),
-                            ),
-                        )
-                        _CABINET_API_SCHEDULER.cooldown(token_key, delay)
                     LOGGER.warning(
                         "Cabinet API transient read failure: retry %s/%s "
                         "in %.1fs method=%s endpoint=%s status=%s",

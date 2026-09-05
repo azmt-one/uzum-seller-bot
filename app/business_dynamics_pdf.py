@@ -37,6 +37,9 @@ VERY_LIGHT = colors.HexColor("#F7F8F9")
 TEXT = colors.HexColor("#24272B")
 UZT = timezone(timedelta(hours=5))
 _FONT_LOCK = Lock()
+PAGE_MARGIN = 12 * mm
+# SimpleDocTemplate's frame has six-point padding on both horizontal sides.
+CONTENT_WIDTH = landscape(A4)[0] - 2 * PAGE_MARGIN - 12
 
 
 def _t(lang: str, ru: str, uz: str) -> str:
@@ -145,7 +148,10 @@ def _table(
                 textColor=colors.white,
             )
             rows[0][column_index] = Paragraph(cell.text, header_style)
-    table = Table(rows, colWidths=widths, repeatRows=1, hAlign="LEFT")
+    # Preserve column proportions while fitting the actual frame. In R128 the
+    # shop table was 283 mm wide inside a ~269 mm frame and clipped on the right.
+    scale = min(1.0, CONTENT_WIDTH / sum(widths))
+    table = Table(rows, colWidths=[width * scale for width in widths], repeatRows=1, hAlign="LEFT")
     commands: list[tuple[Any, ...]] = [
         ("BACKGROUND", (0, 0), (-1, 0), DARK),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
@@ -254,8 +260,8 @@ def build_business_dynamics_pdf(
     doc = SimpleDocTemplate(
         str(target),
         pagesize=landscape(A4),
-        leftMargin=12 * mm,
-        rightMargin=12 * mm,
+        leftMargin=PAGE_MARGIN,
+        rightMargin=PAGE_MARGIN,
         topMargin=12 * mm,
         bottomMargin=14 * mm,
         title=_t(normalized_lang, "Динамика бизнеса", "Biznes dinamikasi"),

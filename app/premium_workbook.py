@@ -57,7 +57,6 @@ def build_premium_workbook(
     products = list(payload.get("products") or [])
     stock = list(payload.get("stock") or [])
     actions = list(payload.get("actions") or [])
-    lost = list(payload.get("lost") or [])
     loss_data_available = bool(payload.get("loss_data_available", True))
     business = dict(payload.get("business_profit") or {})
     generated_at = payload.get("generated_at")
@@ -165,6 +164,8 @@ def build_premium_workbook(
 
     # 1. One-page summary.
     ws = wb.active
+    if ws is None:
+        ws = wb.create_sheet()
     ws.title = "Xulosa" if uz else "Сводка"
     plain_title(
         ws,
@@ -221,20 +222,15 @@ def build_premium_workbook(
         if business.get("net_profit") is not None
         else None
     )
-    result_components = (
-        payout_value,
-        cost_value,
-        tax_value,
-        uzum_expense_value,
-        external_expense_value,
-    )
     calculated_result = (
         float(payout_value)
         - float(cost_value)
         - float(tax_value)
         - float(uzum_expense_value)
         - float(external_expense_value)
-        if all(value is not None for value in result_components)
+        if (payout_value is not None and cost_value is not None
+            and tax_value is not None and uzum_expense_value is not None
+            and external_expense_value is not None)
         else None
     )
     result_available = bool(

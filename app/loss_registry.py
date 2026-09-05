@@ -17,11 +17,12 @@ import logging
 import sqlite3
 import uuid
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 
@@ -299,7 +300,7 @@ def _latest_stock(events: Sequence[LedgerEvent]) -> tuple[int | None, tuple[str,
         quantities = {row.quantity for row in latest}
         if len(quantities) != 1:
             return None, (), f"STOCK_SNAPSHOT_CONFLICT:{warehouse}:{latest_at}"
-        chosen.append(sorted(latest, key=lambda row: row.event_uid)[0])
+        chosen.append(min(latest, key=lambda row: row.event_uid))
         total += next(iter(quantities))
     return total, tuple(event.event_uid for event in chosen), None
 

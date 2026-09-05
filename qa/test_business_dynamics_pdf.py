@@ -3,9 +3,11 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pypdf import PdfReader
 
+from app import business_dynamics_pdf
 from app.business_dynamics_pdf import build_business_dynamics_pdf
 from app.pdf_support import validate_pdf_file
 
@@ -106,6 +108,20 @@ def complete_payload(*, shops: int = 2) -> dict[str, object]:
 
 
 class BusinessDynamicsPdfTests(unittest.TestCase):
+    def test_all_tables_fit_inside_page_frame(self) -> None:
+        original_table = business_dynamics_pdf.Table
+        widths = []
+
+        def capture(*args, **kwargs):
+            widths.append(sum(kwargs["colWidths"]))
+            return original_table(*args, **kwargs)
+
+        with patch.object(business_dynamics_pdf, "Table", capture):
+            self._build(complete_payload(shops=10), lang="ru")
+        self.assertEqual(len(widths), 3)
+        for width in widths:
+            self.assertLessEqual(width, business_dynamics_pdf.CONTENT_WIDTH + 0.001)
+
     def _build(self, payload: dict[str, object], *, lang: str) -> tuple[Path, str, int]:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

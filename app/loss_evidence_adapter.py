@@ -14,7 +14,6 @@ accepted as an input source here.
 """
 
 import hashlib
-import json
 import logging
 import time
 from collections import defaultdict
@@ -621,7 +620,7 @@ def adapt_r75_history(
 
     completeness = SourceCompleteness(
         api_ok=not any(
-            value.startswith("HTTP_") or value.startswith("API_")
+            value.startswith(("HTTP_", "API_"))
             for value in errors.values()
         ),
         pagination_complete=bool(

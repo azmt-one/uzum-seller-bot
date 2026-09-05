@@ -211,20 +211,23 @@ dependencies.
 ## Install
 
 For BotHost or an existing installation, follow
-`BOT_HOST_UPDATE_R128.md`. Keep the existing database at `/app/data/bot.db`,
+`BOT_HOST_UPDATE_R129.md`. Keep the existing database at `/app/data/bot.db`,
 `ENCRYPTION_KEY`, Telegram token and seller connections unchanged.
 
 For a clean local validation:
 
 ```bash
 python -m pip install --require-hashes -r requirements.lock
+python -m pip install pytest==9.1.1
 python qa/validate_config.py --schema config.schema.json --example .env.example
 python -m compileall -q .
-PYTHONPATH=qa/stubs:. python -m unittest discover -s qa -p "test_*.py" -v
+PYTHONPATH=qa/stubs:qa:. python -m pytest qa -q
 PYTHONPATH=. python qa/architecture_guard.py
 PYTHONPATH=. python qa/production_schema_smoke.py
 PYTHONPATH=. python qa/load_smoke.py
 PYTHONPATH=qa/stubs:. python qa/import_smoke.py
+PYTHONPATH=qa/stubs:. python qa/startup_smoke.py
+python qa/packaged_import_smoke.py
 python qa/verify_release_manifest.py
 ```
 

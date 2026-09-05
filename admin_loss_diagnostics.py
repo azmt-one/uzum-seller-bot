@@ -1078,7 +1078,7 @@ async def _load_manager_only_loss_rows(
                 row_key=runtime["_loss_row_key"],
                 quantity=runtime["_loss_qty"],
             )
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 -- independent source boundary; unavailable filter recorded
             first_error = first_error or error
             unavailable_filter = f"CABINET_{cabinet_filter}"
             if unavailable_filter not in unavailable_filters:

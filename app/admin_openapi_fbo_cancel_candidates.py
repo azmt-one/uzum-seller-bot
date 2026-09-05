@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 from aiogram import Dispatcher
 from aiogram.filters import Command
@@ -36,7 +36,7 @@ def _safe_http_status(error: BaseException | None) -> int | None:
         seen.add(id(current))
         raw = getattr(current, "status", None)
         try:
-            status = int(raw)
+            status = int(raw) if raw is not None else 0
         except (TypeError, ValueError, OverflowError):
             status = 0
         if 100 <= status <= 599:
@@ -140,7 +140,7 @@ class _ManagerSellerOpenApiProxy:
             # by Seller OpenAPI. Never forward cabinet response bodies/messages.
             status = _safe_http_status(error)
             if status is not None:
-                raise UzumApiError(status) from None
+                raise UzumApiError(status, "Manager request failed") from None
             raise
 
 
@@ -154,6 +154,7 @@ async def _load_openapi_history(
     loader = runtime.get("_load_finance_range_flexible")
     if not callable(loader):
         return [], False, 0, "runtime_loader_unavailable", None
+    finance_loader = cast(Callable[..., Awaitable[Any]], loader)
 
     now = datetime.now(timezone.utc)
     limit = now - timedelta(days=LOOKBACK_DAYS)
@@ -171,7 +172,7 @@ async def _load_openapi_history(
         start_ms = int(start.timestamp() * 1000)
         end_ms = int(end.timestamp() * 1000)
         try:
-            batch, _first_response, _source_info = await loader(
+            batch, _first_response, _source_info = await finance_loader(
                 client,
                 int(shop_id),
                 start_ms,
@@ -181,7 +182,7 @@ async def _load_openapi_history(
                 dict(item) for item in (batch or []) if isinstance(item, Mapping)
             )
             consecutive_errors = 0
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 -- diagnostic boundary; completeness and safe status preserved
             complete = False
             consecutive_errors += 1
             status = _safe_http_status(error)
@@ -241,7 +242,7 @@ def register_admin_openapi_fbo_cancel_candidates(
         if callable(get_client):
             try:
                 client = get_client(int(owner_id))
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001 -- optional client resolution; safe failure logged
                 LOGGER.warning(
                     "LOSS_FBO_CANCEL_PERSONAL_CLIENT_UNAVAILABLE shop=%s owner=%s "
                     "error_type=%s fallback=manager_session",
@@ -347,9 +348,9 @@ def register_admin_openapi_fbo_cancel_candidates(
 
         result = collect_fbo_cancel_candidates(
             rows,
-            scheme_fn=scheme_fn,
-            reason_fn=reason_fn,
-            cancelled_qty_fn=cancelled_qty_fn,
+            scheme_fn=cast(Callable[[dict[str, Any]], str], scheme_fn),
+            reason_fn=cast(Callable[[dict[str, Any]], str], reason_fn),
+            cancelled_qty_fn=cast(Callable[[dict[str, Any]], float], cancelled_qty_fn),
         )
         result.update(
             {

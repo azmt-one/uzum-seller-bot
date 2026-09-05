@@ -16,6 +16,11 @@ ALLOWED_COPY_SOURCES = {
     "review_auto_reply.py",
     "seller_pdf_report.py",
     "seller_reports.py",
+    "seller_reports_legacy.py",
+    "admin_loss_diagnostics.py",
+    "admin_loss_source_probe.py",
+    "admin_loss_diagnostics",
+    "loss_history",
     "subscription_automation.py",
     "uzum_cabinet.py",
     "uzum_client.py",
@@ -36,6 +41,7 @@ REQUIRED_TOOL_PINS = {
     "pip-audit==2.10.1",
     "bandit==1.9.4",
     "ruff==0.16.0",
+    "pytest==9.1.1",
     "pyright@1.1.411",
 }
 FORBIDDEN_BOTHOST_RUNTIME_NAMES = {

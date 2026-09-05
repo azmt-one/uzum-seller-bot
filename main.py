@@ -130,15 +130,13 @@ from uzum_reviews import (
     collect_review_pages,
     extract_review_items,
     review_check_failure_text, review_check_success_text,
-    review_menu_failure_text,
-    review_menu_summary_text,
     review_partial_window_available,
-    review_stored_window_available,
     review_list_candidates,
     review_reply_candidates,
     review_text_sections,
 )
 from app.access_control import AccessControl
+from app.review_menu import ReviewMenuRefresh, render_reviews_menu
 from app.analytics import product_metrics_snapshot, record_event
 from app.business_profit import (
     _format_profit_bridge_lines,
@@ -245,7 +243,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.03-r128-business-dynamics-pdf"
+APP_BUILD = "2026.09.05-r129-stabilization"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -12846,6 +12844,7 @@ async def _load_fbo_invoices(
     *,
     max_pages: int = 3,
     page_size: int = 20,
+    allow_partial: bool = False,
 ) -> tuple[list[dict[str, Any]], Any | None]:
     rows: list[dict[str, Any]] = []
     seen: dict[str, str] = {}
@@ -12893,11 +12892,16 @@ async def _load_fbo_invoices(
                     shop_id=shop_id,
                     details={"identity": identity},
                 )
+        if evidence.server_has_next is False and evidence.is_complete():
+            break
         if len(items) < page_size:
             break
         if page + 1 >= bounded_pages:
             evidence.mark_limit()
-    evidence.require_complete()
+    if not allow_partial:
+        evidence.require_complete()
+    elif not evidence.is_complete():
+        logging.info("FBO invoice window shop=%s rows=%s complete_snapshot=False", shop_id, len(rows))
     return rows, first_response
 
 
@@ -13466,6 +13470,7 @@ async def _render_fbo_slot_menu(
             int(shop_id),
             max_pages=3,
             page_size=20,
+            allow_partial=True,
         )
     except Exception as error:
         if edit:
@@ -16106,7 +16111,7 @@ async def fbo_invoices(message: Message) -> None:
         reply_markup=supplies_menu_for_user(telegram_id),
     )
     try:
-        invoices, first_response = await _load_fbo_invoices(client, shop_id, max_pages=3, page_size=20)
+        invoices, first_response = await _load_fbo_invoices(client, shop_id, max_pages=3, page_size=20, allow_partial=True)
         title = (
             "📄 <b>FBO yuk xatlari</b>"
             if uz
@@ -16138,7 +16143,7 @@ async def fbo_invoices(message: Message) -> None:
         lines = [
             title,
             f"{'Do‘kon' if uz else 'Магазин'}: <code>{shop_id}</code>",
-            f"{'Topildi' if uz else 'Найдено'}: <b>{len(invoices)}</b>",
+            f"{'Joriy oynada' if uz else 'В загруженном окне'}: <b>{len(invoices)}</b>",
             (
                 "Tarkibini ko‘rish uchun pastdagi yuk xati tugmasini bosing."
                 if uz
@@ -17022,6 +17027,7 @@ REVIEW_AUTO_REPLY_MAX_PER_CYCLE = max(
 
 _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 _CABINET_REVIEW_FETCHER = ReviewFetchCoalescer(ttl_seconds=20.0, max_entries=200)
+_REVIEW_MENU_REFRESH = ReviewMenuRefresh()
 
 @schema_once
 def init_cabinet_review_tables() -> None:
@@ -17909,11 +17915,13 @@ async def _load_and_store_reviews(
     *,
     mark_seen: bool,
     size: int = 20,
+    max_pages: int = 20,
     force_refresh: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     items, path, error, seller_id = await get_all_reviews_from_cabinet(
         int(shop_id),
         size=size,
+        max_pages=max_pages,
         lang=get_user_language(telegram_id),
         force_refresh=force_refresh,
     )
@@ -17963,92 +17971,10 @@ async def _render_reviews_menu(
     edit: bool = False,
     force_refresh: bool = False,
 ) -> None:
-    lang = get_user_language(telegram_id)
-    uz = normalize_lang(lang) == "uz"
-    records, error = await _load_and_store_reviews(
-        telegram_id,
-        int(shop_id),
-        mark_seen=True,
-        size=20,
-        force_refresh=force_refresh,
+    await render_reviews_menu(
+        globals(), _REVIEW_MENU_REFRESH, target, telegram_id, int(shop_id),
+        edit=edit, force_refresh=force_refresh,
     )
-    partial_window = review_partial_window_available(records, error)
-    stored_records = _review_records_for_shop(
-        telegram_id,
-        int(shop_id),
-        limit=200,
-    )
-    stored_window = review_stored_window_available(stored_records, error)
-    if error and not partial_window and not stored_window:
-        error_summary = ""
-        if "manager_session_missing" not in error and "403" not in error:
-            error_summary = client_error_summary(
-                error,
-                action="reviews_menu",
-                user_id=telegram_id,
-                shop_id=int(shop_id),
-                lang=lang,
-            )
-        text = review_menu_failure_text(
-            lang,
-            error,
-            error_summary=error_summary,
-        )
-        if edit:
-            await target.edit_text(text)
-        else:
-            await answer_message(target, text, reply_markup=menu_for_message(target))
-        return
-    pending_records = _review_queue_records(stored_records, "pending")
-    if not edit and pending_records:
-        placeholder = await answer_message(target, 
-            (
-                "⭐ Eng muhim javobsiz sharh ochilmoqda..."
-                if uz
-                else "⭐ Открываю самый важный отзыв без ответа..."
-            )
-        )
-        await _render_review_queue(
-            placeholder,
-            telegram_id,
-            int(shop_id),
-            "pending",
-        )
-        return
-    if not stored_records:
-        text = (
-            "⭐ <b>Sharhlar</b>\n\nHozir sharhlar topilmadi."
-            if uz
-            else "⭐ <b>Отзывы</b>\n\nОтзывы пока не найдены."
-        )
-    else:
-        pending_count = len(pending_records)
-        critical_count = len(_review_queue_records(stored_records, "critical"))
-        answered_count = len(_review_queue_records(stored_records, "answered"))
-        auto_enabled = bool(
-            int(
-                _review_reply_preferences(
-                    telegram_id,
-                    int(shop_id),
-                ).get("auto_reply_enabled")
-                or 0
-            )
-        )
-        text = review_menu_summary_text(
-            lang=lang, shop_id=int(shop_id), pending_count=pending_count,
-            critical_count=critical_count, answered_count=answered_count,
-            auto_enabled=auto_enabled, partial_window=partial_window,
-            stored_window=stored_window)
-    markup = _reviews_menu_markup(telegram_id, stored_records)
-    if edit:
-        try:
-            await target.edit_text(text, reply_markup=markup)
-        except TelegramBadRequest as error:
-            if "message is not modified" in str(error).lower():
-                return
-            raise
-    else:
-        await answer_message(target, text, reply_markup=markup)
 @dp.message(Command("reviews"))
 async def reviews(message: Message) -> None:
     req = await require_connection(message)
@@ -34946,6 +34872,8 @@ _fbo_full_scan_at_by_group: dict[str, float] = {}
 
 
 async def check_fbo_acceptance_once() -> None:
+    from app.logistics_scan import commit_reminder_window, scan_reminder_window
+
     watcher_name = "FBO acceptance watcher"
     for group in connected_watch_groups("notify_fbo_acceptance"):
         if _watcher_access_is_paused(watcher_name, group):
@@ -34971,22 +34899,22 @@ async def check_fbo_acceptance_once() -> None:
         try:
             token = cipher.decrypt(group["uzum_token_encrypted"])
             client = _uzum_client_for_group(token, group)
-            invoices, _ = await _load_fbo_invoices(
-                client,
-                shop_id,
-                max_pages=invoice_pages,
-                page_size=20,
-            )
-            _watcher_access_resume(watcher_name, group)
+            acceptance_window = None
             if full_scan:
-                _fbo_full_scan_at_by_group[watch_key] = time.monotonic()
-                logging.info(
-                    "FBO acceptance full reconciliation completed shop=%s invoices=%s "
-                    "next_full_in=%ss",
-                    shop_id,
-                    len(invoices),
-                    FBO_ACCEPTANCE_FULL_SCAN_INTERVAL_SECONDS,
+                # New users start their own historical traversal from page zero.
+                baseline_users = [user_id for user_id in telegram_ids
+                                  if not operational_watcher_initialized(user_id, shop_id, "fbo_acceptance")]
+                acceptance_window = await scan_reminder_window(
+                    db.connect, watch_key=f"{watch_key}:{sorted(baseline_users)}", kind="acceptance",
+                    request_page=lambda page, size: _request_fbo_invoices(client, shop_id, page=page, size=size),
+                    extract_rows=_extract_list_any, identity=_invoice_id, max_pages=invoice_pages,
                 )
+                invoices = acceptance_window.rows
+            else:
+                invoices, _ = await _load_fbo_invoices(
+                    client, shop_id, max_pages=invoice_pages, page_size=20, allow_partial=True,
+                )
+            _watcher_access_resume(watcher_name, group)
         except Exception as error:
             await _handle_watcher_api_failure(watcher_name, group, error)
             continue
@@ -35048,13 +34976,10 @@ async def check_fbo_acceptance_once() -> None:
                         terminal=terminal,
                         baseline_notified=terminal,
                     )
-                mark_operational_watcher_initialized(
-                    telegram_id,
-                    shop_id,
-                    "fbo_acceptance",
-                )
+                if acceptance_window is not None and acceptance_window.archive_end:
+                    mark_operational_watcher_initialized(telegram_id, shop_id, "fbo_acceptance")
                 logging.info(
-                    "FBO acceptance watcher initialized user=%s shop=%s invoices=%s",
+                    "FBO acceptance baseline window saved user=%s shop=%s invoices=%s",
                     telegram_id,
                     shop_id,
                     len(invoices),
@@ -35237,6 +35162,11 @@ async def check_fbo_acceptance_once() -> None:
                 break
         if group_access_failed:
             continue
+        if acceptance_window is not None:
+            commit_reminder_window(db.connect, acceptance_window)
+            if acceptance_window.archive_end:
+                _fbo_full_scan_at_by_group[watch_key] = time.monotonic()
+                logging.info("FBO acceptance historical traversal completed shop=%s", shop_id)
         if pending_totals_invoice_keys:
             logging.info(
                 "FBO acceptance totals pending shop=%s invoices=%s "
@@ -35524,6 +35454,8 @@ async def _load_return_invoices(
 
 
 async def check_logistics_reminders_once() -> None:
+    from app.logistics_scan import commit_reminder_window, scan_reminder_window
+
     now = _utc_now()
     watcher_name = "Logistics reminder watcher"
     for group in connected_watch_groups(
@@ -35553,14 +35485,18 @@ async def check_logistics_reminders_once() -> None:
 
         invoices: list[dict[str, Any]] = []
         returns: list[dict[str, Any]] = []
+        windows = []
         if supply_users:
             try:
-                invoices, _ = await _load_fbo_invoices(
-                    client,
-                    shop_id,
+                window = await scan_reminder_window(
+                    db.connect,
+                    watch_key=_watch_group_key(group), kind="supply",
+                    request_page=lambda page, size: _request_fbo_invoices(client, shop_id, page=page, size=size),
+                    extract_rows=_extract_list_any, identity=_invoice_id,
                     max_pages=LOGISTICS_REMINDER_INVOICE_PAGES,
-                    page_size=20,
                 )
+                invoices = window.rows
+                windows.append(window)
                 _watcher_access_resume(watcher_name, group)
             except Exception as error:
                 await _handle_watcher_api_failure(watcher_name, group, error)
@@ -35571,11 +35507,15 @@ async def check_logistics_reminders_once() -> None:
                     continue
         if return_users:
             try:
-                returns = await _load_return_invoices(
-                    client,
-                    shop_id,
+                window = await scan_reminder_window(
+                    db.connect,
+                    watch_key=_watch_group_key(group), kind="return",
+                    request_page=lambda page, size: client.get_returns(shop_id, page=page, size=size),
+                    extract_rows=_extract_list_any, identity=_return_id,
                     max_pages=LOGISTICS_REMINDER_RETURN_PAGES,
                 )
+                returns = window.rows
+                windows.append(window)
                 _watcher_access_resume(watcher_name, group)
             except Exception as error:
                 await _handle_watcher_api_failure(watcher_name, group, error)
@@ -35638,6 +35578,8 @@ async def check_logistics_reminders_once() -> None:
                         )
                     },
                 )
+        for window in windows:
+            commit_reminder_window(db.connect, window)
         await asyncio.sleep(0.2)
 
     await _deliver_pending_notifications()
@@ -35663,7 +35605,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.03-r128-business-dynamics-pdf"
+RELEASE_VERSION = "2026.09.05-r129-stabilization"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -39005,7 +38947,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.03-r128-business-dynamics-pdf"
+PREMIUM_RELEASE_VERSION = "2026.09.05-r129-stabilization"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39976,6 +39918,10 @@ async def main() -> None:
         "role_scoped_blocking=True"
     )
     logging.info(
+        "STABILIZATION_R129_LOADED: cached_reviews=True menu_wait_max_seconds=5 "
+        "bounded_logistics_cursor=True staged_fbo_baseline=True packaged_import_verified=True"
+    )
+    logging.info(
         "PDF_REPORTS_R128_LOADED: business_dynamics=True short_chat_summary=True "
         "detailed_pdf=True fallback_text=True"
     )
@@ -40162,6 +40108,7 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         await _BACKGROUND_SUPERVISOR.shutdown()
+        await _REVIEW_MENU_REFRESH.close()
         await UzumClient.aclose_shared_clients()
         await UzumCabinetClient.aclose_shared_clients()
         await bot.session.close()

@@ -33,7 +33,7 @@ class UzumReviewHelpersTests(unittest.TestCase):
         )
         failure = review_check_failure_text("ru", "code<unsafe>")
 
-        self.assertIn("Полный архив временно недоступен", menu)
+        self.assertIn("а не полный архив", menu)
         self.assertIn("текущее окно загружено", success)
         self.assertIn("code&lt;unsafe&gt;", failure)
 

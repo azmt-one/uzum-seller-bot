@@ -14,7 +14,7 @@ import time
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime, timedelta, timezone
 from html import escape
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiogram import F
 from aiogram.exceptions import TelegramBadRequest
@@ -28,6 +28,9 @@ from aiogram.types import (
 )
 
 from app.business_dynamics import build_business_dynamics, compare_values
+
+if TYPE_CHECKING:
+    from aiogram.types import InaccessibleMessage
 from app.business_dynamics_pdf import build_business_dynamics_pdf
 
 LOGGER = logging.getLogger("business_dynamics")
@@ -733,7 +736,7 @@ def _format_chat_summary(
 
 async def _send_business_dynamics_pdf(
     runtime: Mapping[str, Any],
-    message: Message,
+    message: Message | InaccessibleMessage,
     payload: Mapping[str, Any],
     *,
     viewer_id: int,

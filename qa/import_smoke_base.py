@@ -112,7 +112,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.09.03-r128-business-dynamics-pdf"
+    == "2026.09.05-r129-stabilization"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -1264,12 +1264,17 @@ class _FboBot:
         self.documents.append((telegram_id, document, kwargs))
 
 
-async def _qa_load_fbo_invoices(client, shop_id, *, max_pages, page_size):
+async def _qa_load_fbo_invoices(client, shop_id, *, max_pages, page_size, allow_partial=False):
     assert shop_id == fbo_shop
     return (
         [dict(fbo_invoice)] if fbo_invoices_visible["value"] else [],
         [],
     )
+
+
+async def _qa_request_fbo_invoices(client, shop_id, *, page, size):
+    assert shop_id == fbo_shop
+    return {"content": [dict(fbo_invoice)] if fbo_invoices_visible["value"] else []}
 
 
 async def _qa_load_fbo_products(client, shop_id, invoice_id):
@@ -1286,6 +1291,7 @@ fbo_originals = {
     "_watcher_access_is_paused": main._watcher_access_is_paused,
     "_watcher_access_resume": main._watcher_access_resume,
     "_load_fbo_invoices": main._load_fbo_invoices,
+    "_request_fbo_invoices": main._request_fbo_invoices,
     "_request_fbo_invoice_products": main._request_fbo_invoice_products,
     "get_user_language": main.get_user_language,
     "main_menu_for_user": main.main_menu_for_user,
@@ -1296,6 +1302,7 @@ main.connected_watch_groups = lambda *args, **kwargs: [fbo_group]
 main._watcher_access_is_paused = lambda *args, **kwargs: False
 main._watcher_access_resume = lambda *args, **kwargs: None
 main._load_fbo_invoices = _qa_load_fbo_invoices
+main._request_fbo_invoices = _qa_request_fbo_invoices
 main._request_fbo_invoice_products = _qa_load_fbo_products
 main.get_user_language = lambda telegram_id: "ru"
 main.main_menu_for_user = lambda telegram_id: None

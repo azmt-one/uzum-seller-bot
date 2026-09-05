@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import MutableMapping
 from html import escape
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiogram import F
 from aiogram.exceptions import TelegramBadRequest
@@ -16,6 +16,9 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+
+if TYPE_CHECKING:
+    from aiogram.types import InaccessibleMessage
 
 LOGGER = logging.getLogger(__name__)
 _REGISTERED_DISPATCHERS: set[int] = set()
@@ -70,8 +73,10 @@ def _client_snapshot(
     for raw_shop in runtime["db"].list_shops(int(target_id)) or []:
         shop = _user_dict(raw_shop)
         try:
-            shop_id = int(shop.get("shop_id"))
+            shop_id = int(shop["shop_id"]) if shop.get("shop_id") is not None else 0
         except (TypeError, ValueError):
+            continue
+        if shop_id <= 0:
             continue
         shops.append(
             {
@@ -426,7 +431,7 @@ def register_admin_client_management(runtime: MutableMapping[str, Any]) -> None:
     _REGISTERED_DISPATCHERS.add(identity)
 
     async def prompt_for_id(
-        message: Message,
+        message: Message | InaccessibleMessage,
         state: FSMContext,
         actor_id: int,
         lang: str,
@@ -609,7 +614,7 @@ def register_admin_client_management(runtime: MutableMapping[str, Any]) -> None:
             token,
             lang=lang,
         )
-        if len(markup.inline_keyboard[0][0].callback_data) > 64:
+        if len((markup.inline_keyboard[0][0].callback_data or "").encode("utf-8")) > 64:
             LOGGER.error("Admin client confirmation callback exceeds Telegram limit")
             await callback.answer("Не удалось создать подтверждение", show_alert=True)
             return

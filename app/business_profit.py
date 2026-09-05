@@ -179,11 +179,11 @@ def _profit_summary_from_unit_rows(rows: list[dict[str, Any]], stats: dict[str, 
         for r in known_rows
     )
     known_revenue = sum(
-        float(r.get("known_revenue") if r.get("known_revenue") is not None else r.get("revenue") or 0)
+        float(r["known_revenue"] if r.get("known_revenue") is not None else r.get("revenue") or 0)
         for r in known_rows
     )
     known_payout = sum(
-        float(r.get("known_payout") if r.get("known_payout") is not None else r.get("payout") or 0)
+        float(r["known_payout"] if r.get("known_payout") is not None else r.get("payout") or 0)
         for r in known_rows
     )
     known_commission = sum(float(r.get("known_commission") or 0) for r in known_rows)
@@ -195,7 +195,7 @@ def _profit_summary_from_unit_rows(rows: list[dict[str, Any]], stats: dict[str, 
     )
     known_count = sum(
         int(
-            r.get("known_variant_count")
+            r["known_variant_count"]
             if r.get("known_variant_count") is not None
             else 1
         )
@@ -335,7 +335,8 @@ def calculate_business_profit(
         and calculation_commission is not None
         and calculation_logistics is not None
     )
-    if payout_bridge_complete and tax_basis_revenue is not None:
+    if (calculation_payout is not None and calculation_commission is not None
+            and calculation_logistics is not None and tax_basis_revenue is not None):
         payout_residual = (
             tax_basis_revenue
             - float(calculation_payout)
@@ -366,12 +367,12 @@ def calculate_business_profit(
     uzum_expenses_available = bool(expense_summary.get("available", False))
     signed_expense_total = float(expense_summary.get("total") or 0)
     uzum_expense_deductions = float(
-        expense_summary.get("deductions")
+        expense_summary["deductions"]
         if expense_summary.get("deductions") is not None
         else max(0.0, signed_expense_total)
     )
     uzum_expense_refunds = float(
-        expense_summary.get("refunds")
+        expense_summary["refunds"]
         if expense_summary.get("refunds") is not None
         else max(0.0, -signed_expense_total)
     )
@@ -389,7 +390,7 @@ def calculate_business_profit(
     )
     known_profit: float | None = (
         float(calculation_payout) - cost_total
-        if result_available
+        if result_available and calculation_payout is not None
         else None
     )
     external_expense_total = advertising + storage + other
@@ -399,7 +400,7 @@ def calculate_business_profit(
         - uzum_expense_deductions
         + uzum_expense_refunds
         - external_expense_total
-        if known_profit is not None
+        if known_profit is not None and tax_expense is not None
         else None
     )
     return {
@@ -521,7 +522,6 @@ def _format_profit_bridge_lines(
         if uz
         else f"3. − Логистика: <b>{money('calculation_logistics')}</b>",
     ]
-    other_payout_raw = business.get("other_payout_deductions")
     payout_adjustment_raw = business.get("payout_adjustment")
     lines.append(
         f"4. − To‘lov ichidagi boshqa ushlanmalar: <b>{money('other_payout_deductions')}</b>"

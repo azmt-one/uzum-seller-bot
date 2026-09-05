@@ -11,10 +11,11 @@ dependency-free contract used at those boundaries.
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 
 class DataStatus(StrEnum):
@@ -348,7 +349,7 @@ class TruthSnapshot:
         source_scope: str,
         fetched_at: str | None = None,
         notes: Sequence[str] = (),
-    ) -> "TruthSnapshot":
+    ) -> TruthSnapshot:
         normalized_rows = tuple(dict(row) for row in rows)
         resolved_status = DataStatus(status)
         if resolved_status == DataStatus.SUCCESS_EMPTY and normalized_rows:
@@ -381,7 +382,7 @@ class TruthSnapshot:
             notes=tuple(str(note) for note in notes),
         )
 
-    def require_confirmed(self) -> "TruthSnapshot":
+    def require_confirmed(self) -> TruthSnapshot:
         if self.status not in CONFIRMED_STATUSES:
             raise DataIntegrityError(
                 "Client-visible value is not confirmed",

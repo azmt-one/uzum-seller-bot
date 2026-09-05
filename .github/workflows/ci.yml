@@ -30,11 +30,11 @@ jobs:
         run: |
           python -m pip install pip==26.1.2
           python -m pip install --require-hashes -r requirements.lock
-          python -m pip install pip-audit==2.10.1 bandit==1.9.4 ruff==0.16.0
+          python -m pip install pip-audit==2.10.1 bandit==1.9.4 ruff==0.16.0 pytest==9.1.1
       - name: Compile
         run: python -m compileall -q .
       - name: Unit and regression tests
-        run: PYTHONPATH=qa/stubs:. python -m unittest discover -s qa -p "test_*.py"
+        run: PYTHONPATH=qa/stubs:qa:. python -m pytest qa -q
       - name: Architecture, migration and load gates
         run: |
           PYTHONPATH=. python qa/architecture_guard.py
@@ -42,6 +42,7 @@ jobs:
           PYTHONPATH=. python qa/load_smoke.py
           PYTHONPATH=qa/stubs:. python qa/import_smoke.py
           PYTHONPATH=qa/stubs:. python qa/startup_smoke.py
+          python qa/packaged_import_smoke.py
       - name: Validate configuration and release context
         run: |
           python qa/validate_config.py --schema config.schema.json --example .env.example
@@ -55,7 +56,7 @@ jobs:
         run: ruff check app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
       - name: Type-check extracted modules
         run: |
-          PYTHONPATH=qa/stubs:. npx --yes pyright@1.1.411 --level error \
+          npx --yes pyright@1.1.411 --level error \
             app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
 
   image:

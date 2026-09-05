@@ -6,7 +6,6 @@ import hashlib
 import logging
 from typing import Any
 
-
 LOGGER = logging.getLogger(__name__)
 
 
@@ -134,7 +133,9 @@ def access_incident_users(
             fingerprint = _fingerprint(
                 cipher.decrypt(str(row["uzum_token_encrypted"] or ""))
             )
-        except Exception:
+        except Exception as error:  # noqa: BLE001 -- isolate an unreadable user's encrypted token
+            LOGGER.warning("Access notice token skipped user=%s error_type=%s",
+                           row["telegram_id"], type(error).__name__)
             continue
         if fingerprint != target_fingerprint:
             continue

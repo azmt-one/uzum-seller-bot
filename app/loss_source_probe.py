@@ -180,13 +180,13 @@ def _report_summary(rows: Sequence[Mapping[str, Any]], *, query_errors: int = 0)
         result = raw.get("result")
         if isinstance(result, Mapping):
             result_ready[job] += 1
-        for key in raw.keys():
+        for key in raw:
             safe = _safe_key(key)
             if safe:
                 field_names[safe] += 1
         params = raw.get("params")
         if isinstance(params, Mapping):
-            for key in params.keys():
+            for key in params:
                 safe = _safe_key(key)
                 if safe:
                     params_fields[safe] += 1
@@ -240,7 +240,7 @@ async def _load_report_requests(cabinet: Any, shop_id: int) -> tuple[list[dict[s
                 audit_shop_id=int(shop_id),
                 accept_language="ru",
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 -- independent read-only filter; counted as unavailable
             query_errors += 1
             continue
         for row in _report_rows(payload):
@@ -286,7 +286,7 @@ async def probe_existing_historical_sources(
                 return_id,
                 language="ru",
             )
-        except Exception:  # source discovery is best-effort; values are not published
+        except Exception:  # noqa: BLE001 -- source discovery is best-effort; errors remain counted
             detail_errors += 1
             continue
         detailed_returns.append({"header": dict(header), "detail": detail})
@@ -375,9 +375,10 @@ def _enums(profile: Any, *, limit: int = 12) -> str:
 
 
 def render_probe_text(result: Mapping[str, Any]) -> str:
-    reports = result.get("reports") if isinstance(result.get("reports"), Mapping) else {}
-    returns = result.get("returns") if isinstance(result.get("returns"), Mapping) else {}
-    finance = result.get("finance") if isinstance(result.get("finance"), Mapping) else {}
+    raw_reports, raw_returns, raw_finance = result.get("reports"), result.get("returns"), result.get("finance")
+    reports = raw_reports if isinstance(raw_reports, Mapping) else {}
+    returns = raw_returns if isinstance(raw_returns, Mapping) else {}
+    finance = raw_finance if isinstance(raw_finance, Mapping) else {}
     return_profile = returns.get("profile") if isinstance(returns, Mapping) else {}
     finance_profile = finance.get("profile") if isinstance(finance, Mapping) else {}
 

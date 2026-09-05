@@ -373,7 +373,8 @@ class MainIntegrationSourceTests(unittest.TestCase):
 
     def test_review_partial_window_is_not_claimed_as_complete(self) -> None:
         loader = self.segment("_load_and_store_reviews")
-        menu = self.segment("_render_reviews_menu")
+        menu = (ROOT / "app/review_menu.py").read_text(encoding="utf-8")
+        self.assertIn("render_reviews_menu(", self.segment("_render_reviews_menu"))
         watcher = self.segment("check_new_reviews_once")
         check = self.segment("reviews_check")
 

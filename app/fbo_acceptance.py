@@ -12,7 +12,6 @@ from typing import Any
 from app.pdf_support import resolve_pdf_font_paths
 from formatters import localized_product_title, localized_sku_title
 
-
 UZT = timezone(timedelta(hours=5))
 
 
@@ -194,13 +193,11 @@ def format_invoice_line(
         planned_text = _optional_qty_text(total_to_stock, lang)
         accepted_text = _optional_qty_text(total_accepted, lang)
         lines.append(
-            (
-                f"Yetkaziladi: <b>{planned_text}</b> dona | "
-                f"Qabul qilindi: <b>{accepted_text}</b> dona"
-                if uz
-                else f"К поставке: <b>{planned_text}</b> шт. | "
-                f"Принято: <b>{accepted_text}</b> шт."
-            )
+            f"Yetkaziladi: <b>{planned_text}</b> dona | "
+            f"Qabul qilindi: <b>{accepted_text}</b> dona"
+            if uz
+            else f"К поставке: <b>{planned_text}</b> шт. | "
+            f"Принято: <b>{accepted_text}</b> шт."
         )
     if full_price is not None:
         lines.append(f"{'Summa' if uz else 'Сумма'}: <b>{_format_money(full_price)}</b>")
@@ -239,13 +236,11 @@ def format_invoice_product_line(
     if sku_text:
         lines.append(f"SKU: {sku_text}")
     lines.append(
-        (
-            f"Yuk xatida: <b>{_optional_qty_text(to_stock, lang)}</b> dona | "
-            f"Qabul qilindi: <b>{_optional_qty_text(accepted, lang)}</b> dona"
-            if uz
-            else f"По накладной: <b>{_optional_qty_text(to_stock, lang)}</b> шт. | "
-            f"Принято: <b>{_optional_qty_text(accepted, lang)}</b> шт."
-        )
+        f"Yuk xatida: <b>{_optional_qty_text(to_stock, lang)}</b> dona | "
+        f"Qabul qilindi: <b>{_optional_qty_text(accepted, lang)}</b> dona"
+        if uz
+        else f"По накладной: <b>{_optional_qty_text(to_stock, lang)}</b> шт. | "
+        f"Принято: <b>{_optional_qty_text(accepted, lang)}</b> шт."
     )
     if diff is not None and abs(diff) > 0.00001:
         sign = "−" if diff > 0 else "+"
@@ -824,7 +819,13 @@ def build_fbo_acceptance_pdf(
     from reportlab.lib.units import mm
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import (
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
 
     regular_path, bold_path = _fbo_pdf_font_paths()
     if "UzumReport" not in pdfmetrics.getRegisteredFontNames():

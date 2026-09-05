@@ -17,7 +17,9 @@ from seller_reports import (
     build_daily_finance_workbook,
     build_stock_products_pdf,
 )
-from qa.test_release import _build_full_workbook
+from qa.release_tests_legacy import _build_full_workbook
+from qa.test_business_dynamics_pdf import complete_payload
+from app.business_dynamics_pdf import build_business_dynamics_pdf
 
 
 def _titles(index: int) -> tuple[str, str]:
@@ -420,6 +422,11 @@ def generate(target: Path) -> list[Path]:
         details = _detail_payloads(lang)
         outputs.extend(
             [
+                build_business_dynamics_pdf(
+                    complete_payload(shops=10),
+                    target / f"business_dynamics_{lang}.pdf",
+                    lang=lang, regular_font_path=regular, bold_font_path=bold,
+                ),
                 build_daily_finance_workbook(
                     daily,
                     target / f"daily_{lang}.xlsx",

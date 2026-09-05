@@ -96,10 +96,10 @@ async def probe_finance_expenses(cabinet: Any, shop_id: int, *, lookback_days: i
                     target = categories_unknown
                 for cat in _category(row):
                     target[cat] += 1
-                for key in enums:
+                for key, values in enums.items():
                     value = str(row.get(key) or "").strip()
                     if value and len(value) <= 80 and value.replace("_", "").replace("-", "").replace(".", "").isalnum():
-                        enums[key].add(value)
+                        values.add(value)
             if len(batch) < PAGE_SIZE:
                 break
         else:

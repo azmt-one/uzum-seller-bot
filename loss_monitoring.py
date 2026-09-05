@@ -1000,7 +1000,8 @@ def historical_fbo_candidate_rows(
                 enriched = catalog[identity]
                 break
 
-        def field(name: str) -> Any:
+        def field(name: str, raw: Mapping[str, Any] = raw,
+                  enriched: Mapping[str, Any] = enriched) -> Any:
             value = raw.get(name)
             return enriched.get(name) if value in (None, "", "-") else value
 

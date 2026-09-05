@@ -122,7 +122,7 @@ def _profile_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         count += 1
         keys = sorted(
             key
-            for key in (_safe_key(value) for value in raw.keys())
+            for key in (_safe_key(value) for value in raw)
             if key
         )
         if keys:
@@ -171,7 +171,7 @@ def profile_loss_sources(
         "fbs": _profile_rows(fbs_orders),
         "invoices": _profile_rows(
             (
-                row.get("header")
+                row["header"]
                 if isinstance(row, Mapping) and isinstance(row.get("header"), Mapping)
                 else row
             )

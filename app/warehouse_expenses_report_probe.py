@@ -313,7 +313,8 @@ def render_warehouse_expenses_report(result: Mapping[str, Any]) -> str:
             if not isinstance(sheet, Mapping):
                 continue
             title = escape(_text(sheet.get("title"), limit=90) or "Sheet")
-            headers = sheet.get("headers") if isinstance(sheet.get("headers"), list) else []
+            raw_headers = sheet.get("headers")
+            headers = raw_headers if isinstance(raw_headers, list) else []
             rendered_headers = ", ".join(escape(_text(value, limit=90)) for value in headers[:24]) or "none"
             lines.extend(
                 [
