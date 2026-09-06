@@ -43,8 +43,50 @@ for module in (admin_loss_diagnostics, loss_history):
     assert Path(module.__file__).name == "__init__.py", module.__file__
     assert Path(module.__file__).parent.parent == Path.cwd()
 run_bot.install_fsm_navigation_runtime(main)
+main.init_language_tables()
+main.init_product_value_tables()
+main.init_fbo_booking_tables()
+main.init_cabinet_review_tables()
 assert callable(main.main)
 assert main.dp.message.handlers
+assert main._ADMIN_NAVIGATION_REGISTERED is True
+names = [handler.callback.__name__ for handler in main.dp.message.handlers]
+assert names.index("admin_section") < names.index("client_id_received")
+assert names.index("admin_action") < names.index("client_id_received")
+
+# Exercise the actual production registry, not only a standalone test router.
+# All identities/credentials belong to this temporary, network-blocked stage.
+async def check_admin_routes():
+    from datetime import datetime, timezone
+    from aiogram.types import Chat, Message, Update, User
+    captured = []
+    original_answer = main.answer_message
+    async def capture(message, text=None, *args, **kwargs):
+        captured.append(str(text or ""))
+    main.answer_message = capture
+    state = main.dp.fsm.get_context(bot=main.bot, chat_id=700001, user_id=700001)
+    try:
+        for number, text in enumerate((
+            "👥 Клиенты", "💳 Оплаты и демо", "🔌 Подключения", "📢 Рассылки",
+            "⚙️ Система", "👤 Управление клиентом", "⬅️ Админ", "/admin",
+            "📥 Заявки на подключение", "🩺 Состояние бота", "🔔 Ошибки уведомлений",
+            "🔐 Роли доступа", "📊 Показатели бота",
+        ), 1):
+            captured.clear()
+            await state.set_state("AdminClientManagementStates:waiting_for_id")
+            message = Message(message_id=number, date=datetime.now(timezone.utc),
+                              chat=Chat(id=700001, type="private"),
+                              from_user=User(id=700001, is_bot=False, first_name="QA"), text=text)
+            await main.dp.feed_update(main.bot, Update(update_id=number, message=message))
+            assert captured, ("unhandled admin button", text)
+            assert not any("только цифрами" in value or "Недостаточно прав" in value for value in captured), (text, captured)
+            if text != "👤 Управление клиентом":
+                assert await state.get_state() is None, (text, await state.get_state())
+    finally:
+        main.answer_message = original_answer
+        await main.dp.storage.close()
+
+asyncio.run(check_admin_routes())
 missing = set()
 def check_code(code, namespace, module_name):
     for instruction in dis.get_instructions(code):
@@ -97,6 +139,7 @@ def main() -> None:
             "TELEGRAM_BOT_TOKEN": "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi",
             "ENCRYPTION_KEY": "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=",
             "DB_PATH": str(Path(temporary) / "smoke.db"),
+            "OWNER_IDS": "700001",
             "PYTHONDONTWRITEBYTECODE": "1",
         })
         subprocess.run([sys.executable, "-c", PROBE], cwd=stage, env=environment,

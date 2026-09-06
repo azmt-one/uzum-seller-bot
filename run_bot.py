@@ -11,7 +11,6 @@ from app.fsm_navigation import (
     collect_global_navigation_texts,
 )
 
-
 _INSTALL_MARKER = "_FSM_NAVIGATION_RUNTIME_INSTALLED"
 
 
@@ -93,7 +92,9 @@ def install_fsm_navigation_runtime(runtime: Any) -> bool:
             reply_markup=shop_id_escape_markup(telegram_id),
         )
 
-    navigation_texts = collect_global_navigation_texts(vars(runtime))
+    navigation_texts = collect_global_navigation_texts(vars(runtime)) | frozenset(
+        getattr(runtime, "ADMIN_NAVIGATION_TEXTS", ())
+    )
     callback_prefixes = tuple(runtime.LIMITED_ALLOWED_CALLBACK_PREFIXES)
     waiting_shop_id_states = (runtime.ConnectStates.waiting_for_shop_id.state,)
     runtime.dp.message.outer_middleware(

@@ -393,7 +393,7 @@ async def _show_card(
         await runtime["answer_message"](
             message,
             text,
-            reply_markup=runtime["admin_menu_for_user"](actor_id),
+            reply_markup=runtime["admin_menu_for_user"](actor_id, "clients"),
         )
         return False
 
@@ -447,7 +447,7 @@ def register_admin_client_management(runtime: MutableMapping[str, Any]) -> None:
                 else "👤 <b>Управление клиентом</b>\n\nОтправьте Telegram ID клиента.\n"
                 "Пример: <code>1139133259</code>"
             ),
-            reply_markup=runtime["admin_menu_for_user"](actor_id),
+            reply_markup=runtime["admin_menu_for_user"](actor_id, "clients"),
         )
 
     @dispatcher.message(Command("client"))
@@ -508,7 +508,7 @@ def register_admin_client_management(runtime: MutableMapping[str, Any]) -> None:
                 "Faqat Telegram ID raqamlarini yuboring."
                 if _uz(lang)
                 else "Отправьте Telegram ID только цифрами.",
-                reply_markup=runtime["admin_menu_for_user"](actor_id),
+                reply_markup=runtime["admin_menu_for_user"](actor_id, "clients"),
             )
             return
         await state.clear()

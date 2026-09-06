@@ -145,6 +145,15 @@ from app.business_profit import (
     calculate_business_profit,
 )
 from app.admin_client_management import register_admin_client_management
+from app.admin_navigation import (
+    ADMIN_NAVIGATION_TEXTS,
+    build_admin_keyboard,
+    grants_for_user as admin_navigation_grants,
+    menu_for_user as build_admin_menu_for_user,
+    panel_text as admin_panel_text,
+    permissions_for_roles as admin_permissions_for_roles,
+    register_admin_navigation,
+)
 from app.business_dynamics_runtime import register_business_dynamics_runtime
 from app.cache_limits import prune_mapping
 from app.artifacts import (
@@ -243,7 +252,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.05-r129-stabilization"
+APP_BUILD = "2026.09.05-r130-admin-navigation"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -5965,58 +5974,13 @@ ATTENTION_MENU_UZ = ReplyKeyboardMarkup(
     input_field_placeholder="Tushunarli tekshiruvni tanlang",
 )
 
-ADMIN_PANEL_MENU_RU = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="👤 Управление клиентом")],
-        [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
-        [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
-        [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
-        [KeyboardButton(text="📦 Бэкап базы")],
-        [KeyboardButton(text="📢 Рассылка"), KeyboardButton(text="⬅️ Главное меню")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Админ-панель",
+ADMIN_PANEL_MENU_RU = build_admin_keyboard("ru", {"*"})
+ADMIN_PANEL_MENU_UZ = build_admin_keyboard("uz", {"*"})
+ADMIN_PANEL_MANAGER_MENU_RU = build_admin_keyboard(
+    "ru", admin_permissions_for_roles({"operations"})
 )
-
-ADMIN_PANEL_MENU_UZ = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="👤 Mijozni boshqarish")],
-        [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
-        [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
-        [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
-        [KeyboardButton(text="📦 Baza zaxirasi")],
-        [KeyboardButton(text="📢 Xabar yuborish"), KeyboardButton(text="⬅️ Asosiy menyu")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Admin panel",
-)
-
-ADMIN_PANEL_MANAGER_MENU_RU = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="👥 Пользователи"), KeyboardButton(text="🔌 Подключения Uzum")],
-        [KeyboardButton(text="👤 Управление клиентом")],
-        [KeyboardButton(text="💳 Оплаты"), KeyboardButton(text="🧪 Диагностика потерь")],
-        [KeyboardButton(text="⏳ Скоро заканчиваются"), KeyboardButton(text="⛔ Заблокированные")],
-        [KeyboardButton(text="✅ Проверить подключение"), KeyboardButton(text="🎥 Видеоинструкция")],
-        [KeyboardButton(text="📢 Рассылка"), KeyboardButton(text="⬅️ Главное меню")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Админ-панель",
-)
-
-ADMIN_PANEL_MANAGER_MENU_UZ = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="👥 Foydalanuvchilar"), KeyboardButton(text="🔌 Uzum ulanishlari")],
-        [KeyboardButton(text="👤 Mijozni boshqarish")],
-        [KeyboardButton(text="💳 To‘lovlar"), KeyboardButton(text="🧪 Yo‘qotish diagnostikasi")],
-        [KeyboardButton(text="⏳ Tugayotganlar"), KeyboardButton(text="⛔ Bloklanganlar")],
-        [KeyboardButton(text="✅ Ulanishni tekshirish"), KeyboardButton(text="🎥 API ulash videosi")],
-        [KeyboardButton(text="📢 Xabar yuborish"), KeyboardButton(text="⬅️ Asosiy menyu")],
-    ],
-    resize_keyboard=True,
-    input_field_placeholder="Admin panel",
+ADMIN_PANEL_MANAGER_MENU_UZ = build_admin_keyboard(
+    "uz", admin_permissions_for_roles({"operations"})
 )
 
 # Для совместимости: если где-то осталась статичная разметка, будет русский вариант.
@@ -6227,15 +6191,16 @@ def menu_for_message(message: Message) -> ReplyKeyboardMarkup:
     return main_menu_for_user(telegram_id)
 
 
-def admin_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
-    lang = get_user_language(telegram_id)
-    if is_owner(telegram_id):
-        return ADMIN_PANEL_MENU_UZ if lang == "uz" else ADMIN_PANEL_MENU_RU
-    return ADMIN_PANEL_MANAGER_MENU_UZ if lang == "uz" else ADMIN_PANEL_MANAGER_MENU_RU
+def admin_menu_for_user(
+    telegram_id: int | None, section: str = "root",
+) -> ReplyKeyboardMarkup:
+    return build_admin_menu_for_user(globals(), telegram_id, section)
 
 
-def admin_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
-    return admin_menu_for_user(_message_user_id(message))
+def admin_menu_for_message(
+    message: Message, section: str = "root",
+) -> ReplyKeyboardMarkup:
+    return admin_menu_for_user(_message_user_id(message), section)
 
 
 # --- Универсальная постраничность для длинных списков ---
@@ -21226,41 +21191,15 @@ async def my_subscription(message: Message) -> None:
 async def admin_panel(message: Message) -> None:
     admin_id = upsert_from_message(message)
     if not admin_only(admin_id):
-        await answer_message(message, "⛔ Админ-панель доступна только владельцу бота.", reply_markup=menu_for_message(message))
+        await answer_message(message, "⛔ Недостаточно прав для админ-панели.", reply_markup=menu_for_message(message))
         return
     init_business_tables()
-    stats = get_admin_stats()
-    money_today = f"{stats['payments_today']:,}".replace(",", " ")
-    money_30 = f"{stats['payments_30']:,}".replace(",", " ")
-    backup_hint = (
-        "\n• <code>/backup_db</code> — скачать базу"
-        if owner_only(admin_id)
-        else ""
-    )
-    await answer_message(message, 
-        "👑 <b>Админ-панель</b>\n\n"
-        f"👥 Пользователей всего: <b>{stats['total_users']}</b>\n"
-        f"🔌 Подключили Uzum: <b>{stats['connected']}</b>\n"
-        f"├ Только API: <b>{stats['api_only_connected']}</b>\n"
-        f"└ Полное (API + менеджер): <b>{stats['manager_connected']}</b>\n"
-        f"✅ Активных доступов: <b>{stats['active']}</b>\n"
-        f"💳 Платных: <b>{stats['paid']}</b>\n"
-        f"🎁 Демо: <b>{stats['trial']}</b>\n"
-        f"⏳ Демо ещё не запущено: <b>{stats['pending']}</b>\n"
-        f"⛔ Истекли: <b>{stats['expired']}</b>\n"
-        f"🚫 Заблокированы: <b>{stats['blocked']}</b>\n\n"
-        f"💰 Оплаты сегодня: <b>{money_today}</b> сум\n"
-        f"💰 Оплаты за 30 дней: <b>{money_30}</b> сум\n\n"
-        f"🧾 Чеков на проверке: <b>{stats['pending_receipts']}</b>\n\n"
-        "Быстрые команды:\n"
-        "• <code>/payments</code> — проверить новые чеки\n"
-        "• <code>/paid1 ID</code> — 1 месяц / 300 000 сум\n"
-        "• <code>/paid3 ID</code> — 3 месяца / 800 000 сум\n"
-        "• <code>/paid6 ID</code> — 6 месяцев / 1 500 000 сум\n"
-        "• <code>/expiring</code> — кто скоро заканчивается\n"
-        "• <code>/loss_diag SHOP_ID</code> — полная диагностика потерь\n"
-        "• <code>/loss_diag_manager SHOP_ID</code> — только менеджерский кабинет"
-        + backup_hint,
+    await answer_message(
+        message,
+        admin_panel_text(
+            get_admin_stats(), get_user_language(admin_id),
+            admin_navigation_grants(globals(), admin_id),
+        ),
         reply_markup=admin_menu_for_message(message),
     )
 
@@ -21482,7 +21421,7 @@ async def admin_expiring(message: Message) -> None:
     rows = list_pending_subscription_reminders(500)
     await answer_message(message, 
         build_subscription_action_digest(rows, int(summary.get("created") or 0)),
-        reply_markup=subscription_queue_markup(rows) or admin_menu_for_message(message),
+        reply_markup=subscription_queue_markup(rows) or admin_menu_for_message(message, "billing"),
     )
 
 
@@ -21616,11 +21555,11 @@ async def admin_blocked_users(message: Message) -> None:
         return
     rows = list_blocked_users(50)
     if not rows:
-        await answer_message(message, "⛔ Заблокированных пользователей нет.", reply_markup=admin_menu_for_message(message))
+        await answer_message(message, "⛔ Заблокированных пользователей нет.", reply_markup=admin_menu_for_message(message, "clients"))
         return
     await answer_message(message, 
         "⛔ <b>Заблокированные пользователи</b>\n\n" + "\n".join(subscription_compact_line(r) for r in rows),
-        reply_markup=admin_menu_for_message(message),
+        reply_markup=admin_menu_for_message(message, "clients"),
     )
 
 
@@ -21635,14 +21574,14 @@ async def staff_connections_admin(message: Message) -> None:
     if not rows:
         await answer_message(message, 
             "✅ Заявок на полное подключение нет.",
-            reply_markup=admin_menu_for_message(message),
+            reply_markup=admin_menu_for_message(message, "connections"),
         )
         return
     await answer_message(message, 
         "🌟 <b>Полные подключения: API + менеджер</b>\n\n"
         "Каждая заявка проверена сервером: служебный менеджер видит Shop ID. "
         "Перед подтверждением сверьте, что магазин принадлежит указанному клиенту.",
-        reply_markup=admin_menu_for_message(message),
+        reply_markup=admin_menu_for_message(message, "connections"),
     )
     for row in rows:
         await answer_message(message, 
@@ -21900,7 +21839,7 @@ async def admin_roles(message: Message) -> None:
         f"Роли: <b>{escape(', '.join(roles) if roles else 'нет')}</b>\n\n"
         "Изменение: <code>/role TELEGRAM_ID "
         "owner|security|billing|operations|support on|off</code>",
-        reply_markup=admin_menu_for_user(actor_id),
+        reply_markup=admin_menu_for_user(actor_id, "system"),
     )
 
 
@@ -22113,7 +22052,7 @@ async def admin_health(message: Message) -> None:
         f"p95 <b>{operation_metrics['p95_ms']:.0f} мс</b>\n"
         f"Реальная бронь: <b>{'включена' if FBO_BOOKING_LIVE_ENABLED else 'выключена'}</b>\n\n"
         + "\n".join(worker_lines),
-        reply_markup=admin_menu_for_user(actor_id),
+        reply_markup=admin_menu_for_user(actor_id, "system"),
     )
 
 
@@ -22244,14 +22183,14 @@ async def admin_dead_letters(message: Message) -> None:
     if not rows:
         await answer_message(message, 
             "✅ Dead-letter пуст: необработанных уведомлений нет.",
-            reply_markup=admin_menu_for_user(actor_id),
+            reply_markup=admin_menu_for_user(actor_id, "system"),
         )
         return
     await answer_message(message, 
         "🛑 <b>Необработанные уведомления</b>\n\n"
         "Повтор доступен только операционной роли после отдельного "
         "подтверждения. Последние 20 записей:",
-        reply_markup=admin_menu_for_user(actor_id),
+        reply_markup=admin_menu_for_user(actor_id, "system"),
     )
     for row in rows:
         error = redact_sensitive(str(row.get("last_error") or "—"), limit=250)
@@ -22425,12 +22364,12 @@ async def admin_api_connections(message: Message) -> None:
     for line in lines:
         candidate = f"{chunk}\n{line}" if chunk else line
         if len(candidate) > 3800:
-            await answer_message(message, chunk, reply_markup=ADMIN_PANEL_MENU_RU)
+            await answer_message(message, chunk, reply_markup=admin_menu_for_user(telegram_id, "connections"))
             chunk = line
         else:
             chunk = candidate
     if chunk:
-        await answer_message(message, chunk, reply_markup=ADMIN_PANEL_MENU_RU)
+        await answer_message(message, chunk, reply_markup=admin_menu_for_user(telegram_id, "connections"))
 
 
 @dp.message(Command("users"))
@@ -22440,14 +22379,14 @@ async def admin_users(message: Message) -> None:
         return
     rows = list_subscription_users(30)
     if not rows:
-        await answer_message(message, "Пользователей пока нет.", reply_markup=menu_for_message(message))
+        await answer_message(message, "Пользователей пока нет.", reply_markup=admin_menu_for_message(message, "clients"))
         return
     lines = [subscription_compact_line(row) for row in rows]
     await answer_message(message, 
         "👥 <b>Пользователи</b>\n\n"
         + "\n".join(lines)
-        + "\n\nКоманды: <code>/renewals</code>, <code>/extend ID 30</code>, <code>/paid ID сумма дни</code>, <code>/payments</code>",
-        reply_markup=menu_for_message(message),
+        + "\n\nОткройте «👤 Управление клиентом» и укажите Telegram ID из списка.",
+        reply_markup=admin_menu_for_message(message, "clients"),
     )
 
 
@@ -22676,9 +22615,9 @@ async def admin_payments(message: Message) -> None:
         )
     if rows:
         title = f"💳 <b>Оплаты пользователя <code>{target}</code></b>" if target else "💳 <b>Последние подтверждённые оплаты</b>"
-        await answer_message(message, title + "\n\n" + "\n".join(payment_line(row) for row in rows), reply_markup=menu_for_message(message))
+        await answer_message(message, title + "\n\n" + "\n".join(payment_line(row) for row in rows), reply_markup=admin_menu_for_message(message, "billing"))
     elif not pending:
-        await answer_message(message, "💳 Чеков на проверке и подтверждённых оплат пока нет.", reply_markup=menu_for_message(message))
+        await answer_message(message, "💳 Чеков на проверке и подтверждённых оплат пока нет.", reply_markup=admin_menu_for_message(message, "billing"))
 
 
 def create_sqlite_backup(source_path: str | Path, destination_path: str | Path) -> Path:
@@ -28085,6 +28024,7 @@ async def _all_shops_business_stats(
 
 
 register_business_dynamics_runtime(globals())
+register_admin_navigation(globals())
 register_admin_client_management(globals())
 
 
@@ -35605,7 +35545,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.05-r129-stabilization"
+RELEASE_VERSION = "2026.09.05-r130-admin-navigation"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38947,7 +38887,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.05-r129-stabilization"
+PREMIUM_RELEASE_VERSION = "2026.09.05-r130-admin-navigation"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39920,6 +39860,10 @@ async def main() -> None:
     logging.info(
         "STABILIZATION_R129_LOADED: cached_reviews=True menu_wait_max_seconds=5 "
         "bounded_logistics_cursor=True staged_fbo_baseline=True packaged_import_verified=True"
+    )
+    logging.info(
+        "ADMIN_NAVIGATION_R130_LOADED: sections=5 role_scoped=True "
+        "legacy_commands=True business_logic_unchanged=True"
     )
     logging.info(
         "PDF_REPORTS_R128_LOADED: business_dynamics=True short_chat_summary=True "

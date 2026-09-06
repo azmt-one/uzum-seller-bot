@@ -12,6 +12,7 @@ PromptHook = Callable[[Any, Any, str, str | None], Awaitable[None]]
 
 CANCEL_TEXTS = frozenset({"❌ Отмена", "❌ Bekor qilish"})
 GLOBAL_COMMAND_ACTIONS = {
+    "/admin": "admin",
     "/start": "start",
     "/help": "help",
     "/menu": "menu",
