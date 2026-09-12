@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.09.05-r130-admin-navigation",
-  "source_revision": "tree-sha256:e8823d88d37083ce92e310e3ab9c9ae57efc8652d69118c73f67e5e6fb33fb81",
+  "release_version": "2026.09.12-r131-manager-shop-verification",
+  "source_revision": "tree-sha256:895e6e0f351ebef4ce6e794c9d64a9600d3cccc1a0dc6b458d42774efb040b1d",
   "requirements_lock_sha256": "0da070dd07b7bd0516e995177901bcabae0818bec0384353b920a07f7aac01cc",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

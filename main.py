@@ -38,6 +38,12 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
+from app.connection_verification import (
+    OpenApiShopVerificationError,
+    log_shop_verification_failure,
+    shop_verification_error_text,
+    verify_openapi_shop_membership,
+)
 from app.left_out_loss_source import OFFICIAL_SOURCE as OFFICIAL_LEFT_OUT_SOURCE
 from app.left_out_loss_source import SOURCE_ENDPOINT as LEFT_OUT_SOURCE_ENDPOINT
 from app.trial_upgrade import reset_historical_trials_once
@@ -252,7 +258,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.05-r130-admin-navigation"
+APP_BUILD = "2026.09.12-r131-manager-shop-verification"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -7573,16 +7579,7 @@ async def _verify_openapi_shop_access(
     client: UzumClient,
     shop_id: int,
 ) -> None:
-    await client.get_products(int(shop_id), page=0, size=1)
-    date_from, date_to = _days_range_ms(30)
-    await _load_finance_orders(
-        client,
-        int(shop_id),
-        date_from_ms=date_from,
-        date_to_ms=date_to,
-        max_pages=1,
-        page_size=1,
-    )
+    await verify_openapi_shop_membership(client, shop_id)
 
 
 def _saved_user_token(telegram_id: int) -> str | None:
@@ -7691,14 +7688,11 @@ async def finalize_manager_connection(
     )
     try:
         await _verify_openapi_shop_access(personal_client, shop_id)
-    except Exception as error:
-        logging.warning(
-            "Full connection API does not cover shop user=%s shop=%s error=%s",
-            telegram_id,
-            shop_id,
-            str(error)[:300],
+    except OpenApiShopVerificationError as error:
+        log_shop_verification_failure(
+            error, telegram_id, shop_id, stage="finalize",
         )
-        raise RuntimeError("existing_api_does_not_cover_manager_shop") from error
+        raise
 
     cabinet_shop = await _cabinet_shop_visible(shop_id)
     if cabinet_shop is None:
@@ -7788,12 +7782,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             UZUM_API_BASE_URL,
             language=lang,
         )
-        try:
-            await _verify_openapi_shop_access(candidate, shop_id)
-        except Exception as error:
-            raise RuntimeError(
-                "existing_api_does_not_cover_manager_shop"
-            ) from error
+        await _verify_openapi_shop_access(candidate, shop_id)
 
         shop_obj = await _cabinet_shop_visible(shop_id)
         if shop_obj is None:
@@ -7804,8 +7793,6 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             shop_id,
             _shop_title_from_obj(shop_obj, shop_id),
         )
-        if state:
-            await state.clear()
 
         # Both independent ownership checks have already succeeded:
         # the seller's personal OpenAPI token covers this Shop ID and the
@@ -7847,6 +7834,8 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             telegram_id,
             shop_id,
         )
+        if state:
+            await state.clear()
         await notify_admins_connection_success(
             telegram_id,
             connection_kind="manager_connected",
@@ -7892,6 +7881,21 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
         if demo_activation.get("started"):
             mark_trial_notice_sent(telegram_id, "connected")
 
+    except OpenApiShopVerificationError as error:
+        log_shop_verification_failure(
+            error, telegram_id, shop_id, stage="connect",
+        )
+        status = (
+            "no_access"
+            if error.reason == "shop_not_in_personal_api"
+            else "verification_failed"
+        )
+        save_staff_shop_status(telegram_id, shop_id, status, error.reason)
+        await answer_message(
+            message,
+            shop_verification_error_text(error, lang),
+            reply_markup=menu_for_message(message),
+        )
     except Exception as e:
         save_staff_shop_status(telegram_id, shop_id, "no_access", str(e))
         raw = str(e)
@@ -7917,18 +7921,6 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
                 text,
                 reply_markup=connection_choice_markup(lang),
             )
-            return
-        if "existing_api_does_not_cover_manager_shop" in low:
-            text = (
-                "⚠️ Bu Shop ID joriy API-kalitingizdagi do‘konlar orasida yo‘q.\n\n"
-                "Do‘kon egasi akkauntida aynan shu do‘kon uchun API-kalit "
-                "yarating yoki yangilang, botga ulang va keyin qayta urinib ko‘ring."
-                if lang == "uz"
-                else "⚠️ Этого Shop ID нет среди магазинов текущего API-ключа.\n\n"
-                "Создайте или обновите API-ключ именно для этого магазина в "
-                "аккаунте владельца, подключите его к боту и повторите попытку."
-            )
-            await answer_message(message, text, reply_markup=menu_for_message(message))
             return
         if (
             "manager_shop_not_visible" in low
@@ -35545,7 +35537,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.05-r130-admin-navigation"
+RELEASE_VERSION = "2026.09.12-r131-manager-shop-verification"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38887,7 +38879,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.05-r130-admin-navigation"
+PREMIUM_RELEASE_VERSION = "2026.09.12-r131-manager-shop-verification"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39967,6 +39959,10 @@ async def main() -> None:
     )
     logging.info(
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
+    )
+    logging.info(
+        "MANAGER_ACCESS_R131_LOADED: personal_shop_list=True "
+        "product_finance_probes=False strict_manager_scope=True safe_error_reasons=True"
     )
     logging.info(
         "CONNECTION_CHOICE_R34_LOADED: api=True full_requires_personal_api=True "

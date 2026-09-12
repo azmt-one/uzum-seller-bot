@@ -353,8 +353,10 @@ class FSMNavigationRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_main_source_keeps_strict_shop_id_and_api_ownership_checks(self) -> None:
         source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
         self.assertIn("if not shop_id_text.isdigit():", source)
-        self.assertIn("existing_api_does_not_cover_manager_shop", source)
-        self.assertIn("Bu Shop ID joriy API-kalitingizdagi do‘konlar orasida yo‘q", source)
+        self.assertIn("await verify_openapi_shop_membership(client, shop_id)", source)
+        self.assertIn("except OpenApiShopVerificationError as error:", source)
+        self.assertIn("shop_verification_error_text(error, lang)", source)
+        self.assertNotIn("existing_api_does_not_cover_manager_shop", source)
         for label in REQUIRED_UZ | REQUIRED_RU:
             self.assertIn(label, source)
 
