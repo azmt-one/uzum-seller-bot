@@ -136,7 +136,10 @@ class CabinetClientTests(unittest.TestCase):
             async def wait(self, token_key: str, *, priority: int) -> None:
                 self.waits.append((token_key, priority))
 
-            def cooldown(self, token_key: str, seconds: float) -> None:
+            def cooldown(
+                self, token_key: str, seconds: float, *, reduce_rate: bool = False,
+            ) -> None:
+                assert reduce_rate
                 self.cooldowns.append((token_key, seconds))
 
         scheduler = SchedulerProbe()

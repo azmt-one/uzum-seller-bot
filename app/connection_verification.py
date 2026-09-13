@@ -177,6 +177,21 @@ def log_shop_verification_failure(
     )
 
 
+def manager_connection_rate_limit_text(lang: str) -> str:
+    """A failed manual connection is not automatically completed by a watcher."""
+    return (
+        "⏳ Uzum xizmat menejeri so‘rovlarini vaqtincha chekladi.\n\n"
+        "To‘liq ulanish hali yakunlanmadi. API-kalitingiz saqlangan. "
+        "Kalitni almashtirish yoki menejerni qayta qo‘shish shart emas.\n\n"
+        "Birozdan keyin Shop ID ni qayta yuboring."
+        if str(lang).lower().startswith("uz")
+        else "⏳ Uzum временно ограничил запросы служебного менеджера.\n\n"
+        "Полное подключение пока не завершено. Ваш API-ключ сохранён. "
+        "Менять ключ или заново добавлять менеджера не требуется.\n\n"
+        "Повторите отправку Shop ID немного позже."
+    )
+
+
 def shop_verification_error_text(error: OpenApiShopVerificationError, lang: str) -> str:
     uz = str(lang).lower().startswith("uz")
     if error.reason == "shop_not_in_personal_api":

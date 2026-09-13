@@ -5,8 +5,25 @@ import hashlib
 import heapq
 import itertools
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+
+_REQUEST_PRIORITY: ContextVar[int | None] = ContextVar(
+    "uzum_request_priority", default=None
+)
+
+
+@contextmanager
+def request_priority_scope(priority: int) -> Iterator[None]:
+    """Keep an explicit priority across awaits and child tasks, not other users."""
+    token = _REQUEST_PRIORITY.set(int(priority))
+    try:
+        yield
+    finally:
+        _REQUEST_PRIORITY.reset(token)
 
 
 @dataclass
@@ -16,6 +33,8 @@ class _TokenGate:
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     last_release: float = 0.0
     cooldown_until: float = 0.0
+    reduced_interval: float = 0.0
+    reduced_until: float = 0.0
     pump: asyncio.Task[Any] | None = None
 
 
@@ -75,10 +94,14 @@ class PriorityRequestScheduler:
                 if not gate.queue:
                     return
             now = time.monotonic()
+            interval = max(
+                gate.min_interval,
+                gate.reduced_interval if now < gate.reduced_until else 0.0,
+            )
             delay = max(
                 0.0,
                 gate.cooldown_until - now,
-                gate.min_interval - (now - gate.last_release),
+                interval - (now - gate.last_release),
             )
             if delay:
                 await asyncio.sleep(delay)
@@ -93,12 +116,32 @@ class PriorityRequestScheduler:
             if not future.done():
                 future.set_result(None)
 
-    def cooldown(self, token_key: str, seconds: float) -> None:
+    def cooldown(
+        self,
+        token_key: str,
+        seconds: float,
+        *,
+        reduce_rate: bool = False,
+    ) -> None:
         gate = self._gate(token_key)
+        now = time.monotonic()
         gate.cooldown_until = max(
             gate.cooldown_until,
-            time.monotonic() + max(0.0, float(seconds)),
+            now + max(0.0, float(seconds)),
         )
+        if reduce_rate:
+            previous = (
+                gate.reduced_interval if now < gate.reduced_until else gate.min_interval
+            )
+            # A pause alone immediately resumes the rate Uzum just rejected.
+            # Reduce pressure for five minutes after the cooldown; further
+            # 429s slow this token to at most one request per five seconds.
+            # An operator's already slower base rate must never be increased.
+            gate.reduced_interval = max(
+                gate.min_interval,
+                min(5.0, max(1.0, previous * 2)),
+            )
+            gate.reduced_until = max(gate.reduced_until, gate.cooldown_until + 300.0)
 
     def queue_depth(self) -> int:
         loop_key = self._loop_key()
@@ -112,6 +155,9 @@ class PriorityRequestScheduler:
 def request_priority(path: str) -> int:
     """0=user action, 10=notification, 20=watcher, 30=deep reconciliation."""
 
+    explicit = _REQUEST_PRIORITY.get()
+    if explicit is not None:
+        return explicit
     task = asyncio.current_task()
     name = task.get_name().lower() if task else ""
     endpoint = str(path or "").lower()

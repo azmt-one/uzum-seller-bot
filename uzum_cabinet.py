@@ -734,7 +734,9 @@ class UzumCabinetClient:
                                 * (2**attempt),
                             ),
                         )
-                        _CABINET_API_SCHEDULER.cooldown(token_key, delay)
+                        _CABINET_API_SCHEDULER.cooldown(
+                            token_key, delay, reduce_rate=True,
+                        )
                     # Even a final read failure or a non-retryable write must
                     # leave the shared token cooling down for the next caller.
                     if (

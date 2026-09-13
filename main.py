@@ -41,6 +41,7 @@ from admin_loss_diagnostics import register_admin_loss_diagnostics
 from app.connection_verification import (
     OpenApiShopVerificationError,
     log_shop_verification_failure,
+    manager_connection_rate_limit_text,
     shop_verification_error_text,
     verify_openapi_shop_membership,
 )
@@ -233,7 +234,7 @@ from app.release_r34 import (
     issue_confirmation,
     loss_event_revision_key,
 )
-from app.request_scheduler import PriorityRequestScheduler, request_priority
+from app.request_scheduler import PriorityRequestScheduler, request_priority, request_priority_scope
 from app.security import (
     classify_client_error,
     excel_safe_data,
@@ -258,7 +259,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.12-r131-manager-shop-verification"
+APP_BUILD = "2026.09.13-r132-manager-rate-limit"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -7564,7 +7565,10 @@ async def _cabinet_shop_visible(shop_id: int) -> dict[str, Any] | None:
     cabinet = get_fbo_cabinet_client()
     if cabinet is None:
         return None
-    payload = await cabinet.get_shops()
+    # A new connection must use a live manager check. Cached review routing
+    # metadata is not proof of access; foreground priority still honors 429s.
+    with request_priority_scope(0):
+        payload = await cabinet.get_shops()
     rows = _cabinet_shop_rows(payload)
     if not rows:
         rows = [
@@ -7897,6 +7901,20 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             reply_markup=menu_for_message(message),
         )
     except Exception as e:
+        if isinstance(e, CabinetApiError) and e.status == 429:
+            save_staff_shop_status(
+                telegram_id, shop_id, "verification_failed", "manager_rate_limited",
+            )
+            logging.warning(
+                "MANAGER_CONNECTION_CHECK_FAILED user=%s shop=%s stage=manager "
+                "endpoint=/seller/shop/ reason=manager_rate_limited status=429",
+                telegram_id, shop_id,
+            )
+            await answer_message(
+                message, manager_connection_rate_limit_text(lang),
+                reply_markup=menu_for_message(message),
+            )
+            return
         save_staff_shop_status(telegram_id, shop_id, "no_access", str(e))
         raw = str(e)
         low = raw.lower()
@@ -17437,12 +17455,12 @@ async def _cabinet_seller_id_for_shop(
                 default=None,
             )
             try:
-                matches = int(item_shop_id) == int(shop_id)
+                item_shop_id = int(item_shop_id)
             except (TypeError, ValueError):
-                matches = False
-            if not matches:
                 continue
-            seller_id = str(
+            if item_shop_id <= 0:
+                continue
+            item_seller_id = str(
                 pick(
                     item,
                     "sellerId",
@@ -17454,8 +17472,8 @@ async def _cabinet_seller_id_for_shop(
                 or ""
             ).strip()
             nested = item.get("seller")
-            if not seller_id and isinstance(nested, dict):
-                seller_id = str(
+            if not item_seller_id and isinstance(nested, dict):
+                item_seller_id = str(
                     pick(
                         nested,
                         "id",
@@ -17465,7 +17483,14 @@ async def _cabinet_seller_id_for_shop(
                     )
                     or ""
                 ).strip()
-            break
+            # The response already contains every visible shop. Keep all
+            # known seller IDs instead of fetching the same list per shop.
+            # This is review-routing metadata, never connection authority.
+            if item_seller_id:
+                prune_mapping(_CABINET_REVIEW_SELLER_CACHE, 500, keep=int(shop_id))
+                _CABINET_REVIEW_SELLER_CACHE[item_shop_id] = item_seller_id
+            if item_shop_id == int(shop_id):
+                seller_id = item_seller_id
     except CabinetApiError:
         raise
     except Exception:
@@ -35537,7 +35562,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.12-r131-manager-shop-verification"
+RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38879,7 +38904,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.12-r131-manager-shop-verification"
+PREMIUM_RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39959,6 +39984,10 @@ async def main() -> None:
     )
     logging.info(
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
+    )
+    logging.info(
+        "MANAGER_THROTTLE_R132_LOADED: adaptive_429=True "
+        "connection_priority=0 seller_directory_reuse=True"
     )
     logging.info(
         "MANAGER_ACCESS_R131_LOADED: personal_shop_list=True "
