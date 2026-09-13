@@ -365,7 +365,7 @@ class FullTrialSourceTests(unittest.TestCase):
         self.assertNotIn("Открыты 3 базовые функции", MAIN_SOURCE)
         self.assertNotIn("Остальные возможности открываются", MAIN_SOURCE)
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"',
+            'PREMIUM_RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"',
             MAIN_SOURCE,
         )
 

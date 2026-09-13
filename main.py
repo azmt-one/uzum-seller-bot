@@ -259,7 +259,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.13-r132-manager-rate-limit"
+APP_BUILD = "2026.09.13-r133-loss-rate-limit"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35562,7 +35562,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"
+RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38739,6 +38739,22 @@ async def _load_all_time_loss_rows(
                         error.status,
                         error.code or "none",
                     )
+                    if error.status == 429:
+                        # Transport retries are exhausted; the shared cooldown
+                        # still applies. Do not start another filter or a manager
+                        # history scan in this report; the personal API can
+                        # still provide independent evidence.
+                        scan_status["cabinet_scan_deferred"] = True
+                        cabinet = None
+                        if cabinet_filter == "ALL":
+                            unavailable_filters.append("CABINET_ARCHIVED")
+                        logging.warning(
+                            "LOSS_MANAGER_SCAN_DEFERRED shop=%s "
+                            "reason=rate_limited history_cabinet=False "
+                            "seller_history=True",
+                            shop_id,
+                        )
+                        break
                     if error.status in {401, 403, 404}:
                         break
                 except Exception as error:
@@ -38904,7 +38920,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"
+PREMIUM_RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39984,6 +40000,10 @@ async def main() -> None:
     )
     logging.info(
         "DETAIL_PDF_R26_LOADED: expenses + cancellations/returns + unit economy"
+    )
+    logging.info(
+        "LOSS_THROTTLE_R133_LOADED: stop_filters_on_429=True "
+        "defer_manager_history=True preserve_personal_history=True"
     )
     logging.info(
         "MANAGER_THROTTLE_R132_LOADED: adaptive_429=True "

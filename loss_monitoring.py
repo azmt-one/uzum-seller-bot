@@ -304,6 +304,7 @@ def new_loss_scan_status() -> dict[str, Any]:
         "defected_data_available": False,
         "cabinet_fallback_attempted": False,
         "cabinet_fallback_error": "",
+        "cabinet_scan_deferred": False,
         "manager_connection_enabled": False,
         "cabinet_access_required": False,
         "quantity_conflicts": 0,

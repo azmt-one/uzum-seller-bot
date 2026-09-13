@@ -757,7 +757,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_data_heavy_buttons_use_pdf_with_chat_fallback(self) -> None:
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.09.13-r132-manager-rate-limit"',
+            'PREMIUM_RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"',
             MAIN_SOURCE,
         )
         self.assertIn("CALCULATED_FBO_GAP_R50_LOADED", MAIN_SOURCE)
