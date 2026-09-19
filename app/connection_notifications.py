@@ -14,6 +14,32 @@ CONNECTION_TITLES = {
     ),
 }
 
+CONNECTION_TITLES_UZ = {
+    "api_connected": ("🔑", "Mijoz API’ni uladi", "API"),
+    "api_updated": ("🔄", "Mijoz API-kalitni yangiladi", "API"),
+    "manager_connected": (
+        "🌟", "Mijoz menejer orqali ulanishni yakunladi", "API + menejer",
+    ),
+}
+
+
+def connection_subscription_text(
+    level: str, *, until: str = "—", lang: str = "ru",
+) -> str:
+    """Localize subscription metadata without touching customer-supplied data."""
+    uz = str(lang).lower().startswith("uz")
+    if level == "paid":
+        return f"✅ Pulli obuna muddati: {until}" if uz else f"✅ Платная до {until}"
+    if level == "trial":
+        return f"🎁 Demo muddati: {until}" if uz else f"🎁 Демо до {until}"
+    labels = {
+        "admin": ("👑 Администратор", "👑 Administrator"),
+        "pending": ("⏳ Демо ещё не запущено", "⏳ Demo hali boshlanmagan"),
+        "blocked": ("🚫 Заблокирован", "🚫 Bloklangan"),
+        "expired": ("⛔ Доступ закончился", "⛔ Kirish muddati tugagan"),
+    }
+    return labels.get(level, ("—", "—"))[int(uz)]
+
 
 def _clean(value: object, *, fallback: str = "—", limit: int = 120) -> str:
     text = " ".join(str(value or "").split())
@@ -34,13 +60,21 @@ def build_connection_admin_notice(
     default_shop_id: int | None,
     subscription_text: str,
     client_language: str,
+    lang: str = "ru",
     full_flow: bool = False,
     now: datetime | None = None,
 ) -> str:
-    """Build a secret-free Russian notice about a verified connection."""
+    """Render in the admin's language; client_language is metadata only."""
+
+    uz = str(lang).lower().startswith("uz")
+
+    def label(ru: str, uzbek: str) -> str:
+        return uzbek if uz else ru
 
     try:
-        icon, title, method = CONNECTION_TITLES[connection_kind]
+        icon, title, method = (
+            CONNECTION_TITLES_UZ if uz else CONNECTION_TITLES
+        )[connection_kind]
     except KeyError as error:
         raise ValueError(f"Unsupported connection kind: {connection_kind}") from error
 
@@ -52,7 +86,8 @@ def build_connection_admin_notice(
     ]
     if len(normalized_shops) > len(shown_shops):
         shop_lines.append(
-            f"• …и ещё <b>{len(normalized_shops) - len(shown_shops)}</b>"
+            label("• …и ещё ", "• …yana ")
+            + f"<b>{len(normalized_shops) - len(shown_shops)}</b>"
         )
     if not shop_lines:
         shop_lines.append("• —")
@@ -67,20 +102,28 @@ def build_connection_admin_notice(
     lines = [
         f"{icon} <b>{title}</b>",
         "",
-        f"Клиент: <b>{escape(_clean(first_name))}</b>{username_text}",
+        label("Клиент: ", "Mijoz: ")
+        + f"<b>{escape(_clean(first_name))}</b>{username_text}",
         f"Telegram ID: <code>{int(telegram_id)}</code>",
-        f"Способ: <b>{method}</b>",
+        label("Способ: ", "Usul: ") + f"<b>{method}</b>",
     ]
     if connection_kind.startswith("api_") and full_flow:
-        lines.append("Этап: <b>1 из 2 полного подключения</b>")
+        lines.append(label(
+            "Этап: <b>1 из 2 — API подключён</b>\n"
+            "Следующий шаг: проверка менеджерского доступа.",
+            "Bosqich: <b>1/2 — API ulangan</b>\n"
+            "Keyingi qadam: menejer kirishini tekshirish.",
+        ))
     lines.extend(
         [
-            f"Язык клиента: <b>{'UZ' if str(client_language).lower().startswith('uz') else 'RU'}</b>",
-            f"Подписка: {escape(_clean(subscription_text, limit=250))}",
+            label("Язык клиента: ", "Mijoz tili: ")
+            + f"<b>{'UZ' if str(client_language).lower().startswith('uz') else 'RU'}</b>",
+            label("Подписка: ", "Obuna: ")
+            + escape(_clean(subscription_text, limit=250)),
             "",
-            f"Магазины: <b>{len(normalized_shops)}</b>",
+            label("Магазины: ", "Do‘konlar: ") + f"<b>{len(normalized_shops)}</b>",
             *shop_lines,
-            "Основной магазин: "
+            label("Основной магазин: ", "Asosiy do‘kon: ")
             + (
                 f"<code>{int(default_shop_id)}</code>"
                 if default_shop_id is not None
@@ -91,14 +134,21 @@ def build_connection_admin_notice(
     if connection_kind == "manager_connected":
         lines.extend(
             [
-                "Проверка: ✅ личный API и служебный менеджер видят один магазин",
-                "Доступ: ✅ отзывы и таймслоты подключены",
+                label(
+                    "Проверка: ✅ личный API и служебный менеджер видят один магазин",
+                    "Tekshiruv: ✅ shaxsiy API va xizmat menejeri bir xil do‘konga kira oladi",
+                ),
+                label(
+                    "Доступ: ✅ отзывы и таймслоты подключены",
+                    "Imkoniyatlar: ✅ sharhlar va taymslotlar ulangan",
+                ),
             ]
         )
     lines.extend(
         [
             "",
-            "Время: " + created_at.strftime("%d.%m.%Y %H:%M") + " (Ташкент)",
+            label("Время: ", "Vaqt: ") + created_at.strftime("%d.%m.%Y %H:%M")
+            + label(" (Ташкент)", " (Toshkent)"),
         ]
     )
     return "\n".join(lines)

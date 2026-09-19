@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.09.13-r133-loss-rate-limit",
-  "source_revision": "tree-sha256:74159f766760d2caba8adc90ca2474a6ddaf70137de1bd78879f3fc5fa1cf3de",
+  "release_version": "2026.09.19-r134-ru-uz-localization",
+  "source_revision": "tree-sha256:7c60e54e1db4aeaadb2b18d6728ad6573d773e7367589b96ccc0d73e3ececd82",
   "requirements_lock_sha256": "0da070dd07b7bd0516e995177901bcabae0818bec0384353b920a07f7aac01cc",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

@@ -592,7 +592,7 @@ class R34HardeningTests(unittest.TestCase):
         self.assertIn("@seller_test", text)
         self.assertIn("Mama &amp; Baby", text)
         self.assertIn("<code>55123</code>", text)
-        self.assertIn("Язык клиента: <b>UZ</b>", text)
+        self.assertIn("Mijoz tili: <b>UZ</b>", text)
         self.assertNotIn("API-ключ:", text)
         self.assertNotIn("token", text.lower())
 

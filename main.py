@@ -174,7 +174,10 @@ from app.access_notice_guard import (
     access_issue_notification_is_current as _guard_access_issue_is_current,
     discard_replaced_token_access_notifications as _guard_discard_access_notices,
 )
-from app.connection_notifications import build_connection_admin_notice
+from app.connection_notifications import (
+    build_connection_admin_notice, connection_subscription_text,
+)
+from app.admin_health_text import build_admin_health_text
 from app.fbo_acceptance import (
     _date_text_any,
     _fbo_acceptance_items,
@@ -259,7 +262,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.13-r133-loss-rate-limit"
+APP_BUILD = "2026.09.19-r134-ru-uz-localization"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -5346,6 +5349,7 @@ async def answer_message(
     message: Message,
     text: Any = None,
     *args: Any,
+    auto_translate: bool = True,
     **kwargs: Any,
 ) -> Any:
     try:
@@ -5358,7 +5362,7 @@ async def answer_message(
             if message.from_user
             else None
         )
-        if isinstance(text, str) and get_user_language(telegram_id) == "uz":
+        if auto_translate and isinstance(text, str) and get_user_language(telegram_id) == "uz":
             text = translate_runtime_text_to_uz(text)
     except Exception as suppressed_error:
         logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
@@ -5369,10 +5373,11 @@ async def send_bot_message(
     chat_id: Any,
     text: Any,
     *args: Any,
+    auto_translate: bool = True,
     **kwargs: Any,
 ) -> Any:
     try:
-        if isinstance(text, str) and get_user_language(int(chat_id)) == "uz":
+        if auto_translate and isinstance(text, str) and get_user_language(int(chat_id)) == "uz":
             text = translate_runtime_text_to_uz(text)
     except Exception as suppressed_error:
         logging.debug("Best-effort operation skipped error=%s", type(suppressed_error).__name__)
@@ -5410,14 +5415,6 @@ async def send_bot_document(
         except Exception:
             logging.exception("Telegram delivery state update failed user=%s", chat_id)
         raise
-
-# --- Чистка узбекского текста ---
-# Первый переводчик выше специально не трогает бизнес-логику, а делает замену текста на лету.
-# Здесь финальный слой: убирает смешанные русско-узбекские фразы вроде "Продажи за 30 kun".
-
-
-# --- Дополнительная чистка узбекского перевода: магазины и уведомления ---
-
 
 def language_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -7472,19 +7469,11 @@ def manager_connection_review_markup(request_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _connection_admin_subscription_text(telegram_id: int) -> str:
+def _connection_admin_subscription_text(telegram_id: int, lang: str = "ru") -> str:
     level = subscription_access_level(int(telegram_id))
     row = ensure_subscription(int(telegram_id))
-    if level == "paid":
-        return f"✅ Платная до {_fmt_dt(row.get('subscription_until'))}"
-    if level == "trial":
-        return f"🎁 Демо до {_fmt_dt(row.get('trial_until'))}"
-    return {
-        "admin": "👑 Администратор",
-        "pending": "⏳ Демо ещё не запущено",
-        "blocked": "🚫 Заблокирован",
-        "expired": "⛔ Доступ закончился",
-    }.get(level, str(level or "—"))
+    until = row.get("subscription_until" if level == "paid" else "trial_until")
+    return connection_subscription_text(level, until=_fmt_dt(until), lang=lang)
 
 
 async def _notify_admins_connection_success(
@@ -7516,23 +7505,26 @@ async def _notify_admins_connection_success(
             normalized_shops.append(
                 (shop_id, _shop_title_from_obj(shop, shop_id))
             )
-    text = build_connection_admin_notice(
-        connection_kind=connection_kind,
-        telegram_id=int(telegram_id),
-        first_name=str(user["first_name"] or "—") if user else "—",
-        username=str(user["username"] or "") if user else "",
-        shops=normalized_shops,
-        default_shop_id=default_shop_id,
-        subscription_text=_connection_admin_subscription_text(telegram_id),
-        client_language=get_user_language(telegram_id),
-        full_flow=full_flow,
-    )
     for admin_id in recipients:
         try:
+            lang = get_user_language(admin_id)
+            text = build_connection_admin_notice(
+                connection_kind=connection_kind,
+                telegram_id=int(telegram_id),
+                first_name=str(user["first_name"] or "—") if user else "—",
+                username=str(user["username"] or "") if user else "",
+                shops=normalized_shops,
+                default_shop_id=default_shop_id,
+                subscription_text=_connection_admin_subscription_text(telegram_id, lang),
+                client_language=get_user_language(telegram_id),
+                full_flow=full_flow,
+                lang=lang,
+            )
             await send_critical_client_message(
                 admin_id,
                 text,
                 event_key=f"admin:{event_key}",
+                auto_translate=False,
             )
         except Exception:
             logging.exception(
@@ -22047,28 +22039,18 @@ async def admin_health(message: Message) -> None:
         integrity = str(
             connection.execute("PRAGMA quick_check").fetchone()[0]
         )
-    worker_lines = [
-        f"• <code>{escape(str(row['worker_name']))}</code>: "
-        f"<b>{escape(str(row['state']))}</b> · restart {int(row['restarts'])}"
-        for row in workers
-    ] or ["• задачи ещё не запущены"]
     api_metrics = _UZUM_API_METRICS.snapshot(window_seconds=3600)
     operation_metrics = _USER_OPERATION_METRICS.snapshot(
         window_seconds=3600
     )
-    await answer_message(message, 
-        "🩺 <b>Состояние Seller.pro.uz</b>\n\n"
-        f"База: <b>{escape(integrity)}</b>\n"
-        f"Outbox: <b>{pending}</b> ожидают · <b>{dead}</b> dead-letter\n"
-        f"Очередь Uzum API: <b>{_UZUM_API_SCHEDULER.queue_depth()}</b>\n"
-        f"Uzum API за час: <b>{api_metrics['count']}</b> запросов · "
-        f"p95 <b>{api_metrics['p95_ms']:.0f} мс</b> · "
-        f"очередь p95 <b>{api_metrics['queue_wait_p95_ms']:.0f} мс</b> · "
-        f"ошибок <b>{api_metrics['error_count']}</b>\n"
-        f"Клиентские действия за час: <b>{operation_metrics['count']}</b> · "
-        f"p95 <b>{operation_metrics['p95_ms']:.0f} мс</b>\n"
-        f"Реальная бронь: <b>{'включена' if FBO_BOOKING_LIVE_ENABLED else 'выключена'}</b>\n\n"
-        + "\n".join(worker_lines),
+    await answer_message(message,
+        build_admin_health_text(
+            lang=get_user_language(actor_id), workers=workers, integrity=integrity,
+            pending=pending, dead=dead, queue_depth=_UZUM_API_SCHEDULER.queue_depth(),
+            api=api_metrics, operations=operation_metrics,
+            live_booking=FBO_BOOKING_LIVE_ENABLED,
+        ),
+        auto_translate=False,
         reply_markup=admin_menu_for_user(actor_id, "system"),
     )
 
@@ -35562,7 +35544,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"
+RELEASE_VERSION = "2026.09.19-r134-ru-uz-localization"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -37084,6 +37066,8 @@ def _enqueue_system_message(
     telegram_id: int,
     event_key: str,
     text: str,
+    *,
+    auto_translate: bool = True,
 ) -> bool:
     clean_text = str(text or "").strip()
     if not clean_text or len(clean_text) > 4000:
@@ -37093,7 +37077,7 @@ def _enqueue_system_message(
         int(telegram_id),
         0,
         str(event_key),
-        {"text": clean_text},
+        {"text": clean_text, "auto_translate": auto_translate},
     )
 
 
@@ -37103,6 +37087,7 @@ async def send_critical_client_message(
     *,
     event_key: str,
     reply_markup: Any | None = None,
+    auto_translate: bool = True,
 ) -> bool:
     """Deliver account-changing notices now or persist them for retry."""
 
@@ -37111,6 +37096,7 @@ async def send_critical_client_message(
             int(telegram_id),
             text,
             reply_markup=reply_markup or main_menu_for_user(telegram_id),
+            auto_translate=auto_translate,
         )
         return True
     except TelegramForbiddenError as error:
@@ -37122,7 +37108,9 @@ async def send_critical_client_message(
         )
         return False
     except Exception as error:
-        queued = _enqueue_system_message(telegram_id, event_key, text)
+        queued = _enqueue_system_message(
+            telegram_id, event_key, text, auto_translate=auto_translate,
+        )
         logging.error(
             "Critical client notice deferred user=%s event=%s queued=%s "
             "error=%s",
@@ -37481,6 +37469,7 @@ async def _deliver_pending_notifications() -> None:
             shop_id = int(row["shop_id"])
             event_type = str(row["event_type"])
             reply_markup: Any = main_menu_for_user(telegram_id)
+            auto_translate = True
             if not telegram_delivery_allowed(telegram_id):
                 _defer_notification_claim(notification_id)
                 continue
@@ -37600,6 +37589,7 @@ async def _deliver_pending_notifications() -> None:
                     telegram_id=telegram_id,
                 )
             elif event_type == "system_message":
+                auto_translate = payload.get("auto_translate") is not False
                 text = str(payload.get("text") or "").strip()
                 if not text or len(text) > 4000:
                     raise ValueError(
@@ -37621,6 +37611,7 @@ async def _deliver_pending_notifications() -> None:
                     else demo_capabilities_markup(lang)
                 )
             elif event_type == "review_notification":
+                auto_translate = False  # Native template; the review is customer text.
                 text = str(payload.get("text") or "").strip()
                 record_id = int(payload.get("record_id") or 0)
                 if not text or len(text) > 4000 or record_id <= 0:
@@ -37711,6 +37702,7 @@ async def _deliver_pending_notifications() -> None:
                 telegram_id,
                 text,
                 reply_markup=reply_markup,
+                auto_translate=auto_translate,
             )
             _mark_notification_sent(notification_id)
             logging.info(
@@ -38920,7 +38912,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.13-r133-loss-rate-limit"
+PREMIUM_RELEASE_VERSION = "2026.09.19-r134-ru-uz-localization"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
