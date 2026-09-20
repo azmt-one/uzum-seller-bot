@@ -17,7 +17,7 @@ _SENSITIVE_ASSIGNMENT = re.compile(
     r"(?:[a-z0-9]+[_-])?token"
     r"|(?:client[_-]?)?secret"
     r"|password|passphrase|(?:proxy[_-]?)?authorization"
-    r"|api[_-]?key|secret[_-]?access[_-]?key"
+    r"|api[_-]?key|secret[_-]?access[_-]?key|session(?:[_-]?id)?|(?:set[_-]?)?cookie"
     r")"
     r"(?P=key_quote)"
     r"(?P<separator>\s*[:=]\s*)"
@@ -33,6 +33,10 @@ _AUTHORIZATION_HEADER = re.compile(
     r"(?P<value>[^&;\r\n}]+)"
 )
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_COOKIE_HEADER = re.compile(
+    r"(?im)(?P<prefix>\b(?:set[-_])?cookie\s*[:=]\s*)[^\r\n]+"
+)
+_TELEGRAM_TOKEN = re.compile(r"(?<!\d)\d{5,20}:[A-Za-z0-9_-]{30,}(?![A-Za-z0-9_-])")
 
 
 def _redact_assignment(match: re.Match[str]) -> str:
@@ -50,9 +54,11 @@ def _redact_assignment(match: re.Match[str]) -> str:
 
 def redact_sensitive(value: Any, *, limit: int = 1200) -> str:
     text = str(value or "")
+    text = _COOKIE_HEADER.sub(r"\g<prefix>[redacted]", text)
     text = _SENSITIVE_ASSIGNMENT.sub(_redact_assignment, text)
     text = _AUTHORIZATION_HEADER.sub(r"\g<prefix>[redacted]", text)
     text = _BEARER.sub("Bearer [redacted]", text)
+    text = _TELEGRAM_TOKEN.sub("[redacted]", text)
     return text[: max(0, int(limit))]
 
 

@@ -155,6 +155,22 @@ async def verify_openapi_shop_membership(client: UzumClient, shop_id: int) -> No
     raise OpenApiShopVerificationError("shop_not_in_personal_api")
 
 
+def complete_shop_directory(payload: Any) -> list[dict[str, Any]]:
+    """Validate a replacement directory before deleting any saved shop rows."""
+    ids, envelopes = _shop_ids(payload)
+    _assert_complete(envelopes, len(ids))
+    node = payload
+    for envelope in envelopes:
+        node = next(envelope[key] for key in _LIST_KEYS
+                    if key in envelope and envelope[key] is not None)
+    shops: dict[int, dict[str, Any]] = {}
+    for row in node:
+        shop_id = next(_nonnegative_int(row[key]) for key in _ID_KEYS
+                       if row.get(key) is not None)
+        shops[shop_id] = {**row, "id": shop_id}
+    return list(shops.values())
+
+
 def log_shop_verification_failure(
     error: OpenApiShopVerificationError,
     telegram_id: int,

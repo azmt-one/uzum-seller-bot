@@ -10,6 +10,8 @@ from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
+from app.sqlite_connection import ClosingConnection
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -31,12 +33,14 @@ class Database:
                 float(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000")) / 1000,
             ),
         )
-        conn = sqlite3.connect(self.path, timeout=timeout_seconds)
-        conn.row_factory = sqlite3.Row
-        conn.execute(
-            f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}"
-        )
-        conn.execute("PRAGMA foreign_keys=ON")
+        conn = sqlite3.connect(self.path, timeout=timeout_seconds, factory=ClosingConnection)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(timeout_seconds * 1000)}")
+            conn.execute("PRAGMA foreign_keys=ON")
+        except Exception:
+            conn.close()
+            raise
         return conn
 
     @contextmanager

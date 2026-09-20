@@ -6,6 +6,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .database_config import database_path as configured_database_path
+
 LATEST_MIGRATION = 3406
 DEFAULT_REQUIRED_WORKERS = {
     "order_watch",
@@ -33,12 +35,12 @@ def _timestamp(value: object) -> datetime | None:
 
 
 def main() -> int:
-    database_path = Path(os.getenv("DB_PATH", "/app/data/bot.db"))
+    database_path = Path(configured_database_path()).resolve()
     if not database_path.is_file():
         return 1
     try:
         connection = sqlite3.connect(
-            f"file:{database_path}?mode=ro",
+            f"{database_path.as_uri()}?mode=ro",
             uri=True,
             timeout=3,
         )

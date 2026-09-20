@@ -272,7 +272,7 @@ class DeliveryLocalizationTests(unittest.IsolatedAsyncioTestCase):
         await self.deliver_payload(payload, expected=source)
 
     async def deliver_payload(self, payload, *, expected, event_type="system_message"):
-        row = {"id": 1, "telegram_id": 934011, "shop_id": 0, "event_type": event_type,
+        row = {"id": 1, "telegram_id": 934011, "shop_id": 934501, "event_type": event_type,
                "payload_json": json.dumps(payload), "event_key": "qa:retry"}
         bot = SimpleNamespace(send_message=AsyncMock())
         with (
@@ -282,6 +282,9 @@ class DeliveryLocalizationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "main_menu_for_user", return_value=None),
             patch.object(main, "_review_notification_markup", return_value=None),
             patch.object(main, "telegram_delivery_allowed", return_value=True),
+            patch.object(main, "feature_access_allowed", return_value=True),
+            patch.object(main, "_user_has_shop", return_value=True),
+            patch.object(main, "manager_features_enabled_for_shop", return_value=True),
             patch.object(main, "_mark_notification_sent") as sent,
             patch.object(main.asyncio, "sleep", new=AsyncMock()),
         ):

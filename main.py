@@ -39,12 +39,16 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
 from app.connection_verification import (
+    complete_shop_directory,
     OpenApiShopVerificationError,
     log_shop_verification_failure,
     manager_connection_rate_limit_text,
     shop_verification_error_text,
     verify_openapi_shop_membership,
 )
+from app.database_config import database_path
+from app.product_pagination import load_product_pages
+from app.sales_digest_delivery import stage_hourly_digest
 from app.left_out_loss_source import OFFICIAL_SOURCE as OFFICIAL_LEFT_OUT_SOURCE
 from app.left_out_loss_source import SOURCE_ENDPOINT as LEFT_OUT_SOURCE_ENDPOINT
 from app.trial_upgrade import reset_historical_trials_once
@@ -262,7 +266,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.19-r134-ru-uz-localization"
+APP_BUILD = "2026.09.20-r135-pre-release-audit"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -272,11 +276,7 @@ TELEGRAM_BOT_TOKEN = (
 UZUM_API_BASE_URL = os.getenv(
     "UZUM_API_BASE_URL", "https://api-seller.uzum.uz/api/seller-openapi"
 ).strip()
-DB_PATH = (
-    os.getenv("DB_PATH", "").strip()
-    or os.getenv("BOT_DB_PATH", "").strip()
-    or "bot.db"
-)
+DB_PATH = database_path()
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "").strip()
 ENCRYPTION_KEYS = os.getenv("ENCRYPTION_KEYS", "").strip() or ENCRYPTION_KEY
 SELLER_ENCRYPTION_KEYS = (
@@ -520,10 +520,7 @@ async def _rate_limited_uzum_request(
                 UZUM_API_429_BASE_DELAY_SECONDS * (2 ** attempt),
                 ),
             )
-            delay = min(
-                UZUM_API_429_MAX_DELAY_SECONDS,
-                delay + random.uniform(0.0, min(2.0, delay * 0.15)),
-            )
+            delay += random.uniform(0.0, min(2.0, delay * 0.15))
             _UZUM_API_SCHEDULER.cooldown(token_key, delay)
             safe_path = str(path).split("?", 1)[0][:120]
             if attempt >= UZUM_API_429_RETRIES:
@@ -1219,6 +1216,7 @@ def activate_demo_after_connection(
     shops: Iterable[Any],
     *,
     shared_token_scope: str | None = None,
+    defer_start: bool = False,
 ) -> dict[str, Any]:
     """Activate the one-time demo only after a verified shop connection.
 
@@ -1248,6 +1246,9 @@ def activate_demo_after_connection(
         paid_until = _dt_from_db(row.get("subscription_until"))
         existing_started = _dt_from_db(row.get("trial_started_at"))
         existing_until = _dt_from_db(row.get("trial_until"))
+        if row.get("blocked"):
+            return {"status": "blocked", "trial_until": existing_until,
+                    "started": False, "reason": "admin_block"}
 
         def register_identifiers(started_at: str, until: str) -> None:
             conn.execute(
@@ -1358,10 +1359,14 @@ def activate_demo_after_connection(
                 "reason": ",".join(reused),
             }
 
+        if defer_start:
+            return {"status": "pending", "trial_until": None,
+                    "started": False, "reason": "manager_connection_pending"}
+
         conn.execute(
             """
             UPDATE subscriptions
-            SET trial_started_at = ?, trial_until = ?, blocked = 0, updated_at = ?
+            SET trial_started_at = ?, trial_until = ?, updated_at = ?
             WHERE telegram_id = ?
             """,
             (now_text, trial_until_text, now_text, telegram_id),
@@ -7246,7 +7251,7 @@ def _lightweight_navigation(event: Any) -> bool:
         "🏠 Asosiy menyu",
         "❌ Отмена",
         "❌ Bekor qilish",
-    } or text.split(maxsplit=1)[0].lower() in {"/start", "/cancel"}
+    } or (text.split(maxsplit=1) or [""])[0].lower() in {"/start", "/cancel"}
 
 
 class UserConcurrencyMiddleware(BaseMiddleware):
@@ -7705,6 +7710,8 @@ async def finalize_manager_connection(
         saved_token,
         [shop_obj],
     )
+    if demo_activation["status"] == "blocked":
+        raise PermissionError("subscription_blocked")
     set_shop_connection_mode(
         telegram_id,
         shop_id,
@@ -8150,42 +8157,16 @@ async def load_products(
     page_size: int = 100,
     product_filter: str = "ALL",
 ) -> list[Any]:
-    all_products: list[Any] = []
-    evidence = PaginationEvidence(
-        endpoint="/v1/product/shop/:shop_id",
-        shop_id=int(shop_id),
-        page_size=max(1, int(page_size)),
-        max_pages=max(1, int(max_pages)),
-    )
-    for page in range(max_pages):
-        data = await client.get_products(
+    all_products, evidence = await load_product_pages(
+        lambda page, size: client.get_products(
             shop_id,
             search_query=search_query,
             page=page,
-            size=page_size,
+            size=size,
             product_filter=product_filter,
-        )
-        items = extract_items(data)
-        evidence.observe(data, page=page, records=len(items))
-        if not items:
-            break
-        all_products.extend(items)
-        total_products: int | None = None
-        if isinstance(data, dict):
-            raw_total = data.get("totalProductsAmount")
-            try:
-                if raw_total is not None:
-                    total_products = max(0, int(raw_total))
-            except (TypeError, ValueError):
-                total_products = None
-        if total_products is not None and total_products > 0:
-            if len(all_products) >= total_products:
-                break
-        elif len(items) < page_size:
-            break
-        if page + 1 >= max_pages:
-            evidence.mark_limit()
-    evidence.require_complete()
+        ), extract_items, endpoint="/v1/product/shop/:shop_id", shop_id=int(shop_id),
+        page_size=page_size, max_pages=max_pages,
+    )
     logging.info(
         structured_event(
             "DATA_FETCH_SUCCESS",
@@ -8215,41 +8196,12 @@ async def load_cabinet_loss_products(
 ) -> list[Any]:
     """Load the product shape used by the authenticated seller cabinet."""
 
-    all_products: list[Any] = []
-    bounded_pages = max(1, int(max_pages))
-    evidence = PaginationEvidence(
-        endpoint="/seller/shop/:shop_id/product/getProducts",
-        shop_id=int(shop_id),
-        page_size=max(1, int(page_size)),
-        max_pages=bounded_pages,
+    all_products, _ = await load_product_pages(
+        lambda page, size: cabinet.get_loss_products_page(
+            shop_id, page=page, size=size, product_filter=product_filter,
+        ), extract_items, endpoint="/seller/shop/:shop_id/product/getProducts",
+        shop_id=int(shop_id), page_size=page_size, max_pages=max_pages,
     )
-    for page in range(bounded_pages):
-        data = await cabinet.get_loss_products_page(
-            shop_id,
-            page=page,
-            size=page_size,
-            product_filter=product_filter,
-        )
-        items = extract_items(data)
-        evidence.observe(data, page=page, records=len(items))
-        if not items:
-            break
-        all_products.extend(items)
-        total_products: int | None = None
-        raw_total = data.get("totalProductsAmount") if isinstance(data, dict) else None
-        try:
-            if raw_total is not None:
-                total_products = max(0, int(raw_total))
-        except (TypeError, ValueError):
-            total_products = None
-        if total_products is not None and total_products > 0:
-            if len(all_products) >= total_products:
-                break
-        elif len(items) < page_size:
-            break
-        if page + 1 >= bounded_pages:
-            evidence.mark_limit()
-    evidence.require_complete()
     return all_products
 
 
@@ -8676,6 +8628,9 @@ async def connect_token(
     message: Message, token: str, state: FSMContext | None = None
 ) -> None:
     telegram_id = upsert_from_message(message)
+    if subscription_access_level(telegram_id) == "blocked":
+        await send_limited_access_screen(message, telegram_id)
+        return
     had_api_connection = db.has_uzum_connection(telegram_id)
     state_data = await state.get_data() if state is not None else {}
     continue_full_connection = (
@@ -8701,7 +8656,7 @@ async def connect_token(
             language=get_user_language(telegram_id),
         )
         data = await client.get_shops()
-        shops = extract_items(data)
+        shops = complete_shop_directory(data)
         if not shops:
             lang = get_user_language(telegram_id)
             await answer_message(message, 
@@ -8749,7 +8704,11 @@ async def connect_token(
             telegram_id,
             token,
             shops,
+            defer_start=continue_full_connection,
         )
+        if demo_activation["status"] == "blocked":
+            await send_limited_access_screen(message, telegram_id)
+            return
         track_product_event(
             telegram_id,
             "shop.api_connected",
@@ -8818,6 +8777,14 @@ async def connect_token(
                     f"<b>{_fmt_dt(demo_activation.get('trial_until'))}</b>\n\n"
                     "Открыты все функции выбранного способа подключения."
                 )
+        elif demo_activation["status"] == "pending":
+            access_text = (
+                "\n\n🎁 Demo hali boshlanmadi. Xizmat menejeri ulanishi "
+                "tasdiqlangandan keyin demo boshlanadi."
+                if lang == "uz"
+                else "\n\n🎁 Демо ещё не началось. Отсчёт начнётся "
+                "после подтверждения подключения служебного менеджера."
+            )
         elif demo_activation["status"] in {"already_used", "expired"}:
             access_text = (
                 "\n\n⛔ <b>Bepul demo-kirish qayta berilmaydi</b>\n"
@@ -33604,6 +33571,11 @@ def load_sales_digest_summary(
     init_product_value_tables()
     params = (int(telegram_id), int(shop_id))
     with db.connect() as conn:
+        conn.execute("BEGIN")
+        event_keys = [row[0] for row in conn.execute(
+            "SELECT event_key FROM sales_digest_queue WHERE telegram_id = ? AND shop_id = ?",
+            params,
+        ).fetchall()]
         totals = conn.execute(
             """
             SELECT
@@ -33663,6 +33635,7 @@ def load_sales_digest_summary(
     return {
         "shop_id": int(shop_id),
         "positions": positions,
+        "event_keys": event_keys,
         "orders": orders,
         "orders_complete": orders_complete,
         "units": (
@@ -34298,36 +34271,20 @@ async def maybe_send_hourly_sales_digest_all_shops(
         watched_shop_count=len(connected_shop_ids_for_user(telegram_id)),
         shop_titles=connected_shop_titles_for_user(telegram_id),
     )
-    try:
-        await send_bot_message(
-            telegram_id,
-            message,
-            reply_markup=main_menu_for_user(telegram_id),
-        )
-    except TelegramForbiddenError as error:
-        mark_telegram_delivery_blocked(telegram_id, error)
-        logging.warning(
-            "Hourly multi-shop digest paused user=%s reason=bot_blocked",
-            telegram_id,
-        )
+    if not stage_hourly_digest(
+        db.connect, telegram_id=telegram_id, period_start=last_sent,
+        period_end=current, summaries=summaries, text=message,
+    ):
         return False
-    except Exception:
-        logging.exception(
-            "Hourly multi-shop digest: delivery failed user=%s shops=%s events=%s",
-            telegram_id,
-            len(summaries),
-            sum(int(summary.get("positions") or 0) for summary in summaries),
-        )
-        return False
-    mark_user_sales_digest_sent(telegram_id, sent_at=current)
     logging.info(
-        "Hourly multi-shop digest sent user=%s shops=%s orders=%s positions=%s revenue=%s",
+        "Hourly multi-shop digest queued user=%s shops=%s orders=%s positions=%s revenue=%s",
         telegram_id,
         len(summaries),
         sum(int(summary.get("orders") or 0) for summary in summaries),
         sum(int(summary.get("positions") or 0) for summary in summaries),
         sum(float(summary.get("revenue") or 0) for summary in summaries),
     )
+    await _deliver_pending_notifications()
     return True
 
 
@@ -35544,7 +35501,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.19-r134-ru-uz-localization"
+RELEASE_VERSION = "2026.09.20-r135-pre-release-audit"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -37477,12 +37434,11 @@ async def _deliver_pending_notifications() -> None:
                 "access_issue",
                 "system_message",
                 "trial_notice",
-                "review_notification",
                 "subscription_admin_digest",
                 "broadcast_completion",
             } else (
                 "sales_notifications"
-                if event_type in {"sale", "sale_digest"}
+                if event_type in {"sale", "sale_digest", "hourly_sales_digest"}
                 else "premium"
             )
             if (
@@ -37496,6 +37452,20 @@ async def _deliver_pending_notifications() -> None:
                     telegram_id,
                     shop_id,
                 )
+                continue
+
+            disabled_sale = (
+                event_type in {"sale", "sale_digest", "hourly_sales_digest"}
+                and get_sales_notification_mode(telegram_id) == "off"
+            )
+            revoked_review = event_type == "review_notification" and (
+                not _user_has_shop(telegram_id, shop_id)
+                or not manager_features_enabled_for_shop(telegram_id, shop_id)
+            )
+            if disabled_sale or revoked_review:
+                _mark_notification_sent(notification_id)
+                logging.info("Notification suppressed by current settings type=%s shop=%s",
+                             event_type, shop_id)
                 continue
 
             if event_type == "fbo_acceptance":
@@ -37588,6 +37558,10 @@ async def _deliver_pending_notifications() -> None:
                     lang=get_user_language(telegram_id),
                     telegram_id=telegram_id,
                 )
+            elif event_type == "hourly_sales_digest":
+                text = str(payload.get("text") or "").strip()
+                if not text:
+                    raise ValueError("Outbox hourly digest has no message")
             elif event_type == "system_message":
                 auto_translate = payload.get("auto_translate") is not False
                 text = str(payload.get("text") or "").strip()
@@ -38912,7 +38886,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.19-r134-ru-uz-localization"
+PREMIUM_RELEASE_VERSION = "2026.09.20-r135-pre-release-audit"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39723,12 +39697,18 @@ async def _notify_worker_failure(
             )
 
 
+_WORKER_STATE_TASKS: dict[str, asyncio.Task[Any]] = {}
+
+
 async def _persist_worker_state_async(
     name: str,
     state: str,
     details: dict[str, Any],
+    previous: asyncio.Task[Any] | None = None,
 ) -> None:
     try:
+        if previous is not None:
+            await previous
         await asyncio.to_thread(
             persist_worker_state,
             db.connect,
@@ -39755,8 +39735,8 @@ def _worker_state_callback(
     except RuntimeError:
         persist_worker_state(db.connect, name, state, details)
         return
-    loop.create_task(
-        _persist_worker_state_async(name, state, details),
+    _WORKER_STATE_TASKS[name] = loop.create_task(
+        _persist_worker_state_async(name, state, details, _WORKER_STATE_TASKS.get(name)),
         name=f"worker-state:{name}:{state}",
     )
     if state == "failed":
@@ -40089,6 +40069,9 @@ async def main() -> None:
         await dp.start_polling(bot)
     finally:
         await _BACKGROUND_SUPERVISOR.shutdown()
+        if _WORKER_STATE_TASKS:
+            await asyncio.gather(*_WORKER_STATE_TASKS.values())
+            _WORKER_STATE_TASKS.clear()
         await _REVIEW_MENU_REFRESH.close()
         await UzumClient.aclose_shared_clients()
         await UzumCabinetClient.aclose_shared_clients()

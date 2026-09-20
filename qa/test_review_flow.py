@@ -93,6 +93,17 @@ class ReviewFlowTests(unittest.TestCase):
             connection.commit()
         self.telegram_id = 790001
         self.shop_id = 5937
+        # This fixture replaces the authorized watcher group. Model its
+        # ownership/subscription as well when the outbox rechecks delivery.
+        ownership = patch.object(
+            main, "_user_has_shop",
+            side_effect=lambda user, shop: (user, shop) == (self.telegram_id, self.shop_id),
+        )
+        ownership.start()
+        self.addCleanup(ownership.stop)
+        entitlement = patch.object(main, "feature_access_allowed", return_value=True)
+        entitlement.start()
+        self.addCleanup(entitlement.stop)
         main.set_shop_connection_mode(
             self.telegram_id,
             self.shop_id,
