@@ -50,6 +50,20 @@ main.init_language_tables()
 
 
 class DatabaseLifecycleTests(unittest.TestCase):
+    def test_saved_language_survives_upsert_and_database_reopen(self):
+        database = Database(str(Path(TEMPORARY.name) / "persisted-locale.db"))
+        with patch.object(main, "db", database):
+            with database.connect() as conn:
+                conn.execute("CREATE TABLE user_language (telegram_id INTEGER PRIMARY KEY, lang TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            for uid, lang in ((736001, "ru"), (736002, "uz")):
+                database.upsert_user(uid)
+                main.set_user_language(uid, lang)
+                database.upsert_user(uid, first_name="Changed profile")
+        reopened = Database(database.path)
+        with patch.object(main, "db", reopened):
+            self.assertEqual(main.get_user_language(736001), "ru")
+            self.assertEqual(main.get_user_language(736002), "uz")
+
     def test_preflight_does_not_create_or_change_database_or_expose_users(self):
         from app.preflight import inspect_database
         missing = Path(TEMPORARY.name) / "does-not-exist.db"

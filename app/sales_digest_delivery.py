@@ -43,7 +43,7 @@ def stage_hourly_digest(
              status, attempts, created_at, updated_at)
             VALUES ('hourly_sales_digest', ?, 0, ?, ?, 'pending', 0, ?, ?)""",
             (int(telegram_id), f"hourly:{start}:{end}",
-             json.dumps({"text": text}, ensure_ascii=False), end, end),
+             json.dumps({"text": text, "auto_translate": False}, ensure_ascii=False), end, end),
         )
         connection.executemany(
             "DELETE FROM sales_digest_queue WHERE telegram_id = ? AND shop_id = ? AND event_key = ?",

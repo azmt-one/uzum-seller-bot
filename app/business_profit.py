@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.message_locale import money_text as _format_money
+
 
 def normalize_lang(value: Any) -> str:
     return "uz" if str(value or "ru").strip().lower().startswith("uz") else "ru"
-
-
-def _format_money(value: float) -> str:
-    return f"{value:,.0f}".replace(",", " ") + " сум"
 
 
 def _merge_noorza_stats(stats_list: list[dict[str, Any]]) -> dict[str, Any]:
@@ -482,7 +480,7 @@ def _format_profit_bridge_lines(
 
     def money(field: str) -> str:
         value = business.get(field)
-        return unavailable if value is None else _format_money(float(value))
+        return unavailable if value is None else _format_money(float(value), lang=lang)
 
     if not bool(
         business.get(
@@ -541,11 +539,11 @@ def _format_profit_bridge_lines(
         float(business.get("uzum_other_expense") or 0),
     )
     uzum_breakdown = (
-        f"   ↳ saqlash: {_format_money(uzum_breakdown_values[0])} · reklama: {_format_money(uzum_breakdown_values[1])} · "
-        f"jarima: {_format_money(uzum_breakdown_values[2])} · boshqa: {_format_money(uzum_breakdown_values[3])}"
+        f"   ↳ saqlash: {_format_money(uzum_breakdown_values[0], lang=lang)} · reklama: {_format_money(uzum_breakdown_values[1], lang=lang)} · "
+        f"jarima: {_format_money(uzum_breakdown_values[2], lang=lang)} · boshqa: {_format_money(uzum_breakdown_values[3], lang=lang)}"
         if uz
-        else f"   ↳ хранение: {_format_money(uzum_breakdown_values[0])} · реклама: {_format_money(uzum_breakdown_values[1])} · "
-        f"штрафы: {_format_money(uzum_breakdown_values[2])} · прочее: {_format_money(uzum_breakdown_values[3])}"
+        else f"   ↳ хранение: {_format_money(uzum_breakdown_values[0], lang=lang)} · реклама: {_format_money(uzum_breakdown_values[1], lang=lang)} · "
+        f"штрафы: {_format_money(uzum_breakdown_values[2], lang=lang)} · прочее: {_format_money(uzum_breakdown_values[3], lang=lang)}"
     )
     lines.extend(
         [

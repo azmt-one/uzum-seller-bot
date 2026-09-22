@@ -19,15 +19,17 @@ _PHRASES = "|".join(
 )
 # Preserve machine-readable values, links, HTML attributes and Telegram commands.
 # Include whitespace in code/pre; these often contain full diagnostic payloads.
-_PATTERN = re.compile(
-    r"(?P<protected>"
+_PROTECTED = (
     r"<(?P<verbatim>code|pre)\b[^>]*>[\s\S]*?</(?P=verbatim)\s*>"
     r"|<[^>]+>"
     r"|(?:https?://|tg://|www\.)[^\s<>]+"
     r"|(?<!\w)[@\w.+-]+@[\w.-]+\.[\w-]+"
     r"|(?<!\w)@\w+"
     r"|(?<![\w<])/\w+(?:@\w+)?"
-    r")|(?<![\w’‘'])"
+)
+_PROTECTED_PATTERN = re.compile(_PROTECTED)
+_PATTERN = re.compile(
+    r"(?P<protected>" + _PROTECTED + r")|(?<![\w’‘'])"
     r"(?P<phrase>" + _PHRASES + r")(?![\w’‘'])"
 )
 
@@ -41,4 +43,9 @@ def translate_runtime_text_to_uz(text: str) -> str:
         phrase = match.group("phrase")
         return RU_UZ_PHRASES[phrase] if phrase is not None else match.group(0)
 
-    return _PATTERN.sub(replace, text)
+    translated = _PATTERN.sub(replace, text)
+    # Missing catalogue entries must not produce e.g. "Xulosa магазина".
+    # Leave an unknown legacy message intact; migrate it to a native template.
+    # Do not inspect opaque commands, identifiers or customer diagnostic code.
+    visible = _PROTECTED_PATTERN.sub("", translated)
+    return text if re.search(r"[А-Яа-яЁё]", visible) else translated

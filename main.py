@@ -226,6 +226,10 @@ from app.migrations import schema_once
 from app.observability import BackgroundSupervisor, persist_worker_state
 from app.premium_workbook import build_premium_workbook
 from app.runtime_translation import translate_runtime_text_to_uz
+from app.message_locale import (
+    dashboard_text, message_recipient_id, money_text,
+    notification_status_text, subscription_digest_text, ui_text,
+)
 from app.pdf_support import (
     resolve_pdf_font_paths,
     validate_docx_file,
@@ -266,7 +270,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.20-r135-pre-release-audit"
+APP_BUILD = "2026.09.22-r136-recipient-language"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -2769,27 +2773,8 @@ def subscription_action_line(row: dict[str, Any]) -> str:
     )
 
 
-def build_subscription_action_digest(rows: list[dict[str, Any]], created: int = 0) -> str:
-    counts = {"expired": 0, "d1": 0, "d3": 0, "d7": 0}
-    for row in rows:
-        key = str(row.get("milestone") or "")
-        if key in counts:
-            counts[key] += 1
-    total = len(rows)
-    if not total:
-        return (
-            "🔐 <b>Контроль подписок</b>\n\n"
-            "✅ Сейчас нет подписок, требующих внимания."
-        )
-    new_line = f"\n🆕 Новых сегодня: <b>{created}</b>" if created else ""
-    return (
-        "🔐 <b>Контроль подписок</b>\n\n"
-        f"Всего требуют внимания: <b>{total}</b>\n"
-        f"🚨 Просрочены: <b>{counts['expired']}</b>  ·  🔴 до 1 дня: <b>{counts['d1']}</b>\n"
-        f"🟠 до 3 дней: <b>{counts['d3']}</b>  ·  🟡 до 7 дней: <b>{counts['d7']}</b>"
-        f"{new_line}\n\n"
-        "Выберите клиента кнопкой ниже. Ничего не отправится без вашего подтверждения."
-    )
+def build_subscription_action_digest(rows: list[dict[str, Any]], created: int = 0, *, lang: str = "ru") -> str:
+    return subscription_digest_text(rows, created, lang=lang)
 
 
 def list_blocked_users(limit: int = 50) -> list[dict[str, Any]]:
@@ -5358,15 +5343,7 @@ async def answer_message(
     **kwargs: Any,
 ) -> Any:
     try:
-        chat = getattr(message, "chat", None)
-        chat_id = getattr(chat, "id", None)
-        telegram_id = (
-            int(chat_id)
-            if chat_id is not None and int(chat_id) > 0
-            else message.from_user.id
-            if message.from_user
-            else None
-        )
+        telegram_id = _message_user_id(message)
         if auto_translate and isinstance(text, str) and get_user_language(telegram_id) == "uz":
             text = translate_runtime_text_to_uz(text)
     except Exception as suppressed_error:
@@ -6138,10 +6115,7 @@ def attention_menu_for_user(telegram_id: int | None) -> ReplyKeyboardMarkup:
 
 
 def _message_user_id(message: Message) -> int | None:
-    try:
-        return message.from_user.id if message.from_user else None
-    except Exception:
-        return None
+    return message_recipient_id(message)
 
 
 def sales_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
@@ -6193,11 +6167,7 @@ def attention_menu_for_message(message: Message) -> ReplyKeyboardMarkup:
 
 
 def menu_for_message(message: Message) -> ReplyKeyboardMarkup:
-    try:
-        telegram_id = message.from_user.id if message.from_user else None
-    except Exception:
-        telegram_id = None
-    return main_menu_for_user(telegram_id)
+    return main_menu_for_user(_message_user_id(message))
 
 
 def admin_menu_for_user(
@@ -6411,12 +6381,13 @@ async def send_paginated_list(
     page_size: int | None = None,
     reply_markup: ReplyKeyboardMarkup | None = None,
 ) -> None:
-    user_id = message.from_user.id if message.from_user else 0
+    user_id = _message_user_id(message) or 0
     lang = get_user_language(user_id)
     if not items:
         await answer_message(message, 
             empty_text
             or ("Ma’lumot topilmadi." if lang == "uz" else "Данные не найдены."),
+            auto_translate=False,
             reply_markup=reply_markup or menu_for_message(message),
         )
         return
@@ -6440,6 +6411,7 @@ async def send_paginated_list(
     )
     await answer_message(message, 
         _paged_text(session, 0),
+        auto_translate=False,
         reply_markup=_paged_markup(
             safe_kind,
             0,
@@ -8877,7 +8849,10 @@ async def language_command(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     await answer_message(message, 
-        f"{tr(lang, 'language_title')}\n\n{tr(lang, 'language_body')}",
+        f"{tr(lang, 'language_title')}\n\n"
+        + ui_text(lang, "Текущий язык: <b>Русский</b>", "Joriy til: <b>O‘zbekcha</b>")
+        + f"\n\n{tr(lang, 'language_body')}",
+        auto_translate=False,
         reply_markup=language_markup(),
     )
 
@@ -8893,8 +8868,12 @@ async def set_language_callback(callback: CallbackQuery) -> None:
     if not callback.from_user:
         return
     telegram_id = callback.from_user.id
+    requested_lang = (callback.data or "").split(":", 1)[-1]
+    if requested_lang not in SUPPORTED_LANGUAGES:
+        await callback.answer(ui_text(get_user_language(telegram_id), "Откройте выбор языка заново.", "Til tanlash bo‘limini qayta oching."), show_alert=True)
+        return
     db.upsert_user(telegram_id, callback.from_user.username, callback.from_user.first_name)
-    lang = normalize_lang((callback.data or "").split(":", 1)[-1])
+    lang = requested_lang
     set_user_language(telegram_id, lang)
     track_product_event(
         telegram_id,
@@ -10924,8 +10903,8 @@ def _distinct_sku_for_display(title: Any, sku: Any) -> str:
     return sku_text
 
 
-def _format_money(value: float) -> str:
-    return f"{value:,.0f}".replace(",", " ") + " сум"
+def _format_money(value: float, lang: str = "ru") -> str:
+    return money_text(value, lang)
 
 
 async def _finance_orders_request(
@@ -11003,10 +10982,10 @@ async def _load_finance_orders(
     return _localized_finance_rows(rows, client), first_response
 
 
-def _short_period_title(days: int) -> str:
+def _short_period_title(days: int, lang: str = "ru") -> str:
     if days == 1:
-        return "сегодня"
-    return f"за {days} дней"
+        return ui_text(lang, "сегодня", "bugun")
+    return ui_text(lang, f"за {days} дней", f"{days} kun uchun")
 
 
 async def _sales_period_stats(
@@ -11022,76 +11001,75 @@ async def _sales_period_stats(
     return _build_sales_stats(rows), first
 
 
-def _format_sales_summary_line(title: str, stats: dict[str, Any]) -> str:
+def _format_sales_summary_line(title: str, stats: dict[str, Any], lang: str = "ru") -> str:
     revenue_text = (
-        _format_money(float(stats["revenue"]))
+        _format_money(float(stats["revenue"]), lang=lang)
         if stats.get("revenue_complete") and stats.get("revenue") is not None
-        else "временно недоступно"
+        else ui_text(lang, "временно недоступно", "vaqtincha mavjud emas")
     )
     average_text = (
-        _format_money(float(stats["avg"]))
+        _format_money(float(stats["avg"]), lang=lang)
         if stats.get("revenue_complete") and stats.get("avg") is not None
-        else "временно недоступно"
+        else ui_text(lang, "временно недоступно", "vaqtincha mavjud emas")
     )
     return (
         f"<b>{escape(title)}</b>\n"
-        f"• Выручка: <b>{revenue_text}</b>\n"
-        f"• Позиций/строк: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang='ru')}</b>\n"
-        f"• Штук: <b>{_finance_quantity_text(stats, lang='ru')}</b>\n"
-        f"• Средняя строка: <b>{average_text}</b>"
+        f"• {ui_text(lang, 'Выручка', 'Tushum')}: <b>{revenue_text}</b>\n"
+        f"• {ui_text(lang, 'Позиций/строк', 'Pozitsiyalar/qatorlar')}: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang=lang)}</b>\n"
+        f"• {ui_text(lang, 'Штук', 'Soni')}: <b>{_finance_quantity_text(stats, lang=lang)}</b>\n"
+        f"• {ui_text(lang, 'Средняя строка', 'O‘rtacha savdo')}: <b>{average_text}</b>"
     )
 
 
-def _format_sales_details(days: int, shop_id: int, stats: dict[str, Any], first_response: Any | None) -> str:
-    title = _short_period_title(days)
+def _format_sales_details(days: int, shop_id: int, stats: dict[str, Any], first_response: Any | None, lang: str = "ru") -> str:
+    title = _short_period_title(days, lang)
     revenue_text = (
-        _format_money(float(stats["revenue"]))
+        _format_money(float(stats["revenue"]), lang=lang)
         if stats.get("revenue_complete") and stats.get("revenue") is not None
-        else "временно недоступно"
+        else ui_text(lang, "временно недоступно", "vaqtincha mavjud emas")
     )
     average_text = (
-        _format_money(float(stats["avg"]))
+        _format_money(float(stats["avg"]), lang=lang)
         if stats.get("revenue_complete") and stats.get("avg") is not None
-        else "временно недоступно"
+        else ui_text(lang, "временно недоступно", "vaqtincha mavjud emas")
     )
     lines = [
-        f"💰 <b>Продажи {title}</b>",
-        f"Магазин: <code>{shop_id}</code>",
+        f"💰 <b>{ui_text(lang, 'Продажи', 'Savdolar')} {title}</b>",
+        f"{ui_text(lang, 'Магазин', 'Do‘kon')}: <code>{shop_id}</code>",
         "",
-        f"Выручка: <b>{revenue_text}</b>",
-        f"Проданных строк/позиций: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang='ru')}</b>",
-        f"Штук: <b>{_finance_quantity_text(stats, lang='ru')}</b>",
-        f"Средняя строка: <b>{average_text}</b>",
-        f"Отменённых строк: <b>{stats['cancelled']}</b>",
+        f"{ui_text(lang, 'Выручка', 'Tushum')}: <b>{revenue_text}</b>",
+        f"{ui_text(lang, 'Проданных строк/позиций', 'Sotilgan qatorlar/pozitsiyalar')}: <b>{_finance_count_text(stats, 'active_rows', 'rows_complete', lang=lang)}</b>",
+        f"{ui_text(lang, 'Штук', 'Soni')}: <b>{_finance_quantity_text(stats, lang=lang)}</b>",
+        f"{ui_text(lang, 'Средняя строка', 'O‘rtacha savdo')}: <b>{average_text}</b>",
+        f"{ui_text(lang, 'Отменённых строк', 'Bekor qilingan qatorlar')}: <b>{stats['cancelled']}</b>",
     ]
 
     top_products = stats.get("top_products") or []
     if top_products:
         lines.append("")
-        lines.append("<b>Топ товаров по сумме:</b>")
+        lines.append(ui_text(lang, "<b>Топ товаров по сумме:</b>", "<b>Summa bo‘yicha top tovarlar:</b>"))
         for idx, item in enumerate(top_products, start=1):
-            title_item = str(item.get("title") or "Без названия")
+            title_item = str(item.get("title") or ui_text(lang, "Без названия", "Nomsiz"))
             if len(title_item) > 70:
                 title_item = title_item[:67] + "..."
             lines.append(
                 f"{idx}. {escape(title_item)} — "
-                f"{float(item.get('qty') or 0):.0f} шт, "
-                f"{_format_money(float(item.get('revenue') or 0))}"
+                f"{float(item.get('qty') or 0):.0f} {ui_text(lang, 'шт', 'dona')}, "
+                f"{_format_money(float(item.get('revenue') or 0), lang=lang)}"
             )
 
     if not stats.get("revenue_complete") or not stats.get("units_complete"):
         lines.extend(
             [
                 "",
-                "⚠️ Uzum передал неполные суммы или количества; денежные итоги скрыты.",
+                ui_text(lang, "⚠️ Uzum передал неполные суммы или количества; денежные итоги скрыты.", "⚠️ Uzum summalar yoki miqdorlarni to‘liq bermadi; pul bo‘yicha yakunlar ko‘rsatilmaydi."),
             ]
         )
 
     if stats.get("rows") == 0 and first_response is not None:
         lines.append("")
         lines.append(
-            "Uzum ответил, но за выбранный период не вернул строк продаж. "
-            "Попробуйте другой период или повторите позже."
+            ui_text(lang, "Uzum ответил, но за выбранный период не вернул строк продаж. Попробуйте другой период или повторите позже.", "Uzum javob berdi, lekin tanlangan davr uchun savdo qatorlarini qaytarmadi. Boshqa davrni tanlang yoki keyinroq urinib ko‘ring.")
         )
 
     return "\n".join(lines)
@@ -11557,8 +11535,8 @@ UZUM_EXPENSE_CACHE_SECONDS = max(
     30,
     min(1800, int(os.getenv("UZUM_EXPENSE_CACHE_SECONDS", "300") or "300")),
 )
-_UZUM_EXPENSE_CACHE: dict[tuple[str, int, int, int], tuple[float, dict[str, Any]]] = {}
-_UZUM_EXPENSE_LOCKS: dict[tuple[str, int, int, int], tuple[Any, asyncio.Lock]] = {}
+_UZUM_EXPENSE_CACHE: dict[tuple[str, int, int, int, str], tuple[float, dict[str, Any]]] = {}
+_UZUM_EXPENSE_LOCKS: dict[tuple[str, int, int, int, str], tuple[Any, asyncio.Lock]] = {}
 
 
 def _uzum_expense_cache_key(
@@ -11566,13 +11544,14 @@ def _uzum_expense_cache_key(
     shop_id: int,
     date_from_ms: int,
     date_to_ms: int,
-) -> tuple[str, int, int, int]:
+) -> tuple[str, int, int, int, str]:
     token = str((getattr(client, "headers", {}) or {}).get("Authorization") or "")
     fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:20]
-    return fingerprint, int(shop_id), int(date_from_ms), int(date_to_ms)
+    language = normalize_lang(getattr(client, "language", "ru"))
+    return fingerprint, int(shop_id), int(date_from_ms), int(date_to_ms), language
 
 
-def _uzum_expense_lock(key: tuple[str, int, int, int]) -> asyncio.Lock:
+def _uzum_expense_lock(key: tuple[str, int, int, int, str]) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
     stored = _UZUM_EXPENSE_LOCKS.get(key)
     if stored is None or stored[0] is not loop:
@@ -11824,7 +11803,7 @@ def _finance_metric_text(
 ) -> str:
     if not bool(stats.get(complete_key, stats.get(key) is not None)):
         return "vaqtincha mavjud emas" if normalize_lang(lang) == "uz" else "временно недоступно"
-    return _format_money(float(stats.get(key) or 0.0))
+    return _format_money(float(stats.get(key) or 0.0), lang=lang)
 
 
 def _finance_count_text(
@@ -11867,7 +11846,7 @@ def _optional_money_text(value: Any, *, lang: str = "ru") -> str:
             if normalize_lang(lang) == "uz"
             else "временно недоступно"
         )
-    return _format_money(float(value))
+    return _format_money(float(value), lang=lang)
 
 
 def _optional_percent_text(value: Any, *, lang: str = "ru") -> str:
@@ -11975,7 +11954,7 @@ def _format_premium_period_report(
             for index, product in enumerate(top_products, start=1):
                 lines.append(
                     f"{index}. {escape(_short_text(str(product.get('title') or product.get('sku') or '—'), 55))} — "
-                    f"{float(product.get('qty') or 0):.0f} dona, {_format_money(float(product.get('revenue') or 0))}"
+                    f"{float(product.get('qty') or 0):.0f} dona, {_format_money(float(product.get('revenue') or 0), lang=lang)}"
                 )
     else:
         lines = [
@@ -12002,7 +11981,7 @@ def _format_premium_period_report(
             for index, product in enumerate(top_products, start=1):
                 lines.append(
                     f"{index}. {escape(_short_text(str(product.get('title') or product.get('sku') or '—'), 55))} — "
-                    f"{float(product.get('qty') or 0):.0f} шт., {_format_money(float(product.get('revenue') or 0))}"
+                    f"{float(product.get('qty') or 0):.0f} шт., {_format_money(float(product.get('revenue') or 0), lang=lang)}"
                 )
 
     if not rows:
@@ -16207,7 +16186,7 @@ async def _send_fbo_invoice_products(
                     if uz
                     else "Сумма по закупочной цене"
                 )
-                + f": <b>{_format_money(total_purchase)}</b>"
+                + f": <b>{_format_money(total_purchase, lang=lang)}</b>"
             )
         if totals["has_missing"]:
             lines.append(
@@ -16305,21 +16284,23 @@ async def sales(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
-    await answer_message(message, "⏳ Считаю продажи за сегодня, 7 и 30 дней...", reply_markup=menu_for_message(message))
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
+    await answer_message(message, ui_text(lang, "⏳ Считаю продажи за сегодня, 7 и 30 дней...", "⏳ Bugungi, 7 va 30 kunlik savdolar hisoblanmoqda..."), auto_translate=False, reply_markup=menu_for_message(message))
     try:
         today, _ = await _sales_period_stats(client, shop_id, 1)
         week, _ = await _sales_period_stats(client, shop_id, 7)
         month, _ = await _sales_period_stats(client, shop_id, 30)
         await answer_message(message, 
-            "💰 <b>Сводка продаж</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n\n"
-            + _format_sales_summary_line("Сегодня", today)
+            ui_text(lang, "💰 <b>Сводка продаж</b>\n", "💰 <b>Savdolar xulosasi</b>\n")
+            + ui_text(lang, "Магазин: ", "Do‘kon: ") + f"<code>{shop_id}</code>\n\n"
+            + _format_sales_summary_line(ui_text(lang, "Сегодня", "Bugun"), today, lang)
             + "\n\n"
-            + _format_sales_summary_line("7 дней", week)
+            + _format_sales_summary_line(ui_text(lang, "7 дней", "7 kun"), week, lang)
             + "\n\n"
-            + _format_sales_summary_line("30 дней", month)
-            + "\n\nВыберите период кнопкой ниже.",
+            + _format_sales_summary_line(ui_text(lang, "30 дней", "30 kun"), month, lang)
+            + ui_text(lang, "\n\nВыберите период кнопкой ниже.", "\n\nQuyidagi tugma orqali davrni tanlang."),
+            auto_translate=False,
             reply_markup=sales_menu_for_message(message),
         )
     except Exception as e:
@@ -16330,11 +16311,12 @@ async def _send_sales_details(message: Message, days: int) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
     try:
         stats, first = await _sales_period_stats(client, shop_id, days)
         await answer_message(message, 
-            _format_sales_details(days, shop_id, stats, first), reply_markup=menu_for_message(message)
+            _format_sales_details(days, shop_id, stats, first, lang), auto_translate=False, reply_markup=menu_for_message(message)
         )
     except Exception as e:
         await send_api_error(message, e)
@@ -16838,73 +16820,20 @@ async def dashboard(message: Message) -> None:
     req = await require_connection(message)
     if req is None:
         return
-    _, client, shop_id = req
-    await answer_message(message, "⏳ Собираю общую сводку магазина...", reply_markup=menu_for_message(message))
+    telegram_id, client, shop_id = req
+    lang = get_user_language(telegram_id)
+    await answer_message(message, ui_text(lang, "⏳ Собираю общую сводку магазина...", "⏳ Do‘kon xulosasi tayyorlanmoqda..."), auto_translate=False, reply_markup=menu_for_message(message))
     try:
         sales_7, _ = await _sales_period_stats(client, shop_id, 7)
         sales_30, _ = await _sales_period_stats(client, shop_id, 30)
         counts_7 = await _orders_counts_for_days(client, shop_id, 7)
         rows = await load_sku_rows(client, shop_id, max_pages=50)
-        st = _build_stock_stats(rows)
-
-        active_parts = [counts_7.get(status) for status in ("CREATED", "PACKING")]
-        active_orders = (
-            sum(int(value or 0) for value in active_parts)
-            if all(value is not None for value in active_parts)
-            else None
-        )
-        completed_7 = counts_7.get("COMPLETED")
-        canceled_7 = counts_7.get("CANCELED")
-
-        def display_count(value: int | None) -> str:
-            return str(int(value)) if value is not None else "— (не удалось проверить)"
-
-        def display_sales_money(stats: dict[str, Any]) -> str:
-            return (
-                _format_money(float(stats["revenue"]))
-                if stats.get("revenue_complete")
-                and stats.get("revenue") is not None
-                else "временно недоступно"
-            )
-
-        stock_value_text = (
-            _format_money(float(st["stock_value"]))
-            if st.get("stock_value_complete")
-            and st.get("stock_value") is not None
-            else "временно недоступно"
-        )
-
-        await answer_message(message, 
-            f"📈 <b>Сводка магазина</b>\n"
-            f"Магазин: <code>{shop_id}</code>\n\n"
-            f"💰 <b>Продажи Finance API</b>\n"
-            f"• 7 дней: <b>{display_sales_money(sales_7)}</b> / строк: <b>{sales_7['active_rows']}</b>\n"
-            f"• Возвращено за 7 дней: <b>{float(sales_7.get('returns') or 0):.0f} шт.</b>\n"
-            f"• 30 дней: <b>{display_sales_money(sales_30)}</b> / строк: <b>{sales_30['active_rows']}</b>\n\n"
-            f"🛒 <b>Заказы FBS/DBS за 7 дней</b>\n"
-            f"• Активные статусы: <b>{display_count(active_orders)}</b>\n"
-            f"• Завершено: <b>{display_count(completed_7)}</b>\n"
-            f"• Отменено: <b>{display_count(canceled_7)}</b>\n"
-            "• Возвраты: <b>см. данные Finance выше</b>\n\n"
-            f"📦 <b>Остатки</b>\n"
-            f"• Карточек / SKU-вариантов: <b>{int(st['total_products'])} / {int(st['total_skus'])}</b>\n"
-            f"• Доступно к продаже: <b>{float(st['total_units']):.0f} шт.</b>\n"
-            f"• Физически на складах: <b>{float(st['physical_units']):.0f} шт.</b> "
-            f"(FBO {float(st['physical_fbo_units']):.0f} / FBS/DBS {float(st['physical_fbs_units']):.0f})\n"
-            f"• Недоступно к продаже: <b>{float(st['unavailable_units']):.0f} шт.</b> "
-            f"в {int(st['unavailable_count'])} SKU; заблокировано SKU: <b>{int(st['blocked_count'])}</b>\n"
-            f"• SKU с доступным остатком: <b>{int(st['with_stock_count'])}</b>\n"
-            f"• Заканчиваются ≤ {LOW_STOCK_THRESHOLD}: <b>{int(st['low_count'])}</b>\n"
-            f"• Нет в наличии: <b>{int(st['zero_count'])}</b>\n"
-            f"• Текущая стоимость доступного остатка: <b>{stock_value_text}</b>\n\n"
-            "ℹ️ <i>Заблокированные, архивные и находящиеся на модерации "
-            "товары не входят в доступный остаток, но остаются в физическом.</i>\n\n"
-            "Подробнее: <b>💰 Продажи</b>, <b>📦 Склад</b>, "
-            "<b>📊 Отчёты</b> или <b>☰ Ещё</b>.",
-            reply_markup=menu_for_message(message),
-        )
-    except Exception as e:
-        await send_api_error(message, e)
+        text = dashboard_text(shop_id=shop_id, sales_7=sales_7, sales_30=sales_30,
+                              counts=counts_7, stock=_build_stock_stats(rows),
+                              threshold=LOW_STOCK_THRESHOLD, lang=lang)
+        await answer_message(message, text, auto_translate=False, reply_markup=menu_for_message(message))
+    except Exception as error:
+        await send_api_error(message, error)
 
 
 # --- Отзывы покупателей ---
@@ -21311,6 +21240,7 @@ def subscription_queue_markup(
     *,
     page: int = 0,
     page_size: int = 5,
+    lang: str = "ru",
 ) -> InlineKeyboardMarkup | None:
     if not rows:
         return None
@@ -21322,12 +21252,12 @@ def subscription_queue_markup(
     milestone_emoji = {"expired": "🚨", "d1": "🔴", "d3": "🟠", "d7": "🟡"}
     for row in rows[start : start + safe_page_size]:
         queue_id = int(row.get("id") or 0)
-        label = _renewal_user_label(row)
+        label = _renewal_user_label(row) if row.get("username") or row.get("first_name") else ui_text(lang, "без имени", "ismsiz")
         until = _fmt_dt(row.get("active_until")).split(" ", 1)[0]
         emoji = milestone_emoji.get(str(row.get("milestone") or ""), "▫️")
         buttons.append([
             InlineKeyboardButton(
-                text=f"{emoji} {label} · до {until}"[:60],
+                text=(f"{emoji} {label} · " + ui_text(lang, f"до {until}", f"{until} gacha"))[:60],
                 callback_data=f"renewal_preview:{queue_id}",
             )
         ])
@@ -21349,7 +21279,7 @@ def subscription_queue_markup(
             )
         buttons.append(navigation)
     buttons.append([
-        InlineKeyboardButton(text="🔄 Обновить", callback_data=f"renewal_page:{safe_page}")
+        InlineKeyboardButton(text=ui_text(lang, "🔄 Обновить", "🔄 Yangilash"), callback_data=f"renewal_page:{safe_page}")
     ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -21396,8 +21326,8 @@ async def admin_expiring(message: Message) -> None:
     summary = refresh_subscription_reminder_queue()
     rows = list_pending_subscription_reminders(500)
     await answer_message(message, 
-        build_subscription_action_digest(rows, int(summary.get("created") or 0)),
-        reply_markup=subscription_queue_markup(rows) or admin_menu_for_message(message, "billing"),
+        build_subscription_action_digest(rows, int(summary.get("created") or 0), lang=get_user_language(admin_id)),
+        reply_markup=subscription_queue_markup(rows, lang=get_user_language(admin_id)) or admin_menu_for_message(message, "billing"),
     )
 
 
@@ -21418,8 +21348,8 @@ async def subscription_queue_page_callback(callback: CallbackQuery) -> None:
     page = min(int(raw_page), max_page)
     if callback.message:
         await callback.message.edit_text(
-            build_subscription_action_digest(rows, int(summary.get("created") or 0)),
-            reply_markup=subscription_queue_markup(rows, page=page, page_size=page_size),
+            build_subscription_action_digest(rows, int(summary.get("created") or 0), lang=get_user_language(admin_id)),
+            reply_markup=subscription_queue_markup(rows, page=page, page_size=page_size, lang=get_user_language(admin_id)),
         )
     await callback.answer("Обновлено")
 
@@ -25349,15 +25279,11 @@ async def notify_status(message: Message) -> None:
         telegram_id=telegram_id,
         shop_ids=shop_ids,
     )
-    await answer_message(message, 
-        "🔔 <b>Уведомления о новых заказах</b>\n\n"
-        f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
-        f"Активный в меню: <code>{shop_id}</code>\n"
-        f"Проверка каждые: <b>{max(60, ORDER_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
-        f"Состояние: {'заказы уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
-        "Бот уведомит, когда появится новый заказ со статусом <code>CREATED</code>.",
-        reply_markup=menu_for_message(message),
+    await answer_message(message,
+        notification_status_text(kind="orders", enabled=enabled, initialized=initialized,
+                                 shops=len(shop_ids) or 1, shop_id=shop_id,
+                                 interval=max(60, ORDER_CHECK_INTERVAL_SECONDS), lang=get_user_language(telegram_id)),
+        auto_translate=False, reply_markup=menu_for_message(message),
     )
 
 
@@ -25604,15 +25530,11 @@ async def sales_notify_status(message: Message) -> None:
         _watch_is_initialized(telegram_id, watched_shop_id, "finance")
         for watched_shop_id in shop_ids
     )
-    await answer_message(message, 
-        "💸 <b>Уведомления о новых продажах</b>\n\n"
-        f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
-        f"Активный в меню: <code>{shop_id}</code>\n"
-        f"Проверка каждые: <b>{max(60, SALE_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
-        f"Состояние: {'все магазины инициализированы' if initialized else 'инициализация магазинов при следующей проверке'}\n\n"
-        "Бот смотрит Finance API за сегодня. Если Finance API отдаёт продажу с задержкой, уведомление тоже придёт с задержкой.",
-        reply_markup=menu_for_message(message),
+    await answer_message(message,
+        notification_status_text(kind="sales", enabled=enabled, initialized=initialized,
+                                 shops=len(shop_ids) or 1, shop_id=shop_id,
+                                 interval=max(60, SALE_CHECK_INTERVAL_SECONDS), lang=get_user_language(telegram_id)),
+        auto_translate=False, reply_markup=menu_for_message(message),
     )
 
 
@@ -25793,16 +25715,11 @@ async def stock_change_notify_status(message: Message) -> None:
         is not None
         for watched_shop_id in shop_ids
     )
-    await answer_message(message, 
-        "📦 <b>Уведомления об изменении остатков</b>\n\n"
-        f"Статус: {'✅ включены' if enabled else '❌ выключены'}\n"
-        f"Магазинов под наблюдением: <b>{len(shop_ids) or 1}</b>\n"
-        f"Активный в меню: <code>{shop_id}</code>\n"
-        f"Проверка каждые: <b>{max(60, STOCK_CHANGE_CHECK_INTERVAL_SECONDS)}</b> сек.\n"
-        f"Состояние: {'остатки уже запомнены' if initialized else 'инициализация при следующей проверке'}\n\n"
-        "Бот сравнивает <b>FBO</b>, <b>FBS/DBS</b> и <b>общий остаток</b>. "
-        "Так можно поймать FBO-продажи, даже если Finance API показывает нули.",
-        reply_markup=menu_for_message(message),
+    await answer_message(message,
+        notification_status_text(kind="stock", enabled=enabled, initialized=initialized,
+                                 shops=len(shop_ids) or 1, shop_id=shop_id,
+                                 interval=max(60, STOCK_CHANGE_CHECK_INTERVAL_SECONDS), lang=get_user_language(telegram_id)),
+        auto_translate=False, reply_markup=menu_for_message(message),
     )
 
 
@@ -26361,9 +26278,9 @@ def _today_dashboard_text(telegram_id: int) -> str:
         known_profit = sales.get("known_profit")
         profit_line = (
             (
-                f"📈 Foyda: <b>{_format_money(float(known_profit))}</b>"
+                f"📈 Foyda: <b>{_format_money(float(known_profit), lang=lang)}</b>"
                 if lang == "uz"
-                else f"📈 Прибыль: <b>{_format_money(float(known_profit))}</b>"
+                else f"📈 Прибыль: <b>{_format_money(float(known_profit), lang=lang)}</b>"
             )
             if known_profit is not None
             else (
@@ -28243,7 +28160,7 @@ async def top_products(message: Message) -> None:
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             f"🛍 Tovarlar: <b>{len(top)}</b>" if lang == "uz" else f"🛍 Товаров: <b>{len(top)}</b>",
             f"📦 Sotilgan: <b>{float(stats['units']):.0f} dona</b>" if lang == "uz" else f"📦 Всего продано: <b>{float(stats['units']):.0f} шт.</b>",
-            f"💵 Tushum: <b>{_format_money(float(stats['revenue']))}</b>" if lang == "uz" else f"💵 Выручка: <b>{_format_money(float(stats['revenue']))}</b>",
+            f"💵 Tushum: <b>{_format_money(float(stats['revenue']), lang=lang)}</b>" if lang == "uz" else f"💵 Выручка: <b>{_format_money(float(stats['revenue']), lang=lang)}</b>",
         ]
         items: list[str] = []
         for idx, item in enumerate(top, start=1):
@@ -28260,14 +28177,14 @@ async def top_products(message: Message) -> None:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{variants_line}\n"
                     f"🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
-                    f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
+                    f"💵 Tushum: <b>{_format_money(float(item.get('revenue') or 0), lang=lang)}</b> | "
                     f"✅ To‘lovga: <b>{_finance_metric_text(item, 'payout', 'payout_complete', lang='uz')}</b>"
                 )
             else:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{variants_line}\n"
                     f"🔢 Продано: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
-                    f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0))}</b> | "
+                    f"💵 Выручка: <b>{_format_money(float(item.get('revenue') or 0), lang=lang)}</b> | "
                     f"✅ К выплате: <b>{_finance_metric_text(item, 'payout', 'payout_complete', lang='ru')}</b>"
                 )
         await send_paginated_list(message, kind="top", title=title, summary=summary, items=items, section="sales", reply_markup=sales_menu_for_message(message))
@@ -28360,13 +28277,13 @@ async def dead_stock(message: Message) -> None:
             f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
             f"📦 Pozitsiyalar: <b>{len(candidates)}</b>" if lang == "uz" else f"📦 Позиций: <b>{len(candidates)}</b>",
             (
-                f"💰 Qoldiqning joriy sotuv qiymati: <b>{_format_money(total_value)}</b>"
+                f"💰 Qoldiqning joriy sotuv qiymati: <b>{_format_money(total_value, lang=lang)}</b>"
                 if total_value is not None
                 else "💰 Qoldiq qiymati: <b>vaqtincha mavjud emas</b>"
             )
             if lang == "uz"
             else (
-                f"💰 Текущая стоимость остатка по цене продажи: <b>{_format_money(total_value)}</b>"
+                f"💰 Текущая стоимость остатка по цене продажи: <b>{_format_money(total_value, lang=lang)}</b>"
                 if total_value is not None
                 else "💰 Стоимость остатка: <b>временно недоступно</b>"
             ),
@@ -28378,12 +28295,12 @@ async def dead_stock(message: Message) -> None:
             sku = escape(_short_text(_stock_row_sku(row), 60))
             sku_line = f"\n🔖 SKU: <code>{sku}</code>" if sku else ""
             price_text = (
-                _format_money(float(item["price"]))
+                _format_money(float(item["price"]), lang=lang)
                 if item.get("price") is not None
                 else ("vaqtincha mavjud emas" if lang == "uz" else "временно недоступно")
             )
             value_text = (
-                _format_money(float(item["value"]))
+                _format_money(float(item["value"]), lang=lang)
                 if item.get("value") is not None
                 else ("vaqtincha mavjud emas" if lang == "uz" else "временно недоступно")
             )
@@ -28713,9 +28630,9 @@ async def smart_lowstock(message: Message) -> None:
             risk_line = ""
             if risk_value is not None and float(risk_value) > 0:
                 risk_line = (
-                    f"\n💸 Sotuv xavfi: <b>{_format_money(float(risk_value))}</b>"
+                    f"\n💸 Sotuv xavfi: <b>{_format_money(float(risk_value), lang=lang)}</b>"
                     if lang == "uz"
-                    else f"\n💸 Возможная упущенная выручка: <b>{_format_money(float(risk_value))}</b>"
+                    else f"\n💸 Возможная упущенная выручка: <b>{_format_money(float(risk_value), lang=lang)}</b>"
                 )
             if lang == "uz":
                 days_text = f"taxminan {float(days_left):.1f} kun"
@@ -29463,7 +29380,7 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
 
     lines.extend([
         "",
-        f"➖ Kecha yechib olindi: <b>{_format_money(float(payload.get('ledger_deductions') or 0))}</b>" if uz else f"➖ Списано за день: <b>{_format_money(float(payload.get('ledger_deductions') or 0))}</b>",
+        f"➖ Kecha yechib olindi: <b>{_format_money(float(payload.get('ledger_deductions') or 0), lang=lang)}</b>" if uz else f"➖ Списано за день: <b>{_format_money(float(payload.get('ledger_deductions') or 0), lang=lang)}</b>",
     ])
     expense_names = sorted(
         (payload.get("expense_names") or {}).items(),
@@ -29473,16 +29390,16 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
     for name, amount in expense_names[:8]:
         amount_value = float(amount or 0)
         if amount_value > 0:
-            lines.append(f"  ➤ {escape(_short_text(name, 55))}: {_format_money(amount_value)}")
+            lines.append(f"  ➤ {escape(_short_text(name, 55))}: {_format_money(amount_value, lang=lang)}")
     lines.append(
-        f"➕ Kecha qaytarildi: <b>{_format_money(float(payload.get('ledger_refunds') or 0))}</b>"
+        f"➕ Kecha qaytarildi: <b>{_format_money(float(payload.get('ledger_refunds') or 0), lang=lang)}</b>"
         if uz
-        else f"➕ Возвращено за день: <b>{_format_money(float(payload.get('ledger_refunds') or 0))}</b>"
+        else f"➕ Возвращено за день: <b>{_format_money(float(payload.get('ledger_refunds') or 0), lang=lang)}</b>"
     )
     for name, amount in expense_names[:8]:
         amount_value = float(amount or 0)
         if amount_value < 0:
-            lines.append(f"  ➤ {escape(_short_text(name, 55))}: {_format_money(abs(amount_value))}")
+            lines.append(f"  ➤ {escape(_short_text(name, 55))}: {_format_money(abs(amount_value), lang=lang)}")
     coverage_text = _cost_coverage_text(
         {
             "coverage": payload.get("cost_coverage"),
@@ -29939,7 +29856,7 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
             f"🔄 Uzum bergan tannarxlar: <b>{saved_costs}</b>",
         ]
         if known_items:
-            lines.append(f"💰 Tasdiqlangan tovar natijasi: <b>{_format_money(total_known_profit)}</b>")
+            lines.append(f"💰 Tasdiqlangan tovar natijasi: <b>{_format_money(total_known_profit, lang=lang)}</b>")
         lines.append("\n<b>Top tovarlar:</b>")
         for idx, item in enumerate(rows[:10], start=1):
             title_raw = str(item.get("title") or "—")
@@ -29951,18 +29868,18 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
                 hint = "\n   ⚠️ Uzum bu SKU uchun tannarx bermagan"
             elif item.get("profit") is None:
                 hint = (
-                    f"\n   🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
+                    f"\n   🧾 Tannarx: <b>{_format_money(float(cost), lang=lang)}</b> | "
                     "💰 Foyda: <b>vaqtincha mavjud emas</b>"
                 )
             else:
                 profit = float(item["profit"])
                 margin = float(item["margin"])
-                hint = f"\n   🧾 Tannarx: <b>{_format_money(float(cost))}</b> | 💰 Foyda: <b>{_format_money(profit)}</b> | 📈 Marja: <b>{margin:.1f}%</b>"
+                hint = f"\n   🧾 Tannarx: <b>{_format_money(float(cost), lang=lang)}</b> | 💰 Foyda: <b>{_format_money(profit, lang=lang)}</b> | 📈 Marja: <b>{margin:.1f}%</b>"
             lines.append(
                 f"{idx}. <b>{title}</b>{sku_line}\n"
                 f"   🔢 Soni: <b>{float(item.get('qty') or 0):.0f} dona</b> | "
                 f"💵 Tushum: <b>{_optional_money_text(item.get('revenue'), lang='uz')}</b> | "
-                f"✅ To‘lovga: <b>{_format_money(float(item['payout'])) if item.get('payout') is not None else 'vaqtincha mavjud emas'}</b>" + hint
+                f"✅ To‘lovga: <b>{_format_money(float(item['payout']), lang=lang) if item.get('payout') is not None else 'vaqtincha mavjud emas'}</b>" + hint
             )
         lines.append("\nTannarx faqat Uzum ma’lumotidan olinadi.")
         return "\n\n".join(lines)
@@ -29983,7 +29900,7 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
         f"🔄 Себестоимостей получено от Uzum: <b>{saved_costs}</b>",
     ]
     if known_items:
-        lines.append(f"💰 Подтверждённый результат по товарам: <b>{_format_money(total_known_profit)}</b>")
+        lines.append(f"💰 Подтверждённый результат по товарам: <b>{_format_money(total_known_profit, lang=lang)}</b>")
     lines.append("\n<b>Топ товаров:</b>")
     for idx, item in enumerate(rows[:10], start=1):
         title_raw = str(item.get("title") or "—")
@@ -29995,18 +29912,18 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
             hint = "\n   ⚠️ Uzum не передал себестоимость для этого SKU"
         elif item.get("profit") is None:
             hint = (
-                f"\n   🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
+                f"\n   🧾 Себестоимость: <b>{_format_money(float(cost), lang=lang)}</b> | "
                 "💰 Прибыль: <b>временно недоступна</b>"
             )
         else:
             profit = float(item["profit"])
             margin = float(item["margin"])
-            hint = f"\n   🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | 💰 Прибыль: <b>{_format_money(profit)}</b> | 📈 Маржа: <b>{margin:.1f}%</b>"
+            hint = f"\n   🧾 Себестоимость: <b>{_format_money(float(cost), lang=lang)}</b> | 💰 Прибыль: <b>{_format_money(profit, lang=lang)}</b> | 📈 Маржа: <b>{margin:.1f}%</b>"
         lines.append(
             f"{idx}. <b>{title}</b>{sku_line}\n"
             f"   🔢 Кол-во: <b>{float(item.get('qty') or 0):.0f} шт.</b> | "
             f"💵 Выручка: <b>{_optional_money_text(item.get('revenue'), lang='ru')}</b> | "
-            f"✅ К выплате: <b>{_format_money(float(item['payout'])) if item.get('payout') is not None else 'временно недоступно'}</b>" + hint
+            f"✅ К выплате: <b>{_format_money(float(item['payout']), lang=lang) if item.get('payout') is not None else 'временно недоступно'}</b>" + hint
         )
     lines.append("\nСебестоимость берётся только из данных Uzum.")
     return "\n\n".join(lines)
@@ -30076,17 +29993,17 @@ async def unit_economy(message: Message) -> None:
         ]
         if profit_available:
             summary.append(
-                f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit))}</b>"
+                f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit), lang=lang)}</b>"
                 if lang == "uz"
-                else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit))}</b>"
+                else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit), lang=lang)}</b>"
             )
         date_from, date_to = _days_range_ms(30)
         profit_caption = (
-            f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit))}</b>"
+            f"💰 Soliqdan keyingi tovar foydasi: <b>{_format_money(float(total_known_profit), lang=lang)}</b>"
             if lang == "uz" and profit_available
             else "⚠️ To‘liq tannarx yoki to‘lov tasdiqlanmagan; foyda vaqtincha mavjud emas."
             if lang == "uz"
-            else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit))}</b>"
+            else f"💰 Прибыль товаров после налога: <b>{_format_money(float(total_known_profit), lang=lang)}</b>"
             if profit_available
             else "⚠️ Не подтверждена полная себестоимость или выплата; прибыль временно недоступна."
         )
@@ -30183,10 +30100,10 @@ async def unit_economy(message: Message) -> None:
                 )
             elif item.get("net_profit") is None:
                 hint = (
-                    f"\n🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
+                    f"\n🧾 Tannarx: <b>{_format_money(float(cost), lang=lang)}</b> | "
                     "💰 Soliqdan keyingi foyda: <b>vaqtincha mavjud emas</b>"
                     if lang == "uz"
-                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
+                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost), lang=lang)}</b> | "
                     "💰 Прибыль после налога: <b>временно недоступна</b>"
                 )
             else:
@@ -30195,12 +30112,12 @@ async def unit_economy(message: Message) -> None:
                 roi = item.get("roi")
                 roi_text = "—" if roi is None else f"{float(roi):.1f}%"
                 hint = (
-                    f"\n🧾 Tannarx: <b>{_format_money(float(cost))}</b> | "
-                    f"💰 Soliqdan keyingi foyda: <b>{_format_money(profit)}</b> | "
+                    f"\n🧾 Tannarx: <b>{_format_money(float(cost), lang=lang)}</b> | "
+                    f"💰 Soliqdan keyingi foyda: <b>{_format_money(profit, lang=lang)}</b> | "
                     f"📈 Marja: <b>{margin:.1f}%</b> | ROI: <b>{roi_text}</b>"
                     if lang == "uz"
-                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost))}</b> | "
-                    f"💰 Прибыль после налога: <b>{_format_money(profit)}</b> | "
+                    else f"\n🧾 Себестоимость: <b>{_format_money(float(cost), lang=lang)}</b> | "
+                    f"💰 Прибыль после налога: <b>{_format_money(profit, lang=lang)}</b> | "
                     f"📈 Маржа: <b>{margin:.1f}%</b> | ROI: <b>{roi_text}</b>"
                 )
             if lang == "uz":
@@ -30351,7 +30268,7 @@ def _format_profit_report(shop_id: int, rows: list[dict[str, Any]], stats: dict[
         if top_profit:
             lines.append("\n🏆 <b>Foyda bo‘yicha top tovarlar:</b>")
             for idx, r in enumerate(top_profit, start=1):
-                lines.append(f"{idx}. {escape(_short_text(str(r.get('title') or '—'), 55))} — <b>{_format_money(float(r.get('profit') or 0))}</b>")
+                lines.append(f"{idx}. {escape(_short_text(str(r.get('title') or '—'), 55))} — <b>{_format_money(float(r.get('profit') or 0), lang=lang)}</b>")
         return "\n".join(lines)
     lines = [
         "💰 <b>Прибыль за 30 дней</b>",
@@ -30373,7 +30290,7 @@ def _format_profit_report(shop_id: int, rows: list[dict[str, Any]], stats: dict[
     if top_profit:
         lines.append("\n🏆 <b>Топ товаров по прибыли:</b>")
         for idx, r in enumerate(top_profit, start=1):
-            lines.append(f"{idx}. {escape(_short_text(str(r.get('title') or '—'), 55))} — <b>{_format_money(float(r.get('profit') or 0))}</b>")
+            lines.append(f"{idx}. {escape(_short_text(str(r.get('title') or '—'), 55))} — <b>{_format_money(float(r.get('profit') or 0), lang=lang)}</b>")
     return "\n".join(lines)
 
 
@@ -30603,15 +30520,15 @@ async def profit_report(message: Message) -> None:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
                     f"Tushum: {_optional_money_text(r.get('revenue'), lang='uz')} · To‘lovga: {_optional_money_text(r.get('payout'), lang='uz')}\n"
-                    f"Tannarx: {_format_money(float(r.get('cost_total') or 0))} · Soliq: {_format_money(float(r.get('tax_expense') or 0))}\n"
-                    f"💰 Tovar foydasi: <b>{_format_money(net_profit)}</b> · ROI: <b>{roi_text}</b>"
+                    f"Tannarx: {_format_money(float(r.get('cost_total') or 0), lang=lang)} · Soliq: {_format_money(float(r.get('tax_expense') or 0), lang=lang)}\n"
+                    f"💰 Tovar foydasi: <b>{_format_money(net_profit, lang=lang)}</b> · ROI: <b>{roi_text}</b>"
                 )
             else:
                 items.append(
                     f"{idx}. <b>{title_item}</b>{sku_line}\n"
                     f"Выручка: {_optional_money_text(r.get('revenue'), lang='ru')} · К выплате: {_optional_money_text(r.get('payout'), lang='ru')}\n"
-                    f"Себестоимость: {_format_money(float(r.get('cost_total') or 0))} · Налог: {_format_money(float(r.get('tax_expense') or 0))}\n"
-                    f"💰 Прибыль товара: <b>{_format_money(net_profit)}</b> · ROI: <b>{roi_text}</b>"
+                    f"Себестоимость: {_format_money(float(r.get('cost_total') or 0), lang=lang)} · Налог: {_format_money(float(r.get('tax_expense') or 0), lang=lang)}\n"
+                    f"💰 Прибыль товара: <b>{_format_money(net_profit, lang=lang)}</b> · ROI: <b>{roi_text}</b>"
                 )
         if not items:
             items = ["Uzum tannarx bergan savdolar hali yo‘q." if lang == "uz" else "Пока нет продаж, для которых Uzum передал себестоимость."]
@@ -30815,7 +30732,7 @@ async def _build_scheduled_period_text(
         if top:
             lines.extend(["", "🏆 <b>Top-3:</b>"])
             lines.extend(
-                f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0))}"
+                f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0), lang=lang)}"
                 for index, item in enumerate(top, start=1)
             )
         lines.extend(
@@ -30839,7 +30756,7 @@ async def _build_scheduled_period_text(
     if top:
         lines.extend(["", "🏆 <b>Топ-3:</b>"])
         lines.extend(
-            f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0))}"
+            f"{index}. {escape(_short_text(str(item.get('title') or '—'), 55))} — {_format_money(float(item.get('revenue') or 0), lang=lang)}"
             for index, item in enumerate(top, start=1)
         )
     lines.extend(
@@ -30913,7 +30830,7 @@ async def daily_report_loop() -> None:
                             telegram_id,
                             0,
                             f"{kind}:{period_key}",
-                            {"text": text, "kind": kind, "period": period_key},
+                            {"text": text, "kind": kind, "period": period_key, "auto_translate": False},
                         )
                         if queued:
                             mark_scheduled_report_sent(
@@ -30955,17 +30872,17 @@ async def subscription_reminder_loop() -> None:
                 if now_uzt.hour >= SUBSCRIPTION_ADMIN_DIGEST_HOUR_UZT and last_digest_day != today_key:
                     summary = refresh_subscription_reminder_queue()
                     rows = list_pending_subscription_reminders(500)
-                    digest = build_subscription_action_digest(rows, int(summary.get("created") or 0))
                     admin_ids = sorted(all_admin_ids())
                     all_admins_queued = bool(admin_ids)
                     for admin_id in admin_ids:
                         try:
+                            digest = build_subscription_action_digest(rows, int(summary.get("created") or 0), lang=get_user_language(admin_id))
                             queued = _enqueue_notification_durable(
                                 "subscription_admin_digest",
                                 admin_id,
                                 0,
                                 f"subscription-digest:{today_key}",
-                                {"text": digest, "day": today_key},
+                                {"text": digest, "day": today_key, "auto_translate": False},
                             )
                             all_admins_queued = all_admins_queued and queued
                         except Exception:
@@ -31895,16 +31812,16 @@ def finance_settings_text(
         storage_ru = "временно недоступно"
         storage_uz = "vaqtincha mavjud emas"
     else:
-        storage_value = _format_money(float(uzum_expenses.get("storage") or 0))
+        storage_value = _format_money(float(uzum_expenses.get("storage") or 0), lang=lang)
         storage_ru = storage_value
         storage_uz = storage_value
     legacy_note_ru = (
-        f"\n⚠️ Ранее введённое ручное хранение {_format_money(legacy_storage)} больше не вычитается."
+        f"\n⚠️ Ранее введённое ручное хранение {_format_money(legacy_storage, lang=lang)} больше не вычитается."
         if legacy_storage > 0
         else ""
     )
     legacy_note_uz = (
-        f"\n⚠️ Oldin qo‘lda kiritilgan saqlash {_format_money(legacy_storage)} endi ayrilmaydi."
+        f"\n⚠️ Oldin qo‘lda kiritilgan saqlash {_format_money(legacy_storage, lang=lang)} endi ayrilmaydi."
         if legacy_storage > 0
         else ""
     )
@@ -31914,8 +31831,8 @@ def finance_settings_text(
             f"🏪 Do‘kon: <code>{shop_id}</code>\n"
             f"🏛 Soliq: <b>{escape(tax_name)}</b>\n"
             f"🏬 Uzum saqlash — oxirgi 30 kun: <b>{storage_uz}</b>\n"
-            f"📣 Tashqi reklama / oy: <b>{_format_money(float(row.get('advertising_monthly') or 0))}</b>\n"
-            f"🧾 Boshqa tashqi / oy: <b>{_format_money(float(row.get('other_monthly') or 0))}</b>\n\n"
+            f"📣 Tashqi reklama / oy: <b>{_format_money(float(row.get('advertising_monthly') or 0), lang=lang)}</b>\n"
+            f"🧾 Boshqa tashqi / oy: <b>{_format_money(float(row.get('other_monthly') or 0), lang=lang)}</b>\n\n"
             "Saqlash va Uzum ichidagi boshqa xarajatlar API orqali avtomatik olinadi. "
             "Bu yerga faqat Uzumdan tashqaridagi xarajatlarni kiriting."
             f"{legacy_note_uz}"
@@ -31925,8 +31842,8 @@ def finance_settings_text(
         f"🏪 Магазин: <code>{shop_id}</code>\n"
         f"🏛 Налог: <b>{escape(tax_name)}</b>\n"
         f"🏬 Хранение Uzum за последние 30 дней: <b>{storage_ru}</b>\n"
-        f"📣 Внешняя реклама в месяц: <b>{_format_money(float(row.get('advertising_monthly') or 0))}</b>\n"
-        f"🧾 Другие расходы вне Uzum: <b>{_format_money(float(row.get('other_monthly') or 0))}</b>\n\n"
+        f"📣 Внешняя реклама в месяц: <b>{_format_money(float(row.get('advertising_monthly') or 0), lang=lang)}</b>\n"
+        f"🧾 Другие расходы вне Uzum: <b>{_format_money(float(row.get('other_monthly') or 0), lang=lang)}</b>\n\n"
         "Хранение и остальные расходы внутри Uzum загружаются автоматически. "
         "Здесь указывайте только расходы вне Uzum."
         f"{legacy_note_ru}"
@@ -32431,20 +32348,20 @@ async def uzum_expenses_report(message: Message) -> None:
     title = "🧾 <b>Uzum xarajatlari — 30 kun</b>" if lang == "uz" else "🧾 <b>Расходы Uzum за 30 дней</b>"
     header = [
         f"🏪 Do‘kon: <code>{shop_id}</code>" if lang == "uz" else f"🏪 Магазин: <code>{shop_id}</code>",
-        f"💳 Foydadan ayriladigan qo‘shimcha xarajatlar: <b>{_format_money(total)}</b>" if lang == "uz" else f"💳 Дополнительные расходы для расчёта прибыли: <b>{_format_money(total)}</b>",
+        f"💳 Foydadan ayriladigan qo‘shimcha xarajatlar: <b>{_format_money(total, lang=lang)}</b>" if lang == "uz" else f"💳 Дополнительные расходы для расчёта прибыли: <b>{_format_money(total, lang=lang)}</b>",
         (
-            f"🏬 Saqlash: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
-            f"📣 Reklama: <b>{_format_money(float(summary.get('advertising') or 0))}</b>"
+            f"🏬 Saqlash: <b>{_format_money(float(summary.get('storage') or 0), lang=lang)}</b> | "
+            f"📣 Reklama: <b>{_format_money(float(summary.get('advertising') or 0), lang=lang)}</b>"
             if lang == "uz"
-            else f"🏬 Хранение: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
-            f"📣 Реклама: <b>{_format_money(float(summary.get('advertising') or 0))}</b>"
+            else f"🏬 Хранение: <b>{_format_money(float(summary.get('storage') or 0), lang=lang)}</b> | "
+            f"📣 Реклама: <b>{_format_money(float(summary.get('advertising') or 0), lang=lang)}</b>"
         ),
         (
-            f"⚠️ Jarima: <b>{_format_money(float(summary.get('penalty') or 0))}</b> | "
-            f"🧾 Boshqa: <b>{_format_money(float(summary.get('other') or 0))}</b>"
+            f"⚠️ Jarima: <b>{_format_money(float(summary.get('penalty') or 0), lang=lang)}</b> | "
+            f"🧾 Boshqa: <b>{_format_money(float(summary.get('other') or 0), lang=lang)}</b>"
             if lang == "uz"
-            else f"⚠️ Штрафы: <b>{_format_money(float(summary.get('penalty') or 0))}</b> | "
-            f"🧾 Прочие: <b>{_format_money(float(summary.get('other') or 0))}</b>"
+            else f"⚠️ Штрафы: <b>{_format_money(float(summary.get('penalty') or 0), lang=lang)}</b> | "
+            f"🧾 Прочие: <b>{_format_money(float(summary.get('other') or 0), lang=lang)}</b>"
         ),
     ]
     if int(summary.get("pending_count") or 0):
@@ -32455,9 +32372,9 @@ async def uzum_expenses_report(message: Message) -> None:
         )
     if abs(float(summary.get("order_charge") or 0)) > 0.001:
         header.append(
-            f"ℹ️ Komissiya/logistika: <b>{_format_money(float(summary['order_charge']))}</b> — to‘lovda hisobga olingan"
+            f"ℹ️ Komissiya/logistika: <b>{_format_money(float(summary['order_charge']), lang=lang)}</b> — to‘lovda hisobga olingan"
             if lang == "uz"
-            else f"ℹ️ Комиссия/логистика: <b>{_format_money(float(summary['order_charge']))}</b> — уже учтены в выплате"
+            else f"ℹ️ Комиссия/логистика: <b>{_format_money(float(summary['order_charge']), lang=lang)}</b> — уже учтены в выплате"
         )
     pdf_rows: list[dict[str, Any]] = []
     for row in list(summary.get("rows") or []):
@@ -32484,16 +32401,16 @@ async def uzum_expenses_report(message: Message) -> None:
     caption = (
         f"{title}\n"
         f"🏪 Do‘kon: <code>{shop_id}</code>\n"
-        f"💳 Qo‘shimcha xarajatlar: <b>{_format_money(total)}</b>\n"
-        f"🏬 Saqlash: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
-        f"📣 Reklama: <b>{_format_money(float(summary.get('advertising') or 0))}</b>\n"
+        f"💳 Qo‘shimcha xarajatlar: <b>{_format_money(total, lang=lang)}</b>\n"
+        f"🏬 Saqlash: <b>{_format_money(float(summary.get('storage') or 0), lang=lang)}</b> | "
+        f"📣 Reklama: <b>{_format_money(float(summary.get('advertising') or 0), lang=lang)}</b>\n"
         f"📎 {len(pdf_rows)} ta operatsiya tafsiloti PDF faylda."
         if lang == "uz"
         else f"{title}\n"
         f"🏪 Магазин: <code>{shop_id}</code>\n"
-        f"💳 Дополнительные расходы: <b>{_format_money(total)}</b>\n"
-        f"🏬 Хранение: <b>{_format_money(float(summary.get('storage') or 0))}</b> | "
-        f"📣 Продвижение: <b>{_format_money(float(summary.get('advertising') or 0))}</b>\n"
+        f"💳 Дополнительные расходы: <b>{_format_money(total, lang=lang)}</b>\n"
+        f"🏬 Хранение: <b>{_format_money(float(summary.get('storage') or 0), lang=lang)}</b> | "
+        f"📣 Продвижение: <b>{_format_money(float(summary.get('advertising') or 0), lang=lang)}</b>\n"
         f"📎 Расшифровка {len(pdf_rows)} операций находится в PDF."
     )
     sent = await _send_detail_pdf_document(
@@ -32538,11 +32455,11 @@ async def uzum_expenses_report(message: Message) -> None:
             (
                 f"{index}. <b>{name}</b>\n🕒 {date_text} | "
                 f"Manba: <code>{source}</code>\n"
-                f"💳 <b>{_format_money(amount)}</b>{accounting_note}"
+                f"💳 <b>{_format_money(amount, lang=lang)}</b>{accounting_note}"
                 if lang == "uz"
                 else f"{index}. <b>{name}</b>\n🕒 {date_text} | "
                 f"Источник: <code>{source}</code>\n"
-                f"💳 <b>{_format_money(amount)}</b>{accounting_note}"
+                f"💳 <b>{_format_money(amount, lang=lang)}</b>{accounting_note}"
             )
         )
     await send_paginated_list(
@@ -32989,14 +32906,14 @@ def _business_value_text(
             "",
             "🎯 Hozir nazoratdagi potensial summa: <b>"
             + (
-                _format_money(active_total)
+                _format_money(active_total, lang=lang)
                 if active_total is not None
                 else "vaqtincha mavjud emas"
             )
             + "</b>",
             "✅ Shu oy bajarilgan vazifalar summasi: <b>"
             + (
-                _format_money(resolved_total)
+                _format_money(resolved_total, lang=lang)
                 if resolved_amount_complete
                 else "vaqtincha mavjud emas"
             )
@@ -33005,7 +32922,7 @@ def _business_value_text(
         ]
         if top_categories:
             lines.extend(["", "<b>Asosiy manbalar:</b>"])
-            lines.extend(f"• {escape(name)}: <b>{_format_money(amount)}</b>" for name, amount in top_categories)
+            lines.extend(f"• {escape(name)}: <b>{_format_money(amount, lang=lang)}</b>" for name, amount in top_categories)
         lines.extend(["", "ℹ️ Bu ko‘rsatkichlar potensial ta’sir va bajarilgan vazifalarni ko‘rsatadi; bankdagi haqiqiy tejash emas."])
         return "\n".join(lines)
     lines = [
@@ -33014,14 +32931,14 @@ def _business_value_text(
         "",
         "🎯 Сейчас под контролем: <b>"
         + (
-            _format_money(active_total)
+            _format_money(active_total, lang=lang)
             if active_total is not None
             else "временно недоступно"
         )
         + "</b>",
         "✅ Сумма отмеченных решёнными задач за месяц: <b>"
         + (
-            _format_money(resolved_total)
+            _format_money(resolved_total, lang=lang)
             if resolved_amount_complete
             else "временно недоступно"
         )
@@ -33030,7 +32947,7 @@ def _business_value_text(
     ]
     if top_categories:
         lines.extend(["", "<b>Основные источники потенциального эффекта:</b>"])
-        lines.extend(f"• {escape(name)}: <b>{_format_money(amount)}</b>" for name, amount in top_categories)
+        lines.extend(f"• {escape(name)}: <b>{_format_money(amount, lang=lang)}</b>" for name, amount in top_categories)
     lines.extend(["", "ℹ️ Это оценка потенциального влияния и выполненных задач, а не подтверждённая банковская экономия."])
     return "\n".join(lines)
 
@@ -33725,24 +33642,24 @@ def build_sales_digest_message(
     orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
     orders_text_ru = str(orders) if orders is not None else "временно недоступно"
     revenue_text_uz = (
-        _format_money(float(summary.get("revenue") or 0))
+        _format_money(float(summary.get("revenue") or 0), lang=lang)
         if revenue_complete
         else "vaqtincha mavjud emas"
     )
     revenue_text_ru = (
-        _format_money(float(summary.get("revenue") or 0))
+        _format_money(float(summary.get("revenue") or 0), lang=lang)
         if revenue_complete
         else "временно недоступно"
     )
     units_text_uz = _finance_quantity_text(summary, lang="uz")
     units_text_ru = _finance_quantity_text(summary, lang="ru")
     average_text_uz = (
-        _format_money(float(summary["average_check"]))
+        _format_money(float(summary["average_check"]), lang=lang)
         if summary.get("average_check") is not None
         else "vaqtincha mavjud emas"
     )
     average_text_ru = (
-        _format_money(float(summary["average_check"]))
+        _format_money(float(summary["average_check"]), lang=lang)
         if summary.get("average_check") is not None
         else "временно недоступно"
     )
@@ -33766,7 +33683,7 @@ def build_sales_digest_message(
                 title = escape(_short_text(str(product.get("title") or "—"), 55))
                 lines.append(
                     f"{index}. {title} — <b>{float(product.get('quantity') or 0):g} dona</b> · "
-                    f"{_format_money(float(product.get('revenue') or 0))}"
+                    f"{_format_money(float(product.get('revenue') or 0), lang=lang)}"
                 )
         if product_count > len(top_products):
             lines.append(f"Yana tovarlar: <b>{product_count - len(top_products)}</b>")
@@ -33791,7 +33708,7 @@ def build_sales_digest_message(
             title = escape(_short_text(str(product.get("title") or "—"), 55))
             lines.append(
                 f"{index}. {title} — <b>{float(product.get('quantity') or 0):g} шт.</b> · "
-                f"{_format_money(float(product.get('revenue') or 0))}"
+                f"{_format_money(float(product.get('revenue') or 0), lang=lang)}"
             )
     if product_count > len(top_products):
         lines.append(f"Ещё товаров: <b>{product_count - len(top_products)}</b>")
@@ -34087,12 +34004,12 @@ def build_multi_shop_sales_digest_message(
     orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
     orders_text_ru = str(orders) if orders is not None else "временно недоступно"
     revenue_text_uz = (
-        _format_money(float(revenue))
+        _format_money(float(revenue), lang=lang)
         if revenue is not None
         else "vaqtincha mavjud emas"
     )
     revenue_text_ru = (
-        _format_money(float(revenue))
+        _format_money(float(revenue), lang=lang)
         if revenue is not None
         else "временно недоступно"
     )
@@ -34102,10 +34019,10 @@ def build_multi_shop_sales_digest_message(
         else None
     )
     average_text_uz = (
-        _format_money(average) if average is not None else "vaqtincha mavjud emas"
+        _format_money(average, lang=lang) if average is not None else "vaqtincha mavjud emas"
     )
     average_text_ru = (
-        _format_money(average) if average is not None else "временно недоступно"
+        _format_money(average, lang=lang) if average is not None else "временно недоступно"
     )
     aggregate_quantity = {
         "units": units,
@@ -34171,7 +34088,7 @@ def build_multi_shop_sales_digest_message(
             else ("mavjud emas" if uz else "недоступно")
         )
         shop_revenue = (
-            _format_money(float(summary.get("revenue") or 0))
+            _format_money(float(summary.get("revenue") or 0), lang=lang)
             if shop_revenue_known
             else ("mavjud emas" if uz else "недоступно")
         )
@@ -35501,7 +35418,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.20-r135-pre-release-audit"
+RELEASE_VERSION = "2026.09.22-r136-recipient-language"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -36568,38 +36485,38 @@ def build_new_sale_message(
         else None
     )
     unit_price_text_ru = (
-        _format_money(float(unit_price))
+        _format_money(float(unit_price), lang=lang)
         if unit_price is not None
         else "временно недоступно"
     )
     total_text_ru = (
-        _format_money(total) if revenue_known else "временно недоступно"
+        _format_money(total, lang=lang) if revenue_known else "временно недоступно"
     )
     unit_price_text_uz = (
-        _format_money(float(unit_price))
+        _format_money(float(unit_price), lang=lang)
         if unit_price is not None
         else "vaqtincha mavjud emas"
     )
     total_text_uz = (
-        _format_money(total) if revenue_known else "vaqtincha mavjud emas"
+        _format_money(total, lang=lang) if revenue_known else "vaqtincha mavjud emas"
     )
     commission_text_ru = (
-        _format_money(commission) if commission_value is not None else "временно недоступно"
+        _format_money(commission, lang=lang) if commission_value is not None else "временно недоступно"
     )
     logistics_text_ru = (
-        _format_money(logistics) if logistics_value is not None else "временно недоступно"
+        _format_money(logistics, lang=lang) if logistics_value is not None else "временно недоступно"
     )
     payout_text_ru = (
-        _format_money(float(payout)) if payout is not None else "временно недоступно"
+        _format_money(float(payout), lang=lang) if payout is not None else "временно недоступно"
     )
     commission_text_uz = (
-        _format_money(commission) if commission_value is not None else "vaqtincha mavjud emas"
+        _format_money(commission, lang=lang) if commission_value is not None else "vaqtincha mavjud emas"
     )
     logistics_text_uz = (
-        _format_money(logistics) if logistics_value is not None else "vaqtincha mavjud emas"
+        _format_money(logistics, lang=lang) if logistics_value is not None else "vaqtincha mavjud emas"
     )
     payout_text_uz = (
-        _format_money(float(payout)) if payout is not None else "vaqtincha mavjud emas"
+        _format_money(float(payout), lang=lang) if payout is not None else "vaqtincha mavjud emas"
     )
     quantity_text_ru = f"{qty:g}" if quantity_known else "временно недоступно"
     quantity_text_uz = f"{qty:g}" if quantity_known else "vaqtincha mavjud emas"
@@ -36720,18 +36637,18 @@ def build_cancel_message(
     qty_text_uz = f"<b>{qty:g} dona</b>" if qty > 0 else "<b>Uzum aniq sonni bermadi</b>"
     qty_text_ru = f"<b>{qty:g} шт.</b>" if qty > 0 else "<b>Uzum не передал точное количество</b>"
     total_text_uz = (
-        _format_money(total) if revenue_known else "vaqtincha mavjud emas"
+        _format_money(total, lang=lang) if revenue_known else "vaqtincha mavjud emas"
     )
     total_text_ru = (
-        _format_money(total) if revenue_known else "временно недоступно"
+        _format_money(total, lang=lang) if revenue_known else "временно недоступно"
     )
     unit_price_text_uz = (
-        _format_money(float(unit_price))
+        _format_money(float(unit_price), lang=lang)
         if unit_price is not None
         else "vaqtincha mavjud emas"
     )
     unit_price_text_ru = (
-        _format_money(float(unit_price))
+        _format_money(float(unit_price), lang=lang)
         if unit_price is not None
         else "временно недоступно"
     )
@@ -37248,12 +37165,12 @@ def build_sale_digest_message(
     orders_text_uz = str(orders) if orders is not None else "vaqtincha mavjud emas"
     orders_text_ru = str(orders) if orders is not None else "временно недоступно"
     revenue_text_uz = (
-        _format_money(float(revenue))
+        _format_money(float(revenue), lang=lang)
         if revenue is not None
         else "vaqtincha mavjud emas"
     )
     revenue_text_ru = (
-        _format_money(float(revenue))
+        _format_money(float(revenue), lang=lang)
         if revenue is not None
         else "временно недоступно"
     )
@@ -37278,7 +37195,7 @@ def build_sale_digest_message(
                 title = escape(_short_text(str(product.get("title") or "—"), 55))
                 lines.append(
                     f"• {title}: {float(product.get('qty') or 0):g} dona — "
-                    f"<b>{_format_money(float(product.get('revenue') or 0))}</b>"
+                    f"<b>{_format_money(float(product.get('revenue') or 0), lang=lang)}</b>"
                 )
         lines.append("\nKo‘p savdo bo‘lgani uchun bot ularni bitta xabarga birlashtirdi.")
         return "\n".join(lines)
@@ -37298,7 +37215,7 @@ def build_sale_digest_message(
             title = escape(_short_text(str(product.get("title") or "—"), 55))
             lines.append(
                 f"• {title}: {float(product.get('qty') or 0):g} шт. — "
-                f"<b>{_format_money(float(product.get('revenue') or 0))}</b>"
+                f"<b>{_format_money(float(product.get('revenue') or 0), lang=lang)}</b>"
             )
     lines.append("\nИз-за большого количества продаж бот объединил их в одно сообщение.")
     return "\n".join(lines)
@@ -37426,7 +37343,7 @@ async def _deliver_pending_notifications() -> None:
             shop_id = int(row["shop_id"])
             event_type = str(row["event_type"])
             reply_markup: Any = main_menu_for_user(telegram_id)
-            auto_translate = True
+            auto_translate = payload.get("auto_translate") is not False
             if not telegram_delivery_allowed(telegram_id):
                 _defer_notification_claim(notification_id)
                 continue
@@ -37472,7 +37389,7 @@ async def _deliver_pending_notifications() -> None:
                 summary = payload.get("summary")
                 if not isinstance(summary, dict):
                     raise ValueError("Outbox FBO payload has no summary")
-                lang = normalize_lang(str(payload.get("lang") or "ru"))
+                lang = get_user_language(telegram_id)
                 text = build_fbo_acceptance_notification(summary, lang=lang)
                 pdf_path: Path | None = None
                 try:
@@ -37506,6 +37423,7 @@ async def _deliver_pending_notifications() -> None:
                         await send_bot_message(
                             telegram_id,
                             text,
+                            auto_translate=False,
                             reply_markup=main_menu_for_user(telegram_id),
                         )
                 finally:
@@ -37526,6 +37444,7 @@ async def _deliver_pending_notifications() -> None:
                 continue
 
             if event_type == "sale_digest":
+                auto_translate = False
                 summary = payload.get("summary")
                 if not isinstance(summary, dict):
                     raise ValueError("Outbox digest payload has no summary")
@@ -37535,6 +37454,7 @@ async def _deliver_pending_notifications() -> None:
                     lang=get_user_language(telegram_id),
                 )
             elif event_type == "access_issue":
+                auto_translate = False
                 access_kind = str(payload.get("access_kind") or "forbidden")
                 reported_shop_id = int(payload.get("reported_shop_id") or 0)
                 if not _access_issue_notification_is_current(
@@ -37600,8 +37520,8 @@ async def _deliver_pending_notifications() -> None:
                     raise ValueError("Outbox subscription digest is invalid")
                 pending_reminders = list_pending_subscription_reminders(500)
                 reply_markup = (
-                    subscription_queue_markup(pending_reminders)
-                    or ADMIN_PANEL_MENU_RU
+                    subscription_queue_markup(pending_reminders, lang=get_user_language(telegram_id))
+                    or admin_menu_for_user(telegram_id, "billing")
                 )
             elif event_type == "broadcast_completion":
                 text = str(payload.get("text") or "").strip()
@@ -37650,18 +37570,21 @@ async def _deliver_pending_notifications() -> None:
                 if not isinstance(item, dict):
                     raise ValueError("Outbox payload has no finance item")
                 if event_type == "fbs_order":
+                    auto_translate = False
                     text = build_fbs_order_notification(
                         item,
                         shop_id=shop_id,
                         lang=get_user_language(telegram_id),
                     )
                 elif event_type == "sale":
+                    auto_translate = False
                     text = build_new_sale_message(
                         item,
                         shop_id=shop_id,
                         lang=get_user_language(telegram_id),
                     )
                 elif event_type == "cancel":
+                    auto_translate = False
                     item = await _enrich_cancel_item_from_fbs(telegram_id, item)
                     text = build_cancel_message(
                         item,
@@ -38063,7 +37986,7 @@ async def check_low_stock_once() -> None:
                         event_keys,
                         threshold=threshold,
                     ),
-                    {"text": text, "stock_keys": event_keys},
+                    {"text": text, "stock_keys": event_keys, "auto_translate": False},
                 )
             # Move the baseline only after the exact message is durable.  A
             # second process sees the same unique event key and cannot create
@@ -38168,7 +38091,7 @@ async def check_out_of_stock_once() -> None:
                         current,
                         event_keys,
                     ),
-                    {"text": text, "stock_keys": event_keys},
+                    {"text": text, "stock_keys": event_keys, "auto_translate": False},
                 )
             _save_stock_watch_snapshot(telegram_id, shop_id, "zero", current)
             _out_of_stock_watch_initialized.add(telegram_id)
@@ -38277,7 +38200,7 @@ async def check_stock_change_once() -> None:
                         current,
                         event_keys,
                     ),
-                    {"text": text, "stock_keys": event_keys},
+                    {"text": text, "stock_keys": event_keys, "auto_translate": False},
                 )
             _save_stock_watch_snapshot(telegram_id, shop_id, "change", current)
         await asyncio.sleep(0.2)
@@ -38886,7 +38809,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.20-r135-pre-release-audit"
+PREMIUM_RELEASE_VERSION = "2026.09.22-r136-recipient-language"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

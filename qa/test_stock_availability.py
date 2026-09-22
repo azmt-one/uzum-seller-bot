@@ -434,10 +434,15 @@ class StockAvailabilityTests(unittest.TestCase):
         self.assertNotIn("Создан: <b>0</b>", text)
 
     def test_dashboard_does_not_invent_unrequested_return_count(self) -> None:
-        source = inspect.getsource(main.dashboard)
-
-        self.assertNotIn('counts_7.get("RETURNED", 0)', source)
-        self.assertIn("см. данные Finance выше", source)
+        stats = {"active_rows": 2, "returns": 3, "revenue": 100, "revenue_complete": True}
+        text = main.dashboard_text(
+            shop_id=934501, sales_7=stats, sales_30=stats, counts={},
+            stock=main._build_stock_stats([]), threshold=5, lang="ru",
+        )
+        self.assertIn("Возвращено за 7 дней: <b>3 шт.</b>", text)
+        self.assertIn("Возвраты: <b>см. данные Finance выше</b>", text)
+        self.assertIn("— (не удалось проверить)", text)
+        self.assertNotIn("Возвраты: <b>0", text)
 
     def test_stock_change_detects_blocking_without_physical_movement(
         self,
