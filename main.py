@@ -270,7 +270,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.09.22-r136-recipient-language"
+APP_BUILD = "2026.10.05-r137-review-sync"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -16903,10 +16903,19 @@ def init_cabinet_review_tables() -> None:
                 initialized_at TEXT NOT NULL,
                 last_checked_at TEXT,
                 last_error TEXT,
+                baseline_complete INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (telegram_id, shop_id)
             )
             """
         )
+        scope_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(cabinet_review_scopes)")
+        }
+        if "baseline_complete" not in scope_columns:
+            conn.execute(
+                "ALTER TABLE cabinet_review_scopes "
+                "ADD COLUMN baseline_complete INTEGER NOT NULL DEFAULT 1"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS cabinet_review_items (
@@ -17014,12 +17023,13 @@ def _set_cabinet_review_scope(
             """
             INSERT INTO cabinet_review_scopes (
                 telegram_id, shop_id, initialized_at,
-                last_checked_at, last_error
+                last_checked_at, last_error, baseline_complete
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT (telegram_id, shop_id) DO UPDATE SET
                 last_checked_at = excluded.last_checked_at,
-                last_error = excluded.last_error
+                last_error = excluded.last_error,
+                baseline_complete = MAX(baseline_complete, excluded.baseline_complete)
             """,
             (
                 int(telegram_id),
@@ -17027,6 +17037,7 @@ def _set_cabinet_review_scope(
                 now_text,
                 now_text,
                 str(error or "")[:500] or None,
+                0 if error else 1,
             ),
         )
         conn.commit()
@@ -17116,6 +17127,24 @@ def _upsert_cabinet_review_record(
             record_id = int(existing["id"])
             created = False
         else:
+            # A bounded baseline can later expand into older archive pages.
+            # Keep those rows in the inbox without announcing them as new.
+            if not mark_seen:
+                scope = conn.execute(
+                    """
+                    SELECT initialized_at, baseline_complete FROM cabinet_review_scopes
+                    WHERE telegram_id = ? AND shop_id = ?
+                    """,
+                    (int(telegram_id), int(shop_id)),
+                ).fetchone()
+                if scope and not scope["baseline_complete"]:
+                    cutoff = _dt_from_db(scope["initialized_at"])
+                    published = next((
+                        parsed for key in ("publishedAt", "createdAt", "date", "createdDate")
+                        if (parsed := _datetime_for_report(review.get(key))) is not None
+                    ), None)
+                    if cutoff is not None and published is not None:
+                        mark_seen = published <= cutoff.astimezone(UZT).replace(tzinfo=None)
             cursor = conn.execute(
                 """
                 INSERT INTO cabinet_review_items (
@@ -17406,10 +17435,14 @@ async def get_reviews_from_cabinet(
     cabinet = get_fbo_cabinet_client()
     if cabinet is None:
         return [], None, "manager_session_missing", None
-    try:
-        seller_id = await _cabinet_seller_id_for_shop(cabinet, int(shop_id))
-    except CabinetApiError as error:
-        return [], None, str(error), None
+    # The official endpoint is scoped by shopIds and needs no seller directory.
+    # A failed metadata request must not prevent the review request itself.
+    seller_id = _CABINET_REVIEW_SELLER_CACHE.get(int(shop_id))
+    if CABINET_REVIEWS_LIST_PATH:
+        try:
+            seller_id = await _cabinet_seller_id_for_shop(cabinet, int(shop_id))
+        except CabinetApiError as error:
+            return [], None, str(error), None
 
     paths = review_list_candidates(
         shop_id=int(shop_id),
@@ -17817,10 +17850,12 @@ async def _load_and_store_reviews(
         )
         records.append(row)
     if error:
-        _record_cabinet_review_scope_error(
+        # Valid rows establish a current-window baseline even when the archive
+        # is incomplete. Keep the error so completeness is never implied.
+        _set_cabinet_review_scope(
             telegram_id,
             int(shop_id),
-            error,
+            error=error,
         )
         logging.warning(
             "Cabinet reviews: using bounded current window user=%s shop=%s "
@@ -19786,7 +19821,7 @@ async def reviews_check(message: Message) -> None:
     items, error = await _load_and_store_reviews(
         telegram_id,
         int(shop_id),
-        mark_seen=True,
+        mark_seen=not _cabinet_review_scope_initialized(telegram_id, int(shop_id)),
         size=20,
         force_refresh=True,
     )
@@ -19984,10 +20019,10 @@ async def check_new_reviews_once(
                     mark_seen=not initialized,
                 )
             if error:
-                _record_cabinet_review_scope_error(
+                _set_cabinet_review_scope(
                     telegram_id,
                     shop_id,
-                    error,
+                    error=error,
                 )
             else:
                 _set_cabinet_review_scope(
@@ -35418,7 +35453,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.09.22-r136-recipient-language"
+RELEASE_VERSION = "2026.10.05-r137-review-sync"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38809,7 +38844,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.09.22-r136-recipient-language"
+PREMIUM_RELEASE_VERSION = "2026.10.05-r137-review-sync"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39776,6 +39811,10 @@ async def main() -> None:
         "REVIEW_LOSS_R125_LOADED: cabinet_shared_cooldown=True review_fetch_coalescing=True "
         "stored_review_window=True bounded_loss_candidates=True gross_gap_guard_bps=500 "
         "claim_eligible=False automatic_notifications=False")
+    logging.info(
+        "REVIEW_SYNC_R137_LOADED: bounded_baseline=True menu_preserves_pending=True "
+        "review_request_directory_independent=True refresh_status_visible=True"
+    )
     logging.info(
         "BUSINESS_DYNAMICS_R126_LOADED: periods=today,7d,30d "
         "telegram_client_grouping=True expense_share=True cache_seconds=600"

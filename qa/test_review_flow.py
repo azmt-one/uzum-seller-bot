@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import unittest
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -340,6 +342,157 @@ class ReviewFlowTests(unittest.TestCase):
 
         asyncio.run(main.check_new_reviews_once())
         self.assertEqual(len(self.fake_bot.messages), 1)
+
+    def test_partial_baseline_notifies_new_reviews_without_archival_spam(self) -> None:
+        old = _review("partial-old", "Старый отзыв")
+        new = {
+            **_review("partial-new", "Новый отзыв после подключения"),
+            "publishedAt": (main._utc_now() + timedelta(minutes=1)).isoformat(),
+        }
+        historical = _review("archive-only", "Отзыв из старого архива")
+        snapshots = [
+            ([old], "review_pagination_stalled"),
+            ([new, old], "review_pagination_stalled"),
+            ([], "Uzum cabinet error 429: Too Many Requests"),
+            ([new, old, historical], None),
+            ([new, old, historical], None),
+        ]
+
+        async def loader(*args: Any, **kwargs: Any):
+            items, error = snapshots.pop(0)
+            return items, "/seller/product-reviews", error, "42"
+
+        async def scenario() -> None:
+            with patch.object(main, "get_all_reviews_from_cabinet", loader):
+                await main.check_new_reviews_once()
+                self.assertTrue(main._cabinet_review_scope_initialized(self.telegram_id, self.shop_id))
+                self.assertEqual(self.fake_bot.messages, [])
+                with main.db.connect() as connection:
+                    scope = connection.execute(
+                        "SELECT last_error FROM cabinet_review_scopes WHERE telegram_id = ? AND shop_id = ?",
+                        (self.telegram_id, self.shop_id),
+                    ).fetchone()
+                self.assertEqual(scope["last_error"], "review_pagination_stalled")
+                await main.check_new_reviews_once()
+                self.assertEqual(len(self.fake_bot.messages), 1)
+                self.assertIn("Новый отзыв после подключения", self.fake_bot.messages[0][1])
+                await main.check_new_reviews_once()
+                await main.check_new_reviews_once()
+                await main.check_new_reviews_once()
+
+        asyncio.run(scenario())
+        self.assertEqual(len(self.fake_bot.messages), 1)
+        self.assertEqual(len(main._review_records_for_shop(self.telegram_id, self.shop_id)), 3)
+
+    def test_failed_first_request_does_not_initialize_review_baseline(self) -> None:
+        old = _review("retry-old", "Старый отзыв после восстановления доступа")
+        new = _review("retry-new", "Новый отзыв после восстановления доступа")
+        snapshots = [([], "Uzum cabinet error 403"), ([old], None), ([new, old], None)]
+
+        async def loader(*args: Any, **kwargs: Any):
+            items, error = snapshots.pop(0)
+            return items, "/seller/product-reviews", error, "42"
+
+        async def scenario() -> None:
+            with patch.object(main, "get_all_reviews_from_cabinet", loader):
+                await main.check_new_reviews_once()
+                self.assertFalse(main._cabinet_review_scope_initialized(self.telegram_id, self.shop_id))
+                await main.check_new_reviews_once()
+                self.assertEqual(self.fake_bot.messages, [])
+                await main.check_new_reviews_once()
+
+        asyncio.run(scenario())
+        self.assertEqual(len(self.fake_bot.messages), 1)
+        self.assertIn("Новый отзыв после восстановления доступа", self.fake_bot.messages[0][1])
+
+    def test_partial_menu_baseline_stops_reinitializing_watcher(self) -> None:
+        old = _review("menu-partial-old", "Старый отзыв в меню")
+        new = {
+            **_review("menu-partial-new", "Свежий отзыв после открытия меню"),
+            "createdAt": (main._utc_now() + timedelta(minutes=1)).isoformat(),
+        }
+        snapshots = [([old], "review_pagination_incomplete"), ([new, old], "review_pagination_stalled")]
+
+        async def loader(*args: Any, **kwargs: Any):
+            items, error = snapshots.pop(0)
+            return items, "/seller/product-reviews", error, "42"
+
+        async def scenario() -> None:
+            with patch.object(main, "get_all_reviews_from_cabinet", loader):
+                await main._load_and_store_reviews(self.telegram_id, self.shop_id, mark_seen=True, max_pages=1)
+                self.assertTrue(main._cabinet_review_scope_initialized(self.telegram_id, self.shop_id))
+                await main.check_new_reviews_once()
+
+        asyncio.run(scenario())
+        self.assertEqual(len(self.fake_bot.messages), 1)
+
+    def test_menu_refresh_does_not_consume_new_notification(self) -> None:
+        old = _review("menu-old", "Старый отзыв")
+        new = _review("menu-new", "Новый отзыв для уведомления")
+        snapshots = [[old], [new, old], [new, old]]
+
+        async def loader(*args: Any, **kwargs: Any):
+            return snapshots.pop(0), "/seller/product-reviews", None, "42"
+
+        main.get_reviews_from_cabinet = loader
+
+        async def scenario() -> None:
+            await main.check_new_reviews_once()
+            await main._render_reviews_menu(
+                FakeEditableMessage(), self.telegram_id, self.shop_id,
+                edit=True, force_refresh=True,
+            )
+            row = main._cabinet_review_record_by_external_id(self.telegram_id, self.shop_id, "menu-new")
+            self.assertIsNone(row["notified_at"])
+            await main.check_new_reviews_once()
+
+        asyncio.run(scenario())
+        self.assertEqual(len(self.fake_bot.messages), 1)
+
+    def test_official_review_request_does_not_depend_on_shop_directory(self) -> None:
+        from unittest.mock import AsyncMock
+
+        fake = FakeReplyCabinet(response={"content": [_review("direct-review", "Свежий отзыв")]})
+        fake.get_shops = AsyncMock(side_effect=CabinetApiError(429, "Too Many Requests"))
+        main.get_fbo_cabinet_client = lambda: fake
+        main._CABINET_REVIEW_SELLER_CACHE.clear()
+        rows, path, error, _ = asyncio.run(main.get_reviews_from_cabinet(self.shop_id))
+        self.assertIsNone(error)
+        self.assertEqual(rows[0]["reviewId"], "direct-review")
+        self.assertEqual(path, "/seller/product-reviews?page=0&size=20")
+        fake.get_shops.assert_not_called()
+
+    def test_official_review_permission_failure_is_not_hidden(self) -> None:
+        fake = FakeReplyCabinet(error=CabinetApiError(403, "Forbidden"))
+        main.get_fbo_cabinet_client = lambda: fake
+        main._CABINET_REVIEW_SELLER_CACHE.clear()
+        rows, _, error, _ = asyncio.run(main.get_reviews_from_cabinet(self.shop_id))
+        self.assertEqual(rows, [])
+        self.assertIn("403", error)
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_review_scope_migration_preserves_existing_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            database = type(main.db)(str(Path(folder) / "legacy-reviews.db"))
+            with patch.object(main, "db", database):
+                with database.connect() as connection:
+                    connection.execute(
+                        "CREATE TABLE cabinet_review_scopes (telegram_id INTEGER NOT NULL, shop_id INTEGER NOT NULL, "
+                        "initialized_at TEXT NOT NULL, last_checked_at TEXT, last_error TEXT, PRIMARY KEY (telegram_id, shop_id))"
+                    )
+                    connection.execute(
+                        "INSERT INTO cabinet_review_scopes VALUES (?, ?, ?, ?, ?)",
+                        (self.telegram_id, self.shop_id, "2026-09-20T12:00:00+00:00", None, "cabinet_503"),
+                    )
+                    connection.commit()
+                # Simulate a fresh process without the schema_once memoization.
+                main.init_cabinet_review_tables.__wrapped__()
+                main.init_cabinet_review_tables.__wrapped__()
+                with database.connect() as connection:
+                    scope = connection.execute("SELECT * FROM cabinet_review_scopes").fetchone()
+                self.assertEqual(scope["initialized_at"], "2026-09-20T12:00:00+00:00")
+                self.assertEqual(scope["last_error"], "cabinet_503")
+                self.assertEqual(scope["baseline_complete"], 1)
 
     def test_new_uzbek_review_is_auto_replied_once_without_confirmation(self) -> None:
         snapshots = [

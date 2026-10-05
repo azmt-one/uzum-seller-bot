@@ -327,6 +327,7 @@ class ReviewMenuTests(unittest.IsolatedAsyncioTestCase):
         runtime = {
             "get_user_language": lambda _: "ru",
             "_review_records_for_shop": lambda *a, **k: [],
+            "_cabinet_review_scope_initialized": lambda *a: False,
             "_load_and_store_reviews": load,
             "_review_queue_records": lambda *a: [],
             "_reviews_menu_markup": lambda *a: "refresh-button",
@@ -337,6 +338,35 @@ class ReviewMenuTests(unittest.IsolatedAsyncioTestCase):
         text = target.edit_text.call_args.args[0]
         self.assertIn("Ожидаю ответ Uzum", text)
         self.assertNotIn("не найдены", text)
+        await refresh.close()
+
+    async def test_cached_inbox_keeps_refresh_status_visible(self):
+        refresh = ReviewMenuRefresh(wait_seconds=.01)
+        blocked = asyncio.Event()
+
+        async def load(*args, **kwargs):
+            await blocked.wait()
+            return [], None
+
+        records = [{"id": 1}]
+        answer = AsyncMock()
+        answer.return_value = Mock(edit_text=AsyncMock())
+        queue = AsyncMock()
+        runtime = {
+            "get_user_language": lambda _: "ru",
+            "_review_records_for_shop": lambda *a, **k: records,
+            "_cabinet_review_scope_initialized": lambda *a: True,
+            "_load_and_store_reviews": load,
+            "_review_queue_records": lambda rows, name: rows if name == "pending" else [],
+            "_review_reply_preferences": lambda *a: {},
+            "_reviews_menu_markup": lambda *a: "refresh-button",
+            "answer_message": answer,
+            "_render_review_queue": queue,
+        }
+        await render_reviews_menu(runtime, refresh, Mock(), 1, 2)
+        self.assertIn("обновление выполняется в фоне", answer.call_args.args[1])
+        self.assertEqual(answer.call_args.kwargs["reply_markup"], "refresh-button")
+        queue.assert_not_awaited()
         await refresh.close()
 
     async def test_simultaneous_forced_fetches_share_one_request(self):

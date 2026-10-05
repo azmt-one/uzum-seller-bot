@@ -72,7 +72,9 @@ async def render_reviews_menu(
     records, error = await refresh.load(
         (telegram_id, shop_id, lang),
         lambda: runtime["_load_and_store_reviews"](
-            telegram_id, shop_id, mark_seen=True, size=20, max_pages=1,
+            telegram_id, shop_id,
+            mark_seen=not runtime["_cabinet_review_scope_initialized"](telegram_id, shop_id),
+            size=20, max_pages=1,
             force_refresh=force_refresh,
         ), cached=bool(stored_records), force=force_refresh,
     )
@@ -93,7 +95,7 @@ async def render_reviews_menu(
             await runtime["answer_message"](target, text, reply_markup=runtime["menu_for_message"](target))
         return
     pending_records = runtime["_review_queue_records"](stored_records, "pending")
-    if not edit and pending_records:
+    if not edit and pending_records and not (pending or partial_window or stored_window):
         placeholder = await runtime["answer_message"](
             target, "⭐ Eng muhim javobsiz sharh ochilmoqda..." if uz
             else "⭐ Открываю самый важный отзыв без ответа...",
