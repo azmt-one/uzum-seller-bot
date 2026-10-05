@@ -426,6 +426,91 @@ class ReviewFlowTests(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual(len(self.fake_bot.messages), 1)
 
+    def test_latest_reviews_are_selected_before_the_inbox_limit(self) -> None:
+        newest_at = main._utc_now()
+        for offset in range(250):
+            main._upsert_cabinet_review_record(
+                self.telegram_id, self.shop_id,
+                {**_review(f"bulk-{offset}", f"Отзыв {offset}"),
+                 "createdAt": (newest_at - timedelta(minutes=offset)).isoformat()},
+                seller_id="42", source_path="/seller/product-reviews", mark_seen=True,
+            )
+        rows = main._review_records_for_shop(self.telegram_id, self.shop_id, limit=200)
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(main._cabinet_review_payload(rows[0])["reviewId"], "bulk-0")
+        self.assertEqual(main._cabinet_review_payload(rows[-1])["reviewId"], "bulk-199")
+        pending = main._review_queue_records(rows, "pending")
+        self.assertEqual(main._cabinet_review_payload(pending[0])["reviewId"], "bulk-0")
+
+    def test_review_dates_sort_across_offsets_and_epoch_milliseconds(self) -> None:
+        from datetime import datetime, timezone
+
+        fixtures = [
+            ("offset-old", "2026-10-05T15:00:00+05:00"),
+            ("epoch-middle", int(datetime(2026, 10, 5, 10, 30, tzinfo=timezone.utc).timestamp() * 1000)),
+            ("utc-new", "2026-10-05T11:00:00Z"),
+        ]
+        for review_id, created in fixtures:
+            main._upsert_cabinet_review_record(
+                self.telegram_id, self.shop_id,
+                {**_review(review_id, "Отзыв"), "createdAt": created},
+                seller_id="42", source_path="/seller/product-reviews", mark_seen=True,
+            )
+        rows = main._review_records_for_shop(self.telegram_id, self.shop_id)
+        self.assertEqual(
+            [main._cabinet_review_payload(row)["reviewId"] for row in rows],
+            ["utc-new", "epoch-middle", "offset-old"],
+        )
+
+    def test_large_review_metadata_keeps_a_readable_buyer_review(self) -> None:
+        review = {**_review("large-payload", "Новый отзыв с фотографиями"),
+                  "media": [{"metadata": "x" * 35000}]}
+        row, _ = main._upsert_cabinet_review_record(
+            self.telegram_id, self.shop_id, review,
+            seller_id="42", source_path="/seller/product-reviews", mark_seen=True,
+        )
+        stored = main._cabinet_review_payload(row)
+        self.assertEqual(stored.get("reviewId"), "large-payload")
+        self.assertEqual(main._review_text_value(stored), "Новый отзыв с фотографиями")
+
+    def test_existing_review_dates_are_backfilled_without_resetting_replies(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            database = type(main.db)(str(Path(folder) / "legacy-inbox.db"))
+            with patch.object(main, "db", database):
+                with database.connect() as connection:
+                    connection.execute(
+                        """CREATE TABLE cabinet_review_items (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL,
+                            shop_id INTEGER NOT NULL, review_key TEXT NOT NULL, review_id TEXT,
+                            seller_id TEXT, source_path TEXT, review_json TEXT NOT NULL,
+                            first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, notified_at TEXT,
+                            draft_text TEXT, reply_status TEXT, replied_at TEXT,
+                            auto_reply_attempts INTEGER NOT NULL DEFAULT 0,
+                            auto_reply_attempted_at TEXT, last_error TEXT,
+                            UNIQUE (telegram_id, shop_id, review_key))"""
+                    )
+                    for offset in (0, 1):
+                        review = {**_review(f"legacy-{offset}", "Сохранённый отзыв"),
+                                  "createdAt": f"2026-10-05T{11-offset}:00:00Z"}
+                        connection.execute(
+                            """INSERT INTO cabinet_review_items (
+                                telegram_id, shop_id, review_key, review_id, review_json,
+                                first_seen_at, last_seen_at, notified_at, draft_text, reply_status)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (self.telegram_id, self.shop_id, f"id:legacy-{offset}", f"legacy-{offset}",
+                             json.dumps(review), "2026-10-05T12:00:00+00:00", "2026-10-05T12:00:00+00:00",
+                             "2026-10-05T12:00:00+00:00", "Сохранённый ответ", "sent"),
+                        )
+                    connection.commit()
+                main.init_cabinet_review_tables.__wrapped__()
+                main.init_cabinet_review_tables.__wrapped__()
+                rows = main._review_records_for_shop(self.telegram_id, self.shop_id, limit=1)
+                self.assertEqual(rows[0]["review_id"], "legacy-0")
+                self.assertEqual(rows[0]["review_created_at"], "2026-10-05T11:00:00.000000+00:00")
+                self.assertEqual(rows[0]["draft_text"], "Сохранённый ответ")
+                self.assertEqual(rows[0]["reply_status"], "sent")
+                self.assertIsNotNone(rows[0]["notified_at"])
+
     def test_menu_refresh_does_not_consume_new_notification(self) -> None:
         old = _review("menu-old", "Старый отзыв")
         new = _review("menu-new", "Новый отзыв для уведомления")

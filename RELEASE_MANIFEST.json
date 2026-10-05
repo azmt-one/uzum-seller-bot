@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.10.05-r137-review-sync",
-  "source_revision": "tree-sha256:31a330aaf1373dbd428b78a2c39842219bed65df4036cb62de28ba8594338d88",
-  "requirements_lock_sha256": "0da070dd07b7bd0516e995177901bcabae0818bec0384353b920a07f7aac01cc",
+  "release_version": "2026.10.05-r138-review-inbox",
+  "source_revision": "tree-sha256:2869f6f54155c20a4b6aa993f9c7a0cf0aa5dd1e7b3276d2e2cd911710881e7b",
+  "requirements_lock_sha256": "84d9691a391b4e8d25ccff3398fbc28e668602cb1f1e596bca046d63e2778b14",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

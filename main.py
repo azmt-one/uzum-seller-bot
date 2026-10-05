@@ -270,7 +270,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.10.05-r137-review-sync"
+APP_BUILD = "2026.10.05-r138-review-inbox"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -16892,9 +16892,19 @@ _CABINET_REVIEW_SELLER_CACHE: dict[int, str] = {}
 _CABINET_REVIEW_FETCHER = ReviewFetchCoalescer(ttl_seconds=20.0, max_entries=200)
 _REVIEW_MENU_REFRESH = ReviewMenuRefresh()
 
+
+def _cabinet_review_created_at(review: dict[str, Any]) -> datetime | None:
+    for key in ("publishedAt", "createdAt", "date", "createdDate"):
+        parsed = _datetime_for_report(review.get(key))
+        if parsed is not None:
+            return parsed.replace(tzinfo=UZT).astimezone(timezone.utc)
+    return None
+
+
 @schema_once
 def init_cabinet_review_tables() -> None:
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS cabinet_review_scopes (
@@ -16929,6 +16939,7 @@ def init_cabinet_review_tables() -> None:
                 review_json TEXT NOT NULL,
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
+                review_created_at TEXT,
                 notified_at TEXT,
                 draft_text TEXT,
                 reply_status TEXT,
@@ -16961,6 +16972,25 @@ def init_cabinet_review_tables() -> None:
                 "ALTER TABLE cabinet_review_items "
                 "ADD COLUMN auto_reply_attempted_at TEXT"
             )
+        if "review_created_at" not in review_columns:
+            conn.execute("ALTER TABLE cabinet_review_items ADD COLUMN review_created_at TEXT")
+            cursor = conn.execute("SELECT id, review_json FROM cabinet_review_items ORDER BY id")
+            while batch := cursor.fetchmany(500):
+                for row in batch:
+                    published = _cabinet_review_created_at(_cabinet_review_payload(dict(row)))
+                    if published is not None:
+                        conn.execute(
+                            "UPDATE cabinet_review_items SET review_created_at = ? WHERE id = ?",
+                            (published.isoformat(timespec="microseconds"), int(row["id"])),
+                        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_cabinet_review_chronology
+            ON cabinet_review_items (
+                telegram_id, shop_id, COALESCE(review_created_at, first_seen_at) DESC, id DESC
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS review_auto_reply_claims (
@@ -17084,13 +17114,15 @@ def _upsert_cabinet_review_record(
     review_key = _review_seen_key(review)
     review_id = _review_id(review)
     now_text = _dt_to_db(_utc_now()) or ""
+    published = _cabinet_review_created_at(review)
+    published_text = published.isoformat(timespec="microseconds") if published is not None else None
     review_json = json.dumps(
         review,
         ensure_ascii=False,
         sort_keys=True,
         default=str,
         separators=(",", ":"),
-    )[:30000]
+    )
     with db.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
@@ -17107,6 +17139,7 @@ def _upsert_cabinet_review_record(
                 UPDATE cabinet_review_items
                 SET review_id = ?, seller_id = ?, source_path = ?,
                     review_json = ?, last_seen_at = ?,
+                    review_created_at = COALESCE(?, review_created_at),
                     notified_at = CASE
                         WHEN ? = 1 THEN COALESCE(notified_at, ?)
                         ELSE notified_at
@@ -17119,6 +17152,7 @@ def _upsert_cabinet_review_record(
                     str(source_path or "")[:1000] or None,
                     review_json,
                     now_text,
+                    published_text,
                     1 if mark_seen else 0,
                     now_text,
                     int(existing["id"]),
@@ -17139,20 +17173,16 @@ def _upsert_cabinet_review_record(
                 ).fetchone()
                 if scope and not scope["baseline_complete"]:
                     cutoff = _dt_from_db(scope["initialized_at"])
-                    published = next((
-                        parsed for key in ("publishedAt", "createdAt", "date", "createdDate")
-                        if (parsed := _datetime_for_report(review.get(key))) is not None
-                    ), None)
                     if cutoff is not None and published is not None:
-                        mark_seen = published <= cutoff.astimezone(UZT).replace(tzinfo=None)
+                        mark_seen = published <= cutoff
             cursor = conn.execute(
                 """
                 INSERT INTO cabinet_review_items (
                     telegram_id, shop_id, review_key, review_id,
                     seller_id, source_path, review_json,
-                    first_seen_at, last_seen_at, notified_at
+                    first_seen_at, last_seen_at, notified_at, review_created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(telegram_id),
@@ -17165,6 +17195,7 @@ def _upsert_cabinet_review_record(
                     now_text,
                     now_text,
                     now_text if mark_seen else None,
+                    published_text,
                 ),
             )
             record_id = int(cursor.lastrowid)
@@ -17632,7 +17663,7 @@ def _review_records_for_shop(
             SELECT *
             FROM cabinet_review_items
             WHERE telegram_id = ? AND shop_id = ?
-            ORDER BY id DESC
+            ORDER BY COALESCE(review_created_at, first_seen_at) DESC, id DESC
             LIMIT ?
             """,
             (
@@ -17641,24 +17672,7 @@ def _review_records_for_shop(
                 max(1, min(500, int(limit))),
             ),
         ).fetchall()
-    records = [dict(row) for row in rows]
-
-    def sort_key(row: dict[str, Any]) -> tuple[str, int]:
-        review = _cabinet_review_payload(row)
-        created = str(
-            pick(
-                review,
-                "createdAt",
-                "date",
-                "createdDate",
-                "publishedAt",
-                default="",
-            )
-            or ""
-        )
-        return created, int(row.get("id") or 0)
-
-    return sorted(records, key=sort_key, reverse=True)
+    return [dict(row) for row in rows]
 
 
 def _review_queue_records(
@@ -17672,7 +17686,7 @@ def _review_queue_records(
         if not _review_record_is_answered(row)
     ]
 
-    def priority(row: dict[str, Any]) -> tuple[int, int]:
+    def priority(row: dict[str, Any]) -> int:
         rating = _review_rating_value(_cabinet_review_payload(row))
         bucket = (
             0
@@ -17683,7 +17697,8 @@ def _review_queue_records(
             if rating in {4, 5}
             else 3
         )
-        return bucket, -int(row.get("id") or 0)
+        # Input already follows creation time; keep that order within each rating.
+        return bucket
 
     if normalized == "critical":
         return sorted([
@@ -35453,7 +35468,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.10.05-r137-review-sync"
+RELEASE_VERSION = "2026.10.05-r138-review-inbox"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38844,7 +38859,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.10.05-r137-review-sync"
+PREMIUM_RELEASE_VERSION = "2026.10.05-r138-review-inbox"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39814,6 +39829,10 @@ async def main() -> None:
     logging.info(
         "REVIEW_SYNC_R137_LOADED: bounded_baseline=True menu_preserves_pending=True "
         "review_request_directory_independent=True refresh_status_visible=True"
+    )
+    logging.info(
+        "REVIEW_INBOX_R138_LOADED: newest_before_limit=True normalized_review_dates=True "
+        "valid_review_json=True stored_replies_preserved=True"
     )
     logging.info(
         "BUSINESS_DYNAMICS_R126_LOADED: periods=today,7d,30d "

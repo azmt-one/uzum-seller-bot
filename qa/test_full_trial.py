@@ -365,7 +365,7 @@ class FullTrialSourceTests(unittest.TestCase):
         self.assertNotIn("Открыты 3 базовые функции", MAIN_SOURCE)
         self.assertNotIn("Остальные возможности открываются", MAIN_SOURCE)
         self.assertIn(
-            'PREMIUM_RELEASE_VERSION = "2026.10.05-r137-review-sync"',
+            'PREMIUM_RELEASE_VERSION = "2026.10.05-r138-review-inbox"',
             MAIN_SOURCE,
         )
 
