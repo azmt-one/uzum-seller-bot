@@ -270,7 +270,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.10.05-r138-review-inbox"
+APP_BUILD = "2026.10.05-r139-review-rate-limit"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -35468,7 +35468,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.10.05-r138-review-inbox"
+RELEASE_VERSION = "2026.10.05-r139-review-rate-limit"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38859,7 +38859,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.10.05-r138-review-inbox"
+PREMIUM_RELEASE_VERSION = "2026.10.05-r139-review-rate-limit"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,
@@ -39833,6 +39833,11 @@ async def main() -> None:
     logging.info(
         "REVIEW_INBOX_R138_LOADED: newest_before_limit=True normalized_review_dates=True "
         "valid_review_json=True stored_replies_preserved=True"
+    )
+    logging.info(
+        "REVIEW_RATE_LIMIT_R139_LOADED: first_429_deferred=True "
+        "shared_review_pause=True refresh_pause_not_extended=True "
+        "retry_after_http_date=True"
     )
     logging.info(
         "BUSINESS_DYNAMICS_R126_LOADED: periods=today,7d,30d "

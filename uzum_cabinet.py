@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -11,6 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import date, datetime, time, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar
 from urllib.parse import urlencode, urlsplit
 
@@ -75,6 +77,24 @@ class CabinetApiError(RuntimeError):
 
 class SlotUnavailableError(CabinetApiError):
     """The selected time slot was taken or disappeared before booking."""
+
+
+def _retry_after_seconds(value: Any) -> float | None:
+    """Accept both delta seconds and an HTTP-date from Retry-After."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        delay = float(text)
+    except ValueError:
+        try:
+            deadline = parsedate_to_datetime(text)
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=timezone.utc)
+            delay = (deadline - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return max(0.0, delay) if math.isfinite(delay) else None
 
 
 def _message_from_error_payload(payload: Any) -> tuple[str, str]:
@@ -303,11 +323,9 @@ class UzumCabinetClient:
             error_type = SlotUnavailableError if _looks_like_slot_conflict(error.code, message, code) else CabinetApiError
             retry_after: float | None = None
             try:
-                retry_value = error.headers.get("retry-after")
-                if retry_value:
-                    retry_after = float(retry_value)
-            except (AttributeError, TypeError, ValueError):
-                retry_after = None
+                retry_after = _retry_after_seconds(error.headers.get("retry-after"))
+            except AttributeError:
+                pass
             raise error_type(
                 int(error.code),
                 message,
@@ -469,6 +487,18 @@ class UzumCabinetClient:
         )
 
     @staticmethod
+    def _defer_review_refresh_if_limited(token_key: str) -> None:
+        remaining = _CABINET_API_SCHEDULER.cooldown_remaining(token_key)
+        if remaining > 0:
+            raise CabinetApiError(
+                429,
+                "Review refresh deferred during Uzum rate limit",
+                code="rate_limit_cooldown",
+                retryable=True,
+                retry_after=remaining,
+            )
+
+    @staticmethod
     def _shop_scope(path: str, payload: Any | None) -> int | None:
         match = re.search(r"/shop/(\d+)(?:/|$)", str(path or ""))
         if match:
@@ -566,13 +596,7 @@ class UzumCabinetClient:
                 if _looks_like_slot_conflict(response.status_code, message, code)
                 else CabinetApiError
             )
-            retry_after: float | None = None
-            retry_value = response.headers.get("retry-after")
-            if retry_value:
-                try:
-                    retry_after = max(0.0, float(retry_value))
-                except (TypeError, ValueError):
-                    retry_after = None
+            retry_after = _retry_after_seconds(response.headers.get("retry-after"))
             raise error_type(
                 int(response.status_code),
                 message,
@@ -690,10 +714,14 @@ class UzumCabinetClient:
         try:
             safe_to_retry = self._safe_to_retry(method, path)
             production_scheduler = type(self) is UzumCabinetClient
+            endpoint = str(path or "").split("?", 1)[0].lower().rstrip("/")
+            review_read = safe_to_retry and endpoint.endswith("/product-reviews")
             token_key = _CABINET_API_SCHEDULER.token_key(
                 self.refresh_token or self.access_token
             )
             priority = request_priority(path)
+            if production_scheduler and review_read:
+                self._defer_review_refresh_if_limited(token_key)
             for attempt in range(len(_CABINET_READ_RETRY_DELAYS_SECONDS) + 1):
                 try:
                     if production_scheduler:
@@ -702,6 +730,10 @@ class UzumCabinetClient:
                             priority=priority,
                         )
                     async with semaphore:
+                        # Another in-flight request may have received 429
+                        # while this refresh waited for a transport permit.
+                        if production_scheduler and review_read:
+                            self._defer_review_refresh_if_limited(token_key)
                         # Keep subclass-based deterministic tests and custom
                         # transports compatible; production uses pooled async HTTP.
                         if type(self)._open is not UzumCabinetClient._open:
@@ -721,6 +753,8 @@ class UzumCabinetClient:
                 except asyncio.CancelledError:
                     raise
                 except CabinetApiError as error:
+                    if error.code == "rate_limit_cooldown":
+                        raise
                     delay = max(
                         float(error.retry_after or 0.0),
                         _CABINET_READ_RETRY_DELAYS_SECONDS[min(attempt, len(_CABINET_READ_RETRY_DELAYS_SECONDS) - 1)],
@@ -734,9 +768,20 @@ class UzumCabinetClient:
                                 * (2**attempt),
                             ),
                         )
+                        if review_read:
+                            delay = max(delay, _CABINET_API_429_MAX_DELAY_SECONDS)
                         _CABINET_API_SCHEDULER.cooldown(
                             token_key, delay, reduce_rate=True,
                         )
+                        error.retry_after = delay
+                        if review_read:
+                            LOGGER.warning(
+                                "Cabinet reviews rate limited: refresh deferred "
+                                "for %.1fs endpoint=%s",
+                                delay,
+                                self._audit_endpoint(path),
+                            )
+                            raise
                     # Even a final read failure or a non-retryable write must
                     # leave the shared token cooling down for the next caller.
                     if (

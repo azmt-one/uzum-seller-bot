@@ -123,7 +123,7 @@ class AsyncProbeClient(UzumCabinetClient):
 
 
 class CabinetClientTests(unittest.TestCase):
-    def test_production_client_shares_429_cooldown_across_requests(self) -> None:
+    def test_production_client_defers_review_read_after_first_429(self) -> None:
         class SchedulerProbe:
             def __init__(self) -> None:
                 self.waits: list[tuple[str, int]] = []
@@ -135,6 +135,9 @@ class CabinetClientTests(unittest.TestCase):
 
             async def wait(self, token_key: str, *, priority: int) -> None:
                 self.waits.append((token_key, priority))
+
+            def cooldown_remaining(self, token_key: str) -> float:
+                return 0.0
 
             def cooldown(
                 self, token_key: str, seconds: float, *, reduce_rate: bool = False,
@@ -160,8 +163,8 @@ class CabinetClientTests(unittest.TestCase):
             uzum_cabinet,
             "_CABINET_API_SCHEDULER",
             scheduler,
-        ), patch.object(client, "_request_async", transport):
-            result = asyncio.run(
+        ), patch.object(client, "_request_async", transport), self.assertRaises(CabinetApiError):
+            asyncio.run(
                 client.request(
                     "POST",
                     "/seller/product-reviews?page=0&size=20",
@@ -169,8 +172,8 @@ class CabinetClientTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(result, {"payload": []})
-        self.assertEqual(len(scheduler.waits), 2)
+        self.assertEqual(transport.await_count, 1)
+        self.assertEqual(len(scheduler.waits), 1)
         self.assertEqual(scheduler.waits[0][0], "key:refresh")
         self.assertEqual(len(scheduler.cooldowns), 1)
         self.assertGreaterEqual(

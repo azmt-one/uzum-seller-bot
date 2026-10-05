@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "release_version": "2026.10.05-r138-review-inbox",
-  "source_revision": "tree-sha256:42c7e55ef3deea2241b2453ee81d1255f0647b95fcec2418a2302f80b7e01a14",
+  "release_version": "2026.10.05-r139-review-rate-limit",
+  "source_revision": "tree-sha256:93944cd45949c4dc9e2c143cb679177c0f2f08dbb457d7c09fdf66a01c4e81fe",
   "requirements_lock_sha256": "84d9691a391b4e8d25ccff3398fbc28e668602cb1f1e596bca046d63e2778b14",
   "container_base": "python:3.11.15-slim-bookworm@sha256:b18992999dbe963a45a8a4da40ac2b1975be1a776d939d098c647482bcad5cba"
 }

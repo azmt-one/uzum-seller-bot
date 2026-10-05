@@ -143,6 +143,10 @@ class PriorityRequestScheduler:
             )
             gate.reduced_until = max(gate.reduced_until, gate.cooldown_until + 300.0)
 
+    def cooldown_remaining(self, token_key: str) -> float:
+        """Inspect a shared pause without waiting or extending its deadline."""
+        return max(0.0, self._gate(token_key).cooldown_until - time.monotonic())
+
     def queue_depth(self) -> int:
         loop_key = self._loop_key()
         return sum(
