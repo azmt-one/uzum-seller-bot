@@ -8,9 +8,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Accept newer Debian security builds while keeping the minimum fixed version.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        fonts-dejavu-core libpcre2-8-0=10.42-1+deb12u1 \
+        fonts-dejavu-core libpcre2-8-0 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libpcre2-8-0)" ge 10.42-1+deb12u1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 sellerpro \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sellerpro \
