@@ -499,6 +499,19 @@ class UzumCabinetClient:
             )
 
     @staticmethod
+    def _defer_shop_directory_if_limited(token_key: str) -> None:
+        """Fail fast instead of waiting out a cooldown and retrying the same shop list."""
+        remaining = _CABINET_API_SCHEDULER.cooldown_remaining(token_key)
+        if remaining > 0:
+            raise CabinetApiError(
+                429,
+                "Shop directory check deferred during Uzum rate limit",
+                code="rate_limit_cooldown",
+                retryable=True,
+                retry_after=remaining,
+            )
+
+    @staticmethod
     def _shop_scope(path: str, payload: Any | None) -> int | None:
         match = re.search(r"/shop/(\d+)(?:/|$)", str(path or ""))
         if match:
@@ -716,12 +729,15 @@ class UzumCabinetClient:
             production_scheduler = type(self) is UzumCabinetClient
             endpoint = str(path or "").split("?", 1)[0].lower().rstrip("/")
             review_read = safe_to_retry and endpoint.endswith("/product-reviews")
+            shop_directory_read = safe_to_retry and endpoint.endswith("/seller/shop")
             token_key = _CABINET_API_SCHEDULER.token_key(
                 self.refresh_token or self.access_token
             )
             priority = request_priority(path)
             if production_scheduler and review_read:
                 self._defer_review_refresh_if_limited(token_key)
+            if production_scheduler and shop_directory_read:
+                self._defer_shop_directory_if_limited(token_key)
             for attempt in range(len(_CABINET_READ_RETRY_DELAYS_SECONDS) + 1):
                 try:
                     if production_scheduler:
@@ -734,6 +750,8 @@ class UzumCabinetClient:
                         # while this refresh waited for a transport permit.
                         if production_scheduler and review_read:
                             self._defer_review_refresh_if_limited(token_key)
+                        if production_scheduler and shop_directory_read:
+                            self._defer_shop_directory_if_limited(token_key)
                         # Keep subclass-based deterministic tests and custom
                         # transports compatible; production uses pooled async HTTP.
                         if type(self)._open is not UzumCabinetClient._open:
@@ -778,6 +796,14 @@ class UzumCabinetClient:
                             LOGGER.warning(
                                 "Cabinet reviews rate limited: refresh deferred "
                                 "for %.1fs endpoint=%s",
+                                delay,
+                                self._audit_endpoint(path),
+                            )
+                            raise
+                        if shop_directory_read:
+                            LOGGER.warning(
+                                "Cabinet shop directory rate limited: connection "
+                                "check deferred for %.1fs endpoint=%s",
                                 delay,
                                 self._audit_endpoint(path),
                             )
