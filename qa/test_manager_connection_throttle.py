@@ -127,10 +127,11 @@ class ManagerPacingTests(unittest.IsolatedAsyncioTestCase):
             token_key=lambda _: "manager",
             wait=AsyncMock(),
             cooldown=Mock(),
+            cooldown_remaining=Mock(return_value=0.0),
         )
         client = UzumCabinetClient("test-access", "test-refresh")
         for method, path, expected_calls in (
-            ("GET", "/seller/shop/", 4),
+            ("GET", "/seller/shop/", 1),
             ("POST", "/seller/product-reviews/reply", 1),
         ):
             scheduler.cooldown.reset_mock()
@@ -265,6 +266,36 @@ class Connection429Tests(unittest.IsolatedAsyncioTestCase):
                         "synthetic-upstream-value", text + "\n".join(logs.output)
                     )
                     self.assertIn("endpoint=/seller/shop/", "\n".join(logs.output))
+
+
+    async def test_shop_directory_fails_fast_during_existing_cooldown(self):
+        scheduler = SimpleNamespace(
+            token_key=lambda _: "manager",
+            wait=AsyncMock(),
+            cooldown=Mock(),
+            cooldown_remaining=Mock(side_effect=[0.0, 45.0]),
+        )
+        client = UzumCabinetClient("test-access", "test-refresh")
+        transport = AsyncMock(
+            side_effect=CabinetApiError(
+                429, "limited", retryable=True, retry_after=10,
+            )
+        )
+        with (
+            patch.object(uzum_cabinet, "_CABINET_API_SCHEDULER", scheduler),
+            patch.object(client, "_request_async", transport),
+        ):
+            with self.assertRaises(CabinetApiError) as first:
+                await client.request("GET", "/seller/shop/")
+            self.assertEqual(first.exception.status, 429)
+            with self.assertRaises(CabinetApiError) as repeated:
+                await client.request("GET", "/seller/shop/")
+
+        self.assertEqual(repeated.exception.code, "rate_limit_cooldown")
+        self.assertEqual(repeated.exception.retry_after, 45.0)
+        self.assertEqual(transport.await_count, 1)
+        self.assertEqual(scheduler.cooldown.call_count, 1)
+        self.assertEqual(scheduler.wait.await_count, 1)
 
 
 if __name__ == "__main__":
