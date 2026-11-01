@@ -760,8 +760,14 @@ class UzumCabinetClient:
                         _CABINET_READ_RETRY_DELAYS_SECONDS[min(attempt, len(_CABINET_READ_RETRY_DELAYS_SECONDS) - 1)],
                     )
                     if error.status == 429 and production_scheduler:
+                        # A 429 is an explicit instruction from Uzum to stop
+                        # sending requests. Retrying this operation (even after
+                        # a short sleep) creates avoidable traffic and can
+                        # prolong throttling. Record one shared cooldown for
+                        # this manager session and return immediately; the
+                        # next user action/watcher run may proceed after it.
                         delay = max(
-                            delay,
+                            float(error.retry_after or 0.0),
                             min(
                                 _CABINET_API_429_MAX_DELAY_SECONDS,
                                 _CABINET_API_429_BASE_DELAY_SECONDS
@@ -774,14 +780,14 @@ class UzumCabinetClient:
                             token_key, delay, reduce_rate=True,
                         )
                         error.retry_after = delay
-                        if review_read:
-                            LOGGER.warning(
-                                "Cabinet reviews rate limited: refresh deferred "
-                                "for %.1fs endpoint=%s",
-                                delay,
-                                self._audit_endpoint(path),
-                            )
-                            raise
+                        LOGGER.warning(
+                            "Cabinet API rate limited: request deferred "
+                            "for %.1fs method=%s endpoint=%s",
+                            delay,
+                            str(method or "GET").upper(),
+                            self._audit_endpoint(path),
+                        )
+                        raise
                     # Even a final read failure or a non-retryable write must
                     # leave the shared token cooling down for the next caller.
                     if (
