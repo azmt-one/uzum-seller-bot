@@ -122,7 +122,7 @@ class ManagerPacingTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("test")
         self.assertEqual(request_priority("/seller/shop/"), original)
 
-    async def test_every_production_429_reduces_rate_including_final_failure(self):
+    async def test_every_production_429_stops_without_replaying_request(self):
         scheduler = SimpleNamespace(
             token_key=lambda _: "manager",
             wait=AsyncMock(),
@@ -130,7 +130,7 @@ class ManagerPacingTests(unittest.IsolatedAsyncioTestCase):
         )
         client = UzumCabinetClient("test-access", "test-refresh")
         for method, path, expected_calls in (
-            ("GET", "/seller/shop/", 4),
+            ("GET", "/seller/shop/", 1),
             ("POST", "/seller/product-reviews/reply", 1),
         ):
             scheduler.cooldown.reset_mock()
