@@ -5621,8 +5621,8 @@ STOCK_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Все остатки"), KeyboardButton(text="🚚 Что заказать")],
         [KeyboardButton(text="🧭 Потерянные"), KeyboardButton(text="🧪 Брак")],
-        [KeyboardButton(text="📑 Претензии"), KeyboardButton(text="🏠 Главное")],
         [KeyboardButton(text="🏷 Этикетки"), KeyboardButton(text="🧾 ИКПУ / МХИК")],
+        [KeyboardButton(text="📑 Претензии"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Выберите нужный отчёт",
@@ -5632,8 +5632,8 @@ STOCK_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Barcha qoldiq"), KeyboardButton(text="🚚 Nima buyurtma qilish")],
         [KeyboardButton(text="🧭 Yo‘qolganlar"), KeyboardButton(text="🧪 Brak")],
-        [KeyboardButton(text="📑 Pretenziyalar"), KeyboardButton(text="🏠 Asosiy")],
         [KeyboardButton(text="🏷 Etiketkalar"), KeyboardButton(text="🧾 IKPU / MXIK")],
+        [KeyboardButton(text="📑 Pretenziyalar"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Kerakli hisobotni tanlang",
