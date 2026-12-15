@@ -1,13 +1,27 @@
+import os
 import sqlite3
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
+from cryptography.fernet import Fernet
 
 from app.admin_navigation import NEW_ACTIONS, build_admin_keyboard
 from app.manager_diagnostics import manager_failure, probe
 from uzum_cabinet import CabinetApiError, UzumCabinetClient
+
+
+# Standalone collection must never use a developer's seller database or session.
+_test_dir = tempfile.TemporaryDirectory()
+with patch.dict(os.environ, {
+    "TELEGRAM_BOT_TOKEN": "123456789:" + "A" * 35,
+    "DB_PATH": os.path.join(_test_dir.name, "test.db"),
+    "ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    "FBO_CABINET_ACCESS_TOKEN": "",
+    "FBO_CABINET_REFRESH_TOKEN": "",
+}):
+    import main
 
 
 class ManagerDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
