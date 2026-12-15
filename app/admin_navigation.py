@@ -84,6 +84,12 @@ SECTIONS = {
                 "staff_connections_admin",
             ),
             AdminAction(
+                "🩺 Сессия менеджера",
+                "🩺 Menejer sessiyasi",
+                ("connections.view",),
+                "manager_health_admin",
+            ),
+            AdminAction(
                 "✅ Проверить подключение",
                 "✅ Ulanishni tekshirish",
                 ("connections.view",),

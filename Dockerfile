@@ -10,6 +10,7 @@ WORKDIR /app
 
 # Accept newer Debian security builds while keeping the minimum fixed version.
 RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         fonts-dejavu-core libpcre2-8-0 \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libpcre2-8-0)" ge 10.42-1+deb12u1 \

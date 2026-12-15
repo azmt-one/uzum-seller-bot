@@ -394,7 +394,7 @@ class ReviewMenuTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CabinetFinalCooldownTests(unittest.IsolatedAsyncioTestCase):
-    async def test_final_429_cools_down_and_respects_long_retry_after(self):
+    async def test_first_429_cools_down_and_respects_long_retry_after(self):
         scheduler = Mock(wait=AsyncMock(), token_key=lambda _: "safe-key")
         client = UzumCabinetClient("access", "refresh")
         transport = AsyncMock(side_effect=CabinetApiError(429, "limited", retryable=True, retry_after=180))
@@ -402,8 +402,8 @@ class CabinetFinalCooldownTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(client, "_request_async", transport):
             with self.assertRaises(CabinetApiError):
                 await client.request("GET", "/seller/test")
-        self.assertEqual(transport.await_count, 4)
-        self.assertEqual(scheduler.cooldown.call_count, 4)
+        self.assertEqual(transport.await_count, 1)
+        self.assertEqual(scheduler.cooldown.call_count, 1)
         self.assertGreaterEqual(scheduler.cooldown.call_args.args[1], 180)
 
     async def test_429_write_is_not_retried_but_cools_down_next_request(self):
