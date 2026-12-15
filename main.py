@@ -39,7 +39,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
-from app.manager_diagnostics import manager_failure, probe as probe_manager_session
+from app.manager_diagnostics import manager_failure, probe as probe_manager_session, session_detail
 from app.connection_verification import (
     complete_shop_directory,
     OpenApiShopVerificationError,
@@ -7879,8 +7879,8 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             save_staff_shop_status(telegram_id, shop_id, "verification_failed", reason)
             logging.warning(
                 "MANAGER_CONNECTION_CHECK_FAILED user=%s shop=%s stage=manager "
-                "endpoint=/seller/shop/ reason=%s status=%s",
-                telegram_id, shop_id, reason, e.status,
+                "endpoint=/seller/shop/ reason=%s status=%s auth_stage=%s refresh_status=%s",
+                telegram_id, shop_id, reason, e.status, e.auth_stage, e.refresh_status,
             )
             await answer_message(
                 message, manager_failure(e.status, lang),
@@ -13765,7 +13765,7 @@ async def _notify_fbo_user(
 async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
     now = _utc_now()
     should_notify = False
-    error_key = f"status={error.status} code={error.code}"[:500]
+    error_key = f"status={error.status} stage={error.auth_stage} refresh={error.refresh_status}"
     with db.connect() as conn:
         row = conn.execute(
             "SELECT auth_notice_at, last_error FROM fbo_cabinet_session WHERE id = 1"
@@ -13796,18 +13796,18 @@ async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
         reason_text = (
             "Uzum запретил служебному менеджеру доступ к магазину или операции. "
             "Проверьте, что сотруднику назначена роль «Менеджер» и открыт нужный "
-            "магазин, затем выполните <code>/fbo_booking_resume</code>."
+            "магазин."
         )
     else:
         reason_text = (
-            "Uzum отклонил сессию служебного менеджера. Обновите её на сервере, "
-            "не отправляя токены в Telegram, затем выполните "
-            "<code>/fbo_booking_resume</code>."
+            "Отзывы, таймслоты и полное подключение могут быть недоступны. "
+            "Не отправляйте токены в Telegram."
         )
     text = (
-        "🔐 <b>FBO-бронь приостановлена</b>\n\n"
+        "🔐 <b>Проверьте доступ служебного менеджера</b>\n\n"
         f"{reason_text}\n\n"
-        f"Код: <code>{escape(error.code or str(error.status))}</code>"
+        f"{session_detail(error, 'ru') if error.status == 401 else 'HTTP 403'}\n"
+        "Диагностика · <code>/manager_health</code>"
     )
     for owner_id in sorted(all_owner_ids()):
         try:
@@ -13817,6 +13817,31 @@ async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
                 "FBO auth alert could not be delivered owner=%s",
                 owner_id,
             )
+
+
+async def _manager_session_check_once() -> None:
+    client = get_fbo_cabinet_client()
+    if client is None:
+        logging.warning("MANAGER_SESSION_WATCH stage=session_unavailable")
+        return
+    try:
+        await asyncio.wait_for(client.get_shops(), timeout=30)
+    except CabinetApiError as error:
+        logging.warning(
+            "MANAGER_SESSION_WATCH status=%s stage=%s refresh_status=%s",
+            error.status, error.auth_stage, error.refresh_status,
+        )
+        if error.status in (401, 403):
+            await _notify_fbo_auth_problem_once(error)
+    except (TimeoutError, OSError, ValueError) as error:
+        logging.warning("MANAGER_SESSION_WATCH unavailable type=%s", type(error).__name__)
+
+
+async def manager_session_watch_loop() -> None:
+    await asyncio.sleep(60)
+    while True:
+        await _manager_session_check_once()
+        await asyncio.sleep(1800)
 
 
 async def _handle_fbo_search_error(
@@ -40064,6 +40089,8 @@ async def main() -> None:
     await bot.delete_webhook(drop_pending_updates=DROP_PENDING_UPDATES)
 
     # Each loop is supervised and restarted with bounded exponential backoff.
+    if fbo_cabinet_session_info().get("configured"):
+        _spawn_background_worker(manager_session_watch_loop, "manager_session_watch")
     _spawn_background_worker(order_watch_loop, "order_watch")
     _spawn_background_worker(low_stock_watch_loop, "low_stock_watch")
     _spawn_background_worker(out_of_stock_watch_loop, "out_of_stock_watch")

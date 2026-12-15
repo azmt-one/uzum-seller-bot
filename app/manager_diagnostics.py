@@ -43,6 +43,33 @@ def manager_failure(status: int, lang: str) -> str:
     )
 
 
+def session_detail(exc: CabinetApiError, lang: str) -> str:
+    """Render local stage labels only. Never forward server messages or OAuth codes."""
+    uz = lang == "uz"
+    status = exc.refresh_status
+    if exc.auth_stage == "refresh_rejected":
+        return (f"🔴 Sessiyani yangilash rad etildi (HTTP {status}). Menejerni qayta ulang."
+                if uz else f"🔴 Uzum отклонил обновление сессии (HTTP {status}). "
+                "Проверьте авторизацию служебного менеджера на сервере.")
+    if exc.auth_stage == "refresh_invalid":
+        return ("⚠️ Yangilash javobida kirish tokeni yo‘q." if uz else
+                "⚠️ В ответе обновления нет пригодного токена доступа. Проверьте формат ответа.")
+    if exc.auth_stage == "refresh_missing":
+        return ("⚠️ Yangilash tokeni yo‘q." if uz else
+                "⚠️ Отсутствует токен обновления менеджера.")
+    if exc.auth_stage == "after_refresh" and exc.status == 401:
+        return ("🔴 Yangilashdan keyin ham so‘rov rad etildi (401)." if uz else
+                "🔴 Повторный запрос после обновления сессии отклонён (401).")
+    if exc.auth_stage == "refresh_transport":
+        code = status or "—"
+        return (f"⚠️ Sessiyani yangilashda xato ({code}). Keyinroq tekshiring." if uz else
+                f"⚠️ Сбой при обновлении сессии ({code}). Повторите проверку позже.")
+    if exc.status == 401:
+        return ("🔴 401 · Menejer sessiyasi rad etildi." if uz else
+                "🔴 401 · Авторизация менеджера отклонена. Этап не установлен.")
+    return f"{exc.status or '—'} · " + manager_failure(exc.status, lang)
+
+
 async def probe(client: Any, expected: set[int], target: int | None, lang: str) -> str:
     uz = lang == "uz"
     if client is None:
@@ -51,14 +78,12 @@ async def probe(client: Any, expected: set[int], target: int | None, lang: str) 
     try:
         payload = await asyncio.wait_for(client.get_shops(), timeout=20)
     except CabinetApiError as exc:
-        LOG.warning("MANAGER_SESSION_CHECK status=%s", exc.status)
-        if exc.status == 401:
-            return ("🔴 401 · Menejer qayta kirishi kerak." if uz else
-                    "🔴 401 · Авторизация отклонена. Повторно войдите как служебный менеджер.")
+        LOG.warning("MANAGER_SESSION_CHECK status=%s stage=%s refresh_status=%s",
+                    exc.status, exc.auth_stage, exc.refresh_status)
         if exc.status == 429:
             return ("🟠 429 · So‘rovlar cheklangan. Keyinroq tekshiring." if uz else
                     "🟠 429 · Uzum ограничил запросы. Повторите проверку позже.")
-        return f"{exc.status or '—'} · " + manager_failure(exc.status, lang)
+        return session_detail(exc, lang)
     except (TimeoutError, OSError, httpx.TransportError, ValueError) as exc:
         LOG.warning("MANAGER_SESSION_CHECK failed type=%s", type(exc).__name__)
         return manager_failure(0, lang)

@@ -59,6 +59,11 @@ class CabinetApiError(RuntimeError):
         retryable: bool = False,
         retry_after: float | None = None,
     ) -> None:
+        self.auth_stage = {
+            "refresh_invalid": "refresh_invalid",
+            "refresh_token_missing": "refresh_missing",
+        }.get(code, "request")
+        self.refresh_status: int | None = None
         self.status = int(status)
         self.code = redact_sensitive(code, limit=120)
         self.retryable = bool(retryable)
@@ -364,11 +369,15 @@ class UzumCabinetClient:
             )
         except CabinetApiError as error:
             if error.status in {400, 401, 403}:
-                raise CabinetApiError(
-                    401,
-                    "manager session requires reconnection",
+                denied = CabinetApiError(
+                    401, "manager session requires reconnection",
                     code=error.code or "refresh_failed",
-                ) from None
+                )
+                denied.auth_stage = "refresh_rejected"
+                denied.refresh_status = error.status
+                raise denied from None
+            error.auth_stage = "refresh_transport"
+            error.refresh_status = error.status
             raise
         data = _unwrap_payload(payload)
         if not isinstance(data, dict):
@@ -420,7 +429,11 @@ class UzumCabinetClient:
         open_kwargs = {"body": body}
         if accept_language:
             open_kwargs["accept_language"] = accept_language
-        return self._open(method, path, **open_kwargs)
+        try:
+            return self._open(method, path, **open_kwargs)
+        except CabinetApiError as error:
+            error.auth_stage = "after_refresh"
+            raise
 
     def _async_lock(self) -> asyncio.Lock:
         if self._async_refresh_lock is None:
@@ -635,11 +648,15 @@ class UzumCabinetClient:
             )
         except CabinetApiError as error:
             if error.status in {400, 401, 403}:
-                raise CabinetApiError(
-                    401,
-                    "manager session requires reconnection",
+                denied = CabinetApiError(
+                    401, "manager session requires reconnection",
                     code=error.code or "refresh_failed",
-                ) from None
+                )
+                denied.auth_stage = "refresh_rejected"
+                denied.refresh_status = error.status
+                raise denied from None
+            error.auth_stage = "refresh_transport"
+            error.refresh_status = error.status
             raise
         data = _unwrap_payload(payload)
         if not isinstance(data, dict):
@@ -691,7 +708,11 @@ class UzumCabinetClient:
         open_kwargs = {"payload": payload}
         if accept_language:
             open_kwargs["accept_language"] = accept_language
-        return await self._open_async(method, path, **open_kwargs)
+        try:
+            return await self._open_async(method, path, **open_kwargs)
+        except CabinetApiError as error:
+            error.auth_stage = "after_refresh"
+            raise
 
     async def request(
         self,
