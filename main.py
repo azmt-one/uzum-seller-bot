@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import re
 import sqlite3
 import sys
 import tempfile
@@ -38,11 +39,11 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
+from app.manager_diagnostics import manager_failure, probe as probe_manager_session
 from app.connection_verification import (
     complete_shop_directory,
     OpenApiShopVerificationError,
     log_shop_verification_failure,
-    manager_connection_rate_limit_text,
     shop_verification_error_text,
     verify_openapi_shop_membership,
 )
@@ -7872,17 +7873,17 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
             reply_markup=menu_for_message(message),
         )
     except Exception as e:
-        if isinstance(e, CabinetApiError) and e.status == 429:
-            save_staff_shop_status(
-                telegram_id, shop_id, "verification_failed", "manager_rate_limited",
-            )
+        if isinstance(e, CabinetApiError):
+            reason = {401: "manager_unauthorized", 403: "manager_forbidden",
+                      429: "manager_rate_limited"}.get(e.status, "manager_unavailable")
+            save_staff_shop_status(telegram_id, shop_id, "verification_failed", reason)
             logging.warning(
                 "MANAGER_CONNECTION_CHECK_FAILED user=%s shop=%s stage=manager "
-                "endpoint=/seller/shop/ reason=manager_rate_limited status=429",
-                telegram_id, shop_id,
+                "endpoint=/seller/shop/ reason=%s status=%s",
+                telegram_id, shop_id, reason, e.status,
             )
             await answer_message(
-                message, manager_connection_rate_limit_text(lang),
+                message, manager_failure(e.status, lang),
                 reply_markup=menu_for_message(message),
             )
             return
@@ -8092,6 +8093,10 @@ def client_error_summary(
         if isinstance(error, BaseException)
         else RuntimeError(str(error or "unknown_error"))
     )
+    if isinstance(exception, CabinetApiError) and action in {
+        "connection_check_manager", "manager_connection_approval",
+    }:
+        return manager_failure(exception.status, normalize_lang(lang))
     known = classify_client_error(exception)
     if known is not None:
         return known.title_uz if normalize_lang(lang) == "uz" else known.title_ru
@@ -21516,6 +21521,40 @@ async def admin_blocked_users(message: Message) -> None:
     await answer_message(message, 
         "⛔ <b>Заблокированные пользователи</b>\n\n" + "\n".join(subscription_compact_line(r) for r in rows),
         reply_markup=admin_menu_for_message(message, "clients"),
+    )
+
+
+@dp.message(Command("manager_health"))
+async def manager_health_admin(message: Message) -> None:
+    actor = upsert_from_message(message)
+    if (message.chat.type != "private" or not has_admin_permission(actor, "users.view")
+            or not has_admin_permission(actor, "connections.view")):
+        await answer_message(message, tr_user(actor, "admin_only"))
+        return
+    lang = get_user_language(actor)
+    uz = lang == "uz"
+    raw = parse_args(message.text or "") if (message.text or "").startswith("/") else ""
+    if raw and not re.fullmatch(r"[1-9][0-9]{0,18}", raw):
+        await answer_message(message, "/manager_health 123456")
+        return
+    target = int(raw) if raw else db.get_default_shop_id(actor)
+    with db.connect() as conn:
+        expected = {int(row[0]) for row in conn.execute(
+            """SELECT DISTINCT m.shop_id FROM shop_connection_modes m
+               JOIN shops s ON s.telegram_id=m.telegram_id AND s.shop_id=m.shop_id
+               WHERE m.mode=?""", (CONNECTION_MODE_MANAGER,),
+        )}
+    with request_priority_scope(0):
+        report = await probe_manager_session(get_fbo_cabinet_client(), expected, target, lang)
+    # A live check may have rotated the session. Read the timestamp afterwards.
+    with db.connect() as conn:
+        row = conn.execute("SELECT last_refresh_at FROM fbo_cabinet_session WHERE id=1").fetchone()
+    saved = _fmt_dt(row[0]) if row else "—"
+    hint = "Shop ID bilan tekshirish" if uz else "Проверить по Shop ID"
+    footer = ("Tokenlar oxirgi saqlangan vaqt" if uz else "Последнее сохранение токенов")
+    await answer_message(
+        message, f"{report}\n{footer} · {saved} (UTC+5)\n{hint} · <code>/manager_health 123456</code>",
+        reply_markup=admin_menu_for_user(actor, "connections"),
     )
 
 
