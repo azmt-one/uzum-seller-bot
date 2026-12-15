@@ -1550,7 +1550,7 @@ markup = main._business_center_markup(42, 123, actions)
 assert len(markup.inline_keyboard) == 1
 assert markup.inline_keyboard[0][0].text == "🔄 Проверить снова"
 sales_menu_labels = _keyboard_labels(main.SALES_MENU_RU)
-assert len(main.SALES_MENU_RU.keyboard) == 5
+assert [len(row) for row in main.SALES_MENU_RU.keyboard] == [2, 2, 2, 2]
 for required_label in (
     "📊 Сегодня",
     "📆 Вчера",
