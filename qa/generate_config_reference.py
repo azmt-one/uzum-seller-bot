@@ -134,7 +134,7 @@ def schema_for(values: dict[str, str]) -> dict[str, Any]:
             "default": default,
             "description": DESCRIPTIONS.get(
                 key,
-                "Seller.pro.uz runtime setting.",
+                "ZUMIQ runtime setting.",
             ),
             "x-value-type": value_kind(default),
         }
@@ -146,7 +146,7 @@ def schema_for(values: dict[str, str]) -> dict[str, Any]:
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://seller.pro.uz/config.schema.json",
-        "title": "Seller.pro.uz r34 environment",
+        "title": "ZUMIQ r34 environment",
         "type": "object",
         "additionalProperties": False,
         "properties": properties,
@@ -165,7 +165,7 @@ def schema_for(values: dict[str, str]) -> dict[str, Any]:
 
 def write_example(values: dict[str, str]) -> None:
     lines = [
-        "# Seller.pro.uz r34 — canonical environment variables",
+        "# ZUMIQ r34 — canonical environment variables",
         "# Copy values from the current production service. Never rotate keys",
         "# merely because you install this update.",
         "",

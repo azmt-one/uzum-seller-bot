@@ -332,7 +332,7 @@ SALE_NOTIFICATIONS = (
     os.getenv("SALE_NOTIFICATIONS", "1").strip().lower()
     not in {"0", "false", "no", "off"}
 )
-SALE_CHECK_INTERVAL_SECONDS = int(os.getenv("SALE_CHECK_INTERVAL_SECONDS", "300") or "300")
+SALE_CHECK_INTERVAL_SECONDS = max(300, int(os.getenv("SALE_CHECK_INTERVAL_SECONDS", "300") or "300"))
 SALES_DIGEST_INTERVAL_SECONDS = max(
     900,
     int(os.getenv("SALES_DIGEST_INTERVAL_SECONDS", "3600") or "3600"),
@@ -601,25 +601,32 @@ def _log_watcher_api_failure(
         telegram_ids,
     )
 TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "3") or "3")
-SUBSCRIPTION_PRICE_TEXT = os.getenv("SUBSCRIPTION_PRICE_TEXT", "300 000 сум / 1 месяц").strip()
 PAYMENT_TEXT = os.getenv(
     "PAYMENT_TEXT",
     "Нажмите кнопку ниже, напишите администратору и отправьте чек. После проверки доступ будет продлён."
 ).strip()
 PAYMENT_REQUISITES = os.getenv("PAYMENT_REQUISITES", "").strip().replace("\\n", "\n")
 PAYMENT_PLANS: dict[int, dict[str, Any]] = {
-    1: {"months": 1, "days": 30, "amount": 300_000, "ru": "1 месяц", "uz": "1 oy"},
-    3: {"months": 3, "days": 90, "amount": 800_000, "ru": "3 месяца", "uz": "3 oy"},
-    6: {"months": 6, "days": 180, "amount": 1_500_000, "ru": "6 месяцев", "uz": "6 oy"},
+    1: {"months": 1, "days": 30, "amount": 75_000, "ru": "1 месяц", "uz": "1 oy"},
+    3: {"months": 3, "days": 90, "amount": 200_000, "ru": "3 месяца", "uz": "3 oy"},
+    6: {"months": 6, "days": 180, "amount": 375_000, "ru": "6 месяцев", "uz": "6 oy"},
 }
-SUBSCRIPTION_PLANS_TEXT = os.getenv(
-    "SUBSCRIPTION_PLANS_TEXT",
-    "1 месяц — 300 000 сум\n3 месяца — 800 000 сум\n6 месяцев — 1 500 000 сум\n\nБез ограничений по количеству магазинов продавца"
-).strip()
-SUBSCRIPTION_PLANS_TEXT_UZ = os.getenv(
-    "SUBSCRIPTION_PLANS_TEXT_UZ",
-    "1 oy — 300 000 so‘m\n3 oy — 800 000 so‘m\n6 oy — 1 500 000 so‘m\n\nSotuvchining do‘konlari soni cheklanmagan"
-).strip()
+def _payment_amount_text(amount: int) -> str:
+    return f"{int(amount):,}".replace(",", " ")
+
+
+def _plan_label(plan: dict[str, Any], lang: str) -> str:
+    currency = "so‘m" if lang == "uz" else "сум"
+    return f"{plan[lang]} — {_payment_amount_text(plan['amount'])} {currency}"
+
+
+def _plans_text(lang: str) -> str:
+    footer = "Sotuvchining do‘konlari soni cheklanmagan" if lang == "uz" else "Без ограничений по количеству магазинов продавца"
+    return "\n".join(_plan_label(plan, lang) for plan in PAYMENT_PLANS.values()) + "\n\n" + footer
+
+
+SUBSCRIPTION_PLANS_TEXT = _plans_text("ru")
+SUBSCRIPTION_PLANS_TEXT_UZ = _plans_text("uz")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "azmt_one").strip().lstrip("@")
 ADMIN_CONTACT_URL = os.getenv("ADMIN_CONTACT_URL", "").strip()
 VIDEO_INSTRUCTION_URL = os.getenv("VIDEO_INSTRUCTION_URL", "https://t.me/uzum_assist_bot/2").strip()
@@ -639,7 +646,7 @@ WEB_SYNC_TIMEOUT_SECONDS = max(5, min(60, int(os.getenv("WEB_SYNC_TIMEOUT_SECOND
 # 1) личный Seller OpenAPI-ключ продавца — продажи, остатки, финансы, отчёты и
 #    уведомления, но без отзывов и FBO-таймслотов;
 # 2) полное подключение — тот же личный OpenAPI-ключ продавца плюс отдельная
-#    веб-сессия служебного менеджера Seller.pro.uz для отзывов и таймслотов.
+#    веб-сессия служебного менеджера ZUMIQ для отзывов и таймслотов.
 #
 # Uzum не разрешает сотруднику-менеджеру выпускать OpenAPI-ключ магазина.
 # Поэтому служебного OpenAPI-ключа не существует и сервер его не запрашивает.
@@ -1888,10 +1895,6 @@ def payment_line(row: dict[str, Any]) -> str:
         f"#{row.get('id')} | <code>{int(row.get('telegram_id') or 0)}</code> | "
         f"{amount_text} сум | {int(row.get('days') or 0)} дней | {_fmt_dt(row.get('created_at'))}{comment_part}"
     )
-
-
-def _payment_amount_text(amount: int) -> str:
-    return f"{int(amount):,}".replace(",", " ")
 
 
 def payment_plan(months: int) -> dict[str, Any] | None:
@@ -7035,11 +7038,11 @@ def demo_capabilities_text(
     if level == "trial":
         specific = ""
         details = (
-            "✅ <b>Barcha Seller Pro funksiyalari ochiq</b>\n"
+            "✅ <b>Barcha ZUMIQ funksiyalari ochiq</b>\n"
             "Ulanish usuliga mos savdo, foyda, ombor, PDF/Excel, "
             "avtohisobot va veb-kabinetdan foydalanishingiz mumkin."
             if lang == "uz"
-            else "✅ <b>Все функции Seller Pro уже открыты</b>\n"
+            else "✅ <b>Все функции ZUMIQ уже открыты</b>\n"
             "Доступны продажи, прибыль, склад, PDF/Excel, автоотчёты и "
             "веб-кабинет в рамках выбранного способа подключения."
         )
@@ -9192,7 +9195,7 @@ async def start(message: Message) -> None:
         if is_connected:
             if access_level in {"admin", "paid", "trial"}:
                 text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    "👋 <b>ZUMIQ</b>\n\n"
                     f"Do‘kon: {connected}\n"
                     f"Ulanish: <b>{'To‘liq — API + menejer' if manager_mode else 'API — sharhlar va taymslotlarsiz'}</b>\n"
                     f"Kirish: {sub_line}\n\n"
@@ -9209,14 +9212,14 @@ async def start(message: Message) -> None:
                 )
             else:
                 text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    "👋 <b>ZUMIQ</b>\n\n"
                     f"Do‘kon: {connected}\nKirish: {sub_line}\n\n"
                     "Uzum ulanishi va barcha sozlamalar saqlangan. "
                     "To‘liq kirish uchun tarifni tanlang 👇"
                 )
         else:
             text = (
-                "👋 <b>Seller.pro.uz</b>\n\n"
+                "👋 <b>ZUMIQ</b>\n\n"
                 "Uzum do‘koningizni Telegram orqali nazorat qilish uchun yordamchi.\n\n"
                 f"Do‘kon: {connected}\n"
                 f"Kirish: {sub_line}\n\n"
@@ -9233,7 +9236,7 @@ async def start(message: Message) -> None:
         if is_connected:
             if access_level in {"admin", "paid", "trial"}:
                 text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    "👋 <b>ZUMIQ</b>\n\n"
                     f"Магазин: {connected}\n"
                     f"Подключение: <b>{'полное — API + менеджер' if manager_mode else 'API — без отзывов и таймслотов'}</b>\n"
                     f"Доступ: {sub_line}\n\n"
@@ -9250,14 +9253,14 @@ async def start(message: Message) -> None:
                 )
             else:
                 text = (
-                    "👋 <b>Seller.pro.uz</b>\n\n"
+                    "👋 <b>ZUMIQ</b>\n\n"
                     f"Магазин: {connected}\nДоступ: {sub_line}\n\n"
                     "Подключение Uzum и все настройки сохранены. "
                     "Для полного доступа выберите тариф 👇"
                 )
         else:
             text = (
-                "👋 <b>Seller.pro.uz</b>\n\n"
+                "👋 <b>ZUMIQ</b>\n\n"
                 "Помощник для контроля магазина Uzum прямо в Telegram.\n\n"
                 f"Магазин: {connected}\n"
                 f"Доступ: {sub_line}\n\n"
@@ -9392,7 +9395,7 @@ def connection_choice_text(lang: str) -> str:
             "✅ Bo‘sh taymslotlarni izlash; avtomatik bronlash hozir o‘chiq\n\n"
             "To‘liq ulanishda 2 qadam bor:\n"
             "1. O‘zingizning API-kalitingizni botga ulaysiz.\n"
-            "2. Seller.pro.uz xizmat raqamini tanlangan do‘konga «Menejer» "
+            "2. ZUMIQ xizmat raqamini tanlangan do‘konga «Menejer» "
             "qilib qo‘shasiz.\n\n"
             "Uzum xodim-menejerga do‘kon API-kalitini yaratishga ruxsat "
             "bermaydi. Shu sababli to‘liq rejimda ikkala kirish ham kerak.\n\n"
@@ -9415,7 +9418,7 @@ def connection_choice_text(lang: str) -> str:
         "✅ Поиск свободного таймслота; автоматическая бронь сейчас выключена\n\n"
         "Полное подключение состоит из 2 шагов:\n"
         "1. Вы подключаете к боту свой API-ключ.\n"
-        "2. Добавляете служебный номер Seller.pro.uz менеджером выбранного "
+        "2. Добавляете служебный номер ZUMIQ менеджером выбранного "
         "магазина.\n\n"
         "Uzum не разрешает сотруднику-менеджеру создавать API-ключ магазина, "
         "поэтому для полного режима нужны оба доступа.\n\n"
@@ -10487,7 +10490,7 @@ async def send_stock_list(message: Message, *, mode: str = "all") -> None:
         await message.answer_document(
             FSInputFile(
                 str(pdf_path),
-                filename=f"SellerPro_stock_by_products_{shop_id}_{filename_mode}.pdf",
+                filename=f"ZUMIQ_stock_by_products_{shop_id}_{filename_mode}.pdf",
             ),
             caption=caption,
             reply_markup=stock_menu_for_message(message),
@@ -13339,11 +13342,11 @@ async def _render_fbo_slot_menu(
     if get_fbo_cabinet_client() is None:
         text = (
             "⏸ <b>Menejer sessiyasi ulanmagan</b>\n\n"
-            "Administrator alohida Seller.pro.uz akkauntini Uzum Seller'da "
+            "Administrator alohida ZUMIQ akkauntini Uzum Seller'da "
             "menejer sifatida ulashi kerak."
             if normalize_lang(lang) == "uz"
             else "⏸ <b>Сессия служебного менеджера не подключена</b>\n\n"
-            "Администратору нужно подключить отдельный аккаунт Seller.pro.uz, "
+            "Администратору нужно подключить отдельный аккаунт ZUMIQ, "
             "добавленный менеджером в Uzum Seller."
         )
         if FBO_SERVICE_PHONE:
@@ -15581,11 +15584,11 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             await answer_message(callback.message, 
                 (
                     "⛔ Xizmat menejeri bu do‘konga kira olmaydi. Uzum Seller'da "
-                    f"<code>{escape(FBO_SERVICE_PHONE or 'Seller.pro.uz')}</code> "
+                    f"<code>{escape(FBO_SERVICE_PHONE or 'ZUMIQ')}</code> "
                     "menejeriga aynan shu do‘kon uchun kirish bering."
                     if uz
                     else "⛔ Служебный менеджер не видит этот магазин. В Uzum Seller "
-                    f"дайте менеджеру <code>{escape(FBO_SERVICE_PHONE or 'Seller.pro.uz')}</code> "
+                    f"дайте менеджеру <code>{escape(FBO_SERVICE_PHONE or 'ZUMIQ')}</code> "
                     "доступ именно к этому магазину."
                 )
             )
@@ -16891,8 +16894,8 @@ REVIEW_NOTIFICATIONS = (
     in {"1", "true", "yes", "on", "да"}
 )
 REVIEW_CHECK_INTERVAL_SECONDS = max(
-    60,
-    int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "600") or "600"),
+    900,
+    int(os.getenv("REVIEW_CHECK_INTERVAL_SECONDS", "900") or "900"),
 )
 REVIEW_AUTO_REPLY_ENABLED = (
     os.getenv("REVIEW_AUTO_REPLY_ENABLED", "0").strip().lower()
@@ -20190,13 +20193,10 @@ def payment_plan_markup(
 ) -> InlineKeyboardMarkup:
     is_uz = normalize_lang(lang) == "uz"
     rows = []
-    for months in (1, 3, 6):
-        plan = PAYMENT_PLANS[months]
-        label = plan["uz"] if is_uz else plan["ru"]
-        amount = _payment_amount_text(int(plan["amount"]))
+    for months, plan in PAYMENT_PLANS.items():
         rows.append([
             InlineKeyboardButton(
-                text=f"{label} — {amount} {'so‘m' if is_uz else 'сум'}",
+                text=_plan_label(plan, "uz" if is_uz else "ru"),
                 callback_data=f"payplan:{months}",
             )
         ])
@@ -20428,33 +20428,17 @@ async def subscribe(message: Message) -> None:
         return
     if lang == "uz":
         text = (
-            "💎 <b>Uzum Seller Assistant obunasi</b>\n\n"
-            f"🎁 <b>{TRIAL_DAYS} kunlik to‘liq bepul kirish:</b> do‘kon muvaffaqiyatli "
-            "ulangandan keyin boshlanadi; tanlangan ulanish usulining barcha funksiyalari ochiq.\n\n"
-            "<b>To‘liq obunaga kiradi:</b>\n"
-            "✅ bugun, kecha, 7 va 30 kunlik FBO/FBS savdolar\n"
-            "✅ qoldiqlar va tugab borayotgan tovarlar\n"
-            "✅ Uzum API bergan bo‘lsa, yo‘qolgan tovarlar\n"
-            "✅ yangi savdolar haqida xabarlar\n"
-            "✅ bir nechta do‘kon bilan ishlash\n"
-            "✅ Excel, foyda, ertalabki va avtomatik hisobotlar\n\n"
-            "💰 <b>Tarifni tanlang</b>\n\n"
-            "Keyingi bosqichda to‘lov rekvizitlari chiqadi. To‘lovdan so‘ng chekni shu yerga yuborasiz."
+            "💎 <b>ZUMIQ obunasi</b>\n\n"
+            f"Do‘konni ulaganingizdan so‘ng {TRIAL_DAYS} kun bepul. Do‘konlar soni cheklanmagan.\n\n"
+            "Savdo, qoldiqlar, foyda va hisobotlar. To‘liq ulanishda sharhlar va taymslotlar ham ochiladi.\n\n"
+            "Muddatni tanlang va to‘lovdan so‘ng chekni yuboring."
         )
     else:
         text = (
-            "💎 <b>Подписка Uzum Seller Assistant</b>\n\n"
-            f"🎁 <b>Полный бесплатный доступ на {TRIAL_DAYS} дня:</b> начинается после "
-            "успешного подключения магазина; открыты все функции выбранного способа подключения.\n\n"
-            "<b>В полную подписку входят:</b>\n"
-            "✅ продажи FBO/FBS за сегодня, вчера, 7 и 30 дней\n"
-            "✅ остатки и товары, которые заканчиваются\n"
-            "✅ потерянные товары, если Uzum отдаёт их в API\n"
-            "✅ уведомления о новых продажах\n"
-            "✅ работа с несколькими магазинами\n"
-            "✅ Excel, прибыль, утренние и автоматические отчёты\n\n"
-            "💰 <b>Выберите тариф</b>\n\n"
-            "На следующем шаге появятся реквизиты. После оплаты вы отправите чек прямо сюда."
+            "💎 <b>Подписка ZUMIQ</b>\n\n"
+            f"После подключения магазина — {TRIAL_DAYS} дня бесплатно. Количество магазинов не ограничено.\n\n"
+            "Продажи, остатки, прибыль и отчёты. При полном подключении доступны также отзывы и таймслоты.\n\n"
+            "Выберите срок и после оплаты отправьте чек в этот чат."
         )
     await answer_message(message, 
         text,
@@ -21075,7 +21059,7 @@ async def support(message: Message) -> None:
             "🔌 API-kalitni yangilash</b> bo‘limini oching."
         )
         text = (
-            "🛟 <b>Uzum Seller Assistant yordami</b>\n\n"
+            "🛟 <b>ZUMIQ yordami</b>\n\n"
             f"Telegram ID: <code>{telegram_id}</code>\n"
             f"Uzum: {'✅ ulangan' if connected else '❌ ulanmagan'}\n"
             f"Ulanish usuli: <b>{method}</b>\n"
@@ -21107,7 +21091,7 @@ async def support(message: Message) -> None:
             "🔌 Обновить API-ключ</b>."
         )
         text = (
-            "🛟 <b>Поддержка Uzum Seller Assistant</b>\n\n"
+            "🛟 <b>Поддержка ZUMIQ</b>\n\n"
             f"Ваш Telegram ID: <code>{telegram_id}</code>\n"
             f"Uzum: {'✅ подключён' if connected else '❌ не подключён'}\n"
             f"Способ: <b>{method}</b>\n"
@@ -22453,7 +22437,7 @@ async def admin_paid(message: Message) -> None:
     if len(parts) < 3 or not parts[0].isdigit() or not parts[1].replace("_", "").isdigit() or not parts[2].isdigit():
         await answer_message(message, 
             "Напишите так: <code>/paid TELEGRAM_ID СУММА ДНИ комментарий</code>\n"
-            "Пример: <code>/paid 123456789 300000 30 чек Click</code>",
+            "Пример: <code>/paid 123456789 75000 30 чек Click</code>",
             reply_markup=menu_for_message(message),
         )
         return
@@ -22507,12 +22491,12 @@ async def admin_paid_1_month(message: Message) -> None:
     target = int(arg[0])
     payment_id, new_until = record_manual_payment(
         target,
-        300000,
-        30,
+        PAYMENT_PLANS[1]["amount"],
+        PAYMENT_PLANS[1]["days"],
         admin_id,
         "1 месяц",
     )
-    await answer_message(message, f"✅ Оплата #{payment_id}: 300 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Оплата #{payment_id}: {_payment_amount_text(PAYMENT_PLANS[1]['amount'])} сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
         "✅ Оплата подтверждена. Подписка продлена на 1 месяц. "
@@ -22534,12 +22518,12 @@ async def admin_paid_3_months(message: Message) -> None:
     target = int(arg[0])
     payment_id, new_until = record_manual_payment(
         target,
-        800000,
-        90,
+        PAYMENT_PLANS[3]["amount"],
+        PAYMENT_PLANS[3]["days"],
         admin_id,
         "3 месяца",
     )
-    await answer_message(message, f"✅ Оплата #{payment_id}: 800 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Оплата #{payment_id}: {_payment_amount_text(PAYMENT_PLANS[3]['amount'])} сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
         "✅ Оплата подтверждена. Подписка продлена на 3 месяца. "
@@ -22561,12 +22545,12 @@ async def admin_paid_6_months(message: Message) -> None:
     target = int(arg[0])
     payment_id, new_until = record_manual_payment(
         target,
-        1500000,
-        180,
+        PAYMENT_PLANS[6]["amount"],
+        PAYMENT_PLANS[6]["days"],
         admin_id,
         "6 месяцев",
     )
-    await answer_message(message, f"✅ Оплата #{payment_id}: 1 500 000 сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
+    await answer_message(message, f"✅ Оплата #{payment_id}: {_payment_amount_text(PAYMENT_PLANS[6]['amount'])} сум. Доступ для <code>{target}</code> до <b>{_fmt_dt(new_until)}</b>", reply_markup=menu_for_message(message))
     await send_critical_client_message(
         target,
         "✅ Оплата подтверждена. Подписка продлена на 6 месяцев. "
@@ -24484,7 +24468,7 @@ async def report_excel(message: Message) -> None:
             shop_id=shop_id,
             purpose="management_excel",
         ) as workspace:
-            public_name = f"SellerPro_{shop_id}_30d.xlsx"
+            public_name = f"ZUMIQ_{shop_id}_30d.xlsx"
             target = artifact_path(workspace, public_name)
             filename = await _build_full_excel_report(
                 client,
@@ -24965,7 +24949,7 @@ async def _send_detail_pdf_document(
     shop_id = int(payload.get("shop_id") or 0)
     telegram_id = int(message.from_user.id) if message.from_user else 0
     public_name = (
-        f"SellerPro_{public_labels[normalized_kind]}_{shop_id}_30d.pdf"
+        f"ZUMIQ_{public_labels[normalized_kind]}_{shop_id}_30d.pdf"
     )
     workspace_context = private_artifact_workspace(
         telegram_id=telegram_id,
@@ -25088,7 +25072,7 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
     )
     workspace = workspace_context.__enter__()
     try:
-        public_name = f"SellerPro_{shop_id}_{period_key}.pdf"
+        public_name = f"ZUMIQ_{shop_id}_{period_key}.pdf"
         filename, payload = await _build_seller_pdf_for_user(
             client,
             telegram_id,
@@ -29352,7 +29336,7 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
         )
         if uz:
             return (
-                "🟣 <b>Seller.pro.uz · kunlik hisobot</b>\n"
+                "🟣 <b>ZUMIQ · kunlik hisobot</b>\n"
                 f"📅 <b>{date_text}</b> · 🏪 {shops_count} ta do‘kon\n\n"
                 "⚠️ <b>Ma’lumotlar vaqtincha mavjud emas.</b>\n"
                 "Barcha do‘konlar bo‘yicha Uzum ma’lumotlari olinmadi, "
@@ -29360,7 +29344,7 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
                 f"Tekshirildi: <b>{successful_shops}/{shops_count}</b>."
             )
         return (
-            "🟣 <b>Seller.pro.uz · дневной отчёт</b>\n"
+            "🟣 <b>ZUMIQ · дневной отчёт</b>\n"
             f"📅 <b>{date_text}</b> · 🏪 магазинов: {shops_count}\n\n"
             "⚠️ <b>Данные временно недоступны.</b>\n"
             "Данные Uzum получены не по всем магазинам, поэтому частичный "
@@ -29369,7 +29353,7 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
         )
     if uz:
         lines = [
-            "🟣 <b>Seller.pro.uz · kunlik hisobot</b>",
+            "🟣 <b>ZUMIQ · kunlik hisobot</b>",
             f"📅 <b>{payload.get('date').strftime('%d.%m.%Y')}</b> · 🏪 {int(payload.get('shops_count') or 0)} ta do‘kon",
             "",
             f"📥 <b>Qabul qilingan buyurtmalar: {_finance_count_text(accepted, 'orders', 'orders_complete', lang='uz')}</b>",
@@ -29387,7 +29371,7 @@ def _format_market_daily_report(payload: dict[str, Any], *, lang: str) -> str:
         ]
     else:
         lines = [
-            "🟣 <b>Seller.pro.uz · дневной отчёт</b>",
+            "🟣 <b>ZUMIQ · дневной отчёт</b>",
             f"📅 <b>{payload.get('date').strftime('%d.%m.%Y')}</b> · 🏪 магазинов: {int(payload.get('shops_count') or 0)}",
             "",
             f"📥 <b>Принято заказов: {_finance_count_text(accepted, 'orders', 'orders_complete', lang='ru')}</b>",
@@ -29631,11 +29615,11 @@ async def _send_daily_finance_report(
         ) as workspace:
             xlsx_target = artifact_path(
                 workspace,
-                f"SellerPro_daily_{stamp}.xlsx",
+                f"ZUMIQ_daily_{stamp}.xlsx",
             )
             pdf_target = artifact_path(
                 workspace,
-                f"SellerPro_daily_{stamp}.pdf",
+                f"ZUMIQ_daily_{stamp}.pdf",
             )
             xlsx = await asyncio.to_thread(
                 build_daily_finance_workbook,
@@ -29654,7 +29638,7 @@ async def _send_daily_finance_report(
             enforce_private_file(xlsx)
             enforce_private_file(pdf)
             await message.answer_document(
-                FSInputFile(str(pdf), filename=f"SellerPro_daily_{stamp}.pdf"),
+                FSInputFile(str(pdf), filename=f"ZUMIQ_daily_{stamp}.pdf"),
                 caption=(
                     f"📄 Kunlik hisobot · {report_date.strftime('%d.%m.%Y')}"
                     if lang == "uz"
@@ -29663,7 +29647,7 @@ async def _send_daily_finance_report(
                 reply_markup=report_menu_for_user(telegram_id),
             )
             await message.answer_document(
-                FSInputFile(str(xlsx), filename=f"SellerPro_daily_{stamp}.xlsx"),
+                FSInputFile(str(xlsx), filename=f"ZUMIQ_daily_{stamp}.xlsx"),
                 caption=(
                     "📊 Excel: xulosa, tovarlar va Uzum xarajatlari"
                     if lang == "uz"
@@ -39979,6 +39963,8 @@ async def main() -> None:
         "broadcast_campaign",
     )
     try:
+        from app.zumiq_profile import sync_display_name
+        await sync_display_name(bot)
         await dp.start_polling(bot)
     finally:
         await _BACKGROUND_SUPERVISOR.shutdown()

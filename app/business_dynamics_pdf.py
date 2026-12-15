@@ -265,7 +265,7 @@ def build_business_dynamics_pdf(
         topMargin=12 * mm,
         bottomMargin=14 * mm,
         title=_t(normalized_lang, "Динамика бизнеса", "Biznes dinamikasi"),
-        author="Seller.pro.uz",
+        author="ZUMIQ",
     )
     title = ParagraphStyle(
         "DynamicsTitle",
@@ -527,7 +527,7 @@ def build_business_dynamics_pdf(
         canvas.line(12 * mm, 10 * mm, landscape(A4)[0] - 12 * mm, 10 * mm)
         canvas.setFont(FONT_REGULAR, 7)
         canvas.setFillColor(MID)
-        canvas.drawString(12 * mm, 6 * mm, "Seller.pro.uz")
+        canvas.drawString(12 * mm, 6 * mm, "ZUMIQ")
         page_label = _t(normalized_lang, "Страница", "Sahifa")
         canvas.drawRightString(
             landscape(A4)[0] - 12 * mm,

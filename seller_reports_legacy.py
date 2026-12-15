@@ -1073,8 +1073,8 @@ def build_stock_products_pdf(
         rightMargin=10 * mm,
         topMargin=10 * mm,
         bottomMargin=12 * mm,
-        title=f"Seller.pro.uz - {report_title}",
-        author="Seller.pro.uz",
+        title=f"ZUMIQ - {report_title}",
+        author="ZUMIQ",
     )
     title_style = ParagraphStyle(
         "StockTitle",
@@ -1188,7 +1188,7 @@ def build_stock_products_pdf(
     )
 
     story: list[Any] = [
-        Paragraph(f"Seller.pro.uz - {report_title}", title_style),
+        Paragraph(f"ZUMIQ - {report_title}", title_style),
         Paragraph(
             (
                 f"Do'kon: {xml_escape(str(shop_id))} - Yaratildi: {created_label}"
@@ -1478,9 +1478,9 @@ def build_stock_products_pdf(
         canvas.setFont(regular, 7)
         canvas.setFillColor(colors.HexColor("#6B7280"))
         footer_text = (
-            f"Seller.pro.uz - {document.page} sahifa"
+            f"ZUMIQ - {document.page} sahifa"
             if uz
-            else f"Seller.pro.uz - страница {document.page}"
+            else f"ZUMIQ - страница {document.page}"
         )
         canvas.drawRightString(287 * mm, 6 * mm, footer_text)
         canvas.restoreState()
@@ -1618,7 +1618,7 @@ def build_loss_candidate_workbook(
     *,
     lang: str = "ru",
 ) -> Path:
-    """Create a Seller Pro report of possible FBO losses."""
+    """Create a ZUMIQ report of possible FBO losses."""
 
     rows = excel_safe_data(rows)
     path = _resolve_output(output, "sellerpro_loss_candidates_", ".xlsx")
@@ -1914,9 +1914,9 @@ def build_loss_candidate_workbook(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = f"{header_row}:{header_row}"
     ws.oddFooter.center.text = (
-        "Seller.pro.uz · ehtimoliy FBO yo‘qotishlari"
+        "ZUMIQ · ehtimoliy FBO yo‘qotishlari"
         if uz
-        else "Seller.pro.uz · возможные потери FBO"
+        else "ZUMIQ · возможные потери FBO"
     )
     ws.oddFooter.right.text = "Стр. &P / &N"
     wb.calculation.fullCalcOnLoad = True
@@ -2089,13 +2089,13 @@ def build_compensation_workbook(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:1"
     ws.oddFooter.center.text = (
-        "Seller.pro.uz · to‘liq FBO tarixi bo‘yicha hisob"
+        "ZUMIQ · to‘liq FBO tarixi bo‘yicha hisob"
         if uz and historical_ledger
-        else "Seller.pro.uz · расчёт по полной истории FBO"
+        else "ZUMIQ · расчёт по полной истории FBO"
         if historical_ledger
-        else "Seller.pro.uz · Uzum API ma’lumotlari"
+        else "ZUMIQ · Uzum API ma’lumotlari"
         if uz
-        else "Seller.pro.uz · данные Uzum API"
+        else "ZUMIQ · данные Uzum API"
     )
     ws.oddFooter.right.text = "Стр. &P / &N"
     if historical_ledger:
@@ -2183,9 +2183,9 @@ def build_compensation_workbook(
         evidence.page_setup.fitToWidth = 1
         evidence.page_setup.fitToHeight = 0
         evidence.oddFooter.center.text = (
-            "Seller.pro.uz · to‘liq FBO tarixi bo‘yicha hisob"
+            "ZUMIQ · to‘liq FBO tarixi bo‘yicha hisob"
             if uz
-            else "Seller.pro.uz · расчёт по полной истории FBO"
+            else "ZUMIQ · расчёт по полной истории FBO"
         )
     wb.calculation.fullCalcOnLoad = True
     wb.calculation.forceFullCalc = True
@@ -2255,7 +2255,7 @@ def build_claim_pdf(
         topMargin=12 * mm,
         bottomMargin=14 * mm,
         title="Pretenziya" if uz else "Претензия",
-        author="Seller.pro.uz",
+        author="ZUMIQ",
     )
     body = ParagraphStyle(
         "ClaimBody",
@@ -2332,7 +2332,7 @@ def build_claim_pdf(
         Table(
             [
                 [
-                    Paragraph("<b>Seller.pro.uz</b>", body),
+                    Paragraph("<b>ZUMIQ</b>", body),
                     Paragraph(recipient, right),
                 ]
             ],
@@ -2509,9 +2509,9 @@ def build_claim_pdf(
         canvas.drawString(
             12 * mm,
             7 * mm,
-            "Seller.pro.uz · Uzum API ma’lumotlari"
+            "ZUMIQ · Uzum API ma’lumotlari"
             if uz
-            else "Seller.pro.uz · данные Uzum API",
+            else "ZUMIQ · данные Uzum API",
         )
         canvas.drawRightString(
             198 * mm,
@@ -3230,9 +3230,9 @@ def build_daily_finance_workbook(
     ws.title = "Xulosa" if uz else "Сводка"
     ws.merge_cells("A1:C1")
     ws["A1"] = (
-        f"Seller.pro.uz · Kunlik hisobot · {report_date}"
+        f"ZUMIQ · Kunlik hisobot · {report_date}"
         if uz
-        else f"Seller.pro.uz · Дневной отчёт · {report_date}"
+        else f"ZUMIQ · Дневной отчёт · {report_date}"
     )
     ws["A1"].font = Font(name="Arial", size=15, bold=True)
     ws["A2"] = "Do‘kon" if uz else "Магазин"
@@ -3463,9 +3463,9 @@ def build_daily_finance_workbook(
 
     for sheet in wb.worksheets:
         sheet.oddFooter.center.text = (
-            "Seller.pro.uz · Uzum API ma’lumotlari"
+            "ZUMIQ · Uzum API ma’lumotlari"
             if uz
-            else "Seller.pro.uz · данные Uzum API"
+            else "ZUMIQ · данные Uzum API"
         )
         sheet.oddFooter.right.text = "Стр. &P / &N"
     wb.calculation.fullCalcOnLoad = True
@@ -3522,7 +3522,7 @@ def build_daily_finance_pdf(
         topMargin=12 * mm,
         bottomMargin=14 * mm,
         title="Kunlik hisobot" if uz else "Дневной отчёт",
-        author="Seller.pro.uz",
+        author="ZUMIQ",
     )
     body = ParagraphStyle(
         "DailyPlain",
@@ -3594,7 +3594,7 @@ def build_daily_finance_pdf(
     )
     story: list[Any] = [
         Paragraph(
-            f"Seller.pro.uz · {'Kunlik hisobot' if uz else 'Дневной отчёт'}",
+            f"ZUMIQ · {'Kunlik hisobot' if uz else 'Дневной отчёт'}",
             title_style,
         ),
         Paragraph(
@@ -3773,9 +3773,9 @@ def build_daily_finance_pdf(
         canvas.drawString(
             12 * mm,
             7 * mm,
-            "Seller.pro.uz · Uzum API ma’lumotlari"
+            "ZUMIQ · Uzum API ma’lumotlari"
             if uz
-            else "Seller.pro.uz · данные Uzum API",
+            else "ZUMIQ · данные Uzum API",
         )
         canvas.drawRightString(
             page_width - 12 * mm,

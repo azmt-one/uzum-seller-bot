@@ -27,7 +27,7 @@ def build_admin_health_text(
     enabled = t("включена", "yoqilgan") if live_booking else t("выключена", "o‘chirilgan")
     ms = "ms" if uz else "мс"
     return "\n".join([
-        "🩺 <b>" + t("Состояние Seller.pro.uz", "Seller.pro.uz holati") + "</b>",
+        "🩺 <b>" + t("Состояние ZUMIQ", "ZUMIQ holati") + "</b>",
         "",
         t("База", "Baza") + f": <b>{escape(integrity)}</b>",
         f"Outbox: <b>{pending}</b> " + t("ожидают", "kutilmoqda")

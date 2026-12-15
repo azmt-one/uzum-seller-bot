@@ -154,9 +154,9 @@ def build_premium_workbook(
         ws.page_setup.fitToHeight = 0
         ws.print_title_rows = "3:3"
         ws.oddFooter.center.text = (
-            "Seller.pro.uz · Uzum API ma’lumotlari"
+            "ZUMIQ · Uzum API ma’lumotlari"
             if uz
-            else "Seller.pro.uz · данные Uzum API"
+            else "ZUMIQ · данные Uzum API"
         )
         ws.oddFooter.right.text = "Стр. &P / &N"
 
@@ -169,9 +169,9 @@ def build_premium_workbook(
     ws.title = "Xulosa" if uz else "Сводка"
     plain_title(
         ws,
-        "Seller.pro.uz · 30 kunlik hisobot"
+        "ZUMIQ · 30 kunlik hisobot"
         if uz
-        else "Seller.pro.uz · Отчёт за 30 дней",
+        else "ZUMIQ · Отчёт за 30 дней",
         4,
     )
     plain_header(

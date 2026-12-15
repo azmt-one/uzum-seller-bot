@@ -4,3 +4,7 @@ class TelegramBadRequest(Exception):
 
 class TelegramForbiddenError(Exception):
     pass
+
+
+class TelegramAPIError(Exception):
+    pass

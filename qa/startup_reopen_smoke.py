@@ -53,6 +53,8 @@ async def polling(bot):
     assert healthcheck() == 0, states
 
 with patch.object(main, "_spawn_background_worker", isolated_spawn), \
+     patch.object(main.bot, "get_my_name", new_callable=AsyncMock), \
+     patch.object(main.bot, "set_my_name", new_callable=AsyncMock), \
      patch.object(main.bot, "delete_webhook", new_callable=AsyncMock), \
      patch.object(main.dp, "start_polling", side_effect=polling):
     asyncio.run(main.main())

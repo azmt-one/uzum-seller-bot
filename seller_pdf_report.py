@@ -277,10 +277,10 @@ def build_seller_pdf_report(
         bottomMargin=14 * mm,
         title=_t(
             normalized_lang,
-            "Seller.pro.uz — управленческий отчёт",
-            "Seller.pro.uz — boshqaruv hisoboti",
+            "ZUMIQ — управленческий отчёт",
+            "ZUMIQ — boshqaruv hisoboti",
         ),
-        author="Seller.pro.uz",
+        author="ZUMIQ",
     )
 
     body = ParagraphStyle(
@@ -359,8 +359,8 @@ def build_seller_pdf_report(
         Paragraph(
             _t(
                 normalized_lang,
-                "Seller.pro.uz · Управленческий отчёт",
-                "Seller.pro.uz · Boshqaruv hisoboti",
+                "ZUMIQ · Управленческий отчёт",
+                "ZUMIQ · Boshqaruv hisoboti",
             ),
             title_style,
         ),
@@ -952,8 +952,8 @@ def build_seller_pdf_report(
             7 * mm,
             _t(
                 normalized_lang,
-                "Seller.pro.uz · данные Uzum API",
-                "Seller.pro.uz · Uzum API ma’lumotlari",
+                "ZUMIQ · данные Uzum API",
+                "ZUMIQ · Uzum API ma’lumotlari",
             ),
         )
         canvas.drawRightString(
@@ -1113,8 +1113,8 @@ def build_seller_detail_pdf(
         rightMargin=10 * mm,
         topMargin=10 * mm,
         bottomMargin=13 * mm,
-        title=f"Seller.pro.uz - {titles[normalized_kind]}",
-        author="Seller.pro.uz",
+        title=f"ZUMIQ - {titles[normalized_kind]}",
+        author="ZUMIQ",
     )
     body = ParagraphStyle(
         f"DetailBody_{normalized_kind}",
@@ -1196,7 +1196,7 @@ def build_seller_detail_pdf(
             f" · Tuzilgan: {generated_at:%d.%m.%Y %H:%M}",
         )
     story: list[Any] = [
-        Paragraph(f"Seller.pro.uz · {escape(titles[normalized_kind])}", title_style),
+        Paragraph(f"ZUMIQ · {escape(titles[normalized_kind])}", title_style),
         Paragraph(escape(meta), note_style),
         Spacer(1, 4 * mm),
         Paragraph(
@@ -1977,8 +1977,8 @@ def build_seller_detail_pdf(
             6 * mm,
             _t(
                 normalized_lang,
-                "Seller.pro.uz · данные Uzum API",
-                "Seller.pro.uz · Uzum API ma’lumotlari",
+                "ZUMIQ · данные Uzum API",
+                "ZUMIQ · Uzum API ma’lumotlari",
             ),
         )
         canvas.drawRightString(
