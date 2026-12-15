@@ -5,7 +5,11 @@ import asyncio
 import logging
 from typing import Any
 
-from app.connection_verification import manager_connection_rate_limit_text
+from app.connection_verification import (
+    OpenApiShopVerificationError,
+    complete_shop_directory,
+    manager_connection_rate_limit_text,
+)
 from uzum_cabinet import CabinetApiError
 
 LOG = logging.getLogger(__name__)
@@ -37,29 +41,6 @@ def manager_failure(status: int, lang: str) -> str:
     )
 
 
-def _directory(payload: Any) -> set[int] | None:
-    for _ in range(6):
-        if isinstance(payload, list):
-            ids = set()
-            for item in payload:
-                if not isinstance(item, dict):
-                    return None
-                raw = next((item[k] for k in ("id", "shopId", "shop_id", "storeId")
-                            if item.get(k) is not None), None)
-                if not str(raw).isascii() or not str(raw).isdigit() or len(str(raw)) > 19:
-                    return None
-                if int(raw) <= 0:
-                    return None
-                ids.add(int(raw))
-            return ids
-        if not isinstance(payload, dict):
-            break
-        payload = next((payload[k] for k in ("shops", "stores", "payload", "data",
-                                            "content", "items", "result", "rows")
-                        if isinstance(payload.get(k), (dict, list))), None)
-    return None
-
-
 async def probe(client: Any, expected: set[int], target: int | None, lang: str) -> str:
     uz = lang == "uz"
     if client is None:
@@ -79,10 +60,13 @@ async def probe(client: Any, expected: set[int], target: int | None, lang: str) 
     except Exception as exc:
         LOG.warning("MANAGER_SESSION_CHECK failed type=%s", type(exc).__name__)
         return manager_failure(0, lang)
-    visible = _directory(payload)
-    if visible is None:
-        return ("⚠️ Ro‘yxat formati noma’lum." if uz else
-                "⚠️ Формат ответа не распознан. Видимость магазинов неизвестна.")
+    try:
+        if isinstance(payload, dict) and "stores" in payload and "shops" not in payload:
+            payload = {**payload, "shops": payload["stores"]}
+        visible = {row["id"] for row in complete_shop_directory(payload)}
+    except (OpenApiShopVerificationError, ValueError):
+        return ("⚠️ Ro‘yxat to‘liq emas yoki formati noma’lum." if uz else
+                "⚠️ Список неполный или формат не распознан. Видимость магазинов неизвестна.")
     lines = [
         "✅ Menejer sessiyasi faol" if uz else "✅ Сессия менеджера действует",
         (f"Ro‘yxatdagi do‘konlar · {len(visible)}" if uz else

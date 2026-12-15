@@ -1,5 +1,9 @@
+import sqlite3
 import unittest
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import main
 
 from app.admin_navigation import NEW_ACTIONS, build_admin_keyboard
 from app.manager_diagnostics import manager_failure, probe
@@ -45,3 +49,66 @@ class ManagerDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 grants.add("connections.view")
             menu = build_admin_keyboard("ru", grants, "connections")
             self.assertEqual(any(b.text == label for row in menu.keyboard for b in row), allowed)
+
+    async def test_partial_data_does_not_imply_missing_shop(self):
+        cabinet = AsyncMock()
+        cabinet.get_shops.return_value = {"shops": [{"id": 2}], "total": 3}
+        report = await probe(cabinet, {7}, 7, "ru")
+        self.assertIn("неполный", report)
+        self.assertNotIn("Shop ID 7", report)
+
+    async def test_manager_401_after_personal_success(self):
+        cabinet = AsyncMock()
+        cabinet.get_shops.side_effect = CabinetApiError(401, "private-data")
+        reply = AsyncMock()
+        status = Mock()
+        with patch.multiple(
+            main, upsert_from_message=lambda _: 11, get_user_language=lambda _: "ru",
+            subscription_access_level=lambda _: "paid", STAFF_CONNECT_ENABLED=True,
+            FBO_SERVICE_PHONE="test", get_fbo_cabinet_client=lambda: cabinet,
+            save_staff_shop_status=status, _saved_user_token=lambda _: "test",
+            UzumClient=Mock(), _verify_openapi_shop_access=AsyncMock(),
+            answer_message=reply, menu_for_message=lambda _: None,
+        ):
+            await main.connect_shop_by_staff(object(), "123")
+        status.assert_called_with(11, 123, "verification_failed", "manager_unauthorized")
+        self.assertIn("служебного менеджера", reply.await_args.args[1])
+        self.assertNotIn("private-data", reply.await_args.args[1])
+
+    async def test_no_calls_outside_private_admin_chat(self):
+        client = Mock()
+        for private, permitted in [(False, True), (True, False)]:
+            message = SimpleNamespace(chat=SimpleNamespace(type="private" if private else "group"))
+            with patch.multiple(
+                main, upsert_from_message=lambda _: 11, has_admin_permission=lambda *_: permitted,
+                tr_user=lambda *_: "denied", answer_message=AsyncMock(), get_fbo_cabinet_client=client,
+            ):
+                await main.manager_health_admin(message)
+        client.assert_not_called()
+
+    async def test_admin_command_uses_requested_shop_and_session_time(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            CREATE TABLE shops (telegram_id, shop_id);
+            CREATE TABLE shop_connection_modes (telegram_id, shop_id, mode);
+            CREATE TABLE fbo_cabinet_session (id, last_refresh_at);
+            INSERT INTO shops VALUES (1, 5);
+            INSERT INTO shop_connection_modes VALUES (1, 5, 'manager');
+            INSERT INTO fbo_cabinet_session VALUES (1, '2026-12-15T03:00:00+00:00');
+        """)
+        cabinet = AsyncMock()
+        cabinet.get_shops.return_value = [{"shopId": 42}]
+        reply = AsyncMock()
+        message = SimpleNamespace(chat=SimpleNamespace(type="private"), text="/manager_health 42")
+        with patch.multiple(
+            main, upsert_from_message=lambda _: 11, has_admin_permission=lambda *_: True,
+            get_user_language=lambda _: "ru", get_fbo_cabinet_client=lambda: cabinet,
+            db=SimpleNamespace(connect=lambda: conn), answer_message=reply,
+            admin_menu_for_user=lambda *_: None,
+        ):
+            await main.manager_health_admin(message)
+        report = reply.await_args.args[1]
+        self.assertIn("Shop ID 42 · виден", report)
+        self.assertIn("15.12.2026 08:00", report)
+        self.assertIn("0 из 1", report)
