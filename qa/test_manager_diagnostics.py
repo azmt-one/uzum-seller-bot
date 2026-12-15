@@ -1,13 +1,27 @@
+import os
 import sqlite3
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import main
+from cryptography.fernet import Fernet
 
 from app.admin_navigation import NEW_ACTIONS, build_admin_keyboard
 from app.manager_diagnostics import manager_failure, probe
-from uzum_cabinet import CabinetApiError
+from uzum_cabinet import CabinetApiError, UzumCabinetClient
+
+
+# Standalone collection must never use a developer's seller database or session.
+_test_dir = tempfile.TemporaryDirectory()
+with patch.dict(os.environ, {
+    "TELEGRAM_BOT_TOKEN": "123456789:" + "A" * 35,
+    "DB_PATH": os.path.join(_test_dir.name, "test.db"),
+    "ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    "FBO_CABINET_ACCESS_TOKEN": "",
+    "FBO_CABINET_REFRESH_TOKEN": "",
+}):
+    import main
 
 
 class ManagerDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
@@ -112,3 +126,52 @@ class ManagerDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Shop ID 42 · виден", report)
         self.assertIn("15.12.2026 08:00", report)
         self.assertIn("0 из 1", report)
+
+    async def test_rejected_refresh_preserves_real_status_but_no_secrets(self):
+        for status in (400, 401, 403):
+            client = UzumCabinetClient("test-access", "test-refresh")
+            with patch.object(client, "_open_async", AsyncMock(side_effect=[
+                CabinetApiError(401, "initial"), CabinetApiError(status, "private-data", code="secret-code"),
+            ])):
+                report = await probe(client, set(), None, "ru")
+            self.assertIn(f"HTTP {status}", report)
+            self.assertIn("обновление", report)
+            self.assertNotIn("secret", report)
+            self.assertNotIn("private-data", report)
+
+    async def test_after_refresh_and_malformed(self):
+        for payload, expected in [
+            ({"access_token": "replacement"}, "Повторный запрос"),
+            ({}, "нет пригодного"),
+        ]:
+            client = UzumCabinetClient("test-access", "test-refresh")
+            with patch.object(client, "_open_async", AsyncMock(side_effect=[
+                CabinetApiError(401, "first"), payload, CabinetApiError(401, "again"),
+            ])):
+                report = await probe(client, set(), None, "ru")
+            self.assertIn(expected, report)
+
+    async def test_monitor_deduplicates_owner_notice_and_ignores_429(self):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            CREATE TABLE fbo_cabinet_session(id, last_error, auth_notice_at, updated_at);
+            INSERT INTO fbo_cabinet_session(id) VALUES(1);
+        """)
+        client = AsyncMock()
+        send = AsyncMock()
+        with patch.multiple(
+            main, db=SimpleNamespace(connect=lambda: conn), all_owner_ids=lambda: {11},
+            get_fbo_cabinet_client=lambda: client, send_bot_message=send,
+        ):
+            client.get_shops.side_effect = CabinetApiError(429, "limited")
+            await main._manager_session_check_once()
+            send.assert_not_awaited()
+            client.get_shops.side_effect = CabinetApiError(401, "private", code="hidden")
+            await main._manager_session_check_once()
+            await main._manager_session_check_once()
+        send.assert_awaited_once()
+        self.assertEqual(send.await_args.args[0], 11)
+        self.assertIn("/manager_health", send.await_args.args[1])
+        self.assertNotIn("hidden", send.await_args.args[1])
