@@ -5578,8 +5578,7 @@ SALES_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="📊 Сегодня"), KeyboardButton(text="📆 Вчера")],
         [KeyboardButton(text="🗓 Продажи 7 дней"), KeyboardButton(text="📅 Продажи 30 дней")],
         [KeyboardButton(text="🛒 Заказы FBS"), KeyboardButton(text="💰 Прибыль 30 дней")],
-        [KeyboardButton(text="✨ Ещё по продажам")],
-        [KeyboardButton(text="🏠 Главное")],
+        [KeyboardButton(text="✨ Ещё по продажам"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Продажи и FBS-заказы",
@@ -5590,8 +5589,7 @@ SALES_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="📊 Bugun"), KeyboardButton(text="📆 Kecha")],
         [KeyboardButton(text="🗓 7 kunlik savdo"), KeyboardButton(text="📅 30 kunlik savdo")],
         [KeyboardButton(text="🛒 FBS buyurtmalar"), KeyboardButton(text="💰 30 kunlik foyda")],
-        [KeyboardButton(text="✨ Yana savdo tahlili")],
-        [KeyboardButton(text="🏠 Asosiy")],
+        [KeyboardButton(text="✨ Yana savdo tahlili"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Savdo va FBS buyurtmalar",
@@ -5600,9 +5598,8 @@ SALES_MENU_UZ = ReplyKeyboardMarkup(
 SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🏆 Топ товаров"), KeyboardButton(text="🐢 Не продаётся")],
-        [KeyboardButton(text="🌐 Все магазины")],
+        [KeyboardButton(text="🌐 Все магазины"), KeyboardButton(text="🔄 Себестоимость Uzum")],
         [KeyboardButton(text="🧾 Юнит-экономика"), KeyboardButton(text="🧮 Расходы и налоги")],
-        [KeyboardButton(text="🔄 Себестоимость Uzum")],
         [KeyboardButton(text="⬅️ Продажи"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
@@ -5612,9 +5609,8 @@ SALES_MORE_MENU_RU = ReplyKeyboardMarkup(
 SALES_MORE_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="🏆 Top tovarlar"), KeyboardButton(text="🐢 Sotilmayapti")],
-        [KeyboardButton(text="🌐 Barcha do‘konlar")],
+        [KeyboardButton(text="🌐 Barcha do‘konlar"), KeyboardButton(text="🔄 Uzum tannarxi")],
         [KeyboardButton(text="🧾 Unit iqtisodiyot"), KeyboardButton(text="🧮 Xarajat va soliq")],
-        [KeyboardButton(text="🔄 Uzum tannarxi")],
         [KeyboardButton(text="⬅️ Savdo"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
@@ -5625,9 +5621,8 @@ STOCK_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Все остатки"), KeyboardButton(text="🚚 Что заказать")],
         [KeyboardButton(text="🧭 Потерянные"), KeyboardButton(text="🧪 Брак")],
-        [KeyboardButton(text="📑 Претензии")],
+        [KeyboardButton(text="📑 Претензии"), KeyboardButton(text="🏠 Главное")],
         [KeyboardButton(text="🏷 Этикетки"), KeyboardButton(text="🧾 ИКПУ / МХИК")],
-        [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Выберите нужный отчёт",
@@ -5637,9 +5632,8 @@ STOCK_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📦 Barcha qoldiq"), KeyboardButton(text="🚚 Nima buyurtma qilish")],
         [KeyboardButton(text="🧭 Yo‘qolganlar"), KeyboardButton(text="🧪 Brak")],
-        [KeyboardButton(text="📑 Pretenziyalar")],
+        [KeyboardButton(text="📑 Pretenziyalar"), KeyboardButton(text="🏠 Asosiy")],
         [KeyboardButton(text="🏷 Etiketkalar"), KeyboardButton(text="🧾 IKPU / MXIK")],
-        [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Kerakli hisobotni tanlang",
@@ -5665,10 +5659,9 @@ NOTIFY_MENU_UZ = ReplyKeyboardMarkup(
 
 REPORT_MENU_RU = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📈 Динамика бизнеса")],
-        [KeyboardButton(text="📅 Отчёт за день")],
-        [KeyboardButton(text="📄 PDF-отчёт"), KeyboardButton(text="📊 Excel за 30 дней")],
         [KeyboardButton(text="🌙 Сводка за вчера"), KeyboardButton(text="📅 Автоотчёты")],
+        [KeyboardButton(text="📅 Отчёт за день"), KeyboardButton(text="📈 Динамика бизнеса")],
+        [KeyboardButton(text="📄 PDF-отчёт"), KeyboardButton(text="📊 Excel за 30 дней")],
         [KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
@@ -5677,10 +5670,9 @@ REPORT_MENU_RU = ReplyKeyboardMarkup(
 
 REPORT_MENU_UZ = ReplyKeyboardMarkup(
     keyboard=[
-        [KeyboardButton(text="📈 Biznes dinamikasi")],
-        [KeyboardButton(text="📅 Kunlik hisobot")],
-        [KeyboardButton(text="📄 PDF hisobot"), KeyboardButton(text="📊 30 kunlik Excel")],
         [KeyboardButton(text="🌙 Kechagi xulosa"), KeyboardButton(text="📅 Avtohisobotlar")],
+        [KeyboardButton(text="📅 Kunlik hisobot"), KeyboardButton(text="📈 Biznes dinamikasi")],
+        [KeyboardButton(text="📄 PDF hisobot"), KeyboardButton(text="📊 30 kunlik Excel")],
         [KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
@@ -5692,8 +5684,7 @@ MORE_MENU_RU = ReplyKeyboardMarkup(
         [KeyboardButton(text="⭐ Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
         [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
         [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
-        [KeyboardButton(text="💎 Подписка")],
-        [KeyboardButton(text="🏠 Главное")],
+        [KeyboardButton(text="💎 Подписка"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Дополнительные разделы",
@@ -5716,8 +5707,7 @@ MORE_MENU_RU_API = ReplyKeyboardMarkup(
         [KeyboardButton(text="🔒 Отзывы"), KeyboardButton(text="🚨 Важно сейчас")],
         [KeyboardButton(text="🚚 Поставки"), KeyboardButton(text="🧮 Финансы")],
         [KeyboardButton(text="⚙️ Настройки"), KeyboardButton(text="ℹ️ Помощь")],
-        [KeyboardButton(text="💎 Подписка")],
-        [KeyboardButton(text="🏠 Главное")],
+        [KeyboardButton(text="💎 Подписка"), KeyboardButton(text="🏠 Главное")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Дополнительные разделы",
@@ -5740,8 +5730,7 @@ MORE_MENU_UZ = ReplyKeyboardMarkup(
         [KeyboardButton(text="⭐ Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
         [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
         [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
-        [KeyboardButton(text="💎 Obuna")],
-        [KeyboardButton(text="🏠 Asosiy")],
+        [KeyboardButton(text="💎 Obuna"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Qo‘shimcha bo‘limlar",
@@ -5764,8 +5753,7 @@ MORE_MENU_UZ_API = ReplyKeyboardMarkup(
         [KeyboardButton(text="🔒 Sharhlar"), KeyboardButton(text="🚨 Hozir muhim")],
         [KeyboardButton(text="🚚 Yetkazib berish"), KeyboardButton(text="🧮 Moliya")],
         [KeyboardButton(text="⚙️ Sozlamalar"), KeyboardButton(text="ℹ️ Yordam")],
-        [KeyboardButton(text="💎 Obuna")],
-        [KeyboardButton(text="🏠 Asosiy")],
+        [KeyboardButton(text="💎 Obuna"), KeyboardButton(text="🏠 Asosiy")],
     ],
     resize_keyboard=True,
     input_field_placeholder="Qo‘shimcha bo‘limlar",
@@ -26569,14 +26557,9 @@ async def button_sales_section_simple(message: Message) -> None:
     lang = get_user_language(telegram_id)
     text = (
         "💰 <b>Savdo</b>\n\n"
-        "Bugungi, kechagi va davr bo‘yicha savdo hamda buyurtmalar shu yerda.\n"
-        "Foyda — tannarx, soliq va xarajatlardan keyin qancha qoldi.\n"
-        "Unit iqtisodiyot qisqa xulosa va batafsil PDF faylini yuboradi."
+        "Davrni tanlang. Tannarx va xarajatlar «Yana savdo tahlili» bo‘limida."
         if lang == "uz"
-        else "💰 <b>Продажи</b>\n\n"
-        "Здесь собраны продажи и заказы за сегодня, вчера и выбранные периоды.\n"
-        "Прибыль — сколько осталось после себестоимости, налога и расходов.\n"
-        "Юнит-экономика отправляет короткую сводку и подробный PDF."
+        else "💰 <b>Продажи</b>\nВыберите период. Себестоимость и расходы — в разделе «Ещё по продажам»."
     )
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id, lang) + "\n\n" + text
@@ -26604,15 +26587,11 @@ async def button_stock_section_simple(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     lang = get_user_language(telegram_id)
     text = (
-        "📦 <b>Ombor</b>\n\n"
-        "Qoldiq, yetkazish rejasi va ombordagi muammolar shu yerda.\n"
-        "«Yo‘qolganlar» va «Brak» alohida oddiy Excel hisobotlarini beradi.\n"
-        "«Pretenziyalar» rekvizitlar bilan tayyor PDF hujjatlarini yaratadi."
+        "📦 <b>Ombor</b>\nQoldiqlarni tekshiring yoki yetkazib berishni rejalashtiring.\n"
+        "Yo‘qolgan va brak tovarlar bo‘yicha hisobotlar — Excel, pretenziyalar — Word."
         if lang == "uz"
-        else "📦 <b>Склад</b>\n\n"
-        "Здесь собраны остатки, план поставки и складские проблемы.\n"
-        "«Потерянные» и «Брак» дают отдельные простые Excel-отчёты.\n"
-        "«Претензии» создают готовые PDF с вашими реквизитами."
+        else "📦 <b>Склад</b>\nПроверьте остатки или спланируйте поставку.\n"
+        "Отчёты о потерях и браке — в Excel, претензии — в Word."
     )
     await answer_message(message, text, reply_markup=stock_menu_for_message(message))
 
@@ -39540,19 +39519,10 @@ async def check_new_sales_once() -> None:
                 known_identities=known_union,
                 baseline=baseline_group,
             )
-            need_cancellations = any(
-                has_active_subscription(telegram_id)
-                and product_setting_enabled(telegram_id, "notify_cancellations")
-                for telegram_id in telegram_ids
-            )
-            cancel_rows = (
-                await _load_cancel_status_rows(client, shop_id)
-                if need_cancellations
-                else []
-            )
-
+            # The complete unfiltered sales snapshot already includes cancellations
+            # for this shop and period. Resolve duplicate identities locally.
             merged: dict[str, dict[str, Any]] = {}
-            for item in recent_rows + cancel_rows:
+            for item in recent_rows:
                 identity = finance_identity_key(item)
                 current = merged.get(identity)
                 if current is None:
