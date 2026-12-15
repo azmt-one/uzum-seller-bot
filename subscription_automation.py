@@ -84,7 +84,7 @@ def build_reminder_draft(
         return (
             f"{headline}\n\n"
             f"{kind}. {timing}\n\n"
-            "Seller Pro uzluksiz ishlashi uchun obunani oldindan uzaytirishingiz mumkin.\n\n"
+            "ZUMIQ uzluksiz ishlashi uchun obunani oldindan uzaytirishingiz mumkin.\n\n"
             f"<b>Tariflar:</b>\n{plans_text}\n\n"
             "To‘lov uchun: /subscribe"
         )
@@ -102,7 +102,7 @@ def build_reminder_draft(
     return (
         f"{headline}\n\n"
         f"{kind}. {timing}\n\n"
-        "Чтобы Seller Pro продолжил работать без перерыва, подписку можно продлить заранее.\n\n"
+        "Чтобы ZUMIQ продолжил работать без перерыва, подписку можно продлить заранее.\n\n"
         f"<b>Тарифы:</b>\n{plans_text}\n\n"
         "Для оплаты: /subscribe"
     )

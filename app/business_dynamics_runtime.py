@@ -749,7 +749,7 @@ async def _send_business_dynamics_pdf(
         float(payload.get("generated_at") or time.time()),
         tz=UZT,
     ).strftime("%Y%m%d_%H%M")
-    public_name = f"sellerpro_business_dynamics_{period}_{stamp}.pdf"
+    public_name = f"ZUMIQ_business_dynamics_{period}_{stamp}.pdf"
     with runtime["private_artifact_workspace"](
         telegram_id=int(viewer_id),
         shop_id=int(target_id),

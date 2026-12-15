@@ -202,7 +202,7 @@ def build_compensation_workbook(
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:1"
-    ws.oddFooter.center.text = "Seller.pro.uz"
+    ws.oddFooter.center.text = "ZUMIQ"
     ws.oddFooter.right.text = "Стр. &P / &N"
 
     wb.save(path)

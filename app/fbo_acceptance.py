@@ -984,7 +984,7 @@ def build_fbo_acceptance_pdf(
         topMargin=10 * mm,
         bottomMargin=13 * mm,
         title=title,
-        author="Uzum Seller Assistant",
+        author="ZUMIQ",
     )
 
     def footer(canvas: Any, document: Any) -> None:
@@ -993,7 +993,7 @@ def build_fbo_acceptance_pdf(
         canvas.setFillColor(colors.HexColor("#6B7C8F"))
         page_text = f"Sahifa {document.page}" if uz else f"Страница {document.page}"
         canvas.drawRightString(landscape(A4)[0] - 10 * mm, 6 * mm, page_text)
-        canvas.drawString(10 * mm, 6 * mm, "Uzum Seller Assistant")
+        canvas.drawString(10 * mm, 6 * mm, "ZUMIQ")
         canvas.restoreState()
 
     doc.build(story, onFirstPage=footer, onLaterPages=footer)

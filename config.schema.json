@@ -5,49 +5,49 @@
   "properties": {
     "ADMIN_CONTACT_URL": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "ADMIN_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "ADMIN_USERNAME": {
       "default": "azmt_one",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "BARCODE_MAX_SKUS": {
       "default": "100",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "BARCODE_MAX_TOTAL_LABELS": {
       "default": "1000",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "BILLING_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "BOT_DB_PATH": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "BOT_STAFF_PHONE": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -77,7 +77,7 @@
     },
     "CABINET_REVIEWS_ENABLED": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -87,25 +87,25 @@
     },
     "CABINET_REVIEWS_LIST_METHOD": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "CABINET_REVIEWS_LIST_PATH": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "CABINET_REVIEWS_REPLY_BODY_FIELD": {
       "default": "text",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "CABINET_REVIEWS_REPLY_INCLUDE_IDS": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -115,13 +115,13 @@
     },
     "CABINET_REVIEWS_REPLY_METHOD": {
       "default": "POST",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "CABINET_REVIEWS_REPLY_PATH": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -137,7 +137,7 @@
     },
     "CANCEL_NOTIFICATIONS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -147,25 +147,25 @@
     },
     "CANCEL_WATCH_DEEP_SCAN_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "CANCEL_WATCH_DEEP_SCAN_MAX_PAGES": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "DAILY_FBS_SCHEME_MAX_PAGES": {
       "default": "6",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "DAILY_REPORTS": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -175,7 +175,7 @@
     },
     "DAILY_REPORT_HOUR_UZT": {
       "default": "9",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -187,13 +187,13 @@
     },
     "DEAD_STOCK_DAYS": {
       "default": "30",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "DROP_PENDING_UPDATES": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -217,37 +217,37 @@
     },
     "FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS": {
       "default": "600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_ACCEPTANCE_FAST_PAGES": {
       "default": "2",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_ACCEPTANCE_FULL_SCAN_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_ACCEPTANCE_INVOICE_PAGES": {
       "default": "5",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_ACCEPTANCE_TOTALS_RECHECK_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_BOOKING_ENABLED": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -273,27 +273,27 @@
     },
     "FBO_CABINET_ACCESS_TOKEN": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "FBO_CABINET_BASE_URL": {
       "default": "https://api-seller.uzum.uz/api",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "FBO_CABINET_REFRESH_TOKEN": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "FBO_CABINET_SESSION_RESET": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -303,7 +303,7 @@
     },
     "FBO_CABINET_TIMEOUT_SECONDS": {
       "default": "25",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -325,25 +325,25 @@
     },
     "FBO_SERVICE_PHONE": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "FBO_SLOT_CHECK_INTERVAL_SECONDS": {
       "default": "60",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_SLOT_LOOKAHEAD_DAYS": {
       "default": "14",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FBO_SLOT_MAX_REQUESTS_PER_CYCLE": {
       "default": "20",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -361,61 +361,61 @@
     },
     "FBS_ORDER_WATCH_PAGES": {
       "default": "3",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "FINANCE_REPORT_MAX_PAGES": {
       "default": "100",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "GIT_COMMIT_SHA": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "HEALTH_REQUIRED_WORKERS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "HEALTH_WORKER_MAX_AGE_SECONDS": {
       "default": "300",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "INSTANT_SALE_BURST_LIMIT": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LIST_PAGE_SIZE": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOGISTICS_REMINDER_CHECK_INTERVAL_SECONDS": {
       "default": "1800",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOGISTICS_REMINDER_INVOICE_PAGES": {
       "default": "5",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOGISTICS_REMINDER_RETURN_PAGES": {
       "default": "5",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -451,19 +451,19 @@
     },
     "LOW_MARGIN_THRESHOLD_PERCENT": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOW_STOCK_CHECK_INTERVAL_SECONDS": {
       "default": "1800",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "LOW_STOCK_NOTIFICATIONS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -473,13 +473,13 @@
     },
     "LOW_STOCK_THRESHOLD": {
       "default": "5",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "MANAGER_CONNECT_ENABLED": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -496,25 +496,25 @@
     },
     "MANAGER_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "MANAGER_SERVICE_PHONE": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "MAX_CONCURRENT_USER_HANDLERS": {
       "default": "40",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "NEW_ORDER_NOTIFICATIONS": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -524,37 +524,37 @@
     },
     "NOTIFICATION_MAX_ATTEMPTS": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "OPERATIONS_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "ORDER_CHECK_INTERVAL_SECONDS": {
       "default": "900",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "ORDER_SUMMARY_REQUEST_DELAY_SECONDS": {
       "default": "0.45",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "number-string"
     },
     "OUT_OF_STOCK_CHECK_INTERVAL_SECONDS": {
       "default": "1800",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "OUT_OF_STOCK_NOTIFICATIONS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -564,7 +564,7 @@
     },
     "OWNER_ID": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -576,38 +576,38 @@
     },
     "OWNER_TELEGRAM_ID": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "PAGED_LIST_MAX_SESSIONS": {
       "default": "200",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "PAGED_LIST_TTL_SECONDS": {
       "default": "1800",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "PAYMENT_REQUISITES": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "PAYMENT_TEXT": {
       "default": "Нажмите кнопку ниже, напишите администратору и отправьте чек. После проверки доступ будет продлён.",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "PDF_FONT_PATH": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -641,14 +641,14 @@
       "x-value-type": "integer-string"
     },
     "REVIEW_CHECK_INTERVAL_SECONDS": {
-      "default": "600",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "900",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "REVIEW_NOTIFICATIONS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -658,37 +658,37 @@
     },
     "SALES_DIGEST_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALES_WATCH_FAST_LOOKBACK_HOURS": {
       "default": "36",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALES_WATCH_FULL_SCAN_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_CHECK_INTERVAL_SECONDS": {
       "default": "300",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_DIGEST_THRESHOLD": {
       "default": "25",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_NOTIFICATIONS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -698,37 +698,37 @@
     },
     "SALE_NOTIFICATION_BATCH_LIMIT": {
       "default": "30",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_WATCH_BASELINE_PAGES": {
       "default": "5",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_WATCH_LOOKBACK_DAYS": {
       "default": "7",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_WATCH_MAX_PAGES": {
       "default": "50",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SALE_WATCH_PAGE_SIZE": {
       "default": "100",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SECURITY_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -741,7 +741,7 @@
     },
     "SMART_LOW_STOCK_DAYS": {
       "default": "3",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -759,7 +759,7 @@
     },
     "SQLITE_WAL": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -769,19 +769,19 @@
     },
     "STAFF_PHONE": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "STOCK_CHANGE_CHECK_INTERVAL_SECONDS": {
       "default": "900",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "STOCK_CHANGE_NOTIFICATIONS": {
       "default": "0",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -791,43 +791,43 @@
     },
     "STOCK_WATCH_CACHE_SECONDS": {
       "default": "90",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SUBSCRIPTION_ADMIN_DIGEST_HOUR_UZT": {
       "default": "9",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SUBSCRIPTION_EXPIRED_QUEUE_DAYS": {
       "default": "7",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "SUBSCRIPTION_PLANS_TEXT": {
-      "default": "1 месяц — 300 000 сум\n3 месяца — 800 000 сум\n6 месяцев — 1 500 000 сум\n\nБез ограничений по количеству магазинов продавца",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "1 месяц — 75 000 сум\n3 месяца — 200 000 сум\n6 месяцев — 375 000 сум\n\nБез ограничений по количеству магазинов продавца",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "SUBSCRIPTION_PLANS_TEXT_UZ": {
-      "default": "1 oy — 300 000 so‘m\n3 oy — 800 000 so‘m\n6 oy — 1 500 000 so‘m\n\nSotuvchining do‘konlari soni cheklanmagan",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "1 oy — 75 000 so‘m\n3 oy — 200 000 so‘m\n6 oy — 375 000 so‘m\n\nSotuvchining do‘konlari soni cheklanmagan",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "SUBSCRIPTION_PRICE_TEXT": {
-      "default": "300 000 сум / 1 месяц",
-      "description": "Seller.pro.uz runtime setting.",
+      "default": "75 000 сум / 1 месяц",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "SUBSCRIPTION_REMINDERS": {
       "default": "1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "enum": [
         "0",
         "1"
@@ -837,19 +837,19 @@
     },
     "SUBSCRIPTION_REMINDER_DAYS": {
       "default": "7,3,1",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "SUPPORT_IDS": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "TECHNICAL_STAFF_PHONE": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -862,69 +862,69 @@
     },
     "TELEGRAM_TOKEN": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "TOKEN": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "TOP_PRODUCTS_DAYS": {
       "default": "30",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "TRIAL_DAYS": {
       "default": "3",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "USER_OPERATION_METRICS_MAX_SAMPLES": {
       "default": "20000",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_ACCESS_PROBE_LEASE_SECONDS": {
       "default": "300",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_ACCESS_RECHECK_INTERVAL_SECONDS": {
       "default": "43200",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_API_429_BASE_DELAY_SECONDS": {
       "default": "10",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_API_429_MAX_DELAY_SECONDS": {
       "default": "60",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_API_429_RETRIES": {
       "default": "3",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_API_BASE_URL": {
       "default": "https://api-seller.uzum.uz/api/seller-openapi",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
@@ -936,7 +936,7 @@
     },
     "UZUM_API_METRICS_MAX_SAMPLES": {
       "default": "20000",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -948,43 +948,43 @@
     },
     "UZUM_EXPENSE_CACHE_SECONDS": {
       "default": "300",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_EXPENSE_MAX_PAGES": {
       "default": "100",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "UZUM_SKU_FINANCE_CACHE_SECONDS": {
       "default": "600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "VIDEO_INSTRUCTION_URL": {
       "default": "https://t.me/uzum_assist_bot/2",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "WATCHER_ACCESS_ERROR_LOG_INTERVAL_SECONDS": {
       "default": "3600",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "WATCH_STATE_RETENTION_DAYS": {
       "default": "45",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
     "WATCH_STOCK_CACHE_SECONDS": {
       "default": "240",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     },
@@ -996,20 +996,20 @@
     },
     "WEB_APP_URL": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "string"
     },
     "WEB_SYNC_SECRET": {
       "default": "",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "writeOnly": true,
       "x-value-type": "string"
     },
     "WEB_SYNC_TIMEOUT_SECONDS": {
       "default": "25",
-      "description": "Seller.pro.uz runtime setting.",
+      "description": "ZUMIQ runtime setting.",
       "type": "string",
       "x-value-type": "integer-string"
     }
@@ -1020,7 +1020,7 @@
     "ENCRYPTION_KEY",
     "OWNER_IDS"
   ],
-  "title": "Seller.pro.uz r34 environment",
+  "title": "ZUMIQ r34 environment",
   "type": "object",
   "x-legacy-aliases": [
     "ADMIN_IDS",
