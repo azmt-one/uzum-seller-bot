@@ -49,7 +49,7 @@ class LossCandidateReportTests(_legacy.LossCandidateReportTests):
                 self.assertNotIn("FBO сверка", workbook.sheetnames)
                 self.assertEqual(
                     workbook.active.oddFooter.center.text,
-                    "Seller.pro.uz",
+                    "ZUMIQ",
                 )
             finally:
                 workbook.close()
