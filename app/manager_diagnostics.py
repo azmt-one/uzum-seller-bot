@@ -5,6 +5,8 @@ import asyncio
 import logging
 from typing import Any
 
+import httpx
+
 from app.connection_verification import (
     OpenApiShopVerificationError,
     complete_shop_directory,
@@ -57,7 +59,7 @@ async def probe(client: Any, expected: set[int], target: int | None, lang: str) 
             return ("🟠 429 · So‘rovlar cheklangan. Keyinroq tekshiring." if uz else
                     "🟠 429 · Uzum ограничил запросы. Повторите проверку позже.")
         return f"{exc.status or '—'} · " + manager_failure(exc.status, lang)
-    except Exception as exc:
+    except (TimeoutError, OSError, httpx.TransportError, ValueError) as exc:
         LOG.warning("MANAGER_SESSION_CHECK failed type=%s", type(exc).__name__)
         return manager_failure(0, lang)
     try:

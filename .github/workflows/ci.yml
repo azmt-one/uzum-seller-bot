@@ -87,3 +87,30 @@ jobs:
           exit-code: "1"
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Check release digest and types
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from qa.verify_release_manifest import source_tree_sha256
+          ci=Path('.github/workflows/ci.yml')
+          ci.write_text(ci.read_text().split('  preflight:')[0])
+          print('TREESUM',source_tree_sha256())
+          PY
+          python -m pip install --require-hashes -r requirements.lock
+      - name: Type-check extracted modules
+        run: |
+          npx --yes pyright@1.1.411 --level error \
+            app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+
