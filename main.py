@@ -7114,9 +7114,6 @@ async def send_trial_premium_locked(
     if isinstance(event, CallbackQuery):
         await event.answer(alert, show_alert=True)
         if event.message:
-            if kind == "loss" and scan_status.get("cabinet_access_required"):
-                unavailable_text += ("\n\nKabinetni tekshirish uchun ushbu do‘konni to‘liq ulang."
-                                     if uz else "\n\nДля проверки через кабинет подключите этот магазин в полном режиме.")
             await answer_message(event.message, text, reply_markup=demo_capabilities_markup(lang))
         return
     await answer_message(
@@ -12346,6 +12343,9 @@ async def _send_compensation_register(message: Message, *, kind: str) -> None:
                 "Uzum сейчас не подтвердил полный результат. Бот не показывает "
                 "частичное, расчётное или старое значение как факт. Повторите позже."
             )
+            if kind == "loss" and scan_status.get("cabinet_access_required"):
+                unavailable_text += ("\n\nKabinetni tekshirish uchun ushbu do‘konni to‘liq ulang."
+                                     if uz else "\n\nДля проверки через кабинет подключите этот магазин в полном режиме.")
             await answer_message(
                 message,
                 unavailable_text,
