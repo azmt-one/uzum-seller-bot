@@ -7114,6 +7114,9 @@ async def send_trial_premium_locked(
     if isinstance(event, CallbackQuery):
         await event.answer(alert, show_alert=True)
         if event.message:
+            if kind == "loss" and scan_status.get("cabinet_access_required"):
+                unavailable_text += ("\n\nKabinetni tekshirish uchun ushbu do‘konni to‘liq ulang."
+                                     if uz else "\n\nДля проверки через кабинет подключите этот магазин в полном режиме.")
             await answer_message(event.message, text, reply_markup=demo_capabilities_markup(lang))
         return
     await answer_message(
@@ -12618,13 +12621,15 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
 
         stamp = datetime.now(UZT).strftime("%Y%m%d_%H%M%S")
         jobs: list[tuple[str, str, list[dict[str, Any]], Any]] = []
-        if loss_rows:
-            jobs.extend(
-                [
-                    ("loss", "xlsx", loss_rows, build_compensation_workbook),
-                    ("loss", "docx", loss_rows, build_claim_docx),
-                ]
-            )
+        for subset in (
+            [item for item in loss_rows if item.get("manual_claim_source") != "possible_loss"],
+            [item for item in loss_rows if item.get("manual_claim_source") == "possible_loss"],
+        ):
+            if subset:
+                jobs.extend([
+                    ("loss", "xlsx", subset, build_compensation_workbook),
+                    ("loss", "docx", subset, build_claim_docx),
+                ])
         if damage_rows:
             jobs.extend(
                 [
@@ -12634,7 +12639,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             )
 
         for kind, extension, rows, builder in jobs:
-            if kind == "loss" and extension == "xlsx":
+            if kind == "loss" and rows[0].get("manual_claim_source") == "possible_loss":
+                filename = f"FBO_sverka_{shop_id}_{stamp}.{extension}"
+            elif kind == "loss" and extension == "xlsx":
                 filename = f"Poteriannye_tovary_{shop_id}_{stamp}.xlsx"
             elif kind == "loss":
                 filename = f"Pretenziya_poteri_{shop_id}_{stamp}.docx"
@@ -12735,11 +12742,11 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             )
         if possible_loss_quantity > 0:
             caption += (
-                f"\n📦 Pretenziyaga FBO bo‘yicha ehtimoliy yo‘qotishlar "
-                f"kiritildi: {possible_loss_rows} SKU / "
+                f"\n📦 FBO bo‘yicha alohida tekshiruv so‘rovi tayyorlandi. "
+                f"Ehtimoliy yo‘qotishlar: {possible_loss_rows} SKU / "
                 f"{possible_loss_quantity} dona."
                 if lang == "uz"
-                else f"\n📦 В претензию включены возможные потери FBO: "
+                else f"\n📦 В отдельном заявлении на сверку указаны возможные потери FBO: "
                 f"{possible_loss_rows} SKU / "
                 f"{possible_loss_quantity} шт."
             )
@@ -13896,7 +13903,9 @@ async def _manager_session_check_once() -> None:
         return
     try:
         payload = await asyncio.wait_for(client.get_shops(), timeout=30)
-        _resume_visible_fbo(payload)
+        resumed = _resume_visible_fbo(payload)
+        if resumed:
+            logging.info("FBO_SEARCH_RESUMED count=%s", resumed)
     except CabinetApiError as error:
         logging.warning(
             "MANAGER_SESSION_WATCH status=%s stage=%s refresh_status=%s",
@@ -14117,7 +14126,7 @@ async def _execute_fbo_booking(
             claimed = conn.execute(
                 """UPDATE fbo_slot_requests SET status='booking', next_check_at=NULL, updated_at=?
                    WHERE id=? AND status='awaiting_confirmation' AND selected_slot_json=?
-                   AND found_notified_at=? AND found_notified_at>?""",
+                   AND found_notified_at IS ? AND COALESCE(found_notified_at, updated_at)>?""",
                 (_dt_to_db(_utc_now()), request_id, row.get("selected_slot_json"), row.get("found_notified_at"),
                  _dt_to_db(_utc_now() - timedelta(minutes=5))),
             ).rowcount
@@ -15102,7 +15111,8 @@ async def check_fbo_slot_requests_once() -> None:
             break
         row = rows[0]
         try:
-            await _process_fbo_slot_request(row)
+            with request_priority_scope(5 if row.get("mode") in {"earlier", "auto"} else 10):
+                await _process_fbo_slot_request(row)
         except Exception as error:
             logging.exception(
                 "FBO slot request failed outside guarded processing id=%s",

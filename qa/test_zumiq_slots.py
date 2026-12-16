@@ -18,7 +18,9 @@ with patch.dict(os.environ, {
 
 
 from datetime import date, time, timezone
-from db import Database
+import runpy
+from pathlib import Path
+Database = runpy.run_path(str(Path(__file__).resolve().parents[1] / "db.py"))["Database"]
 from uzum_cabinet import filter_time_slots
 
 

@@ -800,7 +800,10 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertIn("FBO_BOOKING_LIVE_ENABLED", booking)
         self.assertIn("await client.get_time_slots", booking)
-        self.assertIn("same_slot_time", booking)
+        self.assertIn("_same_fbo_window", booking)
+        window = ast.get_source_segment(MAIN_SOURCE, _main_function("_same_fbo_window"))
+        self.assertIn("same_slot_time", window)
+        self.assertIn("timeTo", window)
         self.assertIn("verification_required", booking)
         self.assertIn("await client.set_time_slot", booking)
         self.assertLess(

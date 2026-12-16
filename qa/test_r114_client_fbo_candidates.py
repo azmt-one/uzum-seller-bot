@@ -358,7 +358,7 @@ class HistoricalFboCandidateProjectionTests(unittest.TestCase):
                 self.assertEqual(sheet.title, "Возможные потери FBO")
                 self.assertEqual(
                     sheet["A1"].value,
-                    "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
+                    "ZUMIQ  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
                 )
                 self.assertIn("1 SKU  ·  2 ед.", sheet["A2"].value)
                 self.assertEqual(sheet["D3"].value, "Принято FBO (quantityAccepted)")
