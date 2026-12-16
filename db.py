@@ -141,6 +141,10 @@ class Database:
             normalized_shops.append((shop_id, title, json.dumps(shop, ensure_ascii=False, default=str)))
 
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT default_shop_id FROM users WHERE telegram_id=?", (telegram_id,)).fetchone()
+            if current and current[0] in {row[0] for row in normalized_shops}:
+                default_shop_id = current[0]
             conn.execute(
                 """
                 UPDATE users

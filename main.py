@@ -3706,6 +3706,12 @@ def claim_fbo_slot_write(request_id: int) -> bool:
             UPDATE fbo_slot_requests
             SET write_attempts = write_attempts + 1, updated_at = ?
             WHERE id = ? AND status = 'booking' AND write_attempts = 0
+              AND NOT EXISTS (
+                SELECT 1 FROM fbo_slot_requests other
+                WHERE other.shop_id=fbo_slot_requests.shop_id AND other.invoice_id=fbo_slot_requests.invoice_id
+                  AND other.id<>fbo_slot_requests.id
+                  AND (other.status='verification_required' OR (other.status='booking' AND other.write_attempts>0))
+              )
             """,
             (
                 _dt_to_db(_utc_now()) or "",
@@ -3728,6 +3734,13 @@ def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
             now=now,
             lease_seconds=FBO_SLOT_CHECK_LEASE_SECONDS,
         )
+        conn.execute(
+            """UPDATE fbo_slot_requests SET status='searching', next_check_at=?, updated_at=?,
+                      selected_slot_json=NULL, found_notified_at=NULL, last_error='offer_expired'
+               WHERE status='awaiting_confirmation' AND write_attempts=0
+                 AND COALESCE(found_notified_at, updated_at)<=?""",
+            (now_text, now_text, _dt_to_db(now - timedelta(minutes=5))),
+        )
         rows = conn.execute(
             """
             SELECT id
@@ -3735,7 +3748,8 @@ def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
             WHERE status = 'searching'
               AND (next_check_at IS NULL OR next_check_at <= ?)
             ORDER BY
-                CASE WHEN mode = 'earlier' THEN 0 ELSE 1 END,
+                CASE WHEN datetime(COALESCE(next_check_at, created_at)) <= datetime('now', '-2 minutes') THEN 0
+                     WHEN mode = 'earlier' THEN 1 ELSE 2 END,
                 COALESCE(next_check_at, created_at),
                 id
             LIMIT ?
@@ -9971,7 +9985,9 @@ def disconnect_uzum_for_user(telegram_id: int) -> None:
         conn.execute(
             """
             UPDATE fbo_slot_requests
-            SET status = 'cancelled', cancelled_at = ?, next_check_at = NULL,
+            SET status = CASE WHEN status='verification_required' OR (status='booking' AND write_attempts>0)
+                              THEN 'verification_required' ELSE 'cancelled' END,
+                cancelled_at = ?, next_check_at = NULL,
                 last_error = 'connection_deleted_by_user', updated_at = ?
             WHERE telegram_id = ?
               AND status IN ('searching', 'checking', 'awaiting_confirmation',
@@ -10019,7 +10035,9 @@ def revoke_manager_access_for_user(telegram_id: int) -> list[int]:
         conn.execute(
             f"""
             UPDATE fbo_slot_requests
-            SET status = 'cancelled', cancelled_at = ?, next_check_at = NULL,
+            SET status = CASE WHEN status='verification_required' OR (status='booking' AND write_attempts>0)
+                              THEN 'verification_required' ELSE 'cancelled' END,
+                cancelled_at = ?, next_check_at = NULL,
                 last_error = 'manager_access_revoked_by_user', updated_at = ?
             WHERE telegram_id = ? AND shop_id IN ({placeholders})
               AND status IN ('searching', 'checking', 'awaiting_confirmation',
@@ -10177,9 +10195,11 @@ def shop_selection_markup(
     shops_list: list[dict[str, Any]],
     current_shop_id: int | None,
     lang: str = "ru",
+    page: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    for shop in shops_list[:30]:
+    offset = max(0, page) * 30
+    for shop in shops_list[offset:offset + 30]:
         shop_id = _shop_id_from_obj(shop)
         if shop_id is None:
             continue
@@ -10203,7 +10223,26 @@ def shop_selection_markup(
             )
         ])
 
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=f"shops_page:{page-1}"))
+    if offset + 30 < len(shops_list):
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=f"shops_page:{page+1}"))
+    if nav:
+        rows.append(nav)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.startswith("shops_page:"))
+async def shops_page_callback(callback: CallbackQuery) -> None:
+    uid = callback.from_user.id
+    raw = str(callback.data).split(":")[-1]
+    if callback.message and raw.isdigit():
+        items = [{"id": row["shop_id"], "title": row["title"]} for row in db.list_shops(uid)]
+        if int(raw) * 30 < len(items):
+            await callback.message.edit_reply_markup(reply_markup=shop_selection_markup(
+                items, db.get_default_shop_id(uid), get_user_language(uid), int(raw)))
+    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("shop_select:"))
@@ -10239,6 +10278,9 @@ async def select_shop_callback(callback: CallbackQuery) -> None:
                 for button in row:
                     button_data = str(button.callback_data or "")
                     label = str(button.text or "")
+                    if button_data.startswith("shops_page:"):
+                        new_row.append(button)
+                        continue
                     label = re.sub(r"^(✅|▫️)\s*", "", label)
                     selected = button_data == f"shop_select:{shop_id}"
                     new_row.append(
@@ -10251,6 +10293,9 @@ async def select_shop_callback(callback: CallbackQuery) -> None:
             await callback.message.edit_reply_markup(
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=new_rows)
             )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            logging.exception("Failed to refresh shop selection keyboard")
     except Exception:
         logging.exception("Failed to refresh shop selection keyboard")
 
@@ -10287,7 +10332,7 @@ async def shops(message: Message) -> None:
 
     try:
         data = await client.get_shops()
-        items = extract_items(data)
+        items = complete_shop_directory(data)
         if not items:
             no_shops_text = (
                 "API javob berdi, lekin do‘konlar topilmadi."
@@ -10316,6 +10361,7 @@ async def shops(message: Message) -> None:
 
         current = db.get_default_shop_id(telegram_id)
         markup = shop_selection_markup(items, current, lang)
+        items = [{"id": row["shop_id"], "title": row["title"]} for row in db.list_shops(telegram_id)]
 
         if lang == "uz":
             screen_text = (
@@ -13108,7 +13154,7 @@ def _fbo_request_markup(row: dict[str, Any], lang: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="✅ Bron qilish" if uz else "✅ Забронировать",
-                    callback_data=f"fboslot:book:{request_id}",
+                callback_data=f"fboslot:book:{request_id}:{_fbo_offer_key(row)}",
                 )
             ]
         )
@@ -13706,6 +13752,17 @@ def _fbo_original_slot(row: dict[str, Any]) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _same_fbo_window(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(parse_slot_datetime(left.get(k)) is not None
+               and same_slot_time(left.get(k), right.get(k)) for k in ("timeFrom", "timeTo"))
+
+
+def _fbo_offer_key(row: dict[str, Any]) -> str:
+    payload = f"{row.get('found_notified_at')}:{row.get('selected_slot_json')}"
+    return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+
 def _fbo_slot_is_earlier(
     candidate: dict[str, Any],
     reference: dict[str, Any],
@@ -13810,13 +13867,36 @@ async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
             )
 
 
+def _resume_visible_fbo(payload: Any) -> int:
+    if isinstance(payload, dict) and "stores" in payload and "shops" not in payload:
+        payload = {**payload, "shops": payload["stores"]}
+    try:
+        visible = {int(item["id"]) for item in complete_shop_directory(payload)}
+    except (OpenApiShopVerificationError, ValueError):
+        return 0
+    init_fbo_booking_tables()
+    with db.connect() as conn:
+        rows = conn.execute("""SELECT id, telegram_id, shop_id FROM fbo_slot_requests
+            WHERE status='paused' AND write_attempts=0 AND
+            (last_error='manager_session_missing' OR last_error LIKE 'status=401 %'
+             OR last_error LIKE 'status=403 %')""").fetchall()
+    changed = 0
+    for request_id, uid, sid in rows:
+        if sid in visible and manager_features_enabled_for_shop(uid, sid) and _fbo_seller_access_active(uid, sid):
+            changed += int(update_fbo_slot_request(request_id, expected_statuses={"paused"},
+                status="searching", next_check_at=_dt_to_db(_utc_now()), consecutive_errors=0, last_error=None))
+    return changed
+
+
+
 async def _manager_session_check_once() -> None:
     client = get_fbo_cabinet_client()
     if client is None:
         logging.warning("MANAGER_SESSION_WATCH stage=session_unavailable")
         return
     try:
-        await asyncio.wait_for(client.get_shops(), timeout=30)
+        payload = await asyncio.wait_for(client.get_shops(), timeout=30)
+        _resume_visible_fbo(payload)
     except CabinetApiError as error:
         logging.warning(
             "MANAGER_SESSION_WATCH status=%s stage=%s refresh_status=%s",
@@ -13880,9 +13960,9 @@ async def _handle_fbo_search_error(
         expected_statuses={"checking", "booking"},
         status="searching",
         consecutive_errors=errors,
-        next_check_at=_fbo_next_check(
-            errors,
-            urgent=str(row.get("mode") or "") == "earlier",
+        next_check_at=max(
+            _fbo_next_check(errors, urgent=str(row.get("mode") or "") == "earlier"),
+            _dt_to_db(_utc_now() + timedelta(seconds=float(getattr(error, "retry_after", 0) or 0))) or "",
         ),
         last_error=type(error).__name__[:120],
     )
@@ -14000,7 +14080,7 @@ async def _execute_fbo_booking(
             selected_slot,
             actor=actor,
         )
-    if not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
+    if not manager_features_enabled_for_shop(telegram_id, int(row["shop_id"])) or not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
         update_fbo_slot_request(
             request_id,
             expected_statuses={"checking", "awaiting_confirmation"},
@@ -14032,12 +14112,19 @@ async def _execute_fbo_booking(
             next_check_at=None,
         )
         return "live_disabled"
-    claimed = update_fbo_slot_request(
-        request_id,
-        expected_statuses={"checking", "awaiting_confirmation"},
-        status="booking",
-        next_check_at=None,
-    )
+    if actor == "user_confirmation":
+        with db.connect() as conn:
+            claimed = conn.execute(
+                """UPDATE fbo_slot_requests SET status='booking', next_check_at=NULL, updated_at=?
+                   WHERE id=? AND status='awaiting_confirmation' AND selected_slot_json=?
+                   AND found_notified_at=? AND found_notified_at>?""",
+                (_dt_to_db(_utc_now()), request_id, row.get("selected_slot_json"), row.get("found_notified_at"),
+                 _dt_to_db(_utc_now() - timedelta(minutes=5))),
+            ).rowcount
+            conn.commit()
+    else:
+        claimed = update_fbo_slot_request(request_id, expected_statuses={"checking"},
+                                          status="booking", next_check_at=None)
     if not claimed:
         return "not_claimed"
     row = get_fbo_slot_request(request_id) or row
@@ -14091,14 +14178,11 @@ async def _execute_fbo_booking(
             str(row["pool_source"]),
             int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
         )
-        exact = next(
-            (
-                slot
-                for slot in slots
-                if same_slot_time(slot.get("timeFrom"), selected_slot.get("timeFrom"))
-            ),
-            None,
-        )
+        start_day, end_day, start_time, end_time = _fbo_request_criteria(row)
+        exact = next((slot for slot in filter_time_slots(
+            slots, date_from=start_day, date_to=end_day, time_from=start_time,
+            time_to=end_time, local_tz=UZT,
+        ) if _same_fbo_window(slot, selected_slot)), None)
         if exact is None:
             update_fbo_slot_request(
                 request_id,
@@ -14207,10 +14291,7 @@ async def _execute_fbo_booking(
             verification_error = "reservation_missing"
         if (
             verified is None
-            or not same_slot_time(
-                verified.get("timeFrom"),
-                exact.get("timeFrom"),
-            )
+            or not _same_fbo_window(verified, exact)
         ):
             update_fbo_slot_request(
                 request_id,
@@ -14328,7 +14409,7 @@ async def _execute_fbo_reschedule(
     if original is None:
         await _stop_fbo_reschedule(row, reason="original_slot_missing")
         return "original_slot_missing"
-    if not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
+    if not manager_features_enabled_for_shop(telegram_id, int(row["shop_id"])) or not _fbo_seller_access_active(telegram_id, int(row["shop_id"])):
         update_fbo_slot_request(
             request_id,
             expected_statuses={"checking"},
@@ -14375,10 +14456,7 @@ async def _execute_fbo_reschedule(
                 reason="reservation_removed",
             )
             return "reservation_changed"
-        if same_slot_time(
-            current.get("timeFrom"),
-            selected_slot.get("timeFrom"),
-        ):
+        if _same_fbo_window(current, selected_slot):
             await _finish_fbo_as_existing_booking(
                 row,
                 current,
@@ -14548,10 +14626,7 @@ async def _execute_fbo_reschedule(
                 verification_error = "reservation_missing_or_unchanged"
             if (
                 verified is None
-                or not same_slot_time(
-                    verified.get("timeFrom"),
-                    exact.get("timeFrom"),
-                )
+                or not _same_fbo_window(verified, exact)
             ):
                 update_fbo_slot_request(
                     request_id,
@@ -15010,7 +15085,8 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
                 f"Накладная: <b>№{escape(str(row['invoice_number']))}</b>\n"
                 f"Время: <b>{escape(_fbo_slot_display(selected, lang))}</b>"
             )
-            + suffix,
+            + ("\n5 daqiqada tasdiqlang, so‘ng qidiruv davom etadi." if normalize_lang(lang) == "uz"
+               else "\nПодтвердите за 5 минут, затем поиск возобновится.") + suffix,
             markup=_fbo_request_markup(latest, lang),
         )
     except Exception as error:
@@ -15020,8 +15096,11 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
 async def check_fbo_slot_requests_once() -> None:
     if not FBO_BOOKING_ENABLED:
         return
-    rows = claim_due_fbo_slot_requests(FBO_SLOT_MAX_REQUESTS_PER_CYCLE)
-    for row in rows:
+    for _ in range(FBO_SLOT_MAX_REQUESTS_PER_CYCLE):
+        rows = claim_due_fbo_slot_requests(1)
+        if not rows:
+            break
+        row = rows[0]
         try:
             await _process_fbo_slot_request(row)
         except Exception as error:
@@ -15063,16 +15142,7 @@ async def fbo_slot_watch_loop() -> None:
             await check_fbo_slot_requests_once()
         except Exception:
             logging.exception("FBO slot watcher loop error")
-        await asyncio.sleep(
-            min(
-                FBO_SLOT_CHECK_INTERVAL_SECONDS,
-                (
-                    FBO_SLOT_URGENT_INTERVAL_SECONDS
-                    if FBO_RESCHEDULE_ENABLED
-                    else FBO_SLOT_CHECK_INTERVAL_SECONDS
-                ),
-            )
-        )
+        await asyncio.sleep(2)
 
 
 @dp.message(Command("fbo_slot", "fbo_booking", "book_fbo"))
@@ -15109,8 +15179,20 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
     if not has_active_subscription(telegram_id):
         await send_trial_premium_locked(callback, telegram_id)
         return
+    parts = str(callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
     shop_id = db.get_default_shop_id(telegram_id)
-    if not manager_features_enabled_for_shop(telegram_id, shop_id):
+    if action in {"book", "verify"} and len(parts) >= 3 and parts[2].isdigit():
+        target = get_fbo_slot_request(int(parts[2]), telegram_id=telegram_id)
+        shop_id = int(target["shop_id"]) if target else None
+    elif action in {"invoice", "earlier"} and len(parts) >= 3 and parts[2].isdigit():
+        shop_id = int(parts[2])
+    elif action in {"date", "time", "mode", "start"}:
+        shop_id = (await state.get_data()).get("shop_id")
+    if action not in {"abort", "cancel", "list", "view"} and (
+        not shop_id or not manager_features_enabled_for_shop(telegram_id, shop_id)
+        or not _fbo_user_has_shop(telegram_id, shop_id)
+    ):
         await callback.answer(
             (
                 "Taymslotlar faqat to‘liq API + menejer ulanishida mavjud"
@@ -15124,8 +15206,6 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             reply_markup=manager_upgrade_markup(lang),
         )
         return
-    parts = str(callback.data or "").split(":")
-    action = parts[1] if len(parts) > 1 else ""
     if action == "abort":
         await state.clear()
         await callback.message.edit_text(
@@ -15380,10 +15460,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 if (
                     reservation is not None
                     and selected is not None
-                    and same_slot_time(
-                        reservation.get("timeFrom"),
-                        selected.get("timeFrom"),
-                    )
+                    and _same_fbo_window(reservation, selected)
                 ):
                     await _finish_fbo_as_existing_booking(
                         row,
@@ -15447,6 +15524,14 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
                             "Запрос безопасно закрыт.\n\n"
                         )
                     )
+            elif reservation is not None and not _same_fbo_window(reservation, _fbo_selected_slot(row) or {}):
+                await callback.message.edit_text(
+                    ("Uzum’da boshqa vaqt ko‘rsatilgan. Yukxatni tekshiring." if uz else
+                     "В Uzum указано другое окно. Проверьте накладную перед дальнейшими действиями.")
+                    + "\n" + _fbo_slot_display(reservation, lang),
+                    reply_markup=_fbo_request_markup(row, lang),
+                )
+                return
             elif reservation is not None:
                 await _finish_fbo_as_existing_booking(
                     row,
@@ -15506,6 +15591,9 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 else "Этот слот уже не ожидает подтверждения",
                 show_alert=True,
             )
+            return
+        if len(parts) != 4 or parts[3] != _fbo_offer_key(row):
+            await callback.answer("So‘rovni qayta oching" if uz else "Откройте актуальную заявку в списке таймслотов", show_alert=True)
             return
         selected = _fbo_selected_slot(row)
         if selected is None:
@@ -15978,29 +16066,15 @@ async def fbo_booking_admin_resume(message: Message) -> None:
     if not owner_only(telegram_id):
         await answer_message(message, "⛔ Команда доступна только владельцу.")
         return
-    if get_fbo_cabinet_client() is None:
+    client = get_fbo_cabinet_client()
+    if client is None:
         await answer_message(message, "⛔ Сессия менеджера не настроена.")
         return
-    now_text = _dt_to_db(_utc_now()) or ""
-    with db.connect() as conn:
-        changed = conn.execute(
-            """
-            UPDATE fbo_slot_requests
-            SET status = 'searching', next_check_at = ?,
-                consecutive_errors = 0, last_error = NULL, updated_at = ?
-            WHERE status = 'paused'
-            """,
-            (now_text, now_text),
-        ).rowcount
-        conn.execute(
-            """
-            UPDATE fbo_cabinet_session
-            SET last_error = NULL, auth_notice_at = NULL, updated_at = ?
-            WHERE id = 1
-            """,
-            (now_text,),
-        )
-        conn.commit()
+    try:
+        changed = _resume_visible_fbo(await asyncio.wait_for(client.get_shops(), timeout=30))
+    except (CabinetApiError, TimeoutError, OSError, ValueError):
+        await answer_message(message, "Не удалось проверить доступ. Заявки остаются на паузе.")
+        return
     await answer_message(message, f"▶️ Возобновлено запросов: <b>{int(changed)}</b>.")
 
 
@@ -38461,8 +38535,8 @@ async def _load_all_time_loss_rows(
     cache_key = _loss_report_cache_key(client, shop_id, telegram_id)
     cached = _LOSS_REPORT_CACHE.get(cache_key)
     if (
-        not force_refresh
-        and cached
+        (not force_refresh or (cached and time.monotonic() - cached[0] < 60 and cache_key in _LOSS_REPORT_STATUS))
+        and cached and cache_key in _LOSS_REPORT_STATUS
         and time.monotonic() - cached[0] <= LOSS_REPORT_CACHE_SECONDS
     ):
         import copy

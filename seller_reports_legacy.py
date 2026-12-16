@@ -1710,9 +1710,9 @@ def build_loss_candidate_workbook(
             ]
         )
     title = (
-        "SELLER PRO  ·  FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
+        "ZUMIQ  ·  FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
         if uz
-        else "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
+        else "ZUMIQ  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
     )
     total_units = sum(_qty(item.get("quantity")) for item in rows)
     known_estimated_value = sum(
