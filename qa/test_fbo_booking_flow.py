@@ -195,6 +195,25 @@ class FboBookingFlowTests(unittest.TestCase):
         main.get_uzum_for_user = self.original_seller_client
         main._fbo_user_has_shop = self.original_has_shop
 
+    def test_expired_confirmation_resumes_without_writing(self):
+        row = _new_request(990501)
+        old = main._dt_to_db(main._utc_now() - main.timedelta(minutes=6))
+        main.update_fbo_slot_request(row["id"], status="awaiting_confirmation",
+                                     found_notified_at=old, selected_slot_json=main.json.dumps(_slot()))
+        main.claim_due_fbo_slot_requests(1)
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertIn(latest["status"], {"checking", "searching"})
+        self.assertIsNone(latest["selected_slot_json"])
+        self.assertEqual(latest["write_attempts"], 0)
+
+    def test_resume_only_visible_shop(self):
+        row = _new_request(990502)
+        main.update_fbo_slot_request(row["id"], status="paused", last_error="status=401 code=test")
+        main._resume_visible_fbo({"shops": [{"id": 9}]})
+        self.assertEqual(main.get_fbo_slot_request(row["id"])["status"], "paused")
+        main._resume_visible_fbo({"shops": [{"id": 5937}]})
+        self.assertEqual(main.get_fbo_slot_request(row["id"])["status"], "searching")
+
     def test_notify_mode_sends_once_and_waits_for_confirmation(self) -> None:
         row = _new_request(81001)
         slot = _slot()

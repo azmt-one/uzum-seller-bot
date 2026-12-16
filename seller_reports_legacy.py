@@ -1710,9 +1710,9 @@ def build_loss_candidate_workbook(
             ]
         )
     title = (
-        "SELLER PRO  ·  FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
+        "ZUMIQ  ·  FBO BO‘YICHA EHTIMOLIY YO‘QOTISHLAR"
         if uz
-        else "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
+        else "ZUMIQ  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO"
     )
     total_units = sum(_qty(item.get("quantity")) for item in rows)
     known_estimated_value = sum(
@@ -2698,7 +2698,13 @@ def build_claim_docx(
     # copied into a client-facing claim without the seller editing it first.
     document.core_properties.author = ""
     document.core_properties.last_modified_by = ""
-    document.core_properties.title = "Pretenziya" if uz else "Претензия"
+    investigation = normalized_kind == "loss" and bool(rows) and all(
+        item.get("manual_claim_source") == "possible_loss" for item in rows
+    )
+    document.core_properties.title = (
+        ("Tekshiruv so‘rovi" if uz else "Заявление на сверку")
+        if investigation else ("Pretenziya" if uz else "Претензия")
+    )
     section = document.sections[0]
     # A4 is the local-business document override for this formal claim.
     section.page_width = Cm(21.0)
@@ -2724,9 +2730,8 @@ def build_claim_docx(
     eyebrow.paragraph_format.space_after = Pt(2)
     eyebrow.paragraph_format.keep_with_next = True
     eyebrow_run = eyebrow.add_run(
-        "KOMPENSATSIYA BO‘YICHA MUROJAAT"
-        if uz
-        else "ОБРАЩЕНИЕ ПО ВОЗМЕЩЕНИЮ"
+        ("FBO HARAKATI" if uz else "ДВИЖЕНИЕ ТОВАРОВ FBO") if investigation
+        else ("KOMPENSATSIYA BO‘YICHA MUROJAAT" if uz else "ОБРАЩЕНИЕ ПО ВОЗМЕЩЕНИЮ")
     )
     _set_docx_run_font(eyebrow_run, bold=True, size=8)
     eyebrow_run.font.color.rgb = RGBColor(46, 78, 103)
@@ -2735,7 +2740,7 @@ def build_claim_docx(
     title.alignment = WD_ALIGN_PARAGRAPH.LEFT
     title.paragraph_format.space_after = Pt(2)
     title.paragraph_format.keep_with_next = True
-    run = title.add_run("PRETENZIYA" if uz else "ПРЕТЕНЗИЯ")
+    run = title.add_run(document.core_properties.title.upper())
     _set_docx_run_font(run, bold=True, size=19)
     run.font.color.rgb = RGBColor(34, 42, 48)
 
@@ -2840,6 +2845,12 @@ def build_claim_docx(
             if uz
             else "Прошу провести проверку и выплатить компенсацию по перечисленным ниже повреждённым товарам."
         )
+    elif investigation:
+        intro_text = (
+            "FBO harakatini tekshirib, tafovutlar sababini va natijalarni yozma ravishda bildiring."
+            if uz else "Прошу сверить движение товаров FBO и сообщить причины расхождений. "
+            "Факт утраты и сумма компенсации требуют подтверждения."
+        )
     elif historical_ledger:
         intro_text = (
             "FBO harakati solishtirilganda aniqlangan quyidagi tovarlarni tekshirishingiz va ular bo‘yicha kompensatsiya to‘lashingizni so‘rayman."
@@ -2874,6 +2885,8 @@ def build_claim_docx(
         if uz
         else f"СОСТАВ ПРЕТЕНЗИИ  ·  {len(rows)} поз.  ·  {preview_qty} ед.  ·  {_money(preview_total)} сум"
     )
+    if investigation:
+        summary_text = summary_text.replace("PRETENZIYA TARKIBI", "TEKSHIRUV").replace("СОСТАВ ПРЕТЕНЗИИ", "СВЕРКА")
     if preview_incomplete:
         summary_text += (
             "\nBarcha pozitsiyalar bo‘yicha summa hisoblanmagan."

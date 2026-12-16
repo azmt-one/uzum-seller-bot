@@ -196,7 +196,7 @@ class LossCandidateReportTests(unittest.TestCase):
                 self.assertEqual(sheet.title, "Возможные потери FBO")
                 self.assertEqual(
                     sheet["A1"].value,
-                    "SELLER PRO  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
+                    "ZUMIQ  ·  ВОЗМОЖНЫЕ ПОТЕРИ FBO",
                 )
                 self.assertEqual(sheet["F3"].value, "Возможные потери")
                 self.assertEqual(sheet["C4"].data_type, "s")

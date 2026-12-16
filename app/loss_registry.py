@@ -382,7 +382,7 @@ def reconcile_sku(
 
     complete, source_reason = source_completeness.check(required_sources)
     if not complete:
-        LOGGER.warning(
+        LOGGER.debug(
             "LOSS_DATA_INCOMPLETE shop=%s sku=%s reason=%s",
             shop_id,
             sku,

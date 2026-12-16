@@ -1202,7 +1202,7 @@ def filter_time_slots(
     for slot in slots:
         starts = parse_slot_datetime(slot.get("timeFrom"))
         ends = parse_slot_datetime(slot.get("timeTo"))
-        if starts is None or ends is None:
+        if starts is None or ends is None or ends <= starts:
             continue
         starts_local = starts.astimezone(local_tz)
         ends_local = ends.astimezone(local_tz)

@@ -522,7 +522,8 @@ class ReleaseTests(unittest.TestCase):
                     for cell in row.cells
                 ]
             )
-            self.assertIn("ПРЕТЕНЗИЯ", visible_text)
+            self.assertIn("ЗАЯВЛЕНИЕ НА СВЕРКУ", visible_text)
+            self.assertNotIn("выплатить компенсацию", visible_text)
             self.assertIn("Возможные потери FBO", visible_text)
             self.assertIn("ПОЛУЧАТЕЛЬ", visible_text)
             self.assertIn("ИП ООО «Uzum Market»", visible_text)
@@ -800,7 +801,10 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertIn("FBO_BOOKING_LIVE_ENABLED", booking)
         self.assertIn("await client.get_time_slots", booking)
-        self.assertIn("same_slot_time", booking)
+        self.assertIn("_same_fbo_window", booking)
+        window = ast.get_source_segment(MAIN_SOURCE, _main_function("_same_fbo_window"))
+        self.assertIn("same_slot_time", window)
+        self.assertIn("timeTo", window)
         self.assertIn("verification_required", booking)
         self.assertIn("await client.set_time_slot", booking)
         self.assertLess(
