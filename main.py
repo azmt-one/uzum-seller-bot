@@ -12709,9 +12709,9 @@ async def loss_claim_documents(message: Message, state: FSMContext) -> None:
             else "📑 Документы готовы · " + ", ".join(summary_parts)
         )
         caption += (
-            "\n✏️ Word pretenziyasida sotuvchi rekvizitlari uchun bo‘sh maydonlar qoldirilgan."
+            "\n✏️ Word hujjatida sotuvchi rekvizitlari uchun bo‘sh maydonlar qoldirilgan."
             if lang == "uz"
-            else "\n✏️ В Word-претензии оставлены пустые поля для реквизитов продавца."
+            else "\n✏️ В документе Word оставлены пустые поля для реквизитов продавца."
         )
         snapshot_parts = [
             truth.snapshot_id[:16]
@@ -16035,6 +16035,29 @@ async def fbo_booking_admin_status(message: Message) -> None:
     telegram_id = upsert_from_message(message)
     if not owner_only(telegram_id):
         await answer_message(message, "⛔ Команда доступна только владельцу.")
+        return
+    raw = parse_args(message.text or "")
+    if raw:
+        if message.chat.type != "private" or not re.fullmatch(r"[1-9][0-9]{0,17}", raw):
+            await answer_message(message, "В личном чате отправьте /fbo_booking_status SHOP_ID")
+            return
+        with db.connect() as conn:
+            requests = conn.execute(
+                """SELECT * FROM fbo_slot_requests WHERE shop_id=?
+                   ORDER BY CASE WHEN status IN ('failed','cancelled','expired','booked') THEN 1 ELSE 0 END,
+                   updated_at DESC LIMIT 8""", (int(raw),)
+            ).fetchall()
+        details = [f"🏪 <b>Таймслоты · {raw}</b>",
+                   "Автобронь включена" if FBO_BOOKING_LIVE_ENABLED and FBO_BOOKING_ENABLED else "Автобронь отключена"]
+        for item in requests:
+            row = dict(item)
+            details.append(f"#{row['id']} · №{escape(str(row['invoice_number'])[:40])} · "
+                           f"{escape(str(row['mode']))} · {escape(str(row['status']))}\n"
+                           f"Проверок {row['attempts']} · обновлено {_fmt_dt(row['updated_at'])}\n"
+                           f"Следующая проверка {_fmt_dt(row['next_check_at']) if row['next_check_at'] else '—'}")
+        if not requests:
+            details.append("Заявок по этому магазину нет.")
+        await answer_message(message, "\n\n".join(details))
         return
     session = fbo_cabinet_session_info()
     with db.connect() as conn:

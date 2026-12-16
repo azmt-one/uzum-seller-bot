@@ -504,7 +504,7 @@ class ClientCandidateRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Word-претензии", answer.await_args_list[0].args[1])
         final_text = answer.await_args_list[-1].args[1]
         self.assertIn("возможные потери FBO: 2 шт.", final_text)
-        self.assertIn("В претензию включены возможные потери FBO", final_text)
+        self.assertIn("В отдельном заявлении на сверку указаны возможные потери FBO", final_text)
         self.assertIn("пустые поля для реквизитов продавца", final_text)
         self.assertNotIn("документ по потерям не создан", final_text)
         api_error.assert_not_awaited()

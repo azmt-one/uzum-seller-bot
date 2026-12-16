@@ -2730,9 +2730,8 @@ def build_claim_docx(
     eyebrow.paragraph_format.space_after = Pt(2)
     eyebrow.paragraph_format.keep_with_next = True
     eyebrow_run = eyebrow.add_run(
-        "KOMPENSATSIYA BO‘YICHA MUROJAAT"
-        if uz
-        else "ОБРАЩЕНИЕ ПО ВОЗМЕЩЕНИЮ"
+        ("FBO HARAKATI" if uz else "ДВИЖЕНИЕ ТОВАРОВ FBO") if investigation
+        else ("KOMPENSATSIYA BO‘YICHA MUROJAAT" if uz else "ОБРАЩЕНИЕ ПО ВОЗМЕЩЕНИЮ")
     )
     _set_docx_run_font(eyebrow_run, bold=True, size=8)
     eyebrow_run.font.color.rgb = RGBColor(46, 78, 103)

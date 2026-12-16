@@ -522,7 +522,8 @@ class ReleaseTests(unittest.TestCase):
                     for cell in row.cells
                 ]
             )
-            self.assertIn("ПРЕТЕНЗИЯ", visible_text)
+            self.assertIn("ЗАЯВЛЕНИЕ НА СВЕРКУ", visible_text)
+            self.assertNotIn("выплатить компенсацию", visible_text)
             self.assertIn("Возможные потери FBO", visible_text)
             self.assertIn("ПОЛУЧАТЕЛЬ", visible_text)
             self.assertIn("ИП ООО «Uzum Market»", visible_text)
