@@ -39,6 +39,8 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
+from time import monotonic as slot_timer
+from app.slot_diagnostics import report as slot_report, slot_stats
 from app.manager_diagnostics import manager_failure, probe as probe_manager_session, session_detail
 from app.connection_verification import (
     complete_shop_directory,
@@ -13930,6 +13932,8 @@ async def _handle_fbo_search_error(
 ) -> None:
     request_id = int(row["id"])
     telegram_id = int(row["telegram_id"])
+    if isinstance(error, CabinetApiError) and error.code in {"slot_format", "slot_rejected"}:
+        slot_stats(request_id).skip(error.code)
     errors = int(row.get("consecutive_errors") or 0) + 1
     if isinstance(error, CabinetApiError) and error.status in {401, 403}:
         update_fbo_slot_request(
@@ -14190,7 +14194,7 @@ async def _execute_fbo_booking(
         start_day, end_day, start_time, end_time = _fbo_request_criteria(row)
         exact = next((slot for slot in filter_time_slots(
             slots, date_from=start_day, date_to=end_day, time_from=start_time,
-            time_to=end_time, local_tz=UZT,
+            time_to=end_time, local_tz=UZT, now=_utc_now(),
         ) if _same_fbo_window(slot, selected_slot)), None)
         if exact is None:
             update_fbo_slot_request(
@@ -14508,7 +14512,7 @@ async def _execute_fbo_reschedule(
                 date_to=date_to,
                 time_from=time_from,
                 time_to=time_to,
-                local_tz=UZT,
+                local_tz=UZT, now=_utc_now(),
             )
             if _fbo_slot_is_earlier(slot, current)
         ]
@@ -14548,6 +14552,9 @@ async def _execute_fbo_reschedule(
             )
             return "slot_taken"
         for exact in candidate_slots[:3]:
+            start = parse_slot_datetime(exact.get("timeFrom"))
+            if start is None or start <= _utc_now():
+                continue
             update_fbo_slot_request(
                 request_id,
                 expected_statuses={"booking"},
@@ -14763,6 +14770,8 @@ async def _process_fbo_reschedule_request(
             current=current,
         )
         return
+    stats = slot_stats(request_id)
+    started = slot_timer()
     slots = await client.get_time_slots(
         int(row["shop_id"]),
         [int(row["invoice_id"])],
@@ -14777,10 +14786,11 @@ async def _process_fbo_reschedule_request(
             date_to=date_to,
             time_from=time_from,
             time_to=time_to,
-            local_tz=UZT,
+            local_tz=UZT, now=_utc_now(), rejected=stats.skip,
         )
         if _fbo_slot_is_earlier(slot, current)
     ]
+    stats.result(slots, matches, _utc_now(), started, parse_slot_datetime)
     attempts = int(row.get("attempts") or 0) + 1
     if not matches:
         update_fbo_slot_request(
@@ -14983,6 +14993,8 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
                 last_error="invoice_stock_changed",
             )
             return
+        stats = slot_stats(request_id)
+        started = slot_timer()
         slots = await client.get_time_slots(
             int(row["shop_id"]),
             [int(row["invoice_id"])],
@@ -14995,8 +15007,9 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
             date_to=date_to,
             time_from=time_from,
             time_to=time_to,
-            local_tz=UZT,
+            local_tz=UZT, now=_utc_now(), rejected=stats.skip,
         )
+        stats.result(slots, matches, _utc_now(), started, parse_slot_datetime)
         attempts = int(row.get("attempts") or 0) + 1
         if not matches:
             update_fbo_slot_request(
@@ -16028,6 +16041,19 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
             _fbo_mode_text(data, lang),
             reply_markup=_fbo_mode_markup(lang),
         )
+
+
+@dp.message(Command("slot_debug"))
+async def slot_debug(message: Message) -> None:
+    if message.chat.type != "private" or not owner_only(upsert_from_message(message)):
+        return
+    args = parse_args(message.text or "").split()
+    if len(args) not in (1, 2) or not all(re.fullmatch(r"[1-9][0-9]{0,17}", part) for part in args):
+        await answer_message(message, "Формат /slot_debug SHOP_ID [ID заявки]")
+        return
+    with db.connect() as conn:
+        result = slot_report(conn, int(args[0]), int(args[1]) if len(args) == 2 else None)
+    await answer_message(message, result)
 
 
 @dp.message(Command("fbo_booking_status"))
