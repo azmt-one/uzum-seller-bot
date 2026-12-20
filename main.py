@@ -40,6 +40,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
 from time import monotonic as slot_timer
+from app.slot_policy import enable_week, identity_matches, search_delay, slot_days, weekly_label
 from app.slot_diagnostics import report as slot_report, slot_stats
 from app.manager_diagnostics import manager_failure, probe as probe_manager_session, session_detail
 from app.connection_verification import (
@@ -3280,6 +3281,7 @@ def init_fbo_booking_tables() -> None:
                 time_from TEXT NOT NULL,
                 time_to TEXT NOT NULL,
                 mode TEXT NOT NULL,
+                rolling_week INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL,
                 original_slot_json TEXT,
                 selected_slot_json TEXT,
@@ -3302,6 +3304,8 @@ def init_fbo_booking_tables() -> None:
                 "PRAGMA table_info(fbo_slot_requests)"
             ).fetchall()
         }
+        if "rolling_week" not in request_columns:
+            conn.execute("ALTER TABLE fbo_slot_requests ADD COLUMN rolling_week INTEGER NOT NULL DEFAULT 0")
         if "original_slot_json" not in request_columns:
             conn.execute(
                 "ALTER TABLE fbo_slot_requests "
@@ -3573,6 +3577,7 @@ def create_fbo_slot_request(
     time_from: str,
     time_to: str,
     mode: str,
+    rolling_week: bool = False,
     original_slot: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     init_fbo_booking_tables()
@@ -3621,13 +3626,13 @@ def create_fbo_slot_request(
             INSERT INTO fbo_slot_requests (
                 telegram_id, shop_id, invoice_id, invoice_number,
                 stock_id, pool_source, date_from, date_to,
-                time_from, time_to, mode, status,
+                time_from, time_to, mode, rolling_week, status,
                 original_slot_json, attempts, write_attempts,
                 consecutive_errors, next_check_at,
                 created_at, updated_at
             )
             VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'searching',
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'searching',
                 ?, 0, 0, 0, ?, ?, ?
             )
             """,
@@ -3643,6 +3648,7 @@ def create_fbo_slot_request(
                 str(time_from),
                 str(time_to),
                 str(mode),
+                int(rolling_week),
                 original_slot_json,
                 now_text,
                 now_text,
@@ -12961,10 +12967,7 @@ def _fbo_invoice_reschedule_candidate(item: dict[str, Any]) -> bool:
 
 def _fbo_slot_dates_from_state(data: dict[str, Any]) -> tuple[date, date] | None:
     try:
-        return (
-            date.fromisoformat(str(data["date_from"])),
-            date.fromisoformat(str(data["date_to"])),
-        )
+        return slot_days(data, _utc_now())
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -13065,14 +13068,10 @@ def _fbo_request_status_label(
 
 def _fbo_request_text(row: dict[str, Any], lang: str) -> str:
     uz = normalize_lang(lang) == "uz"
-    date_text = (
-        datetime.strptime(str(row["date_from"]), "%Y-%m-%d").strftime("%d.%m.%Y")
-        + (
-            ""
-            if row["date_from"] == row["date_to"]
-            else "–" + datetime.strptime(str(row["date_to"]), "%Y-%m-%d").strftime("%d.%m.%Y")
-        )
-    )
+    first, last = slot_days(row, _utc_now())
+    date_text = first.strftime("%d.%m.%Y") + ("–" + last.strftime("%d.%m.%Y") if first != last else "")
+    if row.get("rolling_week") and row.get("status") in FBO_SLOT_ACTIVE_STATUSES:
+        date_text += weekly_label(uz)
     mode_value = str(row.get("mode") or "")
     if mode_value == "auto":
         mode = "avtobron" if uz else "автобронь"
@@ -13158,6 +13157,10 @@ def _fbo_request_markup(row: dict[str, Any], lang: str) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     status = str(row.get("status") or "")
     request_id = int(row["id"])
+    if (status in {"searching", "checking"} and row.get("mode") == "earlier"
+            and not row.get("rolling_week") and FBO_SLOT_LOOKAHEAD_DAYS >= 7):
+        rows.append([InlineKeyboardButton(text="🔄 Har kuni 7 kun" if uz else "🔄 Скользящие 7 дней",
+                                          callback_data=f"fboslot:week:{request_id}")])
     if status == "awaiting_confirmation" and FBO_BOOKING_LIVE_ENABLED:
         rows.append(
             [
@@ -13482,44 +13485,20 @@ async def _render_fbo_slot_menu(
 
 def _fbo_date_markup(lang: str) -> InlineKeyboardMarkup:
     uz = normalize_lang(lang) == "uz"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📍 Bugun" if uz else "📍 Сегодня",
-                    callback_data="fboslot:date:1",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📅 3 kun" if uz else "📅 Ближайшие 3 дня",
-                    callback_data="fboslot:date:3",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📅 7 kun" if uz else "📅 Ближайшие 7 дней",
-                    callback_data="fboslot:date:7",
-                ),
-                InlineKeyboardButton(
-                    text="📅 14 kun" if uz else "📅 14 дней",
-                    callback_data="fboslot:date:14",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="✍️ Sanalarni kiritish" if uz else "✍️ Указать даты",
-                    callback_data="fboslot:date:custom",
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ Bekor qilish" if uz else "❌ Отмена",
-                    callback_data="fboslot:abort",
-                )
-            ],
-        ]
-    )
+    rows = [
+        [InlineKeyboardButton(text="📍 Bugun" if uz else "📍 Сегодня", callback_data="fboslot:date:1")],
+        [InlineKeyboardButton(text="📅 3 kun" if uz else "📅 Ближайшие 3 дня", callback_data="fboslot:date:3")],
+        [InlineKeyboardButton(text="📅 7 kun" if uz else "📅 7 дней", callback_data="fboslot:date:7"),
+         InlineKeyboardButton(text="📅 14 kun" if uz else "📅 14 дней", callback_data="fboslot:date:14")],
+    ]
+    if FBO_SLOT_LOOKAHEAD_DAYS >= 7:
+        rows.append([InlineKeyboardButton(text="🔄 Har kuni 7 kun" if uz else "🔄 Скользящие 7 дней",
+                                          callback_data="fboslot:date:rolling")])
+    rows.extend([
+        [InlineKeyboardButton(text="✍️ Sanalarni kiritish" if uz else "✍️ Указать даты", callback_data="fboslot:date:custom")],
+        [InlineKeyboardButton(text="❌ Bekor qilish" if uz else "❌ Отмена", callback_data="fboslot:abort")],
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _fbo_time_markup(lang: str) -> InlineKeyboardMarkup:
@@ -13573,6 +13552,8 @@ def _fbo_mode_text(data: dict[str, Any], lang: str) -> str:
     date_text = dates[0].strftime("%d.%m.%Y")
     if dates[1] != dates[0]:
         date_text += "–" + dates[1].strftime("%d.%m.%Y")
+    if data.get("rolling_week"):
+        date_text += weekly_label(uz)
     return (
         "⚙️ <b>Qidiruv rejimini tanlang</b>\n\n"
         if uz
@@ -13628,6 +13609,8 @@ def _fbo_confirm_text(data: dict[str, Any], lang: str) -> str:
     date_text = dates[0].strftime("%d.%m.%Y")
     if dates[1] != dates[0]:
         date_text += "–" + dates[1].strftime("%d.%m.%Y")
+    if data.get("rolling_week"):
+        date_text += weekly_label(uz)
     mode = str(data.get("mode") or "")
     auto = mode == "auto"
     earlier = mode == "earlier"
@@ -13699,14 +13682,14 @@ def _fbo_confirm_text(data: dict[str, Any], lang: str) -> str:
     )
 
 
-def _fbo_confirm_markup(lang: str) -> InlineKeyboardMarkup:
+def _fbo_confirm_markup(lang: str, *, rolling: bool = False) -> InlineKeyboardMarkup:
     uz = normalize_lang(lang) == "uz"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="▶️ Qidiruvni boshlash" if uz else "▶️ Начать поиск",
-                    callback_data="fboslot:start",
+                    callback_data="fboslot:start:rolling" if rolling else "fboslot:start",
                 )
             ],
             [
@@ -13787,11 +13770,20 @@ def _fbo_request_criteria(
     row: dict[str, Any],
 ) -> tuple[date, date, dt_time, dt_time]:
     return (
-        date.fromisoformat(str(row["date_from"])),
-        date.fromisoformat(str(row["date_to"])),
+        *slot_days(row, _utc_now()),
         datetime.strptime(str(row["time_from"]), "%H:%M").time(),
         datetime.strptime(str(row["time_to"]), "%H:%M").time(),
     )
+
+
+async def _checked_slot_invoice(client: UzumCabinetClient, row: dict[str, Any]) -> dict[str, Any]:
+    stats = slot_stats(int(row["id"]))
+    invoice = await client.get_invoice(int(row["shop_id"]), int(row["invoice_id"]))
+    if not identity_matches(row, invoice):
+        stats.validation = "ID поставки или магазина не подтверждён"
+        raise CabinetApiError(502, "Invoice identity mismatch", code="invoice_identity")
+    stats.validation = f"ID {int(row['invoice_id'])} подтверждён · {_utc_now().astimezone(UZT):%d.%m %H:%M:%S}"
+    return invoice
 
 
 def _fbo_next_check(errors: int = 0, *, urgent: bool = False) -> str:
@@ -13932,6 +13924,7 @@ async def _handle_fbo_search_error(
 ) -> None:
     request_id = int(row["id"])
     telegram_id = int(row["telegram_id"])
+    slot_stats(request_id).failure(getattr(error, "status", 0))
     if isinstance(error, CabinetApiError) and error.code in {"slot_format", "slot_rejected"}:
         slot_stats(request_id).skip(error.code)
     errors = int(row.get("consecutive_errors") or 0) + 1
@@ -14151,10 +14144,7 @@ async def _execute_fbo_booking(
         )
         return "session_missing"
     try:
-        invoice = await client.get_invoice(
-            int(row["shop_id"]),
-            int(row["invoice_id"]),
-        )
+        invoice = await _checked_slot_invoice(client, row)
         reservation = _fbo_cabinet_reservation(invoice)
         if reservation is not None:
             await _finish_fbo_as_existing_booking(
@@ -14185,12 +14175,7 @@ async def _execute_fbo_booking(
                 last_error="invoice_stock_changed",
             )
             return "invoice_changed"
-        slots = await client.get_time_slots(
-            int(row["shop_id"]),
-            [int(row["invoice_id"])],
-            str(row["pool_source"]),
-            int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
-        )
+        slots = await client.get_time_slots(*slot_stats(request_id).query(row, _utc_now(), recheck=True))
         start_day, end_day, start_time, end_time = _fbo_request_criteria(row)
         exact = next((slot for slot in filter_time_slots(
             slots, date_from=start_day, date_to=end_day, time_from=start_time,
@@ -14233,6 +14218,7 @@ async def _execute_fbo_booking(
             )
             return "verification_required"
         try:
+            slot_stats(request_id).skip("write")
             await client.set_time_slot(
                 int(row["shop_id"]),
                 int(row["invoice_id"]),
@@ -14292,10 +14278,7 @@ async def _execute_fbo_booking(
             )
             return "verification_required"
         try:
-            verified_invoice = await client.get_invoice(
-                int(row["shop_id"]),
-                int(row["invoice_id"]),
-            )
+            verified_invoice = await _checked_slot_invoice(client, row)
             verified = _fbo_cabinet_reservation(verified_invoice)
         except Exception as error:
             verified = None
@@ -14458,10 +14441,10 @@ async def _execute_fbo_reschedule(
         )
         return "session_missing"
     try:
-        invoice = await client.get_invoice(
-            int(row["shop_id"]),
-            int(row["invoice_id"]),
-        )
+        invoice = await _checked_slot_invoice(client, row)
+        if _fbo_invoice_terminal(invoice):
+            await _stop_fbo_reschedule(row, reason="invoice_not_reschedulable")
+            return "invoice_changed"
         current = _fbo_cabinet_reservation(invoice)
         if current is None:
             await _stop_fbo_reschedule(
@@ -14476,10 +14459,7 @@ async def _execute_fbo_reschedule(
                 source="target_already_reserved",
             )
             return "booked"
-        if not same_slot_time(
-            current.get("timeFrom"),
-            original.get("timeFrom"),
-        ):
+        if not _same_fbo_window(current, original):
             await _stop_fbo_reschedule(
                 row,
                 reason="reservation_changed_outside_bot",
@@ -14497,12 +14477,7 @@ async def _execute_fbo_reschedule(
                 current=current,
             )
             return "invoice_changed"
-        slots = await client.get_time_slots(
-            int(row["shop_id"]),
-            [int(row["invoice_id"])],
-            str(row["pool_source"]),
-            int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
-        )
+        slots = await client.get_time_slots(*slot_stats(request_id).query(row, _utc_now(), recheck=True))
         date_from, date_to, time_from, time_to = _fbo_request_criteria(row)
         candidate_slots = [
             slot
@@ -14578,6 +14553,7 @@ async def _execute_fbo_reschedule(
                 )
                 return "verification_required"
             try:
+                slot_stats(request_id).skip("write")
                 await client.set_time_slot(
                     int(row["shop_id"]),
                     int(row["invoice_id"]),
@@ -14630,10 +14606,7 @@ async def _execute_fbo_reschedule(
                 )
                 return "verification_required"
             try:
-                verified_invoice = await client.get_invoice(
-                    int(row["shop_id"]),
-                    int(row["invoice_id"]),
-                )
+                verified_invoice = await _checked_slot_invoice(client, row)
                 verified = _fbo_cabinet_reservation(verified_invoice)
             except Exception as error:
                 verified = None
@@ -14719,65 +14692,59 @@ async def _process_fbo_reschedule_request(
     if original is None:
         await _stop_fbo_reschedule(row, reason="original_slot_missing")
         return
-    invoice = await client.get_invoice(
-        int(row["shop_id"]),
-        int(row["invoice_id"]),
-    )
-    current = _fbo_cabinet_reservation(invoice)
-    if current is None:
-        await _stop_fbo_reschedule(row, reason="reservation_removed")
-        return
-    if not same_slot_time(
-        current.get("timeFrom"),
-        original.get("timeFrom"),
-    ):
-        current_matches = filter_time_slots(
-            [current],
-            date_from=date_from,
-            date_to=date_to,
-            time_from=time_from,
-            time_to=time_to,
-            local_tz=UZT,
-        )
-        if current_matches and _fbo_slot_is_earlier(current, original):
-            await _finish_fbo_as_existing_booking(
+    stats = slot_stats(request_id)
+    key = (id(client), row["shop_id"], row["invoice_id"], row["stock_id"], row["pool_source"], row.get("original_slot_json"))
+    current = original
+    if key != stats.verified_key or slot_timer() >= stats.verified_until:
+        invoice = await _checked_slot_invoice(client, row)
+        current = _fbo_cabinet_reservation(invoice)
+        if current is None:
+            await _stop_fbo_reschedule(row, reason="reservation_removed")
+            return
+        if not _same_fbo_window(current, original):
+            current_matches = filter_time_slots(
+                [current],
+                date_from=date_from,
+                date_to=date_to,
+                time_from=time_from,
+                time_to=time_to,
+                local_tz=UZT,
+            )
+            if current_matches and _fbo_slot_is_earlier(current, original):
+                await _finish_fbo_as_existing_booking(
+                    row,
+                    current,
+                    source="moved_outside_bot",
+                )
+                return
+            await _stop_fbo_reschedule(
                 row,
-                current,
-                source="moved_outside_bot",
+                reason="reservation_changed_outside_bot",
+                current=current,
             )
             return
-        await _stop_fbo_reschedule(
-            row,
-            reason="reservation_changed_outside_bot",
-            current=current,
-        )
-        return
-    if _fbo_invoice_terminal(invoice):
-        await _stop_fbo_reschedule(
-            row,
-            reason="invoice_not_reschedulable",
-            current=current,
-        )
-        return
-    stock = _fbo_cabinet_stock_data(invoice)
-    if stock is None or stock != (
-        int(row["stock_id"]),
-        str(row["pool_source"]),
-    ):
-        await _stop_fbo_reschedule(
-            row,
-            reason="invoice_stock_changed",
-            current=current,
-        )
-        return
-    stats = slot_stats(request_id)
+        if _fbo_invoice_terminal(invoice):
+            await _stop_fbo_reschedule(
+                row,
+                reason="invoice_not_reschedulable",
+                current=current,
+            )
+            return
+        stock = _fbo_cabinet_stock_data(invoice)
+        if stock is None or stock != (
+            int(row["stock_id"]),
+            str(row["pool_source"]),
+        ):
+            await _stop_fbo_reschedule(
+                row,
+                reason="invoice_stock_changed",
+                current=current,
+            )
+            return
+        stats.verified_key = key
+        stats.verified_until = slot_timer() + 45
     started = slot_timer()
-    slots = await client.get_time_slots(
-        int(row["shop_id"]),
-        [int(row["invoice_id"])],
-        str(row["pool_source"]),
-        int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
-    )
+    slots = await client.get_time_slots(*stats.query(row, _utc_now()))
     matches = [
         slot
         for slot in filter_time_slots(
@@ -14790,7 +14757,7 @@ async def _process_fbo_reschedule_request(
         )
         if _fbo_slot_is_earlier(slot, current)
     ]
-    stats.result(slots, matches, _utc_now(), started, parse_slot_datetime)
+    stats.result(slots, matches, _utc_now(), started, parse_slot_datetime, current)
     attempts = int(row.get("attempts") or 0) + 1
     if not matches:
         update_fbo_slot_request(
@@ -14799,10 +14766,12 @@ async def _process_fbo_reschedule_request(
             status="searching",
             attempts=attempts,
             consecutive_errors=0,
-            next_check_at=_fbo_next_check(urgent=True),
+            next_check_at=_dt_to_db(_utc_now() + timedelta(seconds=search_delay(
+                FBO_SLOT_URGENT_INTERVAL_SECONDS, slot_timer() - started, slot_timer() < stats.limited_until))),
             last_error=None,
         )
         return
+    stats.verified_until = 0
     selected = {
         "timeFrom": matches[0].get("timeFrom"),
         "timeTo": matches[0].get("timeTo"),
@@ -14908,6 +14877,10 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
         )
         return
     search_deadline = datetime.combine(date_to, time_to, tzinfo=UZT)
+    if row.get("mode") == "earlier":
+        reserve_start = parse_slot_datetime((_fbo_original_slot(row) or {}).get("timeFrom"))
+        if reserve_start:
+            search_deadline = min(search_deadline, reserve_start)
     if search_deadline <= datetime.now(UZT):
         update_fbo_slot_request(
             request_id,
@@ -14949,10 +14922,7 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
                 time_to=time_to,
             )
             return
-        invoice = await client.get_invoice(
-            int(row["shop_id"]),
-            int(row["invoice_id"]),
-        )
+        invoice = await _checked_slot_invoice(client, row)
         reservation = _fbo_cabinet_reservation(invoice)
         if reservation is not None:
             await _finish_fbo_as_existing_booking(
@@ -14995,12 +14965,7 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
             return
         stats = slot_stats(request_id)
         started = slot_timer()
-        slots = await client.get_time_slots(
-            int(row["shop_id"]),
-            [int(row["invoice_id"])],
-            str(row["pool_source"]),
-            int((_utc_now() + timedelta(hours=1)).timestamp() * 1000),
-        )
+        slots = await client.get_time_slots(*stats.query(row, _utc_now()))
         matches = filter_time_slots(
             slots,
             date_from=date_from,
@@ -15205,7 +15170,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
     parts = str(callback.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
     shop_id = db.get_default_shop_id(telegram_id)
-    if action in {"book", "verify"} and len(parts) >= 3 and parts[2].isdigit():
+    if action in {"book", "verify", "week", "weekok"} and len(parts) >= 3 and parts[2].isdigit():
         target = get_fbo_slot_request(int(parts[2]), telegram_id=telegram_id)
         shop_id = int(target["shop_id"]) if target else None
     elif action in {"invoice", "earlier"} and len(parts) >= 3 and parts[2].isdigit():
@@ -15404,7 +15369,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             reply_markup=_fbo_date_markup(lang),
         )
         return
-    if action in {"view", "cancel", "book", "verify"}:
+    if action in {"view", "cancel", "book", "verify", "week", "weekok"}:
         if len(parts) < 3 or not parts[2].isdigit():
             await callback.answer(
                 "Noto‘g‘ri so‘rov" if uz else "Некорректный запрос",
@@ -15419,6 +15384,27 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 show_alert=True,
             )
             return
+        if action in {"week", "weekok"}:
+            if (FBO_SLOT_LOOKAHEAD_DAYS < 7 or row.get("mode") != "earlier" or row.get("rolling_week")
+                    or row["status"] not in {"searching", "checking"} or int(row["shop_id"]) != shop_id):
+                await callback.answer("Holat o‘zgardi" if uz else "Статус изменился", show_alert=True)
+                return
+            if action == "week":
+                prompt = ("Har kuni bugundan boshlab 7 kun. Avtomatik ko‘chirish yangi sanalarga ham amal qiladi."
+                          if uz else "Каждый день ищем на сегодня и следующие 6 дней. Автоперенос будет действовать и на новые даты до отмены поиска или начала резерва.")
+                markup = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Yoqish" if uz else "✅ Включить", callback_data=f"fboslot:weekok:{request_id}")],
+                    [InlineKeyboardButton(text="⬅️ Orqaga" if uz else "⬅️ Назад", callback_data=f"fboslot:view:{request_id}")]])
+                await callback.message.edit_text(_fbo_request_text(row, lang) + "\n\n" + prompt, reply_markup=markup)
+                await callback.answer()
+                return
+            with db.connect() as conn:
+                changed = enable_week(conn, request_id, telegram_id, int(row["shop_id"]), _utc_now())
+            if not changed:
+                await callback.answer("Keyinroq qayta urining" if uz else "Не переключено. Обновите заявку после проверки.", show_alert=True)
+                return
+            row = get_fbo_slot_request(request_id, telegram_id=telegram_id) or row
+            action = "view"
         if action == "view":
             await callback.message.edit_text(
                 _fbo_request_text(row, lang),
@@ -15462,10 +15448,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
                 "Uzum tekshirilmoqda..." if uz else "Проверяю Uzum..."
             )
             try:
-                invoice = await cabinet.get_invoice(
-                    int(row["shop_id"]),
-                    int(row["invoice_id"]),
-                )
+                invoice = await _checked_slot_invoice(cabinet, row)
             except CabinetApiError as error:
                 if error.status in {401, 403}:
                     await _notify_fbo_auth_problem_once(error)
@@ -15779,13 +15762,15 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             )
             await callback.answer()
             return
-        if value not in {"1", "3", "7", "14"}:
+        rolling = value == "rolling" and FBO_SLOT_LOOKAHEAD_DAYS >= 7
+        if not rolling and value not in {"1", "3", "7", "14"}:
             await callback.answer("Noto‘g‘ri davr" if uz else "Неизвестный период", show_alert=True)
             return
-        days = min(int(value), FBO_SLOT_LOOKAHEAD_DAYS)
+        days = 7 if rolling else min(int(value), FBO_SLOT_LOOKAHEAD_DAYS)
         start = datetime.now(UZT).date()
         end = start + timedelta(days=days - 1)
         await state.update_data(
+            rolling_week=rolling,
             date_from=start.isoformat(),
             date_to=end.isoformat(),
         )
@@ -15842,7 +15827,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
         if str(data.get("mode") or "") == "earlier":
             await callback.message.edit_text(
                 _fbo_confirm_text(data, lang),
-                reply_markup=_fbo_confirm_markup(lang),
+                reply_markup=_fbo_confirm_markup(lang, rolling=bool(data.get("rolling_week"))),
             )
         else:
             await callback.message.edit_text(
@@ -15875,12 +15860,15 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
         data = await state.get_data()
         await callback.message.edit_text(
             _fbo_confirm_text(data, lang),
-            reply_markup=_fbo_confirm_markup(lang),
+            reply_markup=_fbo_confirm_markup(lang, rolling=bool(data.get("rolling_week"))),
         )
         await callback.answer()
         return
     if action == "start":
         data = await state.get_data()
+        if bool(data.get("rolling_week")) != (parts[2:] == ["rolling"]):
+            await callback.answer("Davr o‘zgardi" if uz else "Период изменился. Откройте новую карточку.", show_alert=True)
+            return
         required = {
             "shop_id",
             "invoice_id",
@@ -15951,6 +15939,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
             time_from=str(data["time_from"]),
             time_to=str(data["time_to"]),
             mode=str(data["mode"]),
+            rolling_week=bool(data.get("rolling_week")),
             original_slot=(
                 data.get("original_slot")
                 if str(data.get("mode") or "") == "earlier"
@@ -15997,6 +15986,7 @@ async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
         )
         return
     await state.update_data(
+        rolling_week=False,
         date_from=start.isoformat(),
         date_to=end.isoformat(),
     )
@@ -16033,7 +16023,7 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
         await answer_message(
             message,
             _fbo_confirm_text(data, lang),
-            reply_markup=_fbo_confirm_markup(lang),
+            reply_markup=_fbo_confirm_markup(lang, rolling=bool(data.get("rolling_week"))),
         )
     else:
         await answer_message(

@@ -10,6 +10,8 @@ from html import escape
 from time import monotonic
 from typing import Any
 
+from app.slot_policy import slot_days
+
 UZT = timezone(timedelta(hours=5))
 
 
@@ -25,11 +27,45 @@ class SlotStats:
     latency: int = 0
     since: str = field(default_factory=lambda: stamp(datetime.now(UZT)))
 
+    criteria: dict[str, Any] = field(default_factory=dict)
+    last_query: str = "—"
+    validation: str = "—"
+    windows: list[str] = field(default_factory=list)
+    verified_until: float = 0
+    verified_key: tuple[Any, ...] = ()
+    limited_until: float = 0
+    last_start: float = 0
+    gap: float = 0
+
+    def failure(self, status: int) -> None:
+        self.verified_until = 0
+        if status == 429:
+            self.counts["limited"] += 1
+            self.limited_until = monotonic() + 300
+
+    def query(self, row: dict[str, Any], now: datetime, *, recheck: bool = False) -> tuple[int, list[int], str, int]:
+        shop, invoice = int(row["shop_id"]), int(row["invoice_id"])
+        pool = str(row["pool_source"])
+        start = now + timedelta(hours=1)
+        ms = int(start.timestamp() * 1000)
+        if not recheck:
+            self.criteria = {k: row.get(k) for k in ("date_from", "date_to", "rolling_week", "time_from", "time_to")}
+            started = monotonic()
+            self.gap = started - self.last_start if self.last_start else 0
+            self.last_start = started
+        kind = "перепроверка" if recheck else "поиск"
+        self.last_query = (
+            f"{kind} · shop {shop} · invoiceIds [{invoice}] · poolSource {escape(pool[:40])}\n"
+            f"timeFrom {ms} · {stamp(start)}"
+        )
+        return shop, [invoice], pool, ms
+
     def skip(self, reason: str) -> None:
         self.counts[reason] += 1
 
     def result(self, slots: list[dict[str, Any]], matches: list[dict[str, Any]],
-               now: datetime, started: float, parse: Callable[[Any], datetime | None]) -> None:
+               now: datetime, started: float, parse: Callable[[Any], datetime | None],
+               reserve: dict[str, Any] | None = None) -> None:
         c = self.counts
         c["ok"] += 1
         c["empty"] += int(not slots)
@@ -39,10 +75,38 @@ class SlotStats:
         self.last_ok = stamp(now)
         self.latency = round((monotonic() - started) * 1000)
         future: list[datetime] = []
+        self.windows = []
+        original = parse(reserve.get("timeFrom")) if reserve else None
+        chosen = {id(item) for item in matches}
+        first, last = slot_days(self.criteria, now) if self.criteria else (None, None)
         for slot in slots:
             start, end = parse(slot.get("timeFrom")), parse(slot.get("timeTo"))
-            if start and end and now < start < end:
-                future.append(start)
+            reason = "повреждено"
+            if start and end and start < end:
+                local = start.astimezone(UZT)
+                finish = end.astimezone(UZT)
+                if original and start == original:
+                    c["reserve"] += 1
+                    reason = "резерв"
+                elif start <= now:
+                    reason = "уже началось"
+                else:
+                    future.append(start)
+                    c["alternative"] += 1
+                    if id(slot) in chosen:
+                        reason = "подходит"
+                    elif first and last and not first <= local.date() <= last:
+                        reason = "дата"
+                    elif local.date() != finish.date():
+                        reason = "смена суток"
+                    elif original and start >= original:
+                        reason = "не раньше"
+                    else:
+                        reason = "время"
+            if len(self.windows) < 20:
+                self.windows.append(f"{stamp(start)} – {stamp(end)} · {reason}")
+        if len(slots) > 20:
+            self.windows.append(f"Ещё окон {len(slots) - 20}")
         self.nearest = stamp(min(future, default=None))
 
     def lines(self) -> list[str]:
@@ -50,13 +114,21 @@ class SlotStats:
         later = c["seen"] - c["matched"] - sum(c[k] for k in ("past", "date", "hours", "midnight", "invalid"))
         return [
             f"Основной поиск с {self.since} · до перезапуска",
+            f"Последний вызов списка · {self.last_query}",
+            f"Сверка накладной · {self.validation}",
+            f"Интервал двух последних запусков списка · {self.gap:.1f} с",
+            f"Попыток записи {c['write']} · ошибок 429 при поиске {c['limited']}",
             f"Успешных ответов {c['ok']} · пустых {c['empty']} · с совпадением {c['hit']}",
             f"Последний успех {self.last_ok} · {self.latency} мс",
-            f"Ближайшее начало в последнем успешном ответе до фильтров · {self.nearest}",
+            f"Ближайшее другое окно в последнем ответе · {self.nearest}",
             f"Слотов с повторами {c['seen']} · подошло {c['matched']}",
+            f"Из них резерв {c['reserve']} · другие будущие окна {c['alternative']}",
+            "Причины отсева включают резерв",
             f"Отсев по дате {c['date']} · времени {c['hours']} · смене суток {c['midnight']}",
             f"Уже начались {c['past']} · не раньше резерва {later} · повреждены {c['invalid']}",
             f"Ошибки поиска и перепроверки · формат {c['slot_format']} · отказ Uzum {c['slot_rejected']}",
+            "Последний успешный поиск · первые 20 окон",
+            *(self.windows or ["—"]),
         ]
 
 
@@ -82,10 +154,13 @@ def report(conn: sqlite3.Connection, shop: int, request_id: int | None = None) -
         return "Заявка для этого магазина не найдена."
     r = dict(row)
     rid = int(r["id"])
+    first, last = slot_days(r, datetime.now(UZT))
     lines = [
         f"🔎 Таймслоты · {shop} · #{rid} · Ташкент",
         f"№{escape(str(r['invoice_number'])[:40])} · {escape(str(r['mode']))} · {escape(str(r['status']))}",
-        f"{escape(str(r['date_from']))} — {escape(str(r['date_to']))} · {escape(str(r['time_from']))}–{escape(str(r['time_to']))}",
+        f"{first} — {last} · {escape(str(r['time_from']))}–{escape(str(r['time_to']))}",
+        f"ID поставки {r.get('invoice_id', '—')} · склад {r.get('stock_id', '—')} · тип {escape(str(r.get('pool_source', '—'))[:40])}",
+        "Период сдвигается ежедневно" if r.get("rolling_week") else "Фиксированные даты",
         f"Проверок за всё время {int(r['attempts'] or 0)}",
     ]
     lines.extend(_stats[rid].lines() if rid in _stats else ["После запуска пока нет статистики поиска."])
