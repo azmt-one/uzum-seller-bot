@@ -520,10 +520,6 @@ class CabinetClientTests(unittest.TestCase):
         self.assertTrue(same_slot_time(iso, epoch))
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
-
 class SlotResponseRegression(unittest.TestCase):
     def test_bad_payload_never_looks_empty(self) -> None:
         for payload in ({}, {"data": {"slots": []}}, {"success": False, "payload": []},
@@ -550,4 +546,4 @@ class SlotResponseRegression(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

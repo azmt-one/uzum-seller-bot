@@ -393,6 +393,23 @@ class FboBookingFlowTests(unittest.TestCase):
         )
         self.assertIn("перенесён раньше", self.fake_bot.messages[0][1])
 
+    def test_earlier_mode_ignores_elapsed_slot_on_both_reads(self) -> None:
+        from unittest.mock import patch
+
+        original = _slot(9, days_ahead=3)
+        target = _slot(12, days_ahead=1)
+        elapsed = _slot(9, days_ahead=1)
+        row = _new_request(82998, mode="earlier", original_slot=original, criteria_slot=target)
+        fake = FakeCabinet(slots=[elapsed, target], initial_reservation=original, verify_booking=True)
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        main._FBO_CABINET_CLIENT = fake
+        now = datetime.fromtimestamp(elapsed["timeTo"] / 1000, timezone.utc)
+        with patch.object(main, "_utc_now", return_value=now):
+            asyncio.run(main._process_fbo_slot_request(row))
+        self.assertEqual(fake.set_calls, 1)
+        self.assertEqual(fake.last_set_time, target["timeFrom"])
+        self.assertEqual(main.get_fbo_slot_request(row["id"])["status"], "booked")
+
     def test_earlier_mode_keeps_reserve_while_no_target_exists(self) -> None:
         target = _slot(9, days_ahead=1)
         original = _slot(9, days_ahead=3)
