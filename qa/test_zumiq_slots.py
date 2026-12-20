@@ -62,3 +62,39 @@ class SlotAccuracyTests(unittest.IsolatedAsyncioTestCase):
                 get_fbo_slot_request=Mock(return_value=row), audit_fbo_slot_action=Mock()):
             self.assertEqual(await main._execute_fbo_booking(row, slot, actor="auto"), "slot_taken")
         client.set_time_slot.assert_not_awaited()
+
+    async def test_private_debug_is_scoped_and_read_only(self):
+        import sqlite3
+        from types import SimpleNamespace
+        with sqlite3.connect(":memory:") as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript("""
+                CREATE TABLE fbo_slot_requests(id, shop_id, invoice_number, mode, status, date_from,
+                    date_to, time_from, time_to, attempts, updated_at);
+                INSERT INTO fbo_slot_requests VALUES(22, 140090, '1100043683082', 'earlier',
+                    'searching','2026-12-16','2026-12-22','00:00','23:59',24824,'today');
+                CREATE TABLE fbo_slot_audit(request_id, action, outcome);
+                INSERT INTO fbo_slot_audit VALUES(22,'reschedule_conflict','slot_disappeared'),
+                    (21,'reschedule_conflict','slot_disappeared');
+                CREATE TABLE cabinet_api_audit(shop_id, endpoint, status_code, created_at);
+                INSERT INTO cabinet_api_audit VALUES(140090,'/invoice/time-slot/get',429,'2099'),
+                    (2,'/invoice/time-slot/get',429,'2099'), (140090,'/invoice/time-slot/set',429,'2099');
+            """)
+            conn.execute("PRAGMA query_only = ON")
+            msg = SimpleNamespace(chat=SimpleNamespace(type="private"), text="/slot_debug 140090 22")
+            reply = AsyncMock()
+            with patch.multiple(main, upsert_from_message=Mock(return_value=1),
+                                owner_only=Mock(return_value=False), answer_message=reply):
+                await main.slot_debug(msg)
+                reply.assert_not_awaited()
+                main.owner_only.return_value = True
+                msg.chat.type = "group"
+                await main.slot_debug(msg)
+                reply.assert_not_awaited()
+                msg.chat.type = "private"
+                with patch.object(main.db, "connect", return_value=conn):
+                    await main.slot_debug(msg)
+                output = reply.await_args.args[1]
+                self.assertIn("Исчезли при перепроверке 1", output)
+                self.assertIn("429 × 1", output)
+                self.assertNotIn("1100043683082", main.slot_report(conn, 2, 22))

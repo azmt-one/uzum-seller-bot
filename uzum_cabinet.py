@@ -157,12 +157,14 @@ def _looks_like_slot_conflict(status: int, message: str, code: str) -> bool:
     return slot_word and conflict_word
 
 
-def _unwrap_payload(value: Any) -> Any:
+def _unwrap_payload(value: Any, *, check_slots: bool = False) -> Any:
     """Unwrap common cabinet envelopes without guessing through list fields."""
     current = value
     for _ in range(4):
         if not isinstance(current, dict):
             break
+        if check_slots and (current.get("success") is False or current.get("error") or current.get("errors")):
+            raise CabinetApiError(200, "Slot lookup rejected", code="slot_rejected")
         if "payload" in current and current.get("payload") is not None:
             current = current["payload"]
             continue
@@ -1126,16 +1128,21 @@ class UzumCabinetClient:
                 "timeFrom": int(time_from_ms),
             },
         )
-        payload = _unwrap_payload(response)
+        payload = _unwrap_payload(response, check_slots=True)
         if isinstance(payload, dict):
             slots = payload.get("timeSlots")
             if slots is None and isinstance(payload.get("data"), dict):
-                slots = payload["data"].get("timeSlots")
+                slots = _unwrap_payload(payload["data"], check_slots=True)
+                if isinstance(slots, dict):
+                    slots = slots.get("timeSlots")
         else:
             slots = payload
         if not isinstance(slots, list):
-            return []
-        return [item for item in slots if isinstance(item, dict)]
+            raise CabinetApiError(200, "Unknown slot response", code="slot_format")
+        rows = [item if isinstance(item, dict) else {} for item in slots]
+        if rows and not any(_valid_slot_interval(row) for row in rows):
+            raise CabinetApiError(200, "Invalid slot intervals", code="slot_format")
+        return rows
 
     async def set_time_slot(
         self,
@@ -1184,6 +1191,12 @@ def parse_slot_datetime(value: Any) -> datetime | None:
     return parsed
 
 
+def _valid_slot_interval(row: dict[str, Any]) -> bool:
+    start = parse_slot_datetime(row.get("timeFrom"))
+    end = parse_slot_datetime(row.get("timeTo"))
+    return start is not None and end is not None and start < end
+
+
 def filter_time_slots(
     slots: list[dict[str, Any]],
     *,
@@ -1192,6 +1205,8 @@ def filter_time_slots(
     time_from: time,
     time_to: time,
     local_tz: timezone,
+    now: datetime | None = None,
+    rejected: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Return matching slots sorted by their local start time.
 
@@ -1202,19 +1217,24 @@ def filter_time_slots(
     for slot in slots:
         starts = parse_slot_datetime(slot.get("timeFrom"))
         ends = parse_slot_datetime(slot.get("timeTo"))
+        reason = ""
         if starts is None or ends is None or ends <= starts:
-            continue
-        starts_local = starts.astimezone(local_tz)
-        ends_local = ends.astimezone(local_tz)
-        if not (date_from <= starts_local.date() <= date_to):
-            continue
-        if starts_local.date() != ends_local.date():
-            continue
-        if starts_local.time().replace(tzinfo=None) < time_from:
-            continue
-        if ends_local.time().replace(tzinfo=None) > time_to:
-            continue
-        matches.append((starts_local, slot))
+            reason = "invalid"
+        elif now is not None and starts <= now:
+            reason = "past"
+        else:
+            starts_local = starts.astimezone(local_tz)
+            ends_local = ends.astimezone(local_tz)
+            if not (date_from <= starts_local.date() <= date_to):
+                reason = "date"
+            elif starts_local.date() != ends_local.date():
+                reason = "midnight"
+            elif starts_local.time() < time_from or ends_local.time() > time_to:
+                reason = "hours"
+            else:
+                matches.append((starts_local, slot))
+        if reason and rejected is not None:
+            rejected(reason)
     matches.sort(key=lambda pair: pair[0])
     return [item for _, item in matches]
 

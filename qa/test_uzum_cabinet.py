@@ -520,5 +520,30 @@ class CabinetClientTests(unittest.TestCase):
         self.assertTrue(same_slot_time(iso, epoch))
 
 
+class SlotResponseRegression(unittest.TestCase):
+    def test_bad_payload_never_looks_empty(self) -> None:
+        for payload in ({}, {"data": {"slots": []}}, {"success": False, "payload": []},
+                        {"payload": {"success": False, "timeSlots": []}},
+                        [None], [{"timeFrom": 123}], [{"timeFrom": 123, "timeTo": 122}]):
+            with self.subTest(payload=payload), self.assertRaises(CabinetApiError):
+                asyncio.run(CaptureClient(payload).get_time_slots(1, [2], "FBO", 1))
+        for payload in ([], {"payload": {"timeSlots": []}}, {"data": {"timeSlots": []}}):
+            self.assertEqual(asyncio.run(CaptureClient(payload).get_time_slots(1, [2], "FBO", 1)), [])
+
+    def test_mixed_past_and_future(self) -> None:
+        now = datetime(2026, 12, 20, 18, 21, tzinfo=UZT)
+        future = {"timeFrom": "2026-12-21T04:00:00Z", "timeTo": "2026-12-21T16:00:00Z"}
+        past = {"timeFrom": "2026-12-17T04:00:00Z", "timeTo": "2026-12-17T16:00:00Z"}
+        payload = {"timeSlots": [past, None, future, dict(future, timeFrom=now.isoformat())]}
+        slots = asyncio.run(CaptureClient(payload).get_time_slots(1, [2], "FBO", 1))
+        skipped: list[str] = []
+        self.assertEqual(filter_time_slots(
+            slots, date_from=date(2026, 12, 16), date_to=date(2026, 12, 22),
+            time_from=time.min, time_to=time(23, 59), local_tz=UZT, now=now,
+            rejected=skipped.append,
+        ), [future])
+        self.assertEqual(skipped, ["past", "invalid", "past"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
