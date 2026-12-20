@@ -1,13 +1,14 @@
 """Owner diagnostics for FBO. Keep only counts and timestamps, never payloads."""
 from __future__ import annotations
 
+import sqlite3
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
-import sqlite3
 from time import monotonic
-from typing import Any, Callable
+from typing import Any
 
 UZT = timezone(timedelta(hours=5))
 
