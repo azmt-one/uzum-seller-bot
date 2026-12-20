@@ -195,6 +195,85 @@ class FboBookingFlowTests(unittest.TestCase):
         main.get_uzum_for_user = self.original_seller_client
         main._fbo_user_has_shop = self.original_has_shop
 
+    def test_rolling_uses_tashkent_midnight_only_after_consent(self):
+        row = _new_request(990520, mode="earlier", original_slot=_slot(days_ahead=10))
+        before = datetime(2026, 12, 20, 18, 59, tzinfo=timezone.utc)
+        after = before + timedelta(minutes=1)
+        self.assertFalse(row["rolling_week"])
+        self.assertEqual(main.slot_days(row, before), main.slot_days(row, after))
+        with main.db.connect() as conn:
+            args = (row["id"], row["telegram_id"], row["shop_id"], main._utc_now())
+            self.assertFalse(main.enable_week(conn, row["id"], 999999, row["shop_id"], args[-1]))
+            self.assertTrue(main.enable_week(conn, *args))
+            self.assertFalse(main.enable_week(conn, *args))
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["original_slot_json"], row["original_slot_json"])
+        self.assertEqual(main.slot_days(latest, before)[1].isoformat(), "2026-12-26")
+        self.assertEqual(main.slot_days(latest, after)[1].isoformat(), "2026-12-27")
+        self.assertIn("каждый день", main._fbo_request_text(latest, "ru"))
+        main.cancel_fbo_slot_request(row["id"], row["telegram_id"])
+
+    def test_week_rejects_inflight_request(self):
+        row = _new_request(990521, mode="earlier", original_slot=_slot(days_ahead=10))
+        main.update_fbo_slot_request(row["id"], status="checking")
+        with main.db.connect() as conn:
+            self.assertFalse(main.enable_week(conn, row["id"], row["telegram_id"], 5937, main._utc_now()))
+        main.cancel_fbo_slot_request(row["id"], row["telegram_id"])
+
+    def test_cached_search_always_revalidates_before_write(self):
+        target = _slot()
+        reserve = _slot(days_ahead=5)
+        row = _new_request(990522, mode="earlier", original_slot=reserve, criteria_slot=target)
+        fake = FakeCabinet(slots=[reserve], initial_reservation=reserve)
+        main._FBO_CABINET_CLIENT = fake
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        for _ in range(2):
+            asyncio.run(main._process_fbo_slot_request(main.get_fbo_slot_request(row["id"])))
+        self.assertEqual(fake.get_invoice_calls, 1)
+        stats = main.slot_stats(row["id"])
+        self.assertIn("invoiceIds [990522]", stats.last_query)
+        self.assertEqual(stats.counts["reserve"], 2)
+        self.assertEqual(stats.counts["alternative"], 0)
+        self.assertEqual(stats.nearest, "—")
+        fake.initial_reservation = _slot(days_ahead=4)
+        fake.slots = [target]
+        asyncio.run(main._process_fbo_slot_request(main.get_fbo_slot_request(row["id"])))
+        self.assertEqual(fake.get_invoice_calls, 2)
+        self.assertEqual(fake.set_calls, 0)
+
+    def test_wrong_invoice_id_blocks_booking(self):
+        from unittest.mock import AsyncMock
+
+        target = _slot()
+        reserve = _slot(days_ahead=5)
+        row = _new_request(990523, mode="earlier", original_slot=reserve, criteria_slot=target)
+        fake = FakeCabinet(slots=[target], initial_reservation=reserve)
+        good = asyncio.run(fake.get_invoice(5937, row["invoice_id"]))
+        fake.get_invoice = AsyncMock(side_effect=[good, dict(good, id=990524)])
+        main._FBO_CABINET_CLIENT = fake
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        asyncio.run(main._process_fbo_slot_request(row))
+        self.assertEqual(fake.set_calls, 0)
+        self.assertEqual(main.get_fbo_slot_request(row["id"])["status"], "searching")
+        self.assertIn("не подтверждён", main.slot_stats(row["id"]).validation)
+        main.cancel_fbo_slot_request(row["id"], row["telegram_id"])
+
+    def test_throttle_keeps_retry_after_and_invalidates_invoice_cache(self):
+        row = _new_request(990525, mode="earlier", original_slot=_slot(days_ahead=10))
+        main.update_fbo_slot_request(row["id"], status="checking")
+        stats = main.slot_stats(row["id"])
+        stats.verified_until = main.slot_timer() + 45
+        now = main._utc_now()
+        asyncio.run(main._handle_fbo_search_error(row, CabinetApiError(429, "limited", retry_after=90)))
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertGreaterEqual(main._dt_from_db(latest["next_check_at"]), now + timedelta(seconds=89))
+        self.assertEqual(stats.verified_until, 0)
+        self.assertEqual(stats.counts["limited"], 1)
+        self.assertEqual(main.search_delay(12, 4, True), 12)
+        self.assertEqual(main.search_delay(12, 4, False), 8)
+        self.assertEqual(main.search_delay(12, 40, False), 6)
+        main.cancel_fbo_slot_request(row["id"], row["telegram_id"])
+
     def test_expired_confirmation_resumes_without_writing(self):
         row = _new_request(990501)
         old = main._dt_to_db(main._utc_now() - main.timedelta(minutes=6))
