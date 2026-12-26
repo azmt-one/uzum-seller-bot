@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar
 
 import httpx
@@ -22,6 +25,22 @@ _RETRYABLE_TRANSPORT_ERRORS = (
     httpx.RemoteProtocolError,
     httpx.PoolTimeout,
 )
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=UTC)
+            seconds = (until - datetime.now(UTC)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 class UzumApiError(Exception):
@@ -204,13 +223,7 @@ class UzumClient:
                 body = response.json()
             except ValueError:
                 body = response.text[:700]
-            retry_after: float | None = None
-            retry_value = response.headers.get("retry-after")
-            if retry_value:
-                try:
-                    retry_after = max(0.0, float(retry_value))
-                except (TypeError, ValueError):
-                    retry_after = None
+            retry_after = _retry_after_seconds(response.headers.get("retry-after"))
             raise UzumApiError(
                 int(response.status_code),
                 str(body),

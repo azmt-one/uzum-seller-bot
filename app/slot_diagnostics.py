@@ -163,6 +163,9 @@ def report(conn: sqlite3.Connection, shop: int, request_id: int | None = None) -
         "Период сдвигается ежедневно" if r.get("rolling_week") else "Фиксированные даты",
         f"Проверок за всё время {int(r['attempts'] or 0)}",
     ]
+    if r.get("rolling_week") and r["status"] in {"booked", "expired", "failed", "cancelled"}:
+        lines[4] = f"Исходный период {r['date_from']} — {r['date_to']}"
+        lines[4] += " · выше период последней проверки" if r.get("last_window_start") else " · последний период неизвестен"
     lines.extend(_stats[rid].lines() if rid in _stats else ["После запуска пока нет статистики поиска."])
     counts: Counter[str] = Counter()
     for action, outcome, n in conn.execute(

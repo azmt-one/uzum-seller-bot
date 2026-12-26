@@ -112,7 +112,7 @@ import main  # noqa: E402
 
 assert (
     main.PREMIUM_RELEASE_VERSION
-    == "2026.10.05-r139-review-rate-limit"
+    == "2026.12.26-r142-queues"
 )
 assert main.FBS_ORDER_WATCH_PAGE_SIZE == 50
 assert main.LOSS_DEFECT_CHECK_INTERVAL_SECONDS == 1800
@@ -1106,6 +1106,12 @@ assert "Excel" not in untrusted_text
 
 loss_watch_user = 43991
 loss_watch_shop = 9904
+with main.db.connect() as connection:
+    connection.execute(
+        "INSERT INTO shops (telegram_id, shop_id, updated_at) VALUES (?, ?, ?)",
+        (loss_watch_user, loss_watch_shop, main._dt_to_db(main._utc_now())),
+    )
+
 main.ensure_subscription(loss_watch_user)
 main.ensure_product_settings(loss_watch_user)
 main.set_user_language(loss_watch_user, "ru")
@@ -1216,6 +1222,12 @@ assert "Потеряно: <b>+1</b>" in loss_watch_messages[0][1]
 
 fbo_user = 44001
 fbo_shop = 91001
+with main.db.connect() as connection:
+    connection.execute(
+        "INSERT INTO shops (telegram_id, shop_id, updated_at) VALUES (?, ?, ?)",
+        (fbo_user, fbo_shop, main._dt_to_db(main._utc_now())),
+    )
+
 main.mark_operational_watcher_initialized(
     fbo_user,
     fbo_shop,

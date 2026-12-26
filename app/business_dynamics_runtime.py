@@ -1187,7 +1187,11 @@ def register_business_dynamics_runtime(runtime: MutableMapping[str, Any]) -> Non
         viewer_id = int(callback.from_user.id)
         runtime["ensure_subscription"](viewer_id)
         if not runtime["has_active_subscription"](viewer_id):
-            await callback.answer("Подписка закончилась", show_alert=True)
+            lang = runtime["normalize_lang"](runtime["get_user_language"](viewer_id))
+            await callback.answer(
+                "Obuna tugagan" if lang == "uz" else "Подписка закончилась",
+                show_alert=True,
+            )
             return
         period = _period_code(str(callback.data or "").split(":", 1)[-1])
         if period is None:

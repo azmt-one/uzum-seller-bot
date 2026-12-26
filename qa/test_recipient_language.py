@@ -86,6 +86,7 @@ class RecipientLanguageTests(unittest.IsolatedAsyncioTestCase):
         }
         with (
             patch.object(main, "_claim_pending_notifications", return_value=[row]),
+            patch.object(main, "_user_has_shop", return_value=True),
             patch.object(main, "get_user_language", return_value="ru"),
             patch.object(main, "main_menu_for_user", return_value=None),
             patch.object(main, "telegram_delivery_allowed", return_value=True),
@@ -274,6 +275,7 @@ class RecipientLanguageTests(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(send_message=AsyncMock())
         with (
             patch.object(main, "_claim_pending_notifications", return_value=[row]),
+            patch.object(main, "_user_has_shop", return_value=True),
             patch.object(main, "bot", bot),
             patch.object(main, "get_user_language", return_value="uz"),
             patch.object(main, "main_menu_for_user", return_value=None),

@@ -75,17 +75,18 @@ async def scan_reminder_window(
 ) -> ReminderWindow:
     if kind not in {"supply", "return", "acceptance"}:
         raise ValueError("Unknown logistics scan kind")
+    budget = max(1, min(20, int(max_pages)))
     cursor_key = hashlib.sha256(f"{kind}:{watch_key}".encode()).hexdigest()
+    if budget == 1:
+        cursor_key = "single:" + cursor_key
     with connect() as connection:
         _ensure_table(connection)
         row = connection.execute(
             "SELECT next_page FROM logistics_scan_cursor WHERE cursor_key = ?", (cursor_key,)
         ).fetchone()
     cursor = max(1, int(row[0])) if row else 1
-    # Two requests are the minimum for head + archive; a cycle never scans the
-    # full archive. Existing production settings use five pages per kind.
-    budget = max(2, min(20, int(max_pages)))
-    requested = (0, *range(cursor, cursor + budget - 1))
+    # Single-page mode stores page + 1 to respect the existing SQLite CHECK.
+    requested = (cursor - 1,) if budget == 1 else (0, *range(cursor, cursor + budget - 1))
     seen: dict[str, dict[str, Any]] = {}
     conflicted: set[str] = set()
     signatures: set[str] = set()
@@ -130,7 +131,9 @@ async def scan_reminder_window(
             next_page = 1
             archive_end = True
             break
-        if page > 0:
+        if budget == 1:
+            next_page = page + 2
+        elif page > 0:
             next_page = page + 1
     return ReminderWindow(list(seen.values()), cursor_key, next_page, tuple(pages_read), archive_end)
 

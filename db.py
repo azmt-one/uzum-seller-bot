@@ -211,6 +211,22 @@ class Database:
                 (now_iso(), telegram_id),
             )
             conn.execute("DELETE FROM shops WHERE telegram_id = ?", (telegram_id,))
+            # No queued data from a disconnected shop may reappear on reconnect.
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('notification_outbox','sales_digest_queue')"
+            )}
+            if "sales_digest_queue" in tables:
+                conn.execute("DELETE FROM sales_digest_queue WHERE telegram_id=?", (telegram_id,))
+            if "notification_outbox" in tables:
+                conn.execute(
+                    """DELETE FROM notification_outbox
+                       WHERE telegram_id=? AND status IN ('pending','processing','dead')
+                       AND (shop_id > 0 OR event_type IN ('hourly_sales_digest','scheduled_report'))
+                       AND event_type NOT IN ('system_message','trial_notice',
+                           'subscription_admin_digest','broadcast_completion')""",
+                    (telegram_id,),
+                )
             conn.commit()
 
 

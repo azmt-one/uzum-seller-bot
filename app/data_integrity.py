@@ -215,6 +215,13 @@ class PaginationEvidence:
                 ),
             )
         )
+        # A nested "total" may be a monetary amount. Only consider the
+        # count on the same envelope as the actual items collection.
+        if total is None:
+            for envelope in _walk_mappings(payload):
+                if isinstance(envelope.get("items"), list) and "total" in envelope:
+                    total = _finite_int(envelope["total"])
+                    break
         pages = _finite_int(
             _first_metadata_value(
                 payload,
@@ -254,7 +261,7 @@ class PaginationEvidence:
         self.reached_limit = True
 
     def is_complete(self) -> bool:
-        if self.expected_total is not None and self.raw_records < self.expected_total:
+        if self.expected_total is not None and self.raw_records != self.expected_total:
             return False
         if self.expected_pages is not None and self.pages_fetched < self.expected_pages:
             return False

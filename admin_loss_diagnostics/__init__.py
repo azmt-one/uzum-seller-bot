@@ -42,6 +42,18 @@ for _name in dir(_legacy):
     if not _name.startswith("__"):
         globals()[_name] = getattr(_legacy, _name)
 
+# Bind runtime exports used by this module explicitly for static checks.
+_ADMIN_LOSS_DIAG_TASKS = _legacy._ADMIN_LOSS_DIAG_TASKS
+_SOURCE_MODE_HYBRID = _legacy._SOURCE_MODE_HYBRID
+_SOURCE_MODE_MANAGER = _legacy._SOURCE_MODE_MANAGER
+_allowed = _legacy._allowed
+_finish_scheduled = _legacy._finish_scheduled
+_integer = _legacy._integer
+_safe_text = _legacy._safe_text
+_source_mode = _legacy._source_mode
+_targets = _legacy._targets
+_yes_no = _legacy._yes_no
+
 _ORIGINAL_RUN = _legacy._run
 _ORIGINAL_REGISTER = _legacy.register_admin_loss_diagnostics
 _ORIGINAL_BUILD_TEXT = _legacy.build_admin_loss_diagnostic_text

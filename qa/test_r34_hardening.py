@@ -273,6 +273,7 @@ class R34HardeningTests(unittest.TestCase):
 
         class FakeMessage:
             from_user = FakeUser()
+            chat = type("Chat", (), {"id": telegram_id, "type": "private"})()
 
             async def delete(self) -> None:
                 events.append("deleted")

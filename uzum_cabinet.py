@@ -18,7 +18,11 @@ from urllib.parse import urlencode, urlsplit
 
 import httpx
 
-from app.request_scheduler import PriorityRequestScheduler, request_priority
+from app.request_scheduler import (
+    PriorityRequestScheduler,
+    request_priority,
+    transport_slot,
+)
 from app.security import redact_sensitive
 
 LOGGER = logging.getLogger(__name__)
@@ -747,16 +751,12 @@ class UzumCabinetClient:
                 self._defer_review_refresh_if_limited(token_key)
             for attempt in range(len(_CABINET_READ_RETRY_DELAYS_SECONDS) + 1):
                 try:
-                    if production_scheduler:
-                        await _CABINET_API_SCHEDULER.wait(
-                            token_key,
-                            priority=priority,
-                        )
-                    async with semaphore:
-                        # Another in-flight request may have received 429
-                        # while this refresh waited for a transport permit.
-                        if production_scheduler and review_read:
-                            self._defer_review_refresh_if_limited(token_key)
+                    async with transport_slot(
+                        _CABINET_API_SCHEDULER if production_scheduler else None,
+                        token_key, priority, semaphore,
+                        check_pause=(self._defer_review_refresh_if_limited
+                                     if production_scheduler and review_read else None),
+                    ):
                         # Keep subclass-based deterministic tests and custom
                         # transports compatible; production uses pooled async HTTP.
                         if type(self)._open is not UzumCabinetClient._open:

@@ -180,7 +180,7 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
         filters = {str(value) for value in (row.get("source_filters") or [])}
         if not ({"FBO_FLOW", "INVOICE_SHORTFALL"} & filters):
             continue
-        gross = max(0.0, _number(row.get("price")))
+        gross = max(0.0, _number(row.get("sale_price") if row.get("_history_net_price") else row.get("price")))
         if gross <= 0:
             missing_price += 1
             continue
@@ -196,6 +196,7 @@ def _apply_compensation_pricing(merged) -> dict[str, int]:
         net = round(gross * (1.0 - rate), 2)
         row["sale_price"] = gross
         row["compensation_per_unit"] = net
+        row["_history_net_price"] = True
         row["price"] = net
         priced += 1
     return {

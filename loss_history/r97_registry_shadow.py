@@ -87,6 +87,9 @@ def reconcile_flow(
         # was missing.
         invoice_complete = bool(movement_complete)
 
+        errors = _source_errors(status)
+        if not seed.get("history_aux_truncated") and (not movement_complete or not catalog_complete):
+            errors["coverage"] = "PAGE_COMPLETION_UNKNOWN"
         adapted = adapt_r75_history(
             legacy=legacy,
             r70=r70,
@@ -101,7 +104,7 @@ def reconcile_flow(
             auxiliary_complete=auxiliary_complete,
             catalog_complete=catalog_complete,
             language=str(kwargs.get("language") or "ru"),
-            source_errors=_source_errors(status),
+            source_errors=errors,
         )
         registry = adapted.reconcile()
         complete, complete_reason = adapted.source_completeness.check()

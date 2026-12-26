@@ -5,11 +5,12 @@ import hashlib
 import heapq
 import itertools
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 _REQUEST_PRIORITY: ContextVar[int | None] = ContextVar(
     "uzum_request_priority", default=None
@@ -29,9 +30,11 @@ def request_priority_scope(priority: int) -> Iterator[None]:
 @dataclass
 class _TokenGate:
     min_interval: float
+    touched: float = field(default_factory=time.monotonic)
     queue: list[tuple[int, int, asyncio.Future[None]]] = field(default_factory=list)
     condition: asyncio.Condition = field(default_factory=asyncio.Condition)
     last_release: float = 0.0
+    last_start: float = float("-inf")
     cooldown_until: float = 0.0
     reduced_interval: float = 0.0
     reduced_until: float = 0.0
@@ -45,7 +48,8 @@ class PriorityRequestScheduler:
         self.min_interval = max(0.0, float(min_interval))
         self._gates: dict[tuple[int, str], _TokenGate] = {}
         self._sequence = itertools.count()
-        self._semaphores: dict[int, asyncio.Semaphore] = {}
+        self._semaphores: WeakValueDictionary[int, asyncio.Semaphore] = WeakValueDictionary()
+        self._creations = 0
         self.max_concurrent = max(1, int(max_concurrent))
 
     @staticmethod
@@ -58,10 +62,23 @@ class PriorityRequestScheduler:
     def _gate(self, token_key: str) -> _TokenGate:
         key = (self._loop_key(), str(token_key))
         gate = self._gates.get(key)
+        now = time.monotonic()
         if gate is None:
+            self._creations += 1
+            if self._creations % 128 == 0:
+                self.prune_idle(now)
             gate = _TokenGate(min_interval=self.min_interval)
             self._gates[key] = gate
+        gate.touched = now
         return gate
+
+    def prune_idle(self, now: float) -> None:
+        for key, gate in list(self._gates.items()):
+            if gate.queue or (gate.pump is not None and not gate.pump.done()):
+                continue
+            if now >= max(gate.touched + 300, gate.cooldown_until, gate.reduced_until,
+                          gate.last_start + gate.min_interval, gate.last_release + gate.min_interval):
+                self._gates.pop(key, None)
 
     def semaphore(self) -> asyncio.Semaphore:
         key = self._loop_key()
@@ -116,6 +133,17 @@ class PriorityRequestScheduler:
             if not future.done():
                 future.set_result(None)
 
+    def try_start(self, token_key: str) -> bool:
+        """Check the actual send time atomically on this event loop."""
+        gate = self._gate(token_key)
+        now = time.monotonic()
+        interval = max(gate.min_interval, gate.reduced_interval if now < gate.reduced_until else 0.0)
+        if now < gate.cooldown_until or now < gate.last_start + interval:
+            return False
+        gate.last_start = now
+        gate.last_release = now
+        return True
+
     def cooldown(
         self,
         token_key: str,
@@ -154,6 +182,28 @@ class PriorityRequestScheduler:
             for (owner_loop, _), gate in self._gates.items()
             if owner_loop == loop_key
         )
+
+
+@asynccontextmanager
+async def transport_slot(
+    scheduler: PriorityRequestScheduler | None,
+    token_key: str,
+    priority: int,
+    semaphore: asyncio.Semaphore,
+    *,
+    check_pause: Callable[[str], None] | None = None,
+) -> AsyncIterator[None]:
+    """Never sleep holding a transport slot or spend a retry on a stale permit."""
+    while True:
+        if scheduler is not None:
+            await scheduler.wait(token_key, priority=priority)
+        async with semaphore:
+            if check_pause is not None:
+                check_pause(token_key)
+            if isinstance(scheduler, PriorityRequestScheduler) and not scheduler.try_start(token_key):
+                continue
+            yield
+            return
 
 
 def request_priority(path: str) -> int:

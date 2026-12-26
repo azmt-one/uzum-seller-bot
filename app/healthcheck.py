@@ -63,6 +63,11 @@ def main() -> int:
                 FROM worker_health
                 """
             ).fetchall()
+            manager_active = bool(connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fbo_cabinet_session'"
+            ).fetchone() and connection.execute(
+                "SELECT 1 FROM fbo_cabinet_session WHERE id=1"
+            ).fetchone())
         finally:
             connection.close()
     except (OSError, sqlite3.Error):
@@ -79,6 +84,11 @@ def main() -> int:
         ).split(",")
         if value.strip()
     }
+    if "HEALTH_REQUIRED_WORKERS" not in os.environ:
+        if os.getenv("FBO_BOOKING_ENABLED", "0").strip().lower() in {"1", "true", "yes", "on", "да"}:
+            required.add("fbo_slot_watch")
+        if manager_active:
+            required.add("manager_session_watch")
     workers = {
         str(row[0]): (str(row[1]), _timestamp(row[2]))
         for row in worker_rows

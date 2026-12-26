@@ -14,6 +14,13 @@ class Database:
         connection.row_factory = sqlite3.Row
         return connection
 
+    def list_shops(self, telegram_id: int) -> list[sqlite3.Row]:
+        with self.connect() as connection:
+            return connection.execute(
+                "SELECT * FROM shops WHERE telegram_id = ? ORDER BY shop_id",
+                (telegram_id,),
+            ).fetchall()
+
     def get_encrypted_token(self, telegram_id: int) -> str | None:
         with self.connect() as connection:
             row = connection.execute(

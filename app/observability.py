@@ -6,8 +6,9 @@ import logging
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from .security import redact_sensitive
@@ -16,8 +17,28 @@ TaskFactory = Callable[[], Awaitable[Any]]
 StateCallback = Callable[[str, str, dict[str, Any]], None]
 
 
+@dataclass
+class Progress:
+    deadline: float
+
+    def advance(self, sleep: float = 0) -> None:
+        self.deadline = time.monotonic() + max(0, sleep) + 900
+
+
+_progress: ContextVar[Progress | None] = ContextVar("worker_progress", default=None)
+
+
+async def worker_sleep(seconds: float) -> None:
+    progress = _progress.get()
+    if progress is not None:
+        progress.advance(seconds)
+    await asyncio.sleep(seconds)
+    if progress is not None:
+        progress.advance()
+
+
 def utc_now_text() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def init_health_table(connection: sqlite3.Connection) -> None:
@@ -125,6 +146,7 @@ class BackgroundSupervisor:
             self._state(name, "starting", restarts=restarts)
             started = time.monotonic()
             heartbeat: asyncio.Task[Any] | None = None
+            token = _progress.set(Progress(started + 900))
             try:
                 self._state(name, "healthy", restarts=restarts)
                 heartbeat = asyncio.create_task(
@@ -141,6 +163,10 @@ class BackgroundSupervisor:
             # A supervisor is the final resilience boundary for arbitrary
             # worker implementations; cancellation is handled separately.
             except Exception as error:  # noqa: BLE001
+                if heartbeat is not None:
+                    heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
+                    heartbeat = None
                 restarts += 1
                 safe_error = redact_sensitive(
                     f"{type(error).__name__}: {error}",
@@ -168,6 +194,7 @@ class BackgroundSupervisor:
                 self._state(name, "delayed", restarts=restarts, retry_in=delay)
                 await asyncio.sleep(delay)
             finally:
+                _progress.reset(token)
                 if heartbeat is not None:
                     heartbeat.cancel()
                     await asyncio.gather(heartbeat, return_exceptions=True)
@@ -176,7 +203,11 @@ class BackgroundSupervisor:
         interval = max(10.0, float(self.heartbeat_interval))
         while not self.stopping:
             await asyncio.sleep(interval)
-            self._state(name, "healthy", restarts=restarts)
+            progress = _progress.get()
+            if progress is not None and time.monotonic() > progress.deadline:
+                self._state(name, "stalled", restarts=restarts, error="No loop checkpoint for 900s")
+            else:
+                self._state(name, "healthy", restarts=restarts)
 
     def start(self, name: str, factory: TaskFactory) -> asyncio.Task[Any]:
         if name in self.tasks and not self.tasks[name].done():

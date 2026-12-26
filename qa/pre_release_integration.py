@@ -152,7 +152,7 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
         main.init_product_value_tables()
         self.message = SimpleNamespace(
             from_user=SimpleNamespace(id=self.user, username="qa", first_name="QA"),
-            chat=SimpleNamespace(id=self.user), delete=AsyncMock(),
+            chat=SimpleNamespace(id=self.user, type="private"), delete=AsyncMock(),
         )
         self.shops = [{"id": self.shop, "title": "QA do‘kon / Магазин"}]
 
@@ -256,6 +256,23 @@ class DigestDurabilityTests(unittest.IsolatedAsyncioTestCase):
                 VALUES (?, ?, ?, ?, ?, 1, 1, 100, 1, ?)""",
                 (self.user, self.shop, key, key, key, main._dt_to_db(self.now)),
             )
+
+    async def test_disconnect_and_reconnect_never_replay_old_shop_messages(self):
+        main._enqueue_notification("stock_low", self.user, self.shop, "old-stock", {"text": "old"})
+        main._enqueue_notification("scheduled_report", self.user, 0, "old-report",
+                                   {"text": "old", "shop_ids": [self.shop]})
+        main.disconnect_uzum_for_user(self.user)
+        self.assertEqual(main.db.list_shops(self.user), [])
+        main.db.save_connection(self.user, main.cipher.encrypt("qa-reconnect"),
+                                [{"id": self.shop, "title": "New"}])
+        main._enqueue_notification("stock_low", self.user, self.shop, "new-stock", {"text": "fresh"})
+        with patch.object(main, "send_bot_message", new_callable=AsyncMock) as sender:
+            await main._deliver_pending_notifications()
+        self.assertEqual([call.args[1] for call in sender.await_args_list if call.args[0] == self.user], ["fresh"])
+        with main.db.connect() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM sales_digest_queue WHERE telegram_id=?", (self.user,)
+            ).fetchone()[0], 0)
 
     async def test_sale_arriving_during_send_is_not_deleted(self):
         async def sending(*args, **kwargs):

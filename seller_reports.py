@@ -89,7 +89,14 @@ def build_compensation_workbook(
             "Сумма",
         ]
     )
-    widths = [58, 30, 22, 16, 23, 22]
+    if any(item.get("manual_claim_source") == "possible_loss"
+           for item in safe_rows if isinstance(item, dict)):
+        ws.title = "Tekshirish uchun tafovutlar" if uz else "Расхождения для сверки"
+        headers[3:] = (
+            ["Tafovut, dona", "Taxminiy narx", "Taxminiy summa"]
+            if uz else ["Расхождение, шт.", "Оценка за 1 шт.", "Оценка суммы"]
+        )
+    widths = [58, 30, 22, 20, 23, 22]
 
     header_fill = _legacy.PatternFill("solid", fgColor="5B6065")
     total_fill = _legacy.PatternFill("solid", fgColor="EDEDED")
@@ -115,6 +122,7 @@ def build_compensation_workbook(
 
     total_quantity = 0
     known_total = 0.0
+    unknown_rows = 0
     data_rows = 0
     for item in safe_rows:
         if not isinstance(item, dict):
@@ -127,6 +135,8 @@ def build_compensation_workbook(
         total_quantity += quantity
         if total is not None:
             known_total += total
+        else:
+            unknown_rows += 1
 
         ws.append(
             [
@@ -172,9 +182,14 @@ def build_compensation_workbook(
             )
 
     total_row = ws.max_row + 1
-    ws.cell(total_row, 1, "Umumiy" if uz else "Итого")
+    label = "Umumiy" if uz else "Итого"
+    if unknown_rows:
+        label = (f"Ma’lum narxlar bo‘yicha. Narxsiz qatorlar — {unknown_rows}" if uz
+                 else f"По известным ценам. Строк без цены — {unknown_rows}")
+    ws.cell(total_row, 1, label)
     ws.cell(total_row, 4, total_quantity)
-    ws.cell(total_row, 6, known_total)
+    if data_rows > unknown_rows:
+        ws.cell(total_row, 6, known_total)
     for cell in ws[total_row]:
         cell.font = _legacy.Font(name="Arial", size=9, bold=True)
         cell.fill = total_fill
@@ -203,7 +218,7 @@ def build_compensation_workbook(
     ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:1"
     ws.oddFooter.center.text = "ZUMIQ"
-    ws.oddFooter.right.text = "Стр. &P / &N"
+    ws.oddFooter.right.text = "Sahifa &P / &N" if uz else "Стр. &P / &N"
 
     wb.save(path)
     wb.close()

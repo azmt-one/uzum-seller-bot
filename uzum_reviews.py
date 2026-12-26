@@ -491,10 +491,10 @@ async def collect_review_pages(
             seen.add(key)
             collected.append(item)
             added += 1
+        if items and added == 0:
+            return collected, last_path, "review_pagination_stalled", seller_id
         if len(items) < size:
             return collected, last_path, None, seller_id
-        if page > 0 and added == 0:
-            return collected, last_path, "review_pagination_stalled", seller_id
     return collected, last_path, "review_pagination_incomplete", seller_id
 
 

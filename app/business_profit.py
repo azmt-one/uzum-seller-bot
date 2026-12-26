@@ -277,10 +277,8 @@ def calculate_business_profit(
         revenue_complete
         and coverage_complete
         and coverage is not None
-        and (
-            coverage >= 0.999
-            or (revenue <= 0 and missing_count == 0)
-        )
+        and missing_count == 0
+        and (coverage >= 1.0 or revenue <= 0)
     )
     # When purchasePrice is incomplete, presenting tax for all revenue against
     # profit from only known-cost rows mixes two different bases.  Keep the

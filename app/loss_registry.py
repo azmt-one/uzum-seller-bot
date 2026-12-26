@@ -104,6 +104,8 @@ class SourceCompleteness:
         if not self.api_ok:
             return False, self._error_reason("API_ERROR")
         if not self.pagination_complete:
+            if self.errors.get("coverage") == "PAGE_COMPLETION_UNKNOWN":
+                return False, self._error_reason("COVERAGE_INCOMPLETE")
             return False, self._error_reason("PAGINATION_INCOMPLETE")
         if not self.identity_complete:
             return False, self._error_reason("IDENTITY_INCOMPLETE")

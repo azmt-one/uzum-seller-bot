@@ -52,6 +52,8 @@ jobs:
         run: pip-audit -r requirements.lock
       - name: Security lint for extracted modules
         run: bandit -q -lll -r app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
+      - name: Check undefined names and invalid syntax across all Python files
+        run: ruff check --select E9,F63,F7,F82 .
       - name: Lint extracted modules
         run: ruff check app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
       - name: Type-check extracted modules

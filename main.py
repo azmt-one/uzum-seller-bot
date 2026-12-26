@@ -25,7 +25,8 @@ from typing import Any, Iterable
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from app import queue_control
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -40,6 +41,7 @@ from openpyxl.worksheet.table import Table, TableStyleInfo
 
 from admin_loss_diagnostics import register_admin_loss_diagnostics
 from time import monotonic as slot_timer
+from app.reliability import prune_audit, reject_streak, serialize_loss_reads, verify_forbidden, resume_paused
 from app.slot_policy import enable_week, identity_matches, search_delay, slot_days, weekly_label
 from app.slot_diagnostics import report as slot_report, slot_stats
 from app.manager_diagnostics import manager_failure, probe as probe_manager_session, session_detail
@@ -227,7 +229,7 @@ from app.delivery_reliability import (
 )
 from app.metrics import ApiMetrics
 from app.migrations import schema_once
-from app.observability import BackgroundSupervisor, persist_worker_state
+from app.observability import BackgroundSupervisor, persist_worker_state, worker_sleep
 from app.premium_workbook import build_premium_workbook
 from app.runtime_translation import translate_runtime_text_to_uz
 from app.message_locale import (
@@ -249,7 +251,7 @@ from app.release_r34 import (
     issue_confirmation,
     loss_event_revision_key,
 )
-from app.request_scheduler import PriorityRequestScheduler, request_priority, request_priority_scope
+from app.request_scheduler import PriorityRequestScheduler, request_priority, request_priority_scope, transport_slot
 from app.security import (
     classify_client_error,
     excel_safe_data,
@@ -274,7 +276,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.10.05-r139-review-rate-limit"
+APP_BUILD = "2026.12.26-r142-queues"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -496,58 +498,59 @@ async def _rate_limited_uzum_request(
     priority = request_priority(path)
     for attempt in range(UZUM_API_429_RETRIES + 1):
         queued_at = time.monotonic()
-        await _UZUM_API_SCHEDULER.wait(token_key, priority=priority)
-        queue_wait_ms = (time.monotonic() - queued_at) * 1000
-        started_at = time.monotonic()
-        try:
-            async with _UZUM_API_SCHEDULER.semaphore():
+        async with transport_slot(
+            _UZUM_API_SCHEDULER, token_key, priority, _UZUM_API_SCHEDULER.semaphore()
+        ):
+            queue_wait_ms = (time.monotonic() - queued_at) * 1000
+            started_at = time.monotonic()
+            try:
                 result = await client._request_transport(method, path, **kwargs)
-            _UZUM_API_METRICS.record(
-                path=path,
-                status=200,
-                duration_ms=(time.monotonic() - started_at) * 1000,
-                queue_wait_ms=queue_wait_ms,
-                priority=priority,
-            )
-            return result
-        except Exception as error:
-            _UZUM_API_METRICS.record(
-                path=path,
-                status=int(getattr(error, "status", 0) or 0),
-                duration_ms=(time.monotonic() - started_at) * 1000,
-                queue_wait_ms=queue_wait_ms,
-                priority=priority,
-            )
-            if not _is_uzum_rate_limit_error(error):
-                raise
-            retry_after = float(getattr(error, "retry_after", 0) or 0)
-            delay = max(
-                retry_after,
-                min(
-                UZUM_API_429_MAX_DELAY_SECONDS,
-                UZUM_API_429_BASE_DELAY_SECONDS * (2 ** attempt),
-                ),
-            )
-            delay += random.uniform(0.0, min(2.0, delay * 0.15))
-            _UZUM_API_SCHEDULER.cooldown(token_key, delay)
-            safe_path = str(path).split("?", 1)[0][:120]
-            if attempt >= UZUM_API_429_RETRIES:
+                _UZUM_API_METRICS.record(
+                    path=path,
+                    status=200,
+                    duration_ms=(time.monotonic() - started_at) * 1000,
+                    queue_wait_ms=queue_wait_ms,
+                    priority=priority,
+                )
+                return result
+            except Exception as error:
+                _UZUM_API_METRICS.record(
+                    path=path,
+                    status=int(getattr(error, "status", 0) or 0),
+                    duration_ms=(time.monotonic() - started_at) * 1000,
+                    queue_wait_ms=queue_wait_ms,
+                    priority=priority,
+                )
+                if not _is_uzum_rate_limit_error(error):
+                    raise
+                retry_after = float(getattr(error, "retry_after", 0) or 0)
+                delay = max(
+                    retry_after,
+                    min(
+                    UZUM_API_429_MAX_DELAY_SECONDS,
+                    UZUM_API_429_BASE_DELAY_SECONDS * (2 ** attempt),
+                    ),
+                )
+                delay += random.uniform(0.0, min(2.0, delay * 0.15))
+                _UZUM_API_SCHEDULER.cooldown(token_key, delay)
+                safe_path = str(path).split("?", 1)[0][:120]
+                if attempt >= UZUM_API_429_RETRIES:
+                    logging.warning(
+                        "Uzum API 429: retries exhausted method=%s path=%s; "
+                        "token cooldown %.1fs remains active",
+                        method,
+                        safe_path,
+                        delay,
+                    )
+                    raise
                 logging.warning(
-                    "Uzum API 429: retries exhausted method=%s path=%s; "
-                    "token cooldown %.1fs remains active",
+                    "Uzum API 429: retry %s/%s in %.1fs method=%s path=%s",
+                    attempt + 1,
+                    UZUM_API_429_RETRIES,
+                    delay,
                     method,
                     safe_path,
-                    delay,
                 )
-                raise
-            logging.warning(
-                "Uzum API 429: retry %s/%s in %.1fs method=%s path=%s",
-                attempt + 1,
-                UZUM_API_429_RETRIES,
-                delay,
-                method,
-                safe_path,
-            )
     raise RuntimeError("Unreachable Uzum API retry state")
 
 
@@ -833,6 +836,7 @@ if not TELEGRAM_BOT_TOKEN:
     )
 
 # База и шифрование Uzum API-токена
+_INSTANCE_LOCK = queue_control.acquire_instance(DB_PATH)
 db = Database(DB_PATH)
 SQLITE_BUSY_TIMEOUT_MS = max(
     1000, min(60000, int(os.getenv("SQLITE_BUSY_TIMEOUT_MS", "10000") or "10000"))
@@ -3304,6 +3308,9 @@ def init_fbo_booking_tables() -> None:
                 "PRAGMA table_info(fbo_slot_requests)"
             ).fetchall()
         }
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_fbo_shop_state ON fbo_slot_requests(shop_id, status)")
+        if "last_window_start" not in request_columns:
+            conn.execute("ALTER TABLE fbo_slot_requests ADD COLUMN last_window_start TEXT")
         if "rolling_week" not in request_columns:
             conn.execute("ALTER TABLE fbo_slot_requests ADD COLUMN rolling_week INTEGER NOT NULL DEFAULT 0")
         if "original_slot_json" not in request_columns:
@@ -3680,6 +3687,7 @@ def update_fbo_slot_request(
     request_id: int,
     *,
     expected_statuses: set[str] | None = None,
+    expected_owner: int | None = None,
     **fields: Any,
 ) -> bool:
     invalid = set(fields) - FBO_SLOT_UPDATE_FIELDS
@@ -3692,6 +3700,9 @@ def update_fbo_slot_request(
     params: list[Any] = list(fields.values())
     where = "id = ?"
     params.append(int(request_id))
+    if expected_owner is not None:
+        where += " AND telegram_id = ?"
+        params.append(int(expected_owner))
     if expected_statuses:
         placeholders = ",".join("?" for _ in expected_statuses)
         where += f" AND status IN ({placeholders})"
@@ -3755,6 +3766,8 @@ def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
             FROM fbo_slot_requests
             WHERE status = 'searching'
               AND (next_check_at IS NULL OR next_check_at <= ?)
+              AND NOT EXISTS (SELECT 1 FROM fbo_slot_requests AS busy
+                  WHERE busy.shop_id=fbo_slot_requests.shop_id AND busy.status IN ('checking','booking'))
             ORDER BY
                 CASE WHEN datetime(COALESCE(next_check_at, created_at)) <= datetime('now', '-2 minutes') THEN 0
                      WHEN mode = 'earlier' THEN 1 ELSE 2 END,
@@ -3769,10 +3782,11 @@ def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
             changed = conn.execute(
                 """
                 UPDATE fbo_slot_requests
-                SET status = 'checking', updated_at = ?
+                SET status = 'checking', updated_at = ?,
+                    last_window_start = CASE WHEN rolling_week=1 THEN ? ELSE NULL END
                 WHERE id = ? AND status = 'searching'
                 """,
-                (now_text, request_id),
+                (now_text, now.astimezone(UZT).date().isoformat(), request_id),
             ).rowcount
             if changed:
                 current = conn.execute(
@@ -3788,7 +3802,8 @@ def claim_due_fbo_slot_requests(limit: int) -> list[dict[str, Any]]:
 def cancel_fbo_slot_request(request_id: int, telegram_id: int) -> bool:
     changed = update_fbo_slot_request(
         request_id,
-        expected_statuses=FBO_SLOT_ACTIVE_STATUSES - {"booking"},
+        expected_owner=telegram_id,
+        expected_statuses={"searching", "checking", "awaiting_confirmation", "paused"},
         status="cancelled",
         cancelled_at=_dt_to_db(_utc_now()) or "",
         next_check_at=None,
@@ -7258,7 +7273,9 @@ class UserConcurrencyMiddleware(BaseMiddleware):
             if isinstance(event, CallbackQuery):
                 try:
                     await event.answer(
-                        "⏳ Дождитесь завершения предыдущего запроса",
+                        ("⏳ Oldingi so‘rov tugashini kuting"
+                         if get_user_language(telegram_id) == "uz"
+                         else "⏳ Дождитесь завершения предыдущего запроса"),
                         show_alert=False,
                     )
                 except Exception as suppressed_error:
@@ -8614,9 +8631,19 @@ async def sync_uzum_sku_financials(
             raise
 
 
+async def _remove_key_message(message: Message) -> None:
+    try:
+        await message.delete()
+    except Exception as error:
+        logging.getLogger(__name__).warning("Key message removal failed type=%s", type(error).__name__)
+
+
 async def connect_token(
     message: Message, token: str, state: FSMContext | None = None
 ) -> None:
+    await _remove_key_message(message)
+    if message.chat.type != "private" or not message.from_user or message.chat.id != message.from_user.id:
+        return
     telegram_id = upsert_from_message(message)
     if subscription_access_level(telegram_id) == "blocked":
         await send_limited_access_screen(message, telegram_id)
@@ -8714,17 +8741,6 @@ async def connect_token(
                 telegram_id,
                 "trial.started",
                 shop_id=default_shop_id,
-            )
-
-        # Remove the message containing the seller's API key as soon as the
-        # verified encrypted connection is durable. Admin notifications must
-        # never keep the plaintext key visible longer than necessary.
-        try:
-            await message.delete()
-        except Exception as suppressed_error:
-            logging.debug(
-                "Best-effort operation skipped error=%s",
-                type(suppressed_error).__name__,
             )
 
         await notify_admins_connection_success(
@@ -9861,6 +9877,10 @@ async def connect(message: Message, state: FSMContext) -> None:
     # Безопасность: /connect не заменяет уже подключённый ключ.
     # Замена разрешена только через явную команду /reconnect или если пользователь сразу передал токен в /reconnect <token>.
     if db.has_uzum_connection(telegram_id) and not is_reconnect:
+        if token:
+            await _remove_key_message(message)
+        if message.chat.type != "private":
+            return
         await state.clear()
         await answer_message(message, 
             connected_method_text(telegram_id, lang),
@@ -10248,8 +10268,14 @@ async def shops_page_callback(callback: CallbackQuery) -> None:
     if callback.message and raw.isdigit():
         items = [{"id": row["shop_id"], "title": row["title"]} for row in db.list_shops(uid)]
         if int(raw) * 30 < len(items):
-            await callback.message.edit_reply_markup(reply_markup=shop_selection_markup(
-                items, db.get_default_shop_id(uid), get_user_language(uid), int(raw)))
+            await callback.answer()
+            try:
+                await callback.message.edit_reply_markup(reply_markup=shop_selection_markup(
+                    items, db.get_default_shop_id(uid), get_user_language(uid), int(raw)))
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+            return
     await callback.answer()
 
 
@@ -10733,7 +10759,7 @@ def _save_cabinet_request_audit(
     duration_ms: float,
 ) -> None:
     with db.connect() as connection:
-        connection.execute(
+        inserted = connection.execute(
             """
             INSERT INTO cabinet_api_audit (
                 shop_id, method, endpoint, operation_class, outcome,
@@ -10751,6 +10777,8 @@ def _save_cabinet_request_audit(
                 _dt_to_db(_utc_now()) or "",
             ),
         )
+        if inserted.lastrowid and inserted.lastrowid % 128 == 0:
+            prune_audit(connection, _dt_to_db(_utc_now() - timedelta(days=WATCH_STATE_RETENTION_DAYS)) or "")
         connection.commit()
 
 
@@ -11503,7 +11531,9 @@ async def _load_finance_range_flexible(
                     break
                 attempt_rows += len(rows)
                 attempt_rows_list.extend(rows)
-                if len(rows) < page_size:
+                if len(rows) < page_size and evidence.is_complete():
+                    break
+                if evidence.expected_total is not None and evidence.raw_records >= evidence.expected_total:
                     break
                 if page + 1 >= max_pages:
                     evidence.mark_limit()
@@ -11549,7 +11579,7 @@ async def _load_finance_range_flexible(
         not all_rows
         and successful_attempts < len(attempts)
         and first_error is not None
-        and "400" not in str(first_error)
+        and getattr(first_error, "status", None) != 400
     ):
         # One timestamp mode returned an empty page, while the other failed for
         # a reason unrelated to the request shape. The true result is unknown.
@@ -13787,7 +13817,7 @@ async def _checked_slot_invoice(client: UzumCabinetClient, row: dict[str, Any]) 
 
 
 def _fbo_next_check(errors: int = 0, *, urgent: bool = False) -> str:
-    multiplier = min(32, 2 ** max(0, int(errors)))
+    multiplier = 2 ** min(5, max(0, int(errors)))
     base_interval = (
         FBO_SLOT_URGENT_INTERVAL_SECONDS
         if urgent
@@ -13868,7 +13898,7 @@ async def _notify_fbo_auth_problem_once(error: CabinetApiError) -> None:
             )
 
 
-def _resume_visible_fbo(payload: Any) -> int:
+def _resume_visible_fbo(payload: Any, forbidden=None) -> int:
     if isinstance(payload, dict) and "stores" in payload and "shops" not in payload:
         payload = {**payload, "shops": payload["stores"]}
     try:
@@ -13877,15 +13907,21 @@ def _resume_visible_fbo(payload: Any) -> int:
         return 0
     init_fbo_booking_tables()
     with db.connect() as conn:
-        rows = conn.execute("""SELECT id, telegram_id, shop_id FROM fbo_slot_requests
+        rows = conn.execute("""SELECT * FROM fbo_slot_requests
             WHERE status='paused' AND write_attempts=0 AND
             (last_error='manager_session_missing' OR last_error LIKE 'status=401 %'
-             OR last_error LIKE 'status=403 %')""").fetchall()
+             OR last_error LIKE 'status=403 %') ORDER BY id""").fetchall()
     changed = 0
-    for request_id, uid, sid in rows:
-        if sid in visible and manager_features_enabled_for_shop(uid, sid) and _fbo_seller_access_active(uid, sid):
-            changed += int(update_fbo_slot_request(request_id, expected_statuses={"paused"},
-                status="searching", next_check_at=_dt_to_db(_utc_now()), consecutive_errors=0, last_error=None))
+    for item in rows:
+        row = dict(item)
+        uid, sid = row["telegram_id"], row["shop_id"]
+        if sid not in visible:
+            continue
+        if str(row["last_error"]).startswith("status=403 "):
+            if forbidden is not None:
+                forbidden.append(row)
+        elif manager_features_enabled_for_shop(uid, sid) and _fbo_seller_access_active(uid, sid):
+            changed += int(resume_paused(db.connect, row, _dt_to_db(_utc_now())))
     return changed
 
 
@@ -13897,7 +13933,15 @@ async def _manager_session_check_once() -> None:
         return
     try:
         payload = await asyncio.wait_for(client.get_shops(), timeout=30)
-        resumed = _resume_visible_fbo(payload)
+        forbidden: list[dict[str, Any]] = []
+        resumed = await asyncio.to_thread(_resume_visible_fbo, payload, forbidden)
+        def eligible(r):
+            u, s = r["telegram_id"], r["shop_id"]
+            return (r["status"] == "paused" and not r["write_attempts"] and str(r["last_error"]).startswith("status=403 ")
+                    and manager_features_enabled_for_shop(u, s) and _fbo_seller_access_active(u, s))
+        def resume(r):
+            return eligible(r) and resume_paused(db.connect, r, _dt_to_db(_utc_now()))
+        resumed += await verify_forbidden(client, forbidden, eligible, resume, _utc_now, CabinetApiError)
         if resumed:
             logging.info("FBO_SEARCH_RESUMED count=%s", resumed)
     except CabinetApiError as error:
@@ -13912,10 +13956,10 @@ async def _manager_session_check_once() -> None:
 
 
 async def manager_session_watch_loop() -> None:
-    await asyncio.sleep(60)
+    await worker_sleep(60)
     while True:
         await _manager_session_check_once()
-        await asyncio.sleep(1800)
+        await worker_sleep(1800)
 
 
 async def _handle_fbo_search_error(
@@ -13928,6 +13972,21 @@ async def _handle_fbo_search_error(
     if isinstance(error, CabinetApiError) and error.code in {"slot_format", "slot_rejected"}:
         slot_stats(request_id).skip(error.code)
     errors = int(row.get("consecutive_errors") or 0) + 1
+    status = error.status if isinstance(error, CabinetApiError) else 0
+    streak = reject_streak(row, status)
+    rejection = f"search_rejected:{status}:{streak}"
+    if streak >= 3:
+        if update_fbo_slot_request(request_id, expected_statuses={"checking"}, status="failed",
+                                   next_check_at=None, consecutive_errors=errors, last_error=rejection):
+            audit_fbo_slot_action(request_id, telegram_id, "search_stopped", "rejected", {"status": status})
+            await _notify_fbo_user(telegram_id, (
+                f"⏸ #{request_id} qidiruvi to‘xtatildi. Uzum so‘rovni uch marta rad etdi. "
+                "Yukxat va omborni tekshirib, yangi so‘rov yarating."
+                if normalize_lang(get_user_language(telegram_id)) == "uz" else
+                f"⏸ Поиск #{request_id} остановлен. Uzum трижды отклонил запрос. "
+                "Проверьте накладную и склад, затем создайте новую заявку."
+            ))
+        return
     if isinstance(error, CabinetApiError) and error.status in {401, 403}:
         update_fbo_slot_request(
             request_id,
@@ -13970,7 +14029,7 @@ async def _handle_fbo_search_error(
             _fbo_next_check(errors, urgent=str(row.get("mode") or "") == "earlier"),
             _dt_to_db(_utc_now() + timedelta(seconds=float(getattr(error, "retry_after", 0) or 0))) or "",
         ),
-        last_error=type(error).__name__[:120],
+        last_error=rejection if streak else type(error).__name__[:120],
     )
     audit_fbo_slot_action(
         request_id,
@@ -14219,13 +14278,14 @@ async def _execute_fbo_booking(
             return "verification_required"
         try:
             slot_stats(request_id).skip("write")
-            await client.set_time_slot(
-                int(row["shop_id"]),
-                int(row["invoice_id"]),
-                stock_id=int(row["stock_id"]),
-                pool_source=str(row["pool_source"]),
-                time_from=exact.get("timeFrom"),
-            )
+            async with queue_control.slot_write_lock():
+                await client.set_time_slot(
+                    int(row["shop_id"]),
+                    int(row["invoice_id"]),
+                    stock_id=int(row["stock_id"]),
+                    pool_source=str(row["pool_source"]),
+                    time_from=exact.get("timeFrom"),
+                )
         except SlotUnavailableError:
             update_fbo_slot_request(
                 request_id,
@@ -14554,13 +14614,14 @@ async def _execute_fbo_reschedule(
                 return "verification_required"
             try:
                 slot_stats(request_id).skip("write")
-                await client.set_time_slot(
-                    int(row["shop_id"]),
-                    int(row["invoice_id"]),
-                    stock_id=int(row["stock_id"]),
-                    pool_source=str(row["pool_source"]),
-                    time_from=exact.get("timeFrom"),
-                )
+                async with queue_control.slot_write_lock():
+                    await client.set_time_slot(
+                        int(row["shop_id"]),
+                        int(row["invoice_id"]),
+                        stock_id=int(row["stock_id"]),
+                        pool_source=str(row["pool_source"]),
+                        time_from=exact.get("timeFrom"),
+                    )
             except SlotUnavailableError:
                 update_fbo_slot_request(
                     request_id,
@@ -15083,31 +15144,46 @@ async def _process_fbo_slot_request(row: dict[str, Any]) -> None:
 async def check_fbo_slot_requests_once() -> None:
     if not FBO_BOOKING_ENABLED:
         return
-    for _ in range(FBO_SLOT_MAX_REQUESTS_PER_CYCLE):
-        rows = claim_due_fbo_slot_requests(1)
-        if not rows:
-            break
-        row = rows[0]
-        try:
-            with request_priority_scope(5 if row.get("mode") in {"earlier", "auto"} else 10):
-                await _process_fbo_slot_request(row)
-        except Exception as error:
-            logging.exception(
-                "FBO slot request failed outside guarded processing id=%s",
-                row.get("id"),
-            )
+    first = await asyncio.to_thread(claim_due_fbo_slot_requests, 1)
+    if not first:
+        return
+    remaining = iter(range(1, FBO_SLOT_MAX_REQUESTS_PER_CYCLE))
+
+    async def lane(initial=None) -> None:
+        while initial or next(remaining, None) is not None:
             try:
-                await _handle_fbo_search_error(row, error)
-            except Exception:
+                rows = initial or await asyncio.to_thread(claim_due_fbo_slot_requests, 1)
+                initial = None
+            except sqlite3.Error:
+                logging.getLogger(__name__).exception("FBO queue claim failed")
+                return
+            if not rows:
+                return
+            row = rows[0]
+            try:
+                with request_priority_scope(5 if row.get("mode") in {"earlier", "auto"} else 10):
+                    await _process_fbo_slot_request(row)
+            except Exception as error:
                 logging.exception(
-                    "FBO slot request recovery failed id=%s",
+                    "FBO slot request failed outside guarded processing id=%s",
                     row.get("id"),
                 )
-        await asyncio.sleep(0.15)
+                try:
+                    await _handle_fbo_search_error(row, error)
+                except Exception:
+                    logging.exception(
+                        "FBO slot request recovery failed id=%s",
+                        row.get("id"),
+                    )
+            await asyncio.sleep(0.15)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(lane(first))
+        group.create_task(lane())
 
 
 async def fbo_slot_watch_loop() -> None:
-    await asyncio.sleep(
+    await worker_sleep(
         min(
             10,
             (
@@ -15130,7 +15206,7 @@ async def fbo_slot_watch_loop() -> None:
             await check_fbo_slot_requests_once()
         except Exception:
             logging.exception("FBO slot watcher loop error")
-        await asyncio.sleep(2)
+        await worker_sleep(2)
 
 
 @dp.message(Command("fbo_slot", "fbo_booking", "book_fbo"))
@@ -17707,6 +17783,16 @@ async def _cabinet_review_answer_visible(
             str(error)[:300],
         )
     return False
+def review_reply_rejected(result: Any) -> bool:
+    if result is False:
+        return True
+    if not isinstance(result, dict):
+        return False
+    if result.get("success") is False or result.get("error") or result.get("errors"):
+        return True
+    return any(review_reply_rejected(result.get(key)) for key in ("payload", "data"))
+
+
 async def _send_cabinet_review_reply(
     row: dict[str, Any],
     answer_text: str,
@@ -17749,12 +17835,14 @@ async def _send_cabinet_review_reply(
     for path in paths:
         last_path = path
         try:
-            await cabinet.request(
+            result = await cabinet.request(
                 request_method,
                 path,
                 payload,
                 audit_shop_id=shop_id,
             )
+            if review_reply_rejected(result):
+                return "failed", "review_reply_rejected", path
             return "sent", None, path
         except CabinetApiError as error:
             last_error = str(error)
@@ -18756,8 +18844,9 @@ async def _auto_publish_cabinet_review_reply(
         )
     except Exception as error:
         error_id = log_exception_with_id(
-            "Automatic review reply generation failed",
+            logging.getLogger(__name__),
             error,
+            action="review_auto_generate",
             user_id=telegram_id,
             shop_id=shop_id,
         )
@@ -20290,23 +20379,24 @@ async def reviews_watch_loop() -> None:
             "Reviews watcher disabled: notifications and automatic replies are off"
         )
         while True:
-            await asyncio.sleep(3600)
+            await worker_sleep(3600)
     if not CABINET_REVIEWS_ENABLED:
         logging.info(
             "Cabinet reviews disabled; no Uzum cabinet review requests will be made"
         )
         while True:
-            await asyncio.sleep(3600)
+            await worker_sleep(3600)
     while True:
         for group in connected_watch_groups():
             try:
                 await check_new_reviews_once([group])
+                await worker_sleep(0)
             except Exception:
                 logging.exception(
                     "Reviews watcher shop cycle failed shop=%s",
                     group.get("shop_id"),
                 )
-        await asyncio.sleep(max(60, REVIEW_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(60, REVIEW_CHECK_INTERVAL_SECONDS))
 
 
 def payment_plan_markup(
@@ -22767,6 +22857,9 @@ def create_sqlite_backup(source_path: str | Path, destination_path: str | Path) 
 
 @dp.message(Command("backup_db"))
 async def admin_backup_db(message: Message) -> None:
+    if (message.chat.type != "private" or not message.from_user
+            or message.chat.id != message.from_user.id):
+        return
     admin_id = upsert_from_message(message)
     if not owner_only(admin_id):
         await answer_message(message, 
@@ -23391,6 +23484,8 @@ async def broadcast_callback(callback: CallbackQuery) -> None:
 
 async def _process_broadcast_campaign(campaign_id: int) -> None:
     with db.connect() as conn:
+        if queue_control.campaign_paused(conn, campaign_id, _utc_now()):
+            return
         conn.execute(
             """
             UPDATE broadcast_campaigns
@@ -23405,8 +23500,11 @@ async def _process_broadcast_campaign(campaign_id: int) -> None:
         conn.execute(
             """
             UPDATE broadcast_recipients
-            SET status = 'retry', updated_at = ?
-            WHERE campaign_id = ? AND status = 'sending' AND updated_at < ?
+            SET status = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'retry' END,
+                last_error = CASE WHEN attempts >= 3 THEN 'delivery_unverified' ELSE last_error END,
+                updated_at = ?
+            WHERE campaign_id = ? AND ((status = 'sending' AND updated_at < ?)
+                                       OR (status = 'retry' AND attempts >= 3))
             """,
             (_dt_to_db(_utc_now()) or "", int(campaign_id), stale_before),
         )
@@ -23470,6 +23568,9 @@ async def _process_broadcast_campaign(campaign_id: int) -> None:
                 + escape(_broadcast_body_for_delivery(body_text)),
                 reply_markup=action_markup or main_menu_for_user(target),
             )
+        except TelegramRetryAfter as error:
+            queue_control.pause_campaign(db.connect, campaign_id, target, _utc_now(), error.retry_after)
+            return
         except (TelegramForbiddenError, TelegramBadRequest) as error:
             retry = attempts < 3 and not isinstance(error, TelegramForbiddenError)
             with db.connect() as conn:
@@ -23531,7 +23632,7 @@ async def _process_broadcast_campaign(campaign_id: int) -> None:
                     ),
                 )
                 conn.commit()
-        await asyncio.sleep(0.06)
+        await worker_sleep(0.06)
 
     with db.connect() as conn:
         counts = {
@@ -23602,7 +23703,7 @@ async def broadcast_campaign_worker_loop() -> None:
             ).fetchall()
         for row in rows:
             await _process_broadcast_campaign(int(row["id"]))
-        await asyncio.sleep(10)
+        await worker_sleep(10)
 
 
 @dp.message(Command("debug_product"))
@@ -25236,7 +25337,7 @@ async def seller_pdf_report_callback(callback: CallbackQuery) -> None:
                 if lang == "uz"
                 else "Покрытие себестоимостью временно недоступно."
             )
-        elif coverage >= 0.999:
+        elif coverage >= 1.0 and not profit.get("missing_count"):
             quality_note = (
                 "✅ Tannarx qamrovi: 100%."
                 if lang == "uz"
@@ -25456,7 +25557,7 @@ def connected_shop_titles_for_user(telegram_id: int) -> dict[int, str]:
 
 
 async def order_watch_loop() -> None:
-    await asyncio.sleep(10)
+    await worker_sleep(10)
     logging.info(
         "Order watcher started. Interval: %s seconds. Enabled: %s",
         ORDER_CHECK_INTERVAL_SECONDS,
@@ -25465,13 +25566,13 @@ async def order_watch_loop() -> None:
     if not NEW_ORDER_NOTIFICATIONS:
         logging.info("Order watcher disabled globally; no FBS order API requests will be made")
         while True:
-            await asyncio.sleep(3600)
+            await worker_sleep(3600)
     while True:
         try:
             await check_new_orders_once()
         except Exception:
             logging.exception("Order watcher loop error")
-        await asyncio.sleep(max(60, ORDER_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(60, ORDER_CHECK_INTERVAL_SECONDS))
 
 
 @dp.message(Command("notify_status"))
@@ -25515,7 +25616,7 @@ def stock_row_key(row: dict[str, Any]) -> str:
 
 
 async def low_stock_watch_loop() -> None:
-    await asyncio.sleep(20)
+    await worker_sleep(20)
     logging.info(
         "Low stock watcher started. Interval: %s seconds. Threshold: %s. Enabled: %s",
         LOW_STOCK_CHECK_INTERVAL_SECONDS,
@@ -25527,7 +25628,7 @@ async def low_stock_watch_loop() -> None:
             await check_low_stock_once()
         except Exception:
             logging.exception("Low stock watcher loop error")
-        await asyncio.sleep(max(300, LOW_STOCK_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(300, LOW_STOCK_CHECK_INTERVAL_SECONDS))
 
 
 @dp.message(Command("lowstock_notify_status"))
@@ -25582,7 +25683,7 @@ _out_of_stock_watch_initialized: set[int] = set()
 
 
 async def out_of_stock_watch_loop() -> None:
-    await asyncio.sleep(30)
+    await worker_sleep(30)
     logging.info(
         "Out of stock watcher started. Interval: %s seconds. Enabled: %s",
         OUT_OF_STOCK_CHECK_INTERVAL_SECONDS,
@@ -25593,7 +25694,7 @@ async def out_of_stock_watch_loop() -> None:
             await check_out_of_stock_once()
         except Exception:
             logging.exception("Out of stock watcher loop error")
-        await asyncio.sleep(max(300, OUT_OF_STOCK_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(300, OUT_OF_STOCK_CHECK_INTERVAL_SECONDS))
 
 
 @dp.message(Command("outofstock_notify_status"))
@@ -25712,7 +25813,7 @@ def format_sale_line(item: dict[str, Any]) -> str:
 
 
 async def sales_watch_loop() -> None:
-    await asyncio.sleep(40)
+    await worker_sleep(40)
     logging.info(
         "Sales watcher started. Interval: %s seconds. Enabled: %s",
         SALE_CHECK_INTERVAL_SECONDS,
@@ -25723,7 +25824,7 @@ async def sales_watch_loop() -> None:
             await check_new_sales_once()
         except Exception:
             logging.exception("Sales watcher loop error")
-        await asyncio.sleep(max(60, SALE_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(60, SALE_CHECK_INTERVAL_SECONDS))
 
 
 @dp.message(Command("sales_notify_status"))
@@ -25896,7 +25997,7 @@ def _stock_change_requires_notice(
 
 
 async def stock_change_watch_loop() -> None:
-    await asyncio.sleep(70)
+    await worker_sleep(70)
     logging.info(
         "Stock change watcher started. Interval: %s seconds. Enabled: %s",
         STOCK_CHANGE_CHECK_INTERVAL_SECONDS,
@@ -25907,7 +26008,7 @@ async def stock_change_watch_loop() -> None:
             await check_stock_change_once()
         except Exception:
             logging.exception("Stock change watcher loop error")
-        await asyncio.sleep(max(60, STOCK_CHANGE_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(60, STOCK_CHANGE_CHECK_INTERVAL_SECONDS))
 
 
 @dp.message(Command("stock_change_notify_status"))
@@ -26207,7 +26308,8 @@ def _save_dashboard_sales_cache(
             cost_coverage_complete = True
         elif (
             cost_coverage is not None
-            and cost_coverage >= 0.999
+            and cost_coverage >= 1.0
+            and not unit_summary.get("missing_count")
             and bool(stats.get("payout_complete"))
             and unit_summary.get("net_profit_after_tax") is not None
         ):
@@ -29098,7 +29200,8 @@ def _market_daily_shop_payload(
         revenue_complete
         and coverage_complete
         and coverage is not None
-        and (coverage >= 0.999 or revenue <= 0)
+        and not profit.get("missing_count")
+        and (coverage >= 1.0 or revenue <= 0)
         and expense_summary.get("available")
         and accepted_stats.get("commission_complete")
         and accepted_stats.get("logistics_complete")
@@ -30966,7 +31069,7 @@ async def _build_scheduled_period_text(
 
 
 async def daily_report_loop() -> None:
-    await asyncio.sleep(90)
+    await worker_sleep(90)
     logging.info("Personal scheduled reports loop started")
     while True:
         try:
@@ -31010,6 +31113,7 @@ async def daily_report_loop() -> None:
                     if scheduled_report_was_sent(telegram_id, kind, period_key):
                         continue
                     try:
+                        report_shops = connected_shop_ids_for_user(telegram_id)
                         text = (
                             await _build_morning_report_text(
                                 telegram_id,
@@ -31030,7 +31134,8 @@ async def daily_report_loop() -> None:
                             telegram_id,
                             0,
                             f"{kind}:{period_key}",
-                            {"text": text, "kind": kind, "period": period_key, "auto_translate": False},
+                            {"text": text, "kind": kind, "period": period_key,
+                             "shop_ids": report_shops, "auto_translate": False},
                         )
                         if queued:
                             mark_scheduled_report_sent(
@@ -31052,11 +31157,11 @@ async def daily_report_loop() -> None:
                         logging.exception("Scheduled report failed user=%s kind=%s", telegram_id, kind)
         except Exception:
             logging.exception("Scheduled report loop error")
-        await asyncio.sleep(600)
+        await worker_sleep(600)
 
 
 async def subscription_reminder_loop() -> None:
-    await asyncio.sleep(120)
+    await worker_sleep(120)
     logging.info(
         "Subscription draft loop started. Enabled: %s. Admin digest hour UZT: %s. Windows: %s",
         SUBSCRIPTION_REMINDERS,
@@ -31098,7 +31203,7 @@ async def subscription_reminder_loop() -> None:
                         logging.error("Subscription action digest skipped: no admin roles configured")
         except Exception:
             logging.exception("Subscription draft loop error")
-        await asyncio.sleep(3600)
+        await worker_sleep(3600)
 
 
 def _demo_notice_candidates() -> list[dict[str, Any]]:
@@ -31208,14 +31313,14 @@ async def trial_lifecycle_once(now: datetime | None = None) -> dict[str, int]:
 
 
 async def trial_lifecycle_loop() -> None:
-    await asyncio.sleep(45)
+    await worker_sleep(45)
     logging.info("Demo lifecycle loop started: one 24h warning + one expiry notice")
     while True:
         try:
             await trial_lifecycle_once()
         except Exception:
             logging.exception("Demo lifecycle loop error")
-        await asyncio.sleep(3600)
+        await worker_sleep(3600)
 
 
 # --- OPTIMIZED WATCHERS: защита от 429 Too Many Requests ---
@@ -31306,7 +31411,7 @@ def _access_group_for_client(
 
 
 _WATCH_STOCK_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-_WATCH_STOCK_CACHE_LOCKS: dict[str, tuple[Any, asyncio.Lock]] = {}
+_WATCH_STOCK_CACHE_LOCKS = queue_control.weak_locks()
 
 
 def _watch_group_key(group: dict[str, Any]) -> str:
@@ -31331,13 +31436,7 @@ def _watch_stock_cache_key(client: UzumClient, shop_id: int) -> str:
 
 
 def _watch_stock_cache_lock(cache_key: str) -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    stored = _WATCH_STOCK_CACHE_LOCKS.get(cache_key)
-    if stored is None or stored[0] is not loop:
-        lock = asyncio.Lock()
-        _WATCH_STOCK_CACHE_LOCKS[cache_key] = (loop, lock)
-        return lock
-    return stored[1]
+    return _WATCH_STOCK_CACHE_LOCKS.setdefault((asyncio.get_running_loop(), cache_key), asyncio.Lock())
 
 
 def _watch_stock_cache_ttl_seconds() -> int:
@@ -31357,7 +31456,6 @@ def _prune_watch_stock_cache() -> None:
     for key, (saved_at, _) in list(_WATCH_STOCK_CACHE.items()):
         if saved_at < stale_before:
             _WATCH_STOCK_CACHE.pop(key, None)
-            _WATCH_STOCK_CACHE_LOCKS.pop(key, None)
     overflow = len(_WATCH_STOCK_CACHE) - 100
     if overflow <= 0:
         return
@@ -31367,7 +31465,6 @@ def _prune_watch_stock_cache() -> None:
     )
     for key in oldest[:overflow]:
         _WATCH_STOCK_CACHE.pop(key, None)
-        _WATCH_STOCK_CACHE_LOCKS.pop(key, None)
 
 
 async def _load_watch_stock_rows(
@@ -31437,7 +31534,9 @@ async def check_new_orders_once() -> None:
                         continue
                     response_keys.add(key)
                     items.append(item)
-                if len(page_items) < FBS_ORDER_WATCH_PAGE_SIZE:
+                if len(page_items) < FBS_ORDER_WATCH_PAGE_SIZE and (not page_items or evidence.is_complete()):
+                    break
+                if evidence.expected_total is not None and evidence.raw_records >= evidence.expected_total:
                     break
                 if page + 1 >= FBS_ORDER_WATCH_PAGES:
                     evidence.mark_limit()
@@ -34868,7 +34967,7 @@ async def check_loss_defect_once() -> None:
 
 
 async def loss_defect_watch_loop() -> None:
-    await asyncio.sleep(85)
+    await worker_sleep(85)
     logging.info(
         "Loss/defect watcher started. Interval: %s seconds",
         LOSS_DEFECT_CHECK_INTERVAL_SECONDS,
@@ -34878,7 +34977,7 @@ async def loss_defect_watch_loop() -> None:
             await check_loss_defect_once()
         except Exception:
             logging.exception("Loss/defect watcher loop error")
-        await asyncio.sleep(max(300, LOSS_DEFECT_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(300, LOSS_DEFECT_CHECK_INTERVAL_SECONDS))
 
 
 _fbo_full_scan_at_by_group: dict[str, float] = {}
@@ -35196,7 +35295,7 @@ async def check_fbo_acceptance_once() -> None:
 
 
 async def fbo_acceptance_watch_loop() -> None:
-    await asyncio.sleep(110)
+    await worker_sleep(110)
     logging.info(
         "FBO acceptance watcher started. Interval: %s seconds",
         FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS,
@@ -35206,7 +35305,7 @@ async def fbo_acceptance_watch_loop() -> None:
             await check_fbo_acceptance_once()
         except Exception:
             logging.exception("FBO acceptance watcher loop error")
-        await asyncio.sleep(max(300, FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS))
+        await worker_sleep(max(300, FBO_ACCEPTANCE_CHECK_INTERVAL_SECONDS))
 
 
 # --- Deadline reminders for FBO supplies and marketplace returns ---
@@ -35599,7 +35698,7 @@ async def check_logistics_reminders_once() -> None:
 
 
 async def logistics_reminder_watch_loop() -> None:
-    await asyncio.sleep(135)
+    await worker_sleep(135)
     logging.info(
         "Logistics reminder watcher started. Interval: %s seconds",
         LOGISTICS_REMINDER_CHECK_INTERVAL_SECONDS,
@@ -35609,7 +35708,7 @@ async def logistics_reminder_watch_loop() -> None:
             await check_logistics_reminders_once()
         except Exception:
             logging.exception("Logistics reminder watcher loop error")
-        await asyncio.sleep(LOGISTICS_REMINDER_CHECK_INTERVAL_SECONDS)
+        await worker_sleep(LOGISTICS_REMINDER_CHECK_INTERVAL_SECONDS)
 
 # =============================================================================
 # RELEASE HARDENING 2026-07
@@ -35618,7 +35717,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.10.05-r139-review-rate-limit"
+RELEASE_VERSION = "2026.12.26-r142-queues"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -36921,6 +37020,7 @@ def init_release_watch_tables() -> None:
             )
             """
         )
+        queue_control.ensure_claim_column(conn)
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_notification_outbox_pending
@@ -37179,78 +37279,37 @@ async def send_critical_client_message(
 
 
 def _claim_pending_notifications(limit: int) -> list[dict[str, Any]]:
-    """Atomically lease outbox rows across every running bot process."""
-
-    now = _utc_now()
-    now_text = _dt_to_db(now) or ""
-    stale_before = _dt_to_db(now - timedelta(minutes=5)) or ""
-    with db.connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            UPDATE notification_outbox
-            SET status = 'pending', updated_at = ?
-            WHERE status = 'processing' AND updated_at < ?
-            """,
-            (now_text, stale_before),
-        )
-        rows = conn.execute(
-            """
-            SELECT *
-            FROM notification_outbox
-            WHERE status = 'pending'
-              AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-            ORDER BY
-                CASE WHEN event_type = 'access_issue' THEN 0 ELSE 1 END,
-                id ASC
-            LIMIT ?
-            """,
-            (now_text, max(1, int(limit))),
-        ).fetchall()
-        claimed: list[dict[str, Any]] = []
-        for row in rows:
-            cursor = conn.execute(
-                """
-                UPDATE notification_outbox
-                SET status = 'processing', updated_at = ?
-                WHERE id = ? AND status = 'pending'
-                """,
-                (now_text, int(row["id"])),
-            )
-            if cursor.rowcount:
-                claimed.append(dict(row))
-        conn.commit()
-    return claimed
+    return queue_control.claim(db.connect, limit, _utc_now())
 
 
-def _defer_notification_claim(notification_id: int, *, seconds: int = 3600) -> None:
+def _defer_notification_claim(notification_id: int, *, seconds: int = 3600, lease: str | None = None) -> None:
     now = _utc_now()
     with db.connect() as conn:
         conn.execute(
             """
             UPDATE notification_outbox
-            SET status = 'pending', next_attempt_at = ?, updated_at = ?
-            WHERE id = ? AND status = 'processing'
+            SET delivery_lease = NULL, status = 'pending', next_attempt_at = ?, updated_at = ?
+            WHERE id = ? AND status='processing' AND delivery_lease = ?
             """,
             (
                 _dt_to_db(now + timedelta(seconds=max(30, int(seconds)))),
                 _dt_to_db(now) or "",
-                int(notification_id),
+                int(notification_id), lease,
             ),
         )
         conn.commit()
 
 
-def _mark_notification_sent(notification_id: int) -> None:
+def _mark_notification_sent(notification_id: int, *, lease: str | None = None) -> None:
     now_text = _dt_to_db(_utc_now()) or ""
     with db.connect() as conn:
         conn.execute(
             """
             UPDATE notification_outbox
-            SET status = 'sent', sent_at = ?, updated_at = ?, last_error = NULL
-            WHERE id = ?
+            SET delivery_lease = NULL, status = 'sent', sent_at = ?, updated_at = ?, last_error = NULL
+            WHERE id = ? AND status='processing' AND delivery_lease = ?
             """,
-            (now_text, now_text, int(notification_id)),
+            (now_text, now_text, int(notification_id), lease),
         )
         conn.commit()
 
@@ -37259,6 +37318,7 @@ def _mark_notification_failed(
     notification_id: int,
     attempts: int,
     error: str,
+    *, lease: str | None = None,
 ) -> str:
     now = _utc_now()
     new_attempts = int(attempts) + 1
@@ -37270,12 +37330,12 @@ def _mark_notification_failed(
         delay_seconds = min(3600, 30 * (2 ** min(new_attempts, 7)))
         next_attempt = _dt_to_db(now + timedelta(seconds=delay_seconds))
     with db.connect() as conn:
-        conn.execute(
+        result = conn.execute(
             """
             UPDATE notification_outbox
-            SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?,
+            SET delivery_lease = NULL, status = ?, attempts = ?, next_attempt_at = ?, last_error = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status='processing' AND delivery_lease = ?
             """,
             (
                 status,
@@ -37283,11 +37343,11 @@ def _mark_notification_failed(
                 next_attempt,
                 redact_sensitive(str(error), limit=1000),
                 _dt_to_db(now) or "",
-                int(notification_id),
+                int(notification_id), lease,
             ),
         )
         conn.commit()
-    return status
+    return status if result.rowcount else "lost"
 
 
 def _sale_digest_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -37515,10 +37575,24 @@ async def _enrich_cancel_item_from_fbs(
     return {**item, "_fbs_order_detail": detail}
 
 
+def _outbox_scope_current(uid: int, shop_id: int, kind: str, payload: dict[str, Any]) -> bool:
+    if kind in {"hourly_sales_digest", "scheduled_report"} and shop_id == 0:
+        # A pre-rendered aggregate cannot safely be split after revocation.
+        shops = payload.get("shop_ids")
+        if not isinstance(shops, list) or not shops or not all(type(s) is int and s > 0 for s in shops):
+            return False
+        return set(shops).issubset({int(r["shop_id"]) for r in db.list_shops(uid)})
+    return shop_id > 0 and _user_has_shop(uid, shop_id)
+
+
 async def _deliver_pending_notifications() -> None:
-    rows = _claim_pending_notifications(SALE_NOTIFICATION_BATCH_LIMIT)
+    rows = await asyncio.to_thread(_claim_pending_notifications, SALE_NOTIFICATION_BATCH_LIMIT)
+    paused_recipients: set[int] = set()
     for row in rows:
+        if row.get("telegram_id") in paused_recipients:
+            continue
         notification_id = int(row["id"])
+        ownership = {"lease": row["delivery_lease"]} if "delivery_lease" in row else {}
         try:
             payload = json.loads(str(row.get("payload_json") or "{}"))
             telegram_id = int(row["telegram_id"])
@@ -37527,7 +37601,7 @@ async def _deliver_pending_notifications() -> None:
             reply_markup: Any = main_menu_for_user(telegram_id)
             auto_translate = payload.get("auto_translate") is not False
             if not telegram_delivery_allowed(telegram_id):
-                _defer_notification_claim(notification_id)
+                _defer_notification_claim(notification_id, **ownership)
                 continue
             required_feature = None if event_type in {
                 "access_issue",
@@ -37544,7 +37618,7 @@ async def _deliver_pending_notifications() -> None:
                 required_feature is not None
                 and not feature_access_allowed(telegram_id, required_feature)
             ):
-                _mark_notification_sent(notification_id)
+                _mark_notification_sent(notification_id, **ownership)
                 logging.info(
                     "Notification suppressed by access type=%s user=%s shop=%s",
                     event_type,
@@ -37553,6 +37627,12 @@ async def _deliver_pending_notifications() -> None:
                 )
                 continue
 
+            if required_feature is not None and not _outbox_scope_current(
+                telegram_id, shop_id, event_type, payload
+            ):
+                _mark_notification_sent(notification_id, **ownership)
+                logging.getLogger(__name__).info("Notification suppressed by shop scope id=%s", notification_id)
+                continue
             disabled_sale = (
                 event_type in {"sale", "sale_digest", "hourly_sales_digest"}
                 and get_sales_notification_mode(telegram_id) == "off"
@@ -37562,7 +37642,7 @@ async def _deliver_pending_notifications() -> None:
                 or not manager_features_enabled_for_shop(telegram_id, shop_id)
             )
             if disabled_sale or revoked_review:
-                _mark_notification_sent(notification_id)
+                _mark_notification_sent(notification_id, **ownership)
                 logging.info("Notification suppressed by current settings type=%s shop=%s",
                              event_type, shop_id)
                 continue
@@ -37582,6 +37662,9 @@ async def _deliver_pending_notifications() -> None:
                             lang=lang,
                         )
                         validate_pdf_file(pdf_path)
+                        if not _user_has_shop(telegram_id, shop_id) or not feature_access_allowed(telegram_id, "premium"):
+                            _mark_notification_sent(notification_id, **ownership)
+                            continue
                         safe_invoice = "".join(
                             char if char.isalnum() else "_"
                             for char in str(
@@ -37590,7 +37673,7 @@ async def _deliver_pending_notifications() -> None:
                                 or "invoice"
                             )
                         )[:40]
-                        await send_bot_document(
+                        await queue_control.deliver(db.connect, row, send_bot_document,
                             telegram_id,
                             FSInputFile(
                                 str(pdf_path),
@@ -37602,7 +37685,7 @@ async def _deliver_pending_notifications() -> None:
                             reply_markup=main_menu_for_user(telegram_id),
                         )
                     else:
-                        await send_bot_message(
+                        await queue_control.deliver(db.connect, row, send_bot_message,
                             telegram_id,
                             text,
                             auto_translate=False,
@@ -37614,13 +37697,9 @@ async def _deliver_pending_notifications() -> None:
                             pdf_path.unlink(missing_ok=True)
                         except OSError:
                             pass
-                _mark_notification_sent(notification_id)
+                _mark_notification_sent(notification_id, **ownership)
                 logging.info(
-                    "Notification sent type=%s user=%s shop=%s key=%s",
-                    event_type,
-                    telegram_id,
-                    shop_id,
-                    row.get("event_key"),
+                    "Notification sent type=%s outbox_id=%s", event_type, notification_id,
                 )
                 await asyncio.sleep(0.12)
                 continue
@@ -37644,7 +37723,7 @@ async def _deliver_pending_notifications() -> None:
                     str(row.get("event_key") or ""),
                     reported_shop_id,
                 ):
-                    _mark_notification_sent(notification_id)
+                    _mark_notification_sent(notification_id, **ownership)
                     logging.info(
                         "Stale Uzum access notification suppressed "
                         "user=%s shop=%s incident=%s",
@@ -37722,7 +37801,7 @@ async def _deliver_pending_notifications() -> None:
                     shop_id,
                     payload,
                 ):
-                    _mark_notification_sent(notification_id)
+                    _mark_notification_sent(notification_id, **ownership)
                     logging.warning(
                         structured_event(
                             "DATA_RECONCILIATION_FAILED",
@@ -37768,6 +37847,9 @@ async def _deliver_pending_notifications() -> None:
                 elif event_type == "cancel":
                     auto_translate = False
                     item = await _enrich_cancel_item_from_fbs(telegram_id, item)
+                    if not _user_has_shop(telegram_id, shop_id):
+                        _mark_notification_sent(notification_id, **ownership)
+                        continue
                     text = build_cancel_message(
                         item,
                         shop_id=shop_id,
@@ -37777,21 +37859,23 @@ async def _deliver_pending_notifications() -> None:
                 else:
                     raise ValueError(f"Unknown outbox event type: {event_type}")
 
-            await send_bot_message(
+            await queue_control.deliver(db.connect, row, send_bot_message,
                 telegram_id,
                 text,
                 reply_markup=reply_markup,
                 auto_translate=auto_translate,
             )
-            _mark_notification_sent(notification_id)
+            _mark_notification_sent(notification_id, **ownership)
             logging.info(
-                "Notification sent type=%s user=%s shop=%s key=%s",
-                event_type,
-                telegram_id,
-                shop_id,
-                row.get("event_key"),
+                "Notification sent type=%s outbox_id=%s", event_type, notification_id,
             )
             await asyncio.sleep(0.12)
+        except queue_control.LostLease:
+            continue
+        except TelegramRetryAfter as exc:
+            paused_recipients.add(telegram_id)
+            await asyncio.to_thread(queue_control.pause_recipient, db.connect, row, rows, _utc_now(), exc.retry_after)
+            continue
         except TelegramForbiddenError as exc:
             telegram_id = int(row.get("telegram_id") or 0)
             mark_telegram_delivery_blocked(telegram_id, exc)
@@ -37804,7 +37888,7 @@ async def _deliver_pending_notifications() -> None:
             delivery_status = _mark_notification_failed(
                 notification_id,
                 int(row.get("attempts") or 0),
-                str(exc),
+                str(exc), **ownership,
             )
             logging.exception(
                 "Notification outbox delivery failed id=%s user=%s",
@@ -38343,7 +38427,8 @@ def _loss_row_is_confirmed_exact(row: dict[str, Any]) -> bool:
             and row.get("confirmed_loss") is True
         )
     if source in {"seller_openapi", "manager_cabinet", "mixed"}:
-        return _loss_qty(row, "missing") > 0
+        return (_loss_qty(row, "missing") > 0 and row.get("claim_eligible") is not False
+                and row.get("confirmed_loss") is not False)
     if source == "historical_fbo_reconciliation":
         return bool(
             _loss_qty(row, "missing") > 0
@@ -38516,7 +38601,7 @@ def _build_loss_truth_snapshot(
             )
         )
 
-    if not quantity_available and normalized:
+    if not quantity_available:
         reasons.append("quantity_source_unavailable")
     if not scope_complete:
         reasons.append("scope_not_proven_complete")
@@ -38570,6 +38655,7 @@ def _build_loss_truth_snapshot(
     return snapshot
 
 
+@serialize_loss_reads(_watch_stock_cache_key)
 async def _load_all_time_loss_rows(
     client: UzumClient,
     shop_id: int,
@@ -38902,7 +38988,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.10.05-r139-review-rate-limit"
+PREMIUM_RELEASE_VERSION = "2026.12.26-r142-queues"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

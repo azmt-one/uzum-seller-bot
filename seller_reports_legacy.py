@@ -290,6 +290,8 @@ def prepare_compensation_rows(
     total_value = 0
 
     for source in stock_rows:
+        if normalized_kind == "loss" and source.get("claim_eligible") is False:
+            continue
         historical_loss = bool(
             normalized_kind == "loss"
             and source.get("evidence_level") == "historical_fbo_reconciliation"
@@ -337,6 +339,10 @@ def prepare_compensation_rows(
             continue
         price = _num(source.get("price"))
         commission = _num(source.get("commission"))
+        if source.get("_history_net_price") is True:
+            price = _num(source.get("sale_price"))
+            if commission is not None and 0 < commission <= 1:
+                commission = float(Decimal(str(commission)) * 100)
         compensation: int | None = None
         compensation_exact: Decimal | None = None
         official_line_total: int | None = None

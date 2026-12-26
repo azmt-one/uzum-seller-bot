@@ -12,6 +12,9 @@ def slot_days(row: dict[str, Any], now: datetime) -> tuple[date, date]:
     if row.get("rolling_week") and row.get("status") not in {"failed", "cancelled", "booked", "expired"}:
         today = now.astimezone(UZT).date()
         return today, today + timedelta(days=6)
+    if row.get("rolling_week") and row.get("last_window_start"):
+        start = date.fromisoformat(str(row["last_window_start"]))
+        return start, start + timedelta(days=6)
     return date.fromisoformat(str(row["date_from"])), date.fromisoformat(str(row["date_to"]))
 
 
