@@ -26,7 +26,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
-from app import queue_control
+from app import queue_control, verified_reads
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -276,7 +276,7 @@ def _t(lang: str, ru: str, uz: str) -> str:
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-APP_BUILD = "2026.12.26-r142-queues"
+APP_BUILD = "2026.12.26-r143-verified"
 
 TELEGRAM_BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1532,9 +1532,9 @@ def mark_trial_notice_sent(telegram_id: int, notice: str) -> None:
 
 async def require_active_subscription(message: Message, telegram_id: int | None = None) -> bool:
     if telegram_id is None:
-        telegram_id = upsert_from_message(message)
-    ensure_subscription(int(telegram_id))
-    if has_active_subscription(int(telegram_id)):
+        telegram_id = await asyncio.to_thread(upsert_from_message, message)
+    await asyncio.to_thread(ensure_subscription, int(telegram_id))
+    if await asyncio.to_thread(has_active_subscription, int(telegram_id)):
         return True
     await answer_message(message, 
         tr_user(int(telegram_id), "access_limited"),
@@ -1549,9 +1549,9 @@ async def require_premium_subscription(
 ) -> bool:
     """Allow admin, paid and active-trial users to use full product features."""
     if telegram_id is None:
-        telegram_id = upsert_from_message(message)
+        telegram_id = await asyncio.to_thread(upsert_from_message, message)
     telegram_id = int(telegram_id)
-    if has_active_subscription(telegram_id):
+    if await asyncio.to_thread(has_active_subscription, telegram_id):
         return True
     await answer_message(
         message,
@@ -6809,7 +6809,7 @@ async def start_claim_profile_flow(
     *,
     return_to_claims: bool = False,
 ) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     profile = get_claim_profile(telegram_id)
     await state.set_state(ClaimProfileStates.waiting_for_value)
@@ -6844,7 +6844,7 @@ async def claim_profile_start(message: Message, state: FSMContext) -> None:
 
 @dp.message(ClaimProfileStates.waiting_for_value)
 async def claim_profile_value(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     text = str(message.text or "").strip()
     if text in {"❌ Отмена", "❌ Bekor qilish", "/cancel"}:
@@ -7195,7 +7195,7 @@ class TrialFeatureMiddleware(BaseMiddleware):
         if user is None:
             return await handler(event, data)
         telegram_id = int(user.id)
-        level = subscription_access_level(telegram_id)
+        level = await asyncio.to_thread(subscription_access_level, telegram_id)
         if level in {"admin", "paid", "trial"}:
             return await handler(event, data)
 
@@ -7736,7 +7736,7 @@ async def finalize_manager_connection(
 
 
 async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMContext | None = None) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     shop_id_text = (shop_id_text or "").strip()
     if not shop_id_text.isdigit():
@@ -7988,7 +7988,7 @@ async def connect_shop_by_staff(message: Message, shop_id_text: str, state: FSMC
 
 
 async def require_connection(message: Message) -> tuple[int, UzumClient, int] | None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return None
     client = get_uzum_for_user(telegram_id)
@@ -8644,7 +8644,7 @@ async def connect_token(
     await _remove_key_message(message)
     if message.chat.type != "private" or not message.from_user or message.chat.id != message.from_user.id:
         return
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if subscription_access_level(telegram_id) == "blocked":
         await send_limited_access_screen(message, telegram_id)
         return
@@ -8880,7 +8880,7 @@ async def connect_token(
 
 @dp.message(Command("language", "lang", "til"))
 async def language_command(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await answer_message(message, 
         f"{tr(lang, 'language_title')}\n\n"
@@ -8906,7 +8906,7 @@ async def set_language_callback(callback: CallbackQuery) -> None:
     if requested_lang not in SUPPORTED_LANGUAGES:
         await callback.answer(ui_text(get_user_language(telegram_id), "Откройте выбор языка заново.", "Til tanlash bo‘limini qayta oching."), show_alert=True)
         return
-    db.upsert_user(telegram_id, callback.from_user.username, callback.from_user.first_name)
+    await asyncio.to_thread(db.upsert_user, telegram_id, callback.from_user.username, callback.from_user.first_name)
     lang = requested_lang
     set_user_language(telegram_id, lang)
     track_product_event(
@@ -9127,7 +9127,8 @@ def _web_sync_request(payload: dict[str, Any]) -> None:
 async def sync_to_web_cabinet(message: Message) -> None:
     _web_validate_settings()
     # Only identity, subscription and selected Shop ID are synchronized.
-    await asyncio.to_thread(_web_sync_request, _web_payload_for(message, sensitive=True))
+    payload = await asyncio.to_thread(_web_payload_for, message, sensitive=True)
+    await asyncio.to_thread(_web_sync_request, payload)
 
 
 def web_cabinet_markup(message: Message) -> InlineKeyboardMarkup:
@@ -9142,14 +9143,14 @@ def web_cabinet_markup(message: Message) -> InlineKeyboardMarkup:
 
 @dp.message(Command("site", "web", "cabinet"))
 async def open_web_cabinet_command(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_premium_subscription(message, telegram_id):
         return
     locale = get_user_language(telegram_id)
     try:
         # Передаём только несекретный профиль, подписку и выбранный Shop ID.
         await sync_to_web_cabinet(message)
-        markup = web_cabinet_markup(message)
+        markup = await asyncio.to_thread(web_cabinet_markup, message)
     except Exception as exc:
         incident = log_exception_with_id(
             logging.getLogger("sellerpro"),
@@ -9191,7 +9192,7 @@ async def open_web_cabinet_button(message: Message) -> None:
 
 @dp.message(Command("start", "help"))
 async def start(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     ensure_subscription(telegram_id)
     track_product_event(telegram_id, "bot.started")
     lang = get_user_language(telegram_id)
@@ -9320,7 +9321,7 @@ async def start(message: Message) -> None:
 
 @dp.message(Command("menu"))
 async def menu(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     text = tr_user(telegram_id, "choose_section")
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id) + "\n\n" + text
@@ -9330,7 +9331,7 @@ async def menu(message: Message) -> None:
 @dp.message(Command("cancel"))
 @dp.message(F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 async def cancel(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     current_state = await state.get_state()
     if current_state == PaymentStates.waiting_for_receipt.state:
         data = await state.get_data()
@@ -9343,7 +9344,7 @@ async def cancel(message: Message, state: FSMContext) -> None:
 
 @dp.message(Command("status"))
 async def status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     ensure_subscription(telegram_id)
     lang = get_user_language(telegram_id)
     user = db.get_user(telegram_id)
@@ -9575,7 +9576,7 @@ def manager_connection_markup(lang: str) -> InlineKeyboardMarkup:
 
 
 async def send_connection_choice(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await answer_message(message, 
         connection_choice_text(lang),
@@ -9605,7 +9606,7 @@ async def connect_shop_button(message: Message, state: FSMContext) -> None:
     "🔒 Sharhlar",
 }))
 async def manager_connection_button(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await state.clear()
     await answer_message(message, 
@@ -9826,7 +9827,7 @@ async def connection_method_callback(
 
 @dp.message(F.text.in_({"🔌 Обновить API-ключ", "🔌 API-kalitni yangilash"}))
 async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await state.clear()
     await state.set_state(ConnectStates.waiting_for_token)
@@ -9852,7 +9853,7 @@ async def reconnect_shop_button(message: Message, state: FSMContext) -> None:
 @dp.message(ConnectStates.waiting_for_shop_id, F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 @dp.message(ConnectStates.waiting_for_token, F.text.in_({"❌ Отмена", "❌ Bekor qilish"}))
 async def cancel_connect_button(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     await state.clear()
     await answer_message(message, 
         "Bekor qilindi." if get_user_language(telegram_id) == "uz" else "Подключение отменено.",
@@ -9867,7 +9868,7 @@ async def connect_waiting_shop_id(message: Message, state: FSMContext) -> None:
 
 @dp.message(Command("connect", "reconnect"))
 async def connect(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     raw_text = (message.text or "").strip()
     command = raw_text.split()[0].lower() if raw_text.startswith("/") else ""
@@ -9954,7 +9955,7 @@ async def connect_waiting_token(message: Message, state: FSMContext) -> None:
         return
 
     if raw_text.startswith("/"):
-        telegram_id = upsert_from_message(message)
+        telegram_id = await asyncio.to_thread(upsert_from_message, message)
         lang = get_user_language(telegram_id)
         if lang == "uz":
             await answer_message(message, 
@@ -10106,7 +10107,7 @@ def revoke_manager_access_for_user(telegram_id: int) -> list[int]:
 
 @dp.message(F.text.in_({"🔓 Отключить полный доступ", "🔓 To‘liq kirishni o‘chirish"}))
 async def revoke_manager_access_button(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     shop_ids = manager_shop_ids_for_user(telegram_id)
     if not shop_ids:
@@ -10165,7 +10166,7 @@ async def revoke_manager_access_button(message: Message) -> None:
 
 @dp.message(Command("disconnect"))
 async def disconnect(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     had_manager_access = bool(manager_shop_ids_for_user(telegram_id))
     lang = get_user_language(telegram_id)
     disconnect_uzum_for_user(telegram_id)
@@ -10195,7 +10196,7 @@ async def disconnect(message: Message) -> None:
 
 @dp.message(Command("pinguzum"))
 async def ping_uzum(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     client = get_uzum_for_user(telegram_id)
     if client is None:
         await answer_message(message, 
@@ -10287,7 +10288,7 @@ async def select_shop_callback(callback: CallbackQuery) -> None:
         await callback.answer("Не удалось определить пользователя", show_alert=True)
         return
 
-    db.upsert_user(user.id, user.username, user.first_name)
+    await asyncio.to_thread(db.upsert_user, user.id, user.username, user.first_name)
     raw_shop_id = str(callback.data or "").split(":", 1)[-1]
     if not raw_shop_id.isdigit():
         await callback.answer("Некорректный магазин", show_alert=True)
@@ -10350,7 +10351,7 @@ async def select_shop_callback(callback: CallbackQuery) -> None:
 
 @dp.message(Command("shops"))
 async def shops(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     client = get_uzum_for_user(telegram_id)
     if client is None:
@@ -10417,7 +10418,7 @@ async def shops(message: Message) -> None:
 
 @dp.message(Command("setshop"))
 async def setshop(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     arg = parse_args(message.text or "")
     if not arg.isdigit():
         await answer_message(message, 
@@ -11454,6 +11455,7 @@ def _deduplicate_finance_rows(
     return [selected[identity] for identity in order]
 
 
+@verified_reads.share_finance_read
 async def _load_finance_range_flexible(
     client: UzumClient,
     shop_id: int,
@@ -11463,13 +11465,7 @@ async def _load_finance_range_flexible(
     max_pages: int | None = None,
     page_size: int = 100,
 ) -> tuple[list[dict[str, Any]], Any | None, str]:
-    """Load every Finance page using only documented query parameters.
-
-    The old implementation requested only page 0, so Telegram and Excel silently
-    understated totals when a period contained more than 100 rows.  Earlier
-    fallback attempts also sent undocumented status names and incompatible
-    filter combinations, which produced HTTP 400 responses on some deployments.
-    """
+    """Require full page coverage before reporting finance totals."""
     max_pages = max(1, int(max_pages or FINANCE_REPORT_MAX_PAGES))
     page_size = max(1, min(100, int(page_size or 100)))
     attempts: list[tuple[str, str, list[tuple[str, Any]]]] = [
@@ -11554,6 +11550,7 @@ async def _load_finance_range_flexible(
                 attempt_rows_list,
                 shop_id=shop_id,
             )
+            verified_reads.check_finance_coverage(shop_id, attempt_rows, len(attempt_rows_list), evidence)
             successful_attempts += 1
             if first_response is None:
                 first_response = attempt_first_response
@@ -11563,9 +11560,11 @@ async def _load_finance_range_flexible(
                 first_response = attempt_first_response
                 break
             await asyncio.sleep(0.15)
+        except verified_reads.FinanceCoverageError:
+            raise
         except Exception as e:
             first_error = first_error or e
-            logging.info("Finance attempt failed: %s: %s", label, e)
+            logging.info("Finance attempt failed mode=%s type=%s", label, type(e).__name__)
             # Access and rate-limit failures are not an empty sales period.
             # Propagate them so reports cannot silently display false zeroes.
             if _uzum_access_error_kind(e) or _is_uzum_rate_limit_error(e):
@@ -16045,7 +16044,7 @@ async def fbo_slot_callback(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.message(FboSlotStates.waiting_for_date_range)
 async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
     try:
@@ -16077,7 +16076,7 @@ async def fbo_slot_custom_date(message: Message, state: FSMContext) -> None:
 
 @dp.message(FboSlotStates.waiting_for_time_range)
 async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
     try:
@@ -16111,7 +16110,7 @@ async def fbo_slot_custom_time(message: Message, state: FSMContext) -> None:
 
 @dp.message(Command("slot_debug"))
 async def slot_debug(message: Message) -> None:
-    if message.chat.type != "private" or not owner_only(upsert_from_message(message)):
+    if message.chat.type != "private" or not owner_only(await asyncio.to_thread(upsert_from_message, message)):
         return
     args = parse_args(message.text or "").split()
     if len(args) not in (1, 2) or not all(re.fullmatch(r"[1-9][0-9]{0,17}", part) for part in args):
@@ -16124,7 +16123,7 @@ async def slot_debug(message: Message) -> None:
 
 @dp.message(Command("fbo_booking_status"))
 async def fbo_booking_admin_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not owner_only(telegram_id):
         await answer_message(message, "⛔ Команда доступна только владельцу.")
         return
@@ -16187,7 +16186,7 @@ async def fbo_booking_admin_status(message: Message) -> None:
 
 @dp.message(Command("fbo_booking_resume"))
 async def fbo_booking_admin_resume(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not owner_only(telegram_id):
         await answer_message(message, "⛔ Команда доступна только владельцу.")
         return
@@ -16452,7 +16451,7 @@ async def _send_fbo_invoice_products(
 
 @dp.message(Command("invoice"))
 async def fbo_invoice_products(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     arg = parse_args(message.text or "")
     if not arg or not arg.split()[0].isdigit():
@@ -19899,7 +19898,7 @@ async def review_callback(callback: CallbackQuery, state: FSMContext) -> None:
 
 @dp.message(ReviewReplyStates.waiting_for_text)
 async def review_reply_text(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     uz = normalize_lang(lang) == "uz"
     data = await state.get_data()
@@ -20112,7 +20111,7 @@ async def reviews_check(message: Message) -> None:
     )
 @dp.message(Command("reviews_notify_status"))
 async def reviews_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id)
     if not manager_features_enabled_for_shop(telegram_id, shop_id):
@@ -20617,7 +20616,7 @@ async def send_payment_request_to_admins(row: dict[str, Any]) -> int:
 
 @dp.message(Command("subscribe"))
 async def subscribe(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     ensure_subscription(telegram_id)
     lang = get_user_language(telegram_id)
     track_product_event(telegram_id, "subscription.opened")
@@ -20668,7 +20667,7 @@ async def payment_plan_selected(callback: CallbackQuery, state: FSMContext) -> N
     if not user:
         return
     telegram_id = int(user.id)
-    db.upsert_user(telegram_id, user.username, user.first_name)
+    await asyncio.to_thread(db.upsert_user, telegram_id, user.username, user.first_name)
     lang = get_user_language(telegram_id)
     raw_months = str(callback.data or "").split(":", 1)[-1]
     plan = payment_plan(int(raw_months)) if raw_months.isdigit() else None
@@ -20759,7 +20758,7 @@ async def payment_cancel_callback(callback: CallbackQuery, state: FSMContext) ->
 @dp.message(PaymentStates.waiting_for_receipt, F.photo)
 @dp.message(PaymentStates.waiting_for_receipt, F.document)
 async def payment_receipt_received(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     receipt_type = "photo"
     file_id = ""
@@ -20849,7 +20848,7 @@ async def payment_receipt_received(message: Message, state: FSMContext) -> None:
 
 @dp.message(PaymentStates.waiting_for_receipt)
 async def payment_receipt_wrong_format(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await answer_message(message, 
         "Chekni rasm yoki PDF shaklida yuboring."
@@ -21107,7 +21106,7 @@ async def payment_request_reject_callback(callback: CallbackQuery) -> None:
 
 @dp.message(Command("video", "api_video", "instruction"))
 async def video_instruction(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     if lang == "uz":
         text = (
@@ -21143,7 +21142,7 @@ async def video_instruction(message: Message) -> None:
 @dp.message(Command("api_token", "token_help", "how_token"))
 @dp.message(F.text.in_({"🔑 Инструкция API-ключа", "🔑 API-kalit yo‘riqnomasi"}))
 async def api_token_help(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     if lang == "uz":
         text = (
@@ -21190,7 +21189,7 @@ async def api_token_help(message: Message) -> None:
 
 @dp.message(Command("security", "privacy"))
 async def security(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id)
     manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
@@ -21243,7 +21242,7 @@ async def security(message: Message) -> None:
 
 @dp.message(Command("support"))
 async def support(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     user = db.get_user(telegram_id)
     shops = db.list_shops(telegram_id)
@@ -21319,7 +21318,7 @@ async def support(message: Message) -> None:
 
 @dp.message(Command("my_payments"))
 async def my_payments(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     pending = latest_payment_request_by_status(telegram_id, "pending_review")
     rows = list_payments(telegram_id, 10)
@@ -21344,7 +21343,7 @@ async def my_payments(message: Message) -> None:
 @dp.message(Command("my_subscription", "subscription"))
 @dp.message(F.text.in_({"💎 Моя подписка", "💎 Mening obunam"}))
 async def my_subscription(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     markup: Any = (
         payment_plan_markup(lang, feedback=True)
@@ -21359,7 +21358,7 @@ async def my_subscription(message: Message) -> None:
 
 @dp.message(Command("admin"))
 async def admin_panel(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not admin_only(admin_id):
         await answer_message(message, "⛔ Недостаточно прав для админ-панели.", reply_markup=menu_for_message(message))
         return
@@ -21376,7 +21375,7 @@ async def admin_panel(message: Message) -> None:
 
 @dp.message(Command("check"))
 async def check_connection(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     ensure_subscription(telegram_id)
     user = db.get_user(telegram_id)
     client = get_uzum_for_user(telegram_id)
@@ -21585,7 +21584,7 @@ def subscription_reminder_preview_text(row: dict[str, Any]) -> str:
 
 @dp.message(Command("expiring", "renewals"))
 async def admin_expiring(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     summary = refresh_subscription_reminder_queue()
@@ -21621,7 +21620,7 @@ async def subscription_queue_page_callback(callback: CallbackQuery) -> None:
 
 @dp.message(Command("reminder"))
 async def admin_subscription_reminder_preview(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "renewals.send"):
         return
     args = parse_args(message.text or "").split()
@@ -21721,7 +21720,7 @@ async def subscription_reminder_dismiss_callback(callback: CallbackQuery) -> Non
 
 @dp.message(Command("blocked"))
 async def admin_blocked_users(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "users.view"):
         return
     rows = list_blocked_users(50)
@@ -21736,7 +21735,7 @@ async def admin_blocked_users(message: Message) -> None:
 
 @dp.message(Command("manager_health"))
 async def manager_health_admin(message: Message) -> None:
-    actor = upsert_from_message(message)
+    actor = await asyncio.to_thread(upsert_from_message, message)
     if (message.chat.type != "private" or not has_admin_permission(actor, "users.view")
             or not has_admin_permission(actor, "connections.view")):
         await answer_message(message, tr_user(actor, "admin_only"))
@@ -21771,7 +21770,7 @@ async def manager_health_admin(message: Message) -> None:
 @dp.message(Command("staff_connections"))
 @dp.message(Command("manager_requests"))
 async def staff_connections_admin(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "connections.view"):
         await answer_message(message, tr_user(admin_id, "admin_only"))
         return
@@ -22031,7 +22030,7 @@ async def manager_connection_admin_callback(callback: CallbackQuery) -> None:
 
 @dp.message(Command("roles"))
 async def admin_roles(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(actor_id, "roles.manage"):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -22050,7 +22049,7 @@ async def admin_roles(message: Message) -> None:
 
 @dp.message(Command("role"))
 async def admin_role_change(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(actor_id, "roles.manage"):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -22151,7 +22150,7 @@ def _rotate_encrypted_database_values() -> dict[str, int]:
 
 @dp.message(Command("rotate_encryption"))
 async def rotate_encryption_keys(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not owner_only(actor_id):
         await answer_message(message, "⛔ Только владелец может ротировать ключи.")
         return
@@ -22205,7 +22204,7 @@ async def rotate_encryption_keys(message: Message) -> None:
 
 @dp.message(Command("health"))
 async def admin_health(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(actor_id, "health.view"):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -22256,7 +22255,7 @@ register_admin_loss_diagnostics(globals())
 
 @dp.message(Command("product_metrics"))
 async def admin_product_metrics(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(actor_id, "analytics.view"):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -22357,7 +22356,7 @@ async def admin_product_metrics(message: Message) -> None:
 
 @dp.message(Command("dead_letters"))
 async def admin_dead_letters(message: Message) -> None:
-    actor_id = upsert_from_message(message)
+    actor_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(actor_id, "health.view"):
         await answer_message(message, "⛔ Недостаточно прав.")
         return
@@ -22495,7 +22494,7 @@ async def admin_dead_letter_retry(callback: CallbackQuery) -> None:
     "🔑 API ulanishi",
 }))
 async def admin_api_connections(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(telegram_id, "connections.view"):
         await answer_message(message, tr_user(telegram_id, "admin_only"))
         return
@@ -22569,7 +22568,7 @@ async def admin_api_connections(message: Message) -> None:
 
 @dp.message(Command("users"))
 async def admin_users(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(telegram_id, "users.view"):
         return
     rows = list_subscription_users(30)
@@ -22587,7 +22586,7 @@ async def admin_users(message: Message) -> None:
 
 @dp.message(Command("user"))
 async def admin_user_info(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "users.view"):
         return
     arg = parse_args(message.text or "")
@@ -22617,7 +22616,7 @@ async def admin_user_info(message: Message) -> None:
 
 @dp.message(Command("extend"))
 async def admin_extend(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     parts = parse_args(message.text or "").split()
@@ -22643,7 +22642,7 @@ async def admin_extend(message: Message) -> None:
 
 @dp.message(Command("paid"))
 async def admin_paid(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "payments.decide"):
         return
     parts = parse_args(message.text or "").split(maxsplit=3)
@@ -22694,7 +22693,7 @@ async def admin_paid(message: Message) -> None:
 
 @dp.message(Command("paid1"))
 async def admin_paid_1_month(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
@@ -22721,7 +22720,7 @@ async def admin_paid_1_month(message: Message) -> None:
 
 @dp.message(Command("paid3"))
 async def admin_paid_3_months(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
@@ -22748,7 +22747,7 @@ async def admin_paid_3_months(message: Message) -> None:
 
 @dp.message(Command("paid6"))
 async def admin_paid_6_months(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "payments.decide"):
         return
     arg = parse_args(message.text or "").split(maxsplit=1)
@@ -22790,7 +22789,7 @@ def pending_payment_requests_markup(rows: list[dict[str, Any]]) -> InlineKeyboar
 
 @dp.message(Command("payments"))
 async def admin_payments(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "payments.view"):
         return
     args = parse_args(message.text or "").split()
@@ -22860,7 +22859,7 @@ async def admin_backup_db(message: Message) -> None:
     if (message.chat.type != "private" or not message.from_user
             or message.chat.id != message.from_user.id):
         return
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not owner_only(admin_id):
         await answer_message(message, 
             "⛔ Резервную копию базы может скачать только владелец бота.",
@@ -22892,7 +22891,7 @@ async def admin_backup_db(message: Message) -> None:
 
 @dp.message(Command("demo", "trial"))
 async def admin_trial(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     parts = parse_args(message.text or "").split()
@@ -22911,7 +22910,7 @@ async def admin_trial(message: Message) -> None:
 
 @dp.message(Command("reset_trial"))
 async def admin_reset_client_trial(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
 
@@ -22962,7 +22961,7 @@ async def admin_reset_client_trial(message: Message) -> None:
 
 @dp.message(Command("block"))
 async def admin_block(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "users.block"):
         return
     arg = parse_args(message.text or "").split()
@@ -22976,7 +22975,7 @@ async def admin_block(message: Message) -> None:
 
 @dp.message(Command("unblock"))
 async def admin_unblock(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "users.block"):
         return
     arg = parse_args(message.text or "").split()
@@ -23246,7 +23245,7 @@ async def _begin_broadcast(
     *,
     body_ru: str = "",
 ) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "broadcast.manage"):
         return
     await state.clear()
@@ -23290,7 +23289,7 @@ async def _begin_broadcast(
 
 @dp.message(Command("broadcast"))
 async def admin_broadcast(message: Message, state: FSMContext) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "broadcast.manage"):
         return
     text = parse_args(message.text or "")
@@ -23315,7 +23314,7 @@ async def cancel_broadcast_input(message: Message, state: FSMContext) -> None:
 
 @dp.message(BroadcastStates.waiting_for_ru, F.text)
 async def receive_broadcast_ru(message: Message, state: FSMContext) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "broadcast.manage"):
         await state.clear()
         return
@@ -23342,7 +23341,7 @@ async def receive_broadcast_ru(message: Message, state: FSMContext) -> None:
 
 @dp.message(BroadcastStates.waiting_for_uz, F.text)
 async def receive_broadcast_uz(message: Message, state: FSMContext) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "broadcast.manage"):
         await state.clear()
         return
@@ -23708,7 +23707,7 @@ async def broadcast_campaign_worker_loop() -> None:
 
 @dp.message(Command("debug_product"))
 async def debug_product(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not owner_only(telegram_id):
         await answer_message(message, 
             "⛔ Диагностика доступна только владельцу сервиса.",
@@ -25216,7 +25215,7 @@ async def _send_detail_pdf_document(
 @dp.message(Command("pdf_report"))
 @dp.message(Command("management_pdf"))
 async def seller_pdf_report_menu(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_premium_subscription(message, telegram_id):
         return
     req = await require_connection(message)
@@ -25577,7 +25576,7 @@ async def order_watch_loop() -> None:
 
 @dp.message(Command("notify_status"))
 async def notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     req = await require_connection(message)
     if req is None:
         return
@@ -25633,7 +25632,7 @@ async def low_stock_watch_loop() -> None:
 
 @dp.message(Command("lowstock_notify_status"))
 async def lowstock_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     req = await require_connection(message)
     if req is None:
@@ -25699,7 +25698,7 @@ async def out_of_stock_watch_loop() -> None:
 
 @dp.message(Command("outofstock_notify_status"))
 async def outofstock_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     req = await require_connection(message)
     if req is None:
@@ -25829,7 +25828,7 @@ async def sales_watch_loop() -> None:
 
 @dp.message(Command("sales_notify_status"))
 async def sales_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     req = await require_connection(message)
     if req is None:
         return
@@ -26013,7 +26012,7 @@ async def stock_change_watch_loop() -> None:
 
 @dp.message(Command("stock_change_notify_status"))
 async def stock_change_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     req = await require_connection(message)
     if req is None:
         return
@@ -26244,7 +26243,7 @@ async def _build_attention_summary(message: Message) -> str | None:
 
 @dp.message(Command("attention", "check_attention", "what_check"))
 async def attention_report(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     wait_text = "⌛ Do‘konni tekshiryapman..." if lang == "uz" else "⌛ Проверяю магазин..."
     await answer_message(message, wait_text, reply_markup=attention_menu_for_message(message))
@@ -26724,7 +26723,7 @@ async def button_admin_blocked(message: Message) -> None:
 
 @dp.message(F.text.in_({"📍 Сегодня", "📍 Bugun"}))
 async def button_today_dashboard(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     track_product_event(
@@ -26762,7 +26761,7 @@ async def button_today_orders(message: Message) -> None:
 @dp.message(F.text == "💰 Savdo")
 @dp.message(F.text == "💰 Продажи")
 async def button_sales_section_simple(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     text = (
         "💰 <b>Savdo</b>\n\n"
@@ -26777,7 +26776,7 @@ async def button_sales_section_simple(message: Message) -> None:
 
 @dp.message(F.text.in_({"✨ Ещё по продажам", "✨ Yana savdo tahlili"}))
 async def button_sales_more(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     text = (
         "✨ <b>Qo‘shimcha savdo tahlili</b>\nKamroq ishlatiladigan batafsil vositalar."
         if get_user_language(telegram_id) == "uz"
@@ -26793,7 +26792,7 @@ async def button_back_to_sales(message: Message) -> None:
 
 @dp.message(F.text.in_({"📦 Ombor", "📦 Склад", "📦 Товары", "📦 Tovarlar"}))
 async def button_stock_section_simple(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     text = (
         "📦 <b>Ombor</b>\nQoldiqlarni tekshiring yoki yetkazib berishni rejalashtiring.\n"
@@ -26814,14 +26813,14 @@ async def button_notifications_section_simple(message: Message) -> None:
 @dp.message(F.text == "📊 Hisobotlar")
 @dp.message(F.text == "📊 Отчёты")
 async def button_reports_section_simple(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     await answer_message(message, _reports_section_text(lang), reply_markup=report_menu_for_message(message))
 
 
 @dp.message(F.text.in_({"☰ Ещё", "☰ Yana"}))
 async def button_more_section(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if get_user_language(telegram_id) == "uz":
         text = (
             "☰ <b>Yana</b>\n\n"
@@ -26839,7 +26838,7 @@ async def button_more_section(message: Message) -> None:
 
 @dp.message(F.text.in_({"🚚 Поставки", "🚚 Yetkazib berish"}))
 async def button_supplies_section(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     text = (
         "🚚 <b>Yetkazib berish</b>\n\n"
         "Taymslot, FBO yuk xatlari, qabul nazorati va yetkazish "
@@ -26889,7 +26888,7 @@ async def button_important_now(message: Message) -> None:
     "💰 Soliq va xarajatlar",
 }))
 async def button_finance_section(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     text = (
         "🧮 <b>Moliya</b>\nSoliq stavkasi, Uzum xarajatlari va haqiqiy foyda shu yerda.\n"
         "Uzum xarajatlari chatda qisqa xulosa va batafsil PDF ko‘rinishida keladi."
@@ -26902,7 +26901,7 @@ async def button_finance_section(message: Message) -> None:
 
 @dp.message(F.text.in_({"🔐 Подключение Uzum", "🔐 Uzum ulanishi", "🔐 API и подключение", "🔐 API va ulanish"}))
 async def button_connection_section(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     connected = db.has_uzum_connection(telegram_id)
     shop_id = db.get_default_shop_id(telegram_id) if connected else None
     manager_mode = manager_features_enabled_for_shop(telegram_id, shop_id)
@@ -26930,7 +26929,7 @@ async def button_connection_section(message: Message) -> None:
 @dp.message(F.text == "🧠 Tekshirish")
 @dp.message(F.text == "🧠 Что проверить")
 async def button_attention_section(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     if lang == "uz":
         text = (
@@ -27130,7 +27129,7 @@ async def button_check_connection(message: Message) -> None:
 @dp.message(F.text == "Menyu")
 @dp.message(F.text == "Меню")
 async def button_main_menu(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     text = tr_user(telegram_id, "main_menu")
     if subscription_access_level(telegram_id) == "trial":
         text = demo_status_banner(telegram_id) + "\n\n" + text
@@ -27365,7 +27364,7 @@ async def sku_label_type_selected(callback: CallbackQuery, state: FSMContext) ->
 
 @dp.message(BarcodePrintStates.waiting_for_items)
 async def sku_label_items_received(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     if str(message.text or "").strip() in {"❌ Отмена", "❌ Bekor qilish"}:
         await cancel(message, state)
@@ -27558,7 +27557,7 @@ async def button_subscription(message: Message) -> None:
 
 @dp.message(F.text.in_({"🔒 Остальные возможности", "🔒 Boshqa imkoniyatlar"}))
 async def button_demo_capabilities(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if subscription_access_level(telegram_id) == "trial":
         await answer_message(
             message,
@@ -27573,7 +27572,7 @@ async def button_demo_capabilities(message: Message) -> None:
 @dp.message(F.text == "ℹ️ Помощь")
 @dp.message(F.text == "❓ Помощь")
 async def button_help(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     connected = db.has_uzum_connection(telegram_id)
     access_level = subscription_access_level(telegram_id)
@@ -27646,7 +27645,7 @@ async def button_video_instruction(message: Message) -> None:
 # Старые красивые кнопки оставлены для совместимости, если они остались у пользователя в Telegram.
 @dp.message(F.text == "📊 Аналитика")
 async def section_analytics(message: Message) -> None:
-    await answer_message(message, tr_user(upsert_from_message(message), "main_menu"), reply_markup=menu_for_message(message))
+    await answer_message(message, tr_user(await asyncio.to_thread(upsert_from_message, message), "main_menu"), reply_markup=menu_for_message(message))
 
 
 @dp.message(F.text == "🛒 Заказы/продажи")
@@ -27661,7 +27660,7 @@ async def section_notifications(message: Message) -> None:
 
 @dp.message(F.text.in_({"⚙️ Настройки", "⚙️ Sozlamalar", "⬅️ Настройки", "⬅️ Sozlamalar"}))
 async def section_settings(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if get_user_language(telegram_id) == "uz":
         text = "⚙️ <b>Sozlamalar</b>\n\nXabarnomalar, do‘konlar, moliya va Uzum ulanishini shu yerda boshqaring."
     else:
@@ -28346,7 +28345,7 @@ def _format_all_shops_business(
 
 @dp.message(Command("balance_all", "all_balance", "allshops", "all_shops"))
 async def balance_all_shops(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     client = get_uzum_for_user(telegram_id)
@@ -29748,7 +29747,7 @@ async def _build_morning_report_text(
 
 @dp.message(Command("morning_report", "daily_report"))
 async def morning_report(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     lang = get_user_language(telegram_id)
@@ -29894,7 +29893,7 @@ async def _send_daily_finance_report(
     "📅 Kunlik hisobot",
 }))
 async def daily_finance_report_menu(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     await state.clear()
@@ -29922,7 +29921,7 @@ async def daily_finance_report_menu(message: Message, state: FSMContext) -> None
 
 @dp.message(Command("daily_file", "market_report", "daily_finance_report", "seller_daily"))
 async def daily_finance_report_command(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     client = get_uzum_for_user(telegram_id)
@@ -30015,7 +30014,7 @@ async def daily_finance_report_callback(callback: CallbackQuery, state: FSMConte
 
 @dp.message(DailyReportStates.waiting_for_date)
 async def daily_finance_report_custom_date(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     raw = str(message.text or "").strip()
     if raw in {"❌ Отмена", "❌ Bekor qilish"}:
@@ -30060,7 +30059,7 @@ async def daily_finance_report_custom_date(message: Message, state: FSMContext) 
 
 @dp.message(Command("extend1", "extend_month"))
 async def admin_extend_1_month(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
@@ -30074,7 +30073,7 @@ async def admin_extend_1_month(message: Message) -> None:
 
 @dp.message(Command("extend3"))
 async def admin_extend_3_months(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
@@ -30088,7 +30087,7 @@ async def admin_extend_3_months(message: Message) -> None:
 
 @dp.message(Command("extend6"))
 async def admin_extend_6_months(message: Message) -> None:
-    admin_id = upsert_from_message(message)
+    admin_id = await asyncio.to_thread(upsert_from_message, message)
     if not has_admin_permission(admin_id, "subscriptions.manage"):
         return
     arg = parse_args(message.text or "").split()
@@ -30234,7 +30233,7 @@ def _format_unit_economy(shop_id: int, days: int, rows: list[dict[str, Any]], st
 
 @dp.message(Command("unit", "unit_economy"))
 async def unit_economy(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     req = await require_connection(message)
     if req is None:
         return
@@ -31607,7 +31606,7 @@ _sale_status_by_user: dict[int, dict[str, str]] = {}
 
 @dp.message(Command("cancel_notify_status", "cancellations_notify_status"))
 async def cancel_notify_status(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     req = await require_connection(message)
     if req is None:
         return
@@ -32316,7 +32315,7 @@ async def automation_settings_screen(message: Message) -> None:
 
 
 async def notification_hub_screen(message: Message, *, section: str = "main") -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     if section in NOTIFICATION_SECTION_FIELDS:
@@ -32385,7 +32384,7 @@ async def notification_hub_toggle_callback(callback: CallbackQuery) -> None:
 
 @dp.message(Command("sales_notify_mode", "sales_notifications"))
 async def sales_mode_screen(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     await answer_message(message, 
@@ -32548,7 +32547,7 @@ async def fbo_acceptance_notification_status(message: Message) -> None:
     "🚚 Yetkazish sozlamalari",
 }))
 async def supply_settings_screen(message: Message) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     if not await require_active_subscription(message, telegram_id):
         return
     await answer_message(message, supply_settings_text(telegram_id), reply_markup=supply_settings_markup(telegram_id))
@@ -32871,7 +32870,7 @@ async def automation_edit_cancel_callback(callback: CallbackQuery, state: FSMCon
 
 @dp.message(ProductSettingsStates.waiting_for_value)
 async def product_setting_value_received(message: Message, state: FSMContext) -> None:
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     data = await state.get_data()
     field = str(data.get("product_setting_field") or "")
@@ -33339,7 +33338,7 @@ async def supply_plan_button(message: Message) -> None:
 @dp.message(F.text)
 async def friendly_auto_start(message: Message, state: FSMContext) -> None:
     """Показывает понятное стартовое меню, если новый клиент написал любое сообщение вместо /start."""
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     lang = get_user_language(telegram_id)
     current_state = await state.get_state()
 
@@ -33380,7 +33379,7 @@ async def friendly_auto_start(message: Message, state: FSMContext) -> None:
 @dp.message(F.document)
 async def recover_payment_receipt_after_restart(message: Message, state: FSMContext) -> None:
     """Resume a persisted payment request if the in-memory FSM was lost on restart."""
-    telegram_id = upsert_from_message(message)
+    telegram_id = await asyncio.to_thread(upsert_from_message, message)
     pending = latest_awaiting_payment_request(telegram_id)
     if not pending:
         return
@@ -34803,11 +34802,13 @@ async def check_loss_defect_once() -> None:
                 continue
             scope_user = scope_users[0]
             try:
+                key = _loss_report_cache_key(client, shop_id, scope_user)
                 rows, unavailable_filters = await _load_all_time_loss_rows(
                     client,
                     shop_id,
                     telegram_id=scope_user,
-                    force_refresh=True,
+                    force_refresh=verified_reads.watcher_needs_scan(_LOSS_REPORT_CACHE.get(key),
+                        _LOSS_REPORT_STATUS.get(key), time.monotonic(), LOSS_DEFECT_CHECK_INTERVAL_SECONDS),
                 )
                 scan_status = _loss_report_scan_status(
                     client,
@@ -35717,7 +35718,7 @@ async def logistics_reminder_watch_loop() -> None:
 # preservation of pending Telegram updates. Subscription logic is unchanged.
 # =============================================================================
 
-RELEASE_VERSION = "2026.12.26-r142-queues"
+RELEASE_VERSION = "2026.12.26-r143-verified"
 DROP_PENDING_UPDATES = (
     os.getenv("DROP_PENDING_UPDATES", "0").strip().lower()
     in {"1", "true", "yes", "on", "да"}
@@ -38528,6 +38529,8 @@ def _build_loss_truth_snapshot(
         )
 
     reasons: list[str] = []
+    if kind == "loss" and verified_reads.movement_blocked(scan_status) and not official_left_out_positive:
+        reasons.append("unverified_sku_movements")
     if unavailable_filters and not official_left_out_positive:
         reasons.append("unavailable_filters:" + ",".join(sorted(set(unavailable_filters))))
     if scan_status.get("truncated_filters") and not official_left_out_positive:
@@ -38863,6 +38866,7 @@ async def _load_all_time_loss_rows(
         force_refresh=force_refresh,
         quantity=_loss_qty,
     )
+    verified_reads.constrain_movement(rows, scan_status)
     scan_status["loss_truth_snapshot"] = _build_loss_truth_snapshot(
         rows,
         scan_status=scan_status,
@@ -38988,7 +38992,7 @@ _cleanup_release_state()
 # Preserves per-user instant/hourly modes while using the durable outbox and
 # adaptive Finance pagination from RELEASE_HARDENING.
 # =============================================================================
-PREMIUM_RELEASE_VERSION = "2026.12.26-r142-queues"
+PREMIUM_RELEASE_VERSION = "2026.12.26-r143-verified"
 
 UZUM_ACCESS_RECHECK_INTERVAL_SECONDS = max(
     3600,

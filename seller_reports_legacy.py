@@ -326,7 +326,8 @@ def prepare_compensation_rows(
             ):
                 continue
         if not historical_loss and (
-            source.get("confirmed_loss") is False
+            (source.get("confirmed_loss") is False
+             and not (normalized_kind == "damage" and source.get("unverified_movement") is True))
             or source.get("evidence_level") == "calculated_fbo_balance"
             or source.get("data_source") == "seller_openapi_stock_balance"
         ):
