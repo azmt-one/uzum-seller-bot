@@ -118,7 +118,7 @@ class FakeCabinet:
             "stock": {"id": 55, "poolSource": "FBO"},
         }
         reservation = self.initial_reservation
-        if self.verify_booking and self.set_calls:
+        if self.verify_booking and self.last_set_time is not None:
             reservation = next(
                 (
                     slot
@@ -153,13 +153,14 @@ class FakeCabinet:
         time_from: Any,
     ) -> dict[str, bool]:
         self.set_calls += 1
-        self.last_set_time = time_from
         if self.write_errors:
             error = self.write_errors.pop(0)
             if error is not None:
                 raise error
         if self.write_error is not None:
             raise self.write_error
+        # A definitive conflict does not change the reservation read by get_invoice.
+        self.last_set_time = time_from
         return {"success": True}
 
 
@@ -539,6 +540,171 @@ class FboBookingFlowTests(unittest.TestCase):
             "reservation_changed_outside_bot",
         )
         self.assertEqual(fake.set_calls, 0)
+
+    def test_external_change_confirmation_rechecks_and_deduplicates(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        row = _new_request(990744, mode="earlier", original_slot=_slot(days_ahead=20))
+        with main.db.connect() as conn:
+            self.assertTrue(main.enable_week(conn, row["id"], 700001, 5937, main._utc_now()))
+        fake = FakeCabinet(initial_reservation=_slot(days_ahead=12))
+        main._FBO_CABINET_CLIENT = fake
+        asyncio.run(main._process_fbo_slot_request(main.get_fbo_slot_request(row["id"])))
+        inactive = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(inactive["last_error"], main.slot_rebase.CHANGED)
+        button = self.fake_bot.messages[-1][2].inline_keyboard[0][0].callback_data
+        self.assertLessEqual(len(button.encode()), 64)
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private"), text=f"/slot_debug 5937 {row['id']}")
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=700001), data=button, answer=AsyncMock())
+
+        def click():
+            asyncio.run(main.fbo_slot_callback(cb, None))
+
+        def active():
+            return [r for r in main.list_fbo_slot_requests(700001, active_only=True) if r["invoice_id"] == 990744]
+
+        async def double_click():
+            await asyncio.gather(main.fbo_slot_callback(cb, None), main.fbo_slot_callback(cb, None))
+
+        with patch.object(main, "FBO_BOOKING_ENABLED", True), patch.object(main, "has_active_subscription", return_value=True), \
+                patch.object(main, "answer_message", new_callable=AsyncMock) as send:
+            with patch.object(main, "upsert_from_message", return_value=700001), patch.object(main, "owner_only", return_value=True):
+                asyncio.run(main.slot_debug(msg))
+                self.assertIn("Резерв изменён вне бота", send.await_args.args[1])
+                cb.data = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                self.assertTrue(cb.data.endswith(":check"))
+            click()
+            self.assertFalse(active())
+            self.assertEqual(send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, button)
+            cb.data = button
+            fake.initial_reservation = _slot(days_ahead=11)
+            click()
+            self.assertFalse(active())
+            cb.data = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            self.assertNotEqual(cb.data, button)
+            cb.from_user.id = 700002
+            click()
+            self.assertFalse(active())
+            cb.from_user.id = 700001
+            with patch.object(main, "_fbo_seller_access_active", return_value=False):
+                click()
+                self.assertFalse(active())
+            asyncio.run(double_click())
+            self.assertEqual(len(active()), 1)
+            resumed = active()[0]
+            self.assertTrue(main._same_fbo_window(main._fbo_original_slot(resumed), fake.initial_reservation))
+            self.assertEqual(resumed["time_from"], row["time_from"])
+            self.assertEqual(resumed["time_to"], row["time_to"])
+            self.assertTrue(resumed["rolling_week"])
+            with main.db.connect() as conn:
+                audit = conn.execute(
+                    "SELECT details_json FROM fbo_slot_audit WHERE request_id=? AND action='search_created'",
+                    (resumed["id"],),
+                ).fetchone()
+            self.assertEqual(main.json.loads(audit["details_json"])["restart_from"], row["id"])
+            self.assertEqual(main.get_fbo_slot_request(row["id"])["status"], "failed")
+            main.cancel_fbo_slot_request(resumed["id"], 700001)
+            click()
+            self.assertFalse(active())
+        self.assertEqual(fake.set_calls, 0)
+
+    def test_rebase_blocks_invalid_reservations(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        row = _new_request(990745, mode="earlier", original_slot=_slot(days_ahead=24))
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        fake = FakeCabinet(initial_reservation=_slot(days_ahead=12))
+        main._FBO_CABINET_CLIENT = fake
+        asyncio.run(main._process_fbo_slot_request(row))
+        button = self.fake_bot.messages[-1][2].inline_keyboard[0][0].callback_data
+        msg = SimpleNamespace(chat=SimpleNamespace(type="private"))
+        cb = SimpleNamespace(message=msg, from_user=SimpleNamespace(id=700001), data=button, answer=AsyncMock())
+        good = asyncio.run(fake.get_invoice(5937, row["invoice_id"]))
+        with patch.object(main, "FBO_BOOKING_ENABLED", True), patch.object(main, "has_active_subscription", return_value=True), \
+                patch.object(main, "answer_message", new_callable=AsyncMock):
+            for bad in (dict(good, shopId=555), dict(good, id=1), dict(good, stock={"id": 3, "poolSource": "FBO"}),
+                        dict(good, invoiceStatus={"value": "CANCELLED"}), dict(good, invoiceStatus=None), dict(good, timeSlotReservation=None),
+                        dict(good, timeSlotReservation={"timeFrom": 123}), dict(good, timeSlotReservation=_slot(days_ahead=-2))):
+                fake.get_invoice = AsyncMock(return_value=bad)
+                asyncio.run(main.fbo_slot_callback(cb, None))
+                self.assertFalse([r for r in main.list_fbo_slot_requests(700001, active_only=True) if r["invoice_id"] == 990745])
+            main.update_fbo_slot_request(row["id"], write_attempts=1)
+            fake.get_invoice = AsyncMock(return_value=good)
+            asyncio.run(main.fbo_slot_callback(cb, None))
+            fake.get_invoice.assert_not_awaited()
+        self.assertEqual(fake.set_calls, 0)
+
+    def test_rebase_offer_uses_tashkent_and_rejects_expired_fixed_search(self):
+        row = _new_request(990746, mode="earlier", original_slot=_slot(days_ahead=20))
+        day = "2026-12-10"
+        when = datetime(2026, 12, 27, 19, 1, tzinfo=timezone.utc)
+        slot = {"timeFrom": "2027-01-20T09:00:00+05:00", "timeTo": "2027-01-20T21:00:00+05:00"}
+        old = dict(row, status="failed", last_window_start=day, date_from=day, date_to=day)
+        self.assertIsNone(main.slot_rebase.offer(old, slot, when, False, ""))
+        offer = main.slot_rebase.offer(dict(old, rolling_week=1), slot, when, True, "20.01.2027")
+        self.assertEqual(offer.first.isoformat(), "2026-12-28")
+        self.assertEqual(offer.last.isoformat(), "2027-01-03")
+        self.assertIn("Tasdiqlasangiz", offer.text)
+        main.cancel_fbo_slot_request(row["id"], 700001)
+
+    def test_move_during_slot_recheck_is_not_overwritten(self):
+        target = _slot(days_ahead=1)
+        original = _slot(days_ahead=12)
+        manual = _slot(days_ahead=10)
+        row = _new_request(990747, mode="earlier", original_slot=original, criteria_slot=target)
+        class ManualMove(FakeCabinet):
+            reads = 0
+
+            async def get_time_slots(self, *args):
+                self.reads += 1
+                if self.reads == 2:
+                    self.initial_reservation = manual
+                return [target]
+
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        fake = ManualMove(initial_reservation=original)
+        main._FBO_CABINET_CLIENT = fake
+        asyncio.run(main._process_fbo_slot_request(row))
+        self.assertEqual(fake.set_calls, 0)
+        self.assertEqual(fake.reads, 2)
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(latest["last_error"], main.slot_rebase.CHANGED)
+        self.assertEqual(latest["write_attempts"], 0)
+
+    def test_changed_reserve_after_conflict_prevents_second_write(self):
+        original = _slot(days_ahead=12)
+        row = _new_request(990748, mode="earlier", original_slot=original)
+        class Conflict(FakeCabinet):
+            async def set_time_slot(self, *args, **kwargs):
+                self.set_calls += 1
+                self.initial_reservation = _slot(days_ahead=9)
+                raise SlotUnavailableError(409, "occupied")
+
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        fake = Conflict(slots=[_slot(9), _slot(10)], initial_reservation=original)
+        main._FBO_CABINET_CLIENT = fake
+        asyncio.run(main._process_fbo_slot_request(row))
+        self.assertEqual(fake.set_calls, 1)
+        self.assertEqual(main.get_fbo_slot_request(row["id"])["last_error"], main.slot_rebase.CHANGED)
+
+    def test_recheck_timeout_does_not_count_as_write(self):
+        from unittest.mock import AsyncMock
+        original = _slot(days_ahead=12)
+        row = _new_request(990749, mode="earlier", original_slot=original)
+        main.FBO_BOOKING_LIVE_ENABLED = True
+        fake = FakeCabinet(slots=[_slot()], initial_reservation=original)
+        good = asyncio.run(fake.get_invoice(5937, row["invoice_id"]))
+        fake.get_invoice = AsyncMock(side_effect=[good, TimeoutError()])
+        main._FBO_CABINET_CLIENT = fake
+        asyncio.run(main._process_fbo_slot_request(row))
+        latest = main.get_fbo_slot_request(row["id"])
+        self.assertEqual(fake.set_calls, 0)
+        self.assertEqual(latest["status"], "searching")
+        self.assertEqual(latest["write_attempts"], 0)
+        main.cancel_fbo_slot_request(row["id"], 700001)
 
     def test_ambiguous_reschedule_write_is_not_repeated(self) -> None:
         target = _slot(9, days_ahead=1)

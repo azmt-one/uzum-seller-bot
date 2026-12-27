@@ -31,6 +31,7 @@ jobs:
           python -m pip install pip==26.1.2
           python -m pip install --require-hashes -r requirements.lock
           python -m pip install pip-audit==2.10.1 bandit==1.9.4 ruff==0.16.0 pytest==9.1.1
+          python app/pillow_runtime.py
       - name: Compile
         run: python -m compileall -q .
       - name: Unit and regression tests
@@ -49,7 +50,7 @@ jobs:
           python qa/inspect_release_context.py
           python qa/verify_release_manifest.py
       - name: Dependency vulnerability audit
-        run: pip-audit -r requirements.lock
+        run: PYTHONPATH=. python qa/audit_runtime.py
       - name: Security lint for extracted modules
         run: bandit -q -lll -r app admin_loss_diagnostics.py db.py loss_monitoring.py review_auto_reply.py uzum_client.py uzum_cabinet.py
       - name: Check undefined names and invalid syntax across all Python files
@@ -75,6 +76,8 @@ jobs:
           GITLEAKS_ENABLE_COMMENTS: "false"
       - name: Build non-root image
         run: docker build --tag sellerpro:${{ github.sha }} .
+      - name: Verify native ImageMath is absent
+        run: docker run --rm --network none sellerpro:${{ github.sha }} python -c "from app.pillow_runtime import check; check()"
       - name: Generate image SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:

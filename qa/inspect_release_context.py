@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_COPY_SOURCES = {
     "requirements.lock",
+    "app/pillow_runtime.py",
     "main.py",
     "run_bot.py",
     "db.py",

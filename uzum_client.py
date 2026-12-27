@@ -362,9 +362,36 @@ class UzumClient:
         params = {"shopIds": shop_id, "status": status}
         return await self._request("GET", "/v2/fbs/orders/count", params=params)
 
-    async def get_fbs_sku_stocks(self, *, page: int = 0, size: int = 50) -> Any:
-        params = {"page": page, "size": size}
+    async def get_fbs_sku_stocks(self, *, sku_id_from: int = 0, size: int = 100) -> Any:
+        """One FBS/DBS page. The next cursor is the last returned skuId."""
+        if type(sku_id_from) is not int or not 0 <= sku_id_from < 2**63:
+            raise ValueError("Invalid FBS/DBS cursor")
+        if type(size) is not int or not 1 <= size <= 100:
+            raise ValueError("Invalid FBS/DBS page size")
+        params = {"skuIdFrom": sku_id_from, "size": size}
         return await self._request("GET", "/v3/fbs/sku/stocks", params=params)
+
+    async def load_fbs_sku_stocks(self, *, size: int = 100, max_pages: int = 1000) -> list[dict[str, Any]]:
+        """Only return a complete snapshot. A stalled cursor or page cap is not EOF."""
+        cursor = 0
+        result: list[dict[str, Any]] = []
+        for _ in range(max_pages):
+            response = await self.get_fbs_sku_stocks(sku_id_from=cursor, size=size)
+            if not isinstance(response, dict) or response.get("errors") or response.get("error"):
+                raise UzumResponseFormatError()
+            data = response.get("payload")
+            items = data.get("skuAmountList") if isinstance(data, dict) else None
+            if not isinstance(items, list) or len(items) > size:
+                raise UzumResponseFormatError()
+            for item in items:
+                sku = item.get("skuId") if isinstance(item, dict) else None
+                if type(sku) is not int or not cursor < sku < 2**63:
+                    raise UzumResponseFormatError()
+                cursor = sku
+                result.append(item)
+            if len(items) < size:
+                return result
+        raise UzumResponseFormatError()
 
     async def get_expenses(
         self,

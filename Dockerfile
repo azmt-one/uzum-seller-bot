@@ -21,8 +21,10 @@ RUN apt-get update \
     && chown -R sellerpro:sellerpro /app
 
 COPY --chown=sellerpro:sellerpro requirements.lock /app/requirements.lock
+COPY --chown=sellerpro:sellerpro app/pillow_runtime.py /app/app/pillow_runtime.py
 RUN python -m pip install --no-cache-dir --require-hashes \
     -r /app/requirements.lock \
+    && python app/pillow_runtime.py \
     && python -m pip uninstall --yes setuptools wheel \
     && python -m pip check
 

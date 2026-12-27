@@ -166,6 +166,22 @@ def report(conn: sqlite3.Connection, shop: int, request_id: int | None = None) -
     if r.get("rolling_week") and r["status"] in {"booked", "expired", "failed", "cancelled"}:
         lines[4] = f"Исходный период {r['date_from']} — {r['date_to']}"
         lines[4] += " · выше период последней проверки" if r.get("last_window_start") else " · последний период неизвестен"
+    if r["status"] == "failed":
+        reasons = {
+            "reservation_changed_outside_bot": "Резерв изменён вне бота",
+            "reservation_removed": "В ответе нет резерва",
+            "original_slot_missing": "Исходный резерв не сохранён",
+            "invoice_stock_changed": "Не подтверждён склад или тип поставки",
+            "invoice_not_reschedulable": "Перенос недоступен",
+            "invoice_not_created": "Накладная не открыта для записи",
+            "seller_access_inactive": "Нет активного доступа продавца",
+            "manager_connection_required": "Требуется полное подключение",
+            "invalid_criteria": "Некорректный период",
+            "search_rejected:400:3": "Три отказа HTTP 400",
+            "search_rejected:404:3": "Три отказа HTTP 404",
+            "manual_recheck_no_reservation": "Перепроверка не подтвердила бронь",
+        }
+        lines.append("Причина остановки · " + reasons.get(str(r.get("last_error")), "не установлена"))
     lines.extend(_stats[rid].lines() if rid in _stats else ["После запуска пока нет статистики поиска."])
     counts: Counter[str] = Counter()
     for action, outcome, n in conn.execute(
